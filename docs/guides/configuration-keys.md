@@ -550,6 +550,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `memory_backup.backup_path` | `string` | `".gobby/memories.jsonl"` | — plus a custom validation rule | live | public | Path to the memories backup file (relative to project root or absolute) |
 | `memory_backup.enabled` | `boolean` | `true` | — | live | public | Enable memory JSONL backup and restore tools |
+| `memory_backup.restore_max_bytes` | `integer` | `134217728` | ≥ `1`, ≤ `536870912` | live | public | Maximum JSONL backup upload size in bytes for native memory restore |
 
 ### merge_resolution
 

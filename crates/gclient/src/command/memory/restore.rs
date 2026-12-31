@@ -1,16 +1,28 @@
-//! Resolve the caller's backup path and hand it to the local restore one-shot.
+//! Restore a caller-local backup through the hub or the local one-shot.
 
-use std::{ffi::OsStr, fs, path::PathBuf};
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use gobby_core::{deployment::resolve_links, python_gobby_home};
+use reqwest::{
+    header::{CONTENT_LENGTH, CONTENT_TYPE},
+    StatusCode,
+};
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::super::{
+    auth::node_upload_request,
     click::{Click, ValueOption},
-    operator::{escape_terminal_text, OperatorOutput},
+    operator::{escape_terminal_text, OperatorClient, OperatorOutput, OperatorReply},
     operator_dispatch::OperatorContext,
 };
+
+const RESTORE_UPLOAD: &str = "/api/memories/backup/restore";
+const RESTORE_UNKNOWN: &str = "Memory restore outcome is unknown. Use `gobby memory list` for the affected projects to inspect the hub before retrying.";
 
 const RESTORE: Click<'static> = Click {
     command: "memory restore",
@@ -81,34 +93,114 @@ async fn execute(
         ));
     }
 
-    let daemon = context.gdaemon().map_err(OperatorOutput::from_error)?;
-    let reply = daemon
-        .read(
-            [
-                OsStr::new("memory-restore"),
-                OsStr::new("--input"),
-                path.as_os_str(),
-            ],
-            &[],
-        )
-        .await
-        .map_err(OperatorOutput::from_error)?;
-    if reply.exit != 0 {
-        return Ok(OperatorOutput {
-            exit: reply.exit,
-            ..OperatorOutput::default()
-        });
-    }
-    let count = std::str::from_utf8(&reply.stdout)
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .ok_or_else(|| failure("The memory restore one-shot returned an invalid count"))?;
+    let node_restored = restore_node_backup(context, &path).await?;
+    let count = match node_restored {
+        Some(count) => count,
+        None => {
+            let daemon = context.gdaemon().map_err(OperatorOutput::from_error)?;
+            let reply = daemon
+                .read(
+                    [
+                        OsStr::new("memory-restore"),
+                        OsStr::new("--input"),
+                        path.as_os_str(),
+                    ],
+                    &[],
+                )
+                .await
+                .map_err(OperatorOutput::from_error)?;
+            if reply.exit != 0 {
+                return Ok(OperatorOutput {
+                    exit: reply.exit,
+                    ..OperatorOutput::default()
+                });
+            }
+            std::str::from_utf8(&reply.stdout)
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .ok_or_else(|| failure("The memory restore one-shot returned an invalid count"))?
+        }
+    };
     let message = if count == 0 {
         "No memories restored.\n".to_owned()
     } else {
         format!("Restored {count} memories from {shown}\n")
     };
     Ok(output(quiet, message))
+}
+
+async fn restore_node_backup(
+    context: &OperatorContext,
+    path: &Path,
+) -> Result<Option<usize>, OperatorOutput> {
+    let Some(request) = node_upload_request(context, RESTORE_UPLOAD)
+        .map_err(|error| failure(&error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| failure("could not open the memory backup"))?;
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|_| failure("could not read the memory backup metadata"))?;
+    if !metadata.is_file() {
+        return Err(failure("the memory backup is not a regular file"));
+    }
+    let reply = request
+        .header(CONTENT_TYPE, "application/x-ndjson")
+        .header(CONTENT_LENGTH, metadata.len())
+        .body(file)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_connect() {
+                failure("could not reach the hub for memory restore")
+            } else {
+                failure(RESTORE_UNKNOWN)
+            }
+        })?;
+    let reply = OperatorClient::bounded_reply(reply)
+        .await
+        .map_err(|_| failure(RESTORE_UNKNOWN))?;
+    if !reply.status.is_success() {
+        return Err(restore_refusal(&reply));
+    }
+    let restored = reply
+        .body
+        .as_ref()
+        .and_then(|body| body.get("restored"))
+        .and_then(Value::as_u64)
+        .and_then(|restored| usize::try_from(restored).ok())
+        .ok_or_else(|| failure(RESTORE_UNKNOWN))?;
+    Ok(Some(restored))
+}
+
+fn restore_refusal(reply: &OperatorReply) -> OperatorOutput {
+    let message = match reply.status {
+        StatusCode::FORBIDDEN => {
+            "Hub refused memory restore: operator API credentials are required"
+        }
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            "Memory backup exceeds the hub's memory_backup.restore_max_bytes limit"
+        }
+        StatusCode::UNPROCESSABLE_ENTITY => {
+            match reply.body.as_ref().and_then(|body| body["detail"].as_str()) {
+                Some(detail @ ("Memory backup is not valid UTF-8"
+                | "Memory backup has invalid records or references a project that does not exist")) => detail,
+                _ => "Hub rejected invalid memory backup records",
+            }
+        }
+        status if status.is_server_error() => RESTORE_UNKNOWN,
+        status => {
+            return failure(&format!(
+                "Hub refused memory restore (HTTP {})",
+                status.as_u16()
+            ))
+        }
+    };
+    failure(message)
 }
 
 fn default_backup_path(context: &OperatorContext) -> Result<PathBuf, OperatorOutput> {

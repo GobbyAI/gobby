@@ -26,12 +26,22 @@ use super::{Error, Result};
 #[error(transparent)]
 pub struct MemoryRestoreError(Error);
 
+impl MemoryRestoreError {
+    pub(crate) fn rejected(&self) -> bool {
+        matches!(self.0, Error::Store(StoreError::Rejected(_)))
+    }
+}
+
 /// A snapshot validated before the one-shot acquires write authority.
 pub struct PreparedMemoryRestore(Vec<Value>);
 
 impl PreparedMemoryRestore {
     pub fn read(path: &Path) -> std::result::Result<Self, MemoryRestoreError> {
         load(path).map(Self).map_err(MemoryRestoreError)
+    }
+
+    pub(crate) fn parse(text: &str) -> std::result::Result<Self, MemoryRestoreError> {
+        load_records(text).map(Self).map_err(MemoryRestoreError)
     }
 
     pub async fn apply(self, pool: Arc<Pool>) -> std::result::Result<usize, MemoryRestoreError> {
@@ -141,6 +151,10 @@ async fn reconcile(
 
 fn load(path: &Path) -> Result<Vec<Value>> {
     let text = std::fs::read_to_string(path)?;
+    load_records(&text)
+}
+
+fn load_records(text: &str) -> Result<Vec<Value>> {
     let mut records = Vec::new();
     let mut seen = HashSet::new();
     for (index, raw) in text.lines().enumerate() {

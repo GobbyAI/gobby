@@ -567,6 +567,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
         if let Records::Serve { http_native } = self.records {
             return http_native
                 && (http::record_request(&parts.method, &parts.uri)
+                    || http::restore_upload::claims(&parts.method, parts.uri.path())
                     || http::graph_read_request(&parts.method, parts.uri.path())
                     || graph::maintenance_claims(&parts.method, parts.uri.path())
                     || dream_http::claims(&parts.method, parts.uri.path()));
@@ -595,10 +596,13 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
                     Some(Arc::clone(self.gate())),
                 ));
                 if http_native {
-                    router.merge(graph::maintenance_router(
-                        Arc::clone(self.maintenance()),
-                        Some((Arc::clone(self.state()), Arc::clone(self.gate()))),
-                    ))
+                    let ready = (Arc::clone(self.state()), Arc::clone(self.gate()));
+                    router
+                        .merge(graph::maintenance_router(
+                            Arc::clone(self.maintenance()),
+                            Some(ready.clone()),
+                        ))
+                        .merge(http::restore_upload::router(ready))
                 } else {
                     router
                 }
