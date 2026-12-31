@@ -233,10 +233,12 @@ impl GitOperation<'_> {
         tier: Option<&str>,
         branch: Option<&str>,
     ) -> Result<Value, Error> {
-        let rows = tx.query(
-            "SELECT status FROM merge_conflicts WHERE resolution_id=$1 FOR UPDATE",
-            &[&id],
-        ).await?;
+        let rows = tx
+            .query(
+                "SELECT status FROM merge_conflicts WHERE resolution_id=$1 FOR UPDATE",
+                &[&id],
+            )
+            .await?;
         let unresolved = rows.iter().try_fold(0, |count, row| {
             row.try_get::<_, &str>(0)
                 .map(|status| count + usize::from(status != "resolved"))
@@ -438,8 +440,10 @@ fn failure(error: &str) -> Value {
 }
 
 async fn delete_resolution(tx: &Transaction<'_>, id: Uuid) -> Result<Value, Error> {
-    tx.execute("DELETE FROM merge_conflicts WHERE resolution_id=$1", &[&id]).await?;
-    tx.execute("DELETE FROM merge_resolutions WHERE id=$1", &[&id]).await?;
+    tx.execute("DELETE FROM merge_conflicts WHERE resolution_id=$1", &[&id])
+        .await?;
+    tx.execute("DELETE FROM merge_resolutions WHERE id=$1", &[&id])
+        .await?;
     Ok(json!({"resolution_id": id, "result": {"success": true,
         "message": "Merge aborted successfully", "resolution_id": id}}))
 }

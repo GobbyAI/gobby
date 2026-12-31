@@ -440,11 +440,14 @@ fn merge_operator_finishes_persisted_git_operation_and_reconciles_commit_failure
         let (addr, mut proxy) = stub_backend().await?;
         let door = native_door(started_family(pool.clone()).await?, operator_state(addr)?);
         let session = Uuid::new_v4();
-        pool.get().await?.execute(
-            "INSERT INTO sessions (id,external_id,machine_id,source,project_id,status)
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO sessions (id,external_id,machine_id,source,project_id,status)
              VALUES ($1,'merge-operator-fixture',$2::text::uuid,'codex',$3::text::uuid,'active')",
-            &[&session, &LOCAL_MACHINE, &PROJECT],
-        ).await?;
+                &[&session, &LOCAL_MACHINE, &PROJECT],
+            )
+            .await?;
         for (verb, branch) in [(ABORT, "abort-topic"), (APPLY, "apply-topic")] {
             let directory = tempfile::tempdir()?;
             let root = directory.path().canonicalize()?;
@@ -453,7 +456,11 @@ fn merge_operator_finishes_persisted_git_operation_and_reconciles_commit_failure
                     .current_dir(&root)
                     .args(args)
                     .output()?;
-                anyhow::ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                anyhow::ensure!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
                 Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
             };
             command(&["init", "-b", "main"])?;
@@ -482,13 +489,24 @@ fn merge_operator_finishes_persisted_git_operation_and_reconciles_commit_failure
                 "session_id": session, "machine_id": LOCAL_MACHINE, "user_id": OWNER,
             });
             let db = pool.get().await?;
-            db.execute("UPDATE worktrees SET agent_session_id=$2 WHERE id=$1", &[&worktree, &session]).await?;
+            db.execute(
+                "UPDATE worktrees SET agent_session_id=$2 WHERE id=$1",
+                &[&worktree, &session],
+            )
+            .await?;
             db.execute(
                 "INSERT INTO merge_resolutions (id,worktree_id,source_branch,target_branch,status,git_operation)
                  VALUES ($1,$2,$3,'main','pending',$4)",
                 &[&resolution, &worktree, &branch, &operation],
             ).await?;
-            let call = || request(Method::POST, verb, &[], json!({"project_id": PROJECT, "cwd": root}));
+            let call = || {
+                request(
+                    Method::POST,
+                    verb,
+                    &[],
+                    json!({"project_id": PROJECT, "cwd": root}),
+                )
+            };
             let commit = if verb == APPLY {
                 db.batch_execute(
                     "CREATE FUNCTION fail_merge_commit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -500,10 +518,18 @@ fn merge_operator_finishes_persisted_git_operation_and_reconciles_commit_failure
                 ).await?;
                 let failed = door.handle(call()?, PEER, false).await;
                 assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
-                let row = db.query_one("SELECT status FROM merge_resolutions WHERE id=$1", &[&resolution]).await?;
+                let row = db
+                    .query_one(
+                        "SELECT status FROM merge_resolutions WHERE id=$1",
+                        &[&resolution],
+                    )
+                    .await?;
                 assert_eq!(row.get::<_, &str>(0), "pending");
                 let commit = command(&["rev-parse", "HEAD"])?;
-                assert_eq!(command(&["rev-list", "--parents", "-1", &commit])?, format!("{commit} {head} {target}"));
+                assert_eq!(
+                    command(&["rev-list", "--parents", "-1", &commit])?,
+                    format!("{commit} {head} {target}")
+                );
                 db.batch_execute("DROP TRIGGER fail_merge_commit ON merge_resolutions; DROP FUNCTION fail_merge_commit();").await?;
                 Some(commit)
             } else {
@@ -514,7 +540,12 @@ fn merge_operator_finishes_persisted_git_operation_and_reconciles_commit_failure
             assert_eq!(result["resolution_id"], resolution.to_string());
             assert!(!root.join(".git/MERGE_HEAD").exists());
             assert!(command(&["status", "--porcelain"])?.is_empty());
-            let row = db.query_opt("SELECT status FROM merge_resolutions WHERE id=$1", &[&resolution]).await?;
+            let row = db
+                .query_opt(
+                    "SELECT status FROM merge_resolutions WHERE id=$1",
+                    &[&resolution],
+                )
+                .await?;
             if let Some(commit) = commit {
                 assert_eq!(result["result"]["commit_sha"], commit);
                 assert_eq!(command(&["rev-parse", "HEAD"])?, commit);
@@ -525,7 +556,10 @@ fn merge_operator_finishes_persisted_git_operation_and_reconciles_commit_failure
                 assert!(row.is_none());
             }
         }
-        assert!(proxy.try_recv().is_err(), "merge continuations reached the worker");
+        assert!(
+            proxy.try_recv().is_err(),
+            "merge continuations reached the worker"
+        );
         Ok(())
     })
 }
