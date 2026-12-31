@@ -8,6 +8,14 @@ const DEFINITIONS: &str = "/api/agents/definitions";
 const DEFINITION: &str = "/api/agents/definitions/synthetic-checkout-agent";
 const MISSING: &str = "/api/agents/definitions/synthetic-unknown";
 const DEFINITION_ID: &str = "a3110000-0000-4000-8000-000000000002";
+const RUNS: &str = "/api/agents/operator/runs";
+const SESSION_LOOKUP: &str = "/api/mcp/gobby-sessions/tools/get_session";
+const RUN_MASKS: [(&str, &str); 4] = [
+    ("@uuid:1@", "a3110000-0000-4000-8000-000000000004"),
+    ("@uuid:2@", "a3110000-0000-4000-8000-000000000001"),
+    ("@uuid:3@", "eceac6f2-5a13-4b0e-992c-ff7a2d39fcc7"),
+    ("@ts:1@", "2026-01-01T00:00:00+00:00"),
+];
 
 fn golden(name: &str) -> CliGolden {
     CliGolden::load(&format!("cli_v3_agents_{name}")).expect("recorded agents command")
@@ -139,4 +147,52 @@ async fn missing_definition_is_a_python_command_error() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[0].target, MISSING);
+}
+
+#[tokio::test]
+async fn runs_list_resolves_the_parent_and_prints_the_frozen_full_projection() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    fake_bootstrap(home.path());
+    let case = golden("runs_list_seeded");
+    let parent = RUN_MASKS[1].1;
+    daemon.enqueue(
+        "POST",
+        SESSION_LOOKUP,
+        200,
+        json!({"success": true, "result": {"found": true, "id": parent}}),
+    );
+    let unmasked = RUN_MASKS
+        .iter()
+        .fold(case.response.stdout.clone(), |text, (mask, value)| {
+            text.replace(*mask, value)
+        });
+    let mut rows: Vec<Value> = serde_json::from_str(&unmasked).expect("recorded agent rows");
+    rows[0].as_object_mut().expect("run object").sort_keys();
+    daemon.enqueue(
+        "GET",
+        RUNS,
+        200,
+        json!({"status": "success", "count": 1, "runs": rows}),
+    );
+
+    let output =
+        operator_dispatch::run(&case.invocation.argv, &context(home.path(), &daemon)).await;
+    let stdout = RUN_MASKS.iter().fold(output.stdout, |text, (mask, value)| {
+        text.replace(*value, mask)
+    });
+    case.assert_output(output.exit, &stdout, &output.stderr);
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].target, SESSION_LOOKUP);
+    assert_eq!(requests[0].body, Some(json!({"session_id": parent})));
+    assert_eq!(requests[1].method, "GET");
+    let target = reqwest::Url::parse(&format!("http://example.invalid{}", requests[1].target))
+        .expect("recorded request target");
+    assert_eq!(target.path(), RUNS);
+    let query: std::collections::BTreeMap<_, _> = target.query_pairs().collect();
+    assert_eq!(query.len(), 2);
+    assert_eq!(query.get("session_id").map(AsRef::as_ref), Some(parent));
+    assert_eq!(query.get("limit").map(AsRef::as_ref), Some("20"));
 }

@@ -20,7 +20,7 @@ use axum::{
 use chrono::{DateTime, TimeZone, Utc};
 use gobby_agents::AgentsFamily;
 use gobby_core::{
-    admission::{Admission, Caller},
+    admission::{Admission, AgentClaims, Caller, Confinement},
     family::{ConfigEpoch, ContextParts, FamilyContext, config_channel},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
@@ -284,13 +284,16 @@ impl Fixture {
 
     /// The family's answer to an admitted `GET` of `path`.
     async fn get(&self, path: &str) -> TestResult<(StatusCode, Value)> {
+        self.get_as(path, Admission::Admitted(Caller::BreakGlass))
+            .await
+    }
+
+    async fn get_as(&self, path: &str, admission: Admission) -> TestResult<(StatusCode, Value)> {
         let mut request = Request::builder()
             .method(Method::GET)
             .uri(path)
             .body(Body::empty())?;
-        request
-            .extensions_mut()
-            .insert(Admission::Admitted(Caller::BreakGlass));
+        request.extensions_mut().insert(admission);
         let response = <AgentsFamily as RouteFamily<()>>::serve_claim(
             &self.family,
             &(),
@@ -460,5 +463,144 @@ async fn the_run_list_still_answers_through_the_family() -> TestResult {
     assert_eq!(body["count"], 7, "{body}");
     assert!(body["runs"].is_array(), "{body}");
     assert!(body.get("agents").is_none(), "{body}");
+    Ok(())
+}
+
+const OPERATOR_RUNS: &str = "/api/agents/operator/runs";
+
+#[test]
+fn the_cli_projection_has_an_exact_get_claim() {
+    let family = AgentsFamily::new();
+    let claims = <AgentsFamily as RouteFamily<()>>::route_claims(&family);
+    let claimed = |method: &Method, path: &str| {
+        claims
+            .iter()
+            .any(|claim| claim.matches(method, path, false))
+    };
+    assert!(claimed(&Method::GET, OPERATOR_RUNS));
+    assert!(!claimed(&Method::POST, OPERATOR_RUNS));
+    assert!(!claimed(&Method::GET, "/api/agents/operator/runs/"));
+}
+
+#[tokio::test]
+async fn cli_run_rows_refuse_nonoperators_before_interpreting_the_query() -> TestResult {
+    let fixture = Fixture::open(0).await?;
+    // Managed Python CLI uses a grant without SELECT on agent_runs. The native
+    // client presents managed or agent-run credentials before a local API key.
+    let session = AgentClaims {
+        kind: "session".into(),
+        session_id: PARENT.to_string(),
+        project_id: PROJECT.to_string(),
+        machine_id: MACHINE_A.to_string(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: 0,
+    };
+    let run = AgentClaims {
+        kind: "agent_run".into(),
+        agent_run_id: Some(FIRST.to_string()),
+        ..session.clone()
+    };
+    let browser = Caller::Browser {
+        user_id: OWNER.to_string(),
+    };
+    let confined = Caller::BrowserConfined(Confinement {
+        user_id: OWNER.to_string(),
+        project_id: PROJECT.to_string(),
+        session_id: Some(PARENT.to_string()),
+        run_id: Some(FIRST.to_string()),
+        expires_at: i64::MAX,
+    });
+    let cases = [
+        (
+            Admission::Unauthenticated,
+            StatusCode::UNAUTHORIZED,
+            "missing_auth",
+        ),
+        (
+            Admission::Admitted(Caller::Agent(session)),
+            StatusCode::UNAUTHORIZED,
+            "route_not_permitted",
+        ),
+        (
+            Admission::Admitted(Caller::Agent(run)),
+            StatusCode::UNAUTHORIZED,
+            "route_not_permitted",
+        ),
+        (
+            Admission::Admitted(browser),
+            StatusCode::FORBIDDEN,
+            "operator_required",
+        ),
+        (
+            Admission::Admitted(confined),
+            StatusCode::FORBIDDEN,
+            "operator_required",
+        ),
+    ];
+
+    for (admission, expected, code) in cases {
+        for query in ["limit=1", "limit=invalid"] {
+            let (status, body) = fixture
+                .get_as(&format!("{OPERATOR_RUNS}?{query}"), admission.clone())
+                .await?;
+            assert_eq!(status, expected, "{body}");
+            assert_eq!(body["code"], code, "{body}");
+            assert!(body.get("runs").is_none(), "{body}");
+            assert!(!body.to_string().contains("running-prompt"), "{body}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_run_rows_keep_full_fields_with_the_stored_parent_for_operator_callers() -> TestResult {
+    let fixture = Fixture::open(0).await?;
+    let path = format!("{OPERATOR_RUNS}?session_id={DEAD}&status=running&limit=1");
+    for caller in [
+        Caller::ApiKey {
+            user_id: OWNER.to_string(),
+            machine_id: MACHINE_A.to_string(),
+            key_id: "fixture-key".into(),
+        },
+        Caller::BreakGlass,
+    ] {
+        let (status, body) = fixture.get_as(&path, Admission::Admitted(caller)).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["count"], 1, "{body}");
+        let row = &body["runs"][0];
+        assert_eq!(row["run_id"], LATE.to_string());
+        assert_eq!(row["parent_session_id"], DEAD.to_string());
+        assert_eq!(row["prompt"], "running-prompt");
+        assert_eq!(row["result"], "late-result");
+        assert_eq!(row["error"], "late-error");
+        assert_eq!(row["continuation_prompt"], "late-continuation");
+        assert_eq!(row["resume_metadata_json"]["execution_mode"], "fixture");
+        assert_eq!(row["sandbox"]["violation_count"], 2);
+        assert!(row["sandbox"].get("violations").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_running_rows_honor_the_cli_limit_and_order() -> TestResult {
+    let fixture = Fixture::open(205).await?;
+    let (status, body) = fixture
+        .get(&format!("{OPERATOR_RUNS}?status=running&limit=201"))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["runs"].as_array().expect("run list");
+    assert_eq!(rows.len(), 201);
+    assert_eq!(rows[0]["run_id"], FIRST.to_string());
+    assert!(rows.iter().all(|row| row["status"] == "running"));
+
+    let (status, body) = fixture.get(&format!("{OPERATOR_RUNS}?limit=0")).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["runs"], json!([]));
+
+    let (status, body) = fixture.get(&format!("{OPERATOR_RUNS}?limit=-1")).await?;
+    assert!(status.is_server_error(), "{status}: {body}");
+    assert!(body.get("runs").is_none(), "{body}");
     Ok(())
 }
