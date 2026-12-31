@@ -22,7 +22,7 @@ use super::rollback::python_repr;
 use super::{
     comms, config, cron, cutover, datastores, health, hooks, hub_backup, lease, mcp_proxy, memory,
     pack, postgres, postgres_admin, postgres_backup, qdrant, restart, rollback, rules, schema,
-    service, sessions, skills, start, status, stop, worktrees, CommandError,
+    service, sessions, skills, start, status, stop, workspaces, worktrees, CommandError,
 };
 
 #[cfg(test)]
@@ -210,6 +210,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "variables" => super::variables::run(rest, context).await,
         "wakes" => super::wakes::run(rest, context).await,
         "webhooks" => super::webhooks::run(rest, context).await,
+        "workspaces" => workspaces::run(rest, context).await,
         "worktrees" => worktrees::run(rest, context).await,
         "comms" | "cron" | "plans" | "projects" | "rules" | "sessions" | "tasks" => {
             match context.client() {
