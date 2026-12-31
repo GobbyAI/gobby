@@ -428,3 +428,104 @@ fn merge_operator_fast_forward_abort_and_unavailable_provider() -> Result<()> {
         Ok(())
     })
 }
+
+#[cfg(unix)]
+#[test]
+fn merge_operator_finishes_persisted_git_operation_and_reconciles_commit_failure() -> Result<()> {
+    use gobby_core::git_checkout::CheckoutIdentity;
+
+    with_checkout_database(|pool| async move {
+        seed_project(&pool, PROJECT, "merge-continuation", false).await?;
+        arm_checkout_fence(&pool).await?;
+        let (addr, mut proxy) = stub_backend().await?;
+        let door = native_door(started_family(pool.clone()).await?, operator_state(addr)?);
+        let session = Uuid::new_v4();
+        pool.get().await?.execute(
+            "INSERT INTO sessions (id,external_id,machine_id,source,project_id,status)
+             VALUES ($1,'merge-operator-fixture',$2::text::uuid,'codex',$3::text::uuid,'active')",
+            &[&session, &LOCAL_MACHINE, &PROJECT],
+        ).await?;
+        for (verb, branch) in [(ABORT, "abort-topic"), (APPLY, "apply-topic")] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().canonicalize()?;
+            let command = |args: &[&str]| -> Result<String> {
+                let output = std::process::Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .output()?;
+                anyhow::ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
+            };
+            command(&["init", "-b", "main"])?;
+            command(&["config", "user.name", "Fixture"])?;
+            command(&["config", "user.email", "fixture@example.test"])?;
+            command(&["config", "commit.gpgsign", "false"])?;
+            command(&["commit", "--allow-empty", "-m", "base"])?;
+            command(&["branch", branch])?;
+            std::fs::write(root.join("incoming"), "incoming\n")?;
+            command(&["add", "incoming"])?;
+            command(&["commit", "-m", "incoming"])?;
+            let target = command(&["rev-parse", "HEAD"])?;
+            command(&["switch", branch])?;
+            command(&["commit", "--allow-empty", "-m", "topic"])?;
+            let head = command(&["rev-parse", "HEAD"])?;
+            command(&["merge", "--no-ff", "--no-commit", "main"])?;
+            let worktree = seed_worktree(&pool, &root, PROJECT, LOCAL_MACHINE, branch).await?;
+            let resolution = Uuid::new_v4();
+            let status = command(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+            let operation = json!({
+                "phase": "active", "attempt_id": Uuid::new_v4(), "project_id": PROJECT,
+                "worktree_id": worktree, "checkout": CheckoutIdentity::at_path(&root)?.directory_ids(),
+                "branch": branch, "target_branch": "main", "head": head, "target": target,
+                "index": command(&["hash-object", "--no-filters", "--", ".git/index"])?,
+                "status": status.split_terminator('\0').collect::<Vec<_>>(), "files": {},
+                "session_id": session, "machine_id": LOCAL_MACHINE, "user_id": OWNER,
+            });
+            let db = pool.get().await?;
+            db.execute("UPDATE worktrees SET agent_session_id=$2 WHERE id=$1", &[&worktree, &session]).await?;
+            db.execute(
+                "INSERT INTO merge_resolutions (id,worktree_id,source_branch,target_branch,status,git_operation)
+                 VALUES ($1,$2,$3,'main','pending',$4)",
+                &[&resolution, &worktree, &branch, &operation],
+            ).await?;
+            let call = || request(Method::POST, verb, &[], json!({"project_id": PROJECT, "cwd": root}));
+            let commit = if verb == APPLY {
+                db.batch_execute(
+                    "CREATE FUNCTION fail_merge_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                       BEGIN RAISE EXCEPTION 'fixture finalization failure' USING ERRCODE='23514'; END;
+                     $$;
+                     CREATE CONSTRAINT TRIGGER fail_merge_commit AFTER UPDATE ON merge_resolutions
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.status='resolved')
+                     EXECUTE FUNCTION fail_merge_commit();",
+                ).await?;
+                let failed = door.handle(call()?, PEER, false).await;
+                assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let row = db.query_one("SELECT status FROM merge_resolutions WHERE id=$1", &[&resolution]).await?;
+                assert_eq!(row.get::<_, &str>(0), "pending");
+                let commit = command(&["rev-parse", "HEAD"])?;
+                assert_eq!(command(&["rev-list", "--parents", "-1", &commit])?, format!("{commit} {head} {target}"));
+                db.batch_execute("DROP TRIGGER fail_merge_commit ON merge_resolutions; DROP FUNCTION fail_merge_commit();").await?;
+                Some(commit)
+            } else {
+                None
+            };
+            let result = ok_json(door.handle(call()?, PEER, false).await).await?;
+            assert_eq!(result["result"]["success"], true);
+            assert_eq!(result["resolution_id"], resolution.to_string());
+            assert!(!root.join(".git/MERGE_HEAD").exists());
+            assert!(command(&["status", "--porcelain"])?.is_empty());
+            let row = db.query_opt("SELECT status FROM merge_resolutions WHERE id=$1", &[&resolution]).await?;
+            if let Some(commit) = commit {
+                assert_eq!(result["result"]["commit_sha"], commit);
+                assert_eq!(command(&["rev-parse", "HEAD"])?, commit);
+                assert_eq!(row.expect("resolved row").get::<_, &str>(0), "resolved");
+            } else {
+                assert_eq!(command(&["rev-parse", "HEAD"])?, head);
+                assert!(!root.join("incoming").exists());
+                assert!(row.is_none());
+            }
+        }
+        assert!(proxy.try_recv().is_err(), "merge continuations reached the worker");
+        Ok(())
+    })
+}
