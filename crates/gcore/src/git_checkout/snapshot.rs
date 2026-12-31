@@ -64,6 +64,17 @@ impl HeldCheckoutGit {
         &self.identity
     }
 
+    pub(super) fn open_object_directory(&self) -> io::Result<File> {
+        self.confirm()?;
+        open_at(
+            self.metadata.common.as_raw_fd(),
+            c"objects",
+            DIRECTORY_FLAGS,
+            0,
+        )
+        .map(File::from)
+    }
+
     /// Open the checkout's own index for a bounded read by the caller. An absent index is normal.
     pub fn open_index(&self) -> io::Result<Option<File>> {
         self.confirm()?;

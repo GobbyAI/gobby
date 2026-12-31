@@ -23,11 +23,11 @@ async fn checkpoint_object_import_inserts_private_objects_without_changing_refs_
 
     let imported = view
         .import_loose_objects(&held, &checkpoint)
-        .await
         .map_err(|error| anyhow::anyhow!("import the prepared private objects: {error}"))?;
     assert_eq!(imported.checkpoint(), &checkpoint);
     assert_eq!(imported.inserted(), paths.len());
     assert_eq!(imported.verified_existing(), 0);
+    assert!(imported.still_names_store(&held));
     assert_eq!(
         git(
             root,
@@ -57,7 +57,6 @@ async fn checkpoint_object_import_keeps_a_matching_collision() -> anyhow::Result
 
     let imported = view
         .import_loose_objects(&held, &checkpoint)
-        .await
         .map_err(|error| anyhow::anyhow!("accept an existing matching object: {error}"))?;
     assert_eq!(imported.inserted(), paths.len() - 1);
     assert_eq!(imported.verified_existing(), 1);
@@ -81,7 +80,6 @@ async fn checkpoint_object_import_reports_mismatch_and_retries_partial_insertion
 
     let error = view
         .import_loose_objects(&held, &checkpoint)
-        .await
         .expect_err("an object at the wrong name must be refused");
     assert_eq!(error.failure, ObjectImportFailure::Collision);
     assert_eq!(error.inserted, earlier.len());
@@ -94,7 +92,7 @@ async fn checkpoint_object_import_reports_mismatch_and_retries_partial_insertion
     }
 
     fs::remove_file(&collision)?;
-    let imported = view.import_loose_objects(&held, &checkpoint).await?;
+    let imported = view.import_loose_objects(&held, &checkpoint)?;
     assert_eq!(imported.checkpoint(), &checkpoint);
     assert_eq!(imported.inserted(), 1);
     assert_eq!(imported.verified_existing(), earlier.len());
@@ -113,7 +111,6 @@ async fn checkpoint_object_import_refuses_replaced_authoritative_store() -> anyh
 
     let error = view
         .import_loose_objects(&held, &checkpoint)
-        .await
         .expect_err("the object store must still be held");
     assert_eq!(error.failure, ObjectImportFailure::Unavailable);
     assert_eq!(error.inserted, 0);
@@ -121,6 +118,44 @@ async fn checkpoint_object_import_refuses_replaced_authoritative_store() -> anyh
         assert!(!authoritative.join(&path).exists());
         assert!(!moved.join(path).exists());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_object_import_refuses_truncated_compression() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
+    let first = view.private_git_dir().join("objects").join(&paths[0]);
+    let length = fs::metadata(&first)?.len();
+    assert!(length > 1);
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o600))?;
+    File::options()
+        .write(true)
+        .open(first)?
+        .set_len(length - 1)?;
+
+    let error = view
+        .import_loose_objects(&held, &checkpoint)
+        .expect_err("a truncated zlib stream must not be published");
+    assert_eq!(error.failure, ObjectImportFailure::Unavailable);
+    assert_eq!(error.inserted, 0);
+    for path in paths {
+        assert!(!fixture.source.join(".git/objects").join(path).exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_object_import_preserves_sha256_object_format() -> anyhow::Result<()> {
+    let fixture = Fixture::with_object_format("sha256")?;
+    let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
+    assert_eq!(checkpoint.as_str().len(), 64);
+    let receipt = view.import_loose_objects(&held, &checkpoint)?;
+    assert_eq!(receipt.inserted(), paths.len());
+    assert_eq!(
+        git(&fixture.worktree, &["cat-file", "-t", checkpoint.as_str()])?,
+        b"commit\n"
+    );
     Ok(())
 }
 
@@ -391,12 +426,24 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> anyhow::Result<Self> {
+        Self::with_object_format("sha1")
+    }
+
+    fn with_object_format(format: &str) -> anyhow::Result<Self> {
         let temp = tempfile::tempdir()?;
         let home = temp.path().canonicalize()?;
         let source = home.join("source");
         let worktree = home.join("worktree");
         fs::create_dir(&source)?;
-        git(&source, &["init", "--quiet", "--initial-branch=main"])?;
+        git(
+            &source,
+            &[
+                "init",
+                "--quiet",
+                "--initial-branch=main",
+                &format!("--object-format={format}"),
+            ],
+        )?;
         fs::write(source.join("tracked.txt"), "one\n")?;
         git(&source, &["add", "tracked.txt"])?;
         commit(&source, "first")?;

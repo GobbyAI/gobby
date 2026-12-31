@@ -6,7 +6,11 @@ use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
-use super::{Checkout, HeldCheckoutGit, REF_TIMEOUT, STATUS_TIMEOUT, Unavailable, success};
+use super::{
+    Checkout, CheckoutIdentity, HeldCheckoutGit, REF_TIMEOUT, STATUS_TIMEOUT, Unavailable, success,
+};
+
+mod object_import;
 
 const STATUS_CAP: u64 = 16 * 1024 * 1024;
 const OBJECT_ID_CAP: u64 = 4 * 1024;
@@ -29,11 +33,13 @@ impl CheckpointCommit {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ImportedCheckpointObjects {
     checkpoint: CheckpointCommit,
     inserted: usize,
     verified_existing: usize,
+    checkout: CheckoutIdentity,
+    object_directory: fs::File,
 }
 
 impl ImportedCheckpointObjects {
@@ -47,6 +53,14 @@ impl ImportedCheckpointObjects {
 
     pub fn verified_existing(&self) -> usize {
         self.verified_existing
+    }
+
+    /// Recheck custody before using this receipt for a later, authorized ref operation.
+    pub fn still_names_store(&self, held: &HeldCheckoutGit) -> bool {
+        held.identity() == &self.checkout
+            && held.open_object_directory().is_ok_and(|current| {
+                object_import::same_directory(&current, &self.object_directory)
+            })
     }
 }
 
@@ -212,15 +226,14 @@ impl CheckpointView {
         .await
     }
 
-    pub async fn import_loose_objects(
+    /// Import locally generated loose objects while the caller retains its checkout write hold.
+    /// This blocking operation must complete under that hold. It changes no refs or index.
+    pub fn import_loose_objects(
         &mut self,
-        _held: &HeldCheckoutGit,
-        _checkpoint: &CheckpointCommit,
+        held: &HeldCheckoutGit,
+        checkpoint: &CheckpointCommit,
     ) -> Result<ImportedCheckpointObjects, ObjectImportError> {
-        Err(ObjectImportError {
-            inserted: 0,
-            failure: ObjectImportFailure::Unavailable,
-        })
+        object_import::import(&self.checkout, held, checkpoint)
     }
 
     async fn commit_with_options(
