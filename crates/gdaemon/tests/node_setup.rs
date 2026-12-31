@@ -309,7 +309,11 @@ async fn enroll_with_tls(pin_collision: bool) {
             "pin collision must fail enrollment"
         );
         assert!(stderr.contains("the new key was revoked"), "{stderr}");
-        assert!(output.stdout.is_empty());
+        let expected_stdout = format!("Hub certificate fingerprint: {fingerprint}\n");
+        assert!(
+            output.stdout == expected_stdout.as_bytes(),
+            "pin collision must emit only the public certificate fingerprint"
+        );
         tokio::time::timeout(Duration::from_secs(2), stub)
             .await
             .unwrap()
