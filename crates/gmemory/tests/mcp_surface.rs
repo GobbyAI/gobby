@@ -39,6 +39,7 @@ const QUIET_SESSION: &str = "00000000-0000-4000-8000-00000000e5d2";
 const OTHER_SESSION: &str = "00000000-0000-4000-8000-00000000e5d3";
 const CONTRACT_SESSION: &str = "00000000-0000-4000-8000-00000000e5d4";
 const FAULT_SESSION: &str = "00000000-0000-4000-8000-00000000e5d5";
+const TOKEN_SESSION: &str = "00000000-0000-4000-8000-00000000e5d6";
 const UNKNOWN_SESSION: &str = "00000000-0000-4000-8000-00000000e5d9";
 
 const LIGHTHOUSE: &str = "00000000-0000-4000-8000-00000000e501";
@@ -113,6 +114,7 @@ async fn seed(db: &gobby_test_support::database::RunDatabase) {
                 ('{SESSION}', 'surface-session', '{MACHINE}', 'claude', '{PROJECT}', '{tail}'),
                 ('{QUIET_SESSION}', 'surface-quiet', '{MACHINE}', 'claude', '{PROJECT}', NULL),
                 ('{OTHER_SESSION}', 'surface-other', '{MACHINE}', 'claude', '{PROJECT}', NULL),
+                ('{TOKEN_SESSION}', 'surface-token', '{MACHINE}', 'claude', '{TOKEN_PROJECT}', NULL),
                 ('{FAULT_SESSION}', 'surface-fault', '{MACHINE}', 'claude', '{FAULT_PROJECT}',
                  NULL);
              INSERT INTO memories (id, project_id, memory_type, content, tags, rationale) VALUES
@@ -359,6 +361,32 @@ async fn surface_memories_resolves_a_managed_agents_explicit_session() {
     );
     let other = surface(&family, &context, SIX_WORDS, "turn", OTHER_SESSION).await;
     assert_eq!(ids(other.as_ref()), vec![LIGHTHOUSE]);
+}
+
+#[tokio::test]
+async fn surface_memories_keeps_a_verified_agent_in_its_project() {
+    let db = database(true).await;
+    seed(&db).await;
+    let family = started(&db, None).await;
+    let context = gobby_core::mcp::ToolContext {
+        session_id: Some(SESSION.into()),
+        project_id: Some(PROJECT.into()),
+        caller: Some(gobby_core::mcp::ToolCaller::Agent {
+            session_id: SESSION.into(),
+            user_id: Some(USER.into()),
+            project_id: PROJECT.into(),
+            agent_run_id: Some("00000000-0000-4000-8000-00000000e5e1".into()),
+        }),
+        ..gobby_core::mcp::ToolContext::default()
+    };
+    let query = "The other lighthouse.";
+    let token = caller(TOKEN_PROJECT, TOKEN_SESSION);
+    let control = surface(&family, &token, query, "task", TOKEN_SESSION).await;
+    assert_eq!(ids(control.as_ref()), vec![ELSEWHERE]);
+    assert_eq!(
+        surface(&family, &context, query, "task", TOKEN_SESSION).await,
+        Some(empty("task"))
+    );
 }
 
 #[tokio::test]
