@@ -7,12 +7,12 @@ use gobby_core::mcp::{ToolContext, ToolError};
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_templates::{
     Definition, DefinitionReadError,
-    agent_model::{AgentDefinitionBody, InputMode},
+    agent_model::{AgentDefinitionBody, InputMode, builtin_default},
     read_effective_agent_definition, resolve_definition,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::{AgentMcpInventoryReader, RuleServices};
@@ -119,12 +119,9 @@ pub async fn evaluate_installed_agent(
         .map_err(|_| super::tools::raised())?;
     let agent = match stored {
         Ok(Definition::Found(stored)) => Some(stored.body),
-        Ok(Definition::Missing) if name == "default" => Some(
-            AgentDefinitionBody::validate(
-                json!({"name": "default", "workflows": {}}),
-                InputMode::IgnoreExtras,
-            )
-            .map_err(|_| super::tools::raised())?,
+        Ok(Definition::Missing | Definition::Invalid) if name == "default" => Some(
+            AgentDefinitionBody::validate(builtin_default(), InputMode::IgnoreExtras)
+                .map_err(|_| super::tools::raised())?,
         ),
         Ok(Definition::Missing) => None,
         Ok(Definition::Invalid) | Err(DefinitionReadError::RetiredTerminalBackend) => {
