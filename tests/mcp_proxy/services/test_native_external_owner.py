@@ -83,7 +83,7 @@ async def test_worker_owner_uses_bound_loopback(
     assert request.headers["x-gobby-backend-token"] == "worker-fixture"
 
 
-@pytest.mark.parametrize("address", ["", "192.0.2.10:60887", "127.0.0.1:60888"])
+@pytest.mark.parametrize("address", ["", "192.0.2.10:60887", "127.0.0.1:60888", "[::1%lo0]:60887"])
 async def test_worker_owner_refuses_invalid_supervised_address(
     monkeypatch: pytest.MonkeyPatch, worker_requests: list[httpx.Request], address: str
 ) -> None:

@@ -36,6 +36,8 @@ class NativeExternalOwner:
         # if its transport is unavailable so discovery cannot fall back to the old manager.
         address = os.environ.get("GOBBY_NATIVE_EXTERNAL_MCP_ADDR", "")
         host, _, port = address.rpartition(":")
+        if "%" in host:
+            return cls(None)
         try:
             ip = ip_address(host.removeprefix("[").removesuffix("]"))
         except ValueError:
