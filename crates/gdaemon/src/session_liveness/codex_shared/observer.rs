@@ -1,23 +1,74 @@
-use std::{marker::PhantomData, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
 use gobby_ingress::sessions::seat_search::Seat;
+use tokio::time::Instant;
 
-// A behavior-free surface for the reader ownership tests.
-#[derive(Default)]
-struct WorkerReaders<Reader>(PhantomData<Reader>);
+type WorkerIdentity = (u32, u64);
+
+fn identity(worker: Seat) -> WorkerIdentity {
+    (worker.pid, worker.create_time.to_bits())
+}
+
+enum ReaderState<Reader> {
+    Connected(Reader),
+    RetryAt(Instant),
+}
+
+struct WorkerReaders<Reader> {
+    workers: HashMap<WorkerIdentity, ReaderState<Reader>>,
+}
+
+impl<Reader> Default for WorkerReaders<Reader> {
+    fn default() -> Self {
+        Self {
+            workers: HashMap::new(),
+        }
+    }
+}
 
 impl<Reader> WorkerReaders<Reader> {
     async fn reader(
         &mut self,
-        _worker: Seat,
-        _retry_delay: Duration,
-        _connected: impl FnOnce(&Reader) -> bool,
-        _attach: impl AsyncFnOnce() -> anyhow::Result<Option<Reader>>,
+        worker: Seat,
+        retry_delay: Duration,
+        connected: impl FnOnce(&Reader) -> bool,
+        attach: impl AsyncFnOnce() -> anyhow::Result<Option<Reader>>,
     ) -> anyhow::Result<Option<&Reader>> {
-        Ok(None)
+        if worker.pid == 0 || !worker.create_time.is_finite() || worker.create_time <= 0.0 {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        let state = self
+            .workers
+            .entry(identity(worker))
+            .or_insert(ReaderState::RetryAt(now));
+        match state {
+            ReaderState::Connected(reader) => {
+                if !connected(reader) {
+                    *state = ReaderState::RetryAt(now + retry_delay);
+                }
+            }
+            ReaderState::RetryAt(retry_at) if now >= *retry_at => {
+                // Preserve pacing if the caller cancels an outstanding attach.
+                *retry_at = now + retry_delay;
+                let result = attach().await;
+                *state = ReaderState::RetryAt(Instant::now() + retry_delay);
+                if let Some(reader) = result? {
+                    *state = ReaderState::Connected(reader);
+                }
+            }
+            ReaderState::RetryAt(_) => {}
+        }
+        match state {
+            ReaderState::Connected(reader) => Ok(Some(reader)),
+            ReaderState::RetryAt(_) => Ok(None),
+        }
     }
 
-    fn retain(&mut self, _workers: &[Seat]) {}
+    fn retain(&mut self, workers: &[Seat]) {
+        self.workers
+            .retain(|key, _| workers.iter().any(|worker| identity(*worker) == *key));
+    }
 }
 
 #[cfg(test)]
