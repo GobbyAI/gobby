@@ -12377,3 +12377,9 @@ Follow-up: #27597.
 Native worktree creation, including the worktree hook, and local clone creation use the D63 metadata guard. The admitted source project ID and the copy come from one bounded read of committed bytes. The source guard is released before the destination write.
 
 The guard refuses a symlinked source `.gobby` or `project.json`, an unsafe lock sidecar, and pending or unsafe recovery. Python reads the source file directly (`src/gobby/utils/project_context.py:448–456`), follows readable links, and treats a dangling `project.json` link as absent. Native worktree and clone creation use their existing rollback paths when the guard refuses.
+
+### Native standalone plan coverage (#26046, dormant)
+
+- Database coverage uses the read-only `gobby-plans:get_coverage_snapshot` tool and the native Plans project selector. Under ruling 50, admitted managed and hand-started callers can explicitly select a registered project through that selector. This differs from the migration 490 own-project tool policy. A project-confined browser is refused before the tool runs.
+- Native coverage refuses an unregistered project UUID through the same selector as the sibling Plans routes. Python filters task rows by UUID and can evaluate an empty task set for an unregistered project.
+- Matrix-file coverage runs locally and checks project scope before attempting to read task evidence. For database evidence, the requested task must belong to the selected project. The daemon returns the artifact path only when the stored checkout ID and path match a worktree or clone on the caller's machine. The checkout can have been reassigned in the meantime. The client runs Git locally.
