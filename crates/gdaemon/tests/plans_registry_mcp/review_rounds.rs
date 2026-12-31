@@ -488,6 +488,61 @@ fn replay_recording(hub: &Hub, registry: &ToolRegistry, suffix: &str) -> Result<
 }
 
 #[test]
+fn stage_bound_round_prepares_without_granting_a_reviewer_seat() -> Result<()> {
+    let hub = Hub::open()?;
+    let fixture = ReviewFixture::create(&hub)?;
+    let registry = hub.registry(2, false)?;
+    let task: String = hub
+        .harness
+        .query(
+            "SELECT id::text FROM tasks WHERE project_id = $1::text::uuid AND seq_num = 1",
+            &[&fixture.project()],
+        )
+        .first()
+        .context("synthetic root task")?
+        .get(0);
+    let args = json!({
+        "plan_path": fixture.plan(),
+        "round_number": 1,
+        "task_id": task,
+        "stage": "review",
+    });
+    let prepared = fixture.call(
+        &hub,
+        &registry,
+        0,
+        "prepare_plan_review_round",
+        args.clone(),
+    )?;
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    assert_eq!(
+        fixture.call(&hub, &registry, 0, "prepare_plan_review_round", args)?,
+        prepared
+    );
+    let initial = fixture.rows(&hub);
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0]["evidence_id"], prepared["evidence_id"]);
+    assert_eq!(initial[0]["task_id"], task);
+    assert_eq!(initial[0]["stage"], "review");
+    assert!(initial[0]["session_id"].is_null());
+
+    let mut finalize =
+        recording("finalize_plan_review_evidence_ok")?["invocation"]["arguments"].clone();
+    finalize["evidence_id"] = prepared["evidence_id"].clone();
+    let refused = fixture.call(
+        &hub,
+        &registry,
+        0,
+        "finalize_plan_review_evidence",
+        finalize,
+    )?;
+    assert_eq!(refused["error"], "binding_pending", "{refused}");
+    assert_eq!(fixture.rows(&hub), initial);
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
 fn review_rounds_create_an_immutable_snapshot_and_bind_explicit_participants() -> Result<()> {
     let hub = Hub::open()?;
     let fixture = ReviewFixture::create(&hub)?;
