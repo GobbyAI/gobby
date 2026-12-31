@@ -4025,7 +4025,7 @@ fn elected_websocket_stop_replies_before_broadcasting() -> anyhow::Result<()> {
 
 #[test]
 fn leg_free_stop_request_signals_the_native_session() -> anyhow::Result<()> {
-    use super::native_ws_transport::SeamBridge;
+    use crate::native_ws_transport::SeamBridge;
     use tokio_tungstenite::tungstenite::Message;
 
     with_sessions_hub(async |_, pool, _, _| {
