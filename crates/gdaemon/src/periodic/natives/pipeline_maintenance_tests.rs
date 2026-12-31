@@ -800,6 +800,60 @@ async fn heartbeat_replays_the_python_execution_claim_and_count_results() -> Res
 }
 
 #[tokio::test]
+async fn heartbeat_preserves_an_execution_whose_owner_becomes_live_before_the_write() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    fixture.seed_claim_owners().await?;
+    let mut client = fixture.pool.get().await?;
+    let stalled_at = fixture.at - TimeDelta::seconds(121);
+    let execution: Uuid = client
+        .query_one(
+            "INSERT INTO pipeline_executions (id, pipeline_name, project_id, status, updated_at, session_id)
+             VALUES (gen_random_uuid(), 'owner-became-live', $1, 'running', $2, $3)
+             RETURNING id",
+            &[&PROJECT, &stalled_at, &STOPPED_OWNER],
+        )
+        .await?
+        .try_get(0)?;
+    let held = client.transaction().await?;
+    let blocker: i32 = held
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .try_get(0)?;
+    held.query_one(
+        "SELECT id FROM pipeline_executions WHERE id = $1 FOR NO KEY UPDATE",
+        &[&execution],
+    )
+    .await?;
+
+    let telemetry = Telemetry::new();
+    let (heartbeat, revive_owner) = tokio::join!(
+        fixture.maintenance.heartbeat(fixture.at, None, &telemetry),
+        async {
+            wait_for_row_lock_waiter(&fixture, blocker).await?;
+            held.execute(
+                "UPDATE sessions SET status = 'active' WHERE id = $1",
+                &[&STOPPED_OWNER],
+            )
+            .await?;
+            held.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        },
+    );
+    revive_owner?;
+    let pass = heartbeat?;
+    let row = client
+        .query_one(
+            "SELECT status, updated_at FROM pipeline_executions WHERE id = $1",
+            &[&execution],
+        )
+        .await?;
+    assert_eq!(row.try_get::<_, String>(0)?, "running");
+    assert_eq!(row.try_get::<_, DateTime<Utc>>(1)?, stalled_at);
+    assert_eq!(pass.stalled_failed, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_claim_recovery_rechecks_the_owner_after_candidate_selection() -> Result<()> {
     let fixture = Fixture::open().await?;
     fixture.seed_claim_owners().await?;
