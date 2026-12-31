@@ -212,6 +212,33 @@ printf 'v21.0.0\n'
     }
 
     #[test]
+    fn install_parent_replaced_during_the_node_probe_is_refused() -> Result<()> {
+        let home = fixture_home()?;
+        setup_node(home.path(), 0o700)?;
+        setup_linked_npm(home.path())?;
+        let parent = setup_install_parent(home.path())?;
+        // The replacement is read-only, so an installer that accepts it fails before any download.
+        fs::write(
+            home.path().join("bin/node"),
+            "#!/bin/sh\ncd \"${0%/*}/../tools\" || exit 64\n\
+             /bin/mv srt moved && /bin/mkdir -m 500 srt || exit 65\n\
+             printf 'v22.12.0\\n'\n",
+        )?;
+
+        let output = install_command(home.path()).output()?;
+
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(home.path().join("tools/moved").is_dir(), "{stderr}");
+        assert!(
+            stderr.contains("managed SRT install directory changed"),
+            "installer accepted a replaced install directory: {stderr}"
+        );
+        assert_eq!(fs::read_dir(parent)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn held_install_lock_is_refused_before_node_invocation() -> Result<()> {
         let home = fixture_home()?;
         setup_node(home.path(), 0o700)?;
