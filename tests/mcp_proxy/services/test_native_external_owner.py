@@ -101,8 +101,7 @@ def assert_native_call(owner: MagicMock, legacy: MagicMock, session_id: str) -> 
     assert owner.call_tool.await_args.kwargs["tool_name"] == TOOL
     assert owner.call_tool.await_args.kwargs["arguments"] == {"tag": "request"}
     assert all(
-        entry.kwargs["session_id"] == session_id
-        for entry in owner.get_tool_schema.await_args_list
+        entry.kwargs["session_id"] == session_id for entry in owner.get_tool_schema.await_args_list
     )
 
 

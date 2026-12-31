@@ -28,6 +28,7 @@ from gobby.config.persistence import DEFAULT_EMBEDDING_DIM, DEFAULT_EMBEDDING_MO
 from gobby.config.runtime import ConfigSnapshot, RuntimeActiveBundle
 from gobby.config.runtime_models import UnavailableService
 from gobby.hooks.broadcaster import HookEventBroadcaster
+from gobby.mcp_proxy.native_external import NativeExternalOwner
 from gobby.mcp_proxy.registries import setup_internal_registries
 from gobby.mcp_proxy.semantic_search import SemanticToolSearch
 from gobby.mcp_proxy.server import GobbyDaemonTools, create_mcp_server
@@ -331,6 +332,7 @@ class HTTPServer:
             pipeline_executor_resolver=services.get_pipeline_executor,
             workflow_loader=services.workflow_loader,
             hook_manager_resolver=lambda: self._hook_manager,
+            native_external_owner=NativeExternalOwner.for_worker(self.bootstrap_config),
             config_service_getter=config_route_context.get_config_service,
             memory_backup_manager_resolver=resolve_memory_backup_manager,
             completion_registry=services.completion_registry,

@@ -342,6 +342,7 @@ async fn worker_ingress_fences_scope_and_calls_only_the_native_external_owner() 
     let session_id: Uuid = SESSION.parse()?;
     let machine_id = Uuid::from_u128(903);
     let user_id = Uuid::from_u128(904);
+    let execution_id = Uuid::from_u128(906);
     let database = world.db.get().await?;
     database
         .execute(
@@ -361,6 +362,13 @@ async fn worker_ingress_fences_scope_and_calls_only_the_native_external_owner() 
             "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) \
              VALUES ($1, 'external-worker-session', $2, 'claude', $3, 'active')",
             &[&session_id, &machine_id, &PROJECT],
+        )
+        .await?;
+    database
+        .execute(
+            "INSERT INTO pipeline_executions (id, pipeline_name, project_id, session_id, status) \
+             VALUES ($1, 'external-worker-fixture', $2, $3, 'running')",
+            &[&execution_id, &PROJECT, &session_id],
         )
         .await?;
     drop(database);
@@ -402,10 +410,10 @@ async fn worker_ingress_fences_scope_and_calls_only_the_native_external_owner() 
         "tool_name": TOOL,
         "arguments": {"text": TAG},
     });
-    let request = |token, body: &Value| {
+    let request = |token, secret, body: &Value| {
         let mut builder = Request::post(PATH)
             .header("content-type", "application/json")
-            .header("x-gobby-front-door", SECRET);
+            .header("x-gobby-front-door", secret);
         if let Some(token) = token {
             builder = builder.header("x-gobby-backend-token", token);
         }
@@ -417,15 +425,27 @@ async fn worker_ingress_fences_scope_and_calls_only_the_native_external_owner() 
     unbound["session_id"] = Value::Null;
     let mut mismatched_server = base.clone();
     mismatched_server["server_name"] = json!("another-server");
-    for (token, payload) in [
-        (None, &base),
-        (Some(RETIRED), &base),
-        (Some(CURRENT), &foreign),
-        (Some(CURRENT), &unbound),
-        (Some(CURRENT), &mismatched_server),
-    ] {
-        let refusal = door.handle(request(token, payload)?, loopback, false).await;
-        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+    let mut unknown_execution = base.clone();
+    unknown_execution["pipeline_execution_id"] = json!(Uuid::from_u128(905));
+    let nonloopback = "192.0.2.10:45781".parse()?;
+    for operation in ["schema", "call"] {
+        for (token, secret, peer, payload) in [
+            (None, SECRET, loopback, &base),
+            (Some(RETIRED), SECRET, loopback, &base),
+            (Some(CURRENT), "invalid-pair", loopback, &base),
+            (Some(CURRENT), SECRET, nonloopback, &base),
+            (Some(CURRENT), SECRET, loopback, &foreign),
+            (Some(CURRENT), SECRET, loopback, &unbound),
+            (Some(CURRENT), SECRET, loopback, &mismatched_server),
+            (Some(CURRENT), SECRET, loopback, &unknown_execution),
+        ] {
+            let mut payload = payload.clone();
+            payload["operation"] = json!(operation);
+            let refusal = door
+                .handle(request(token, secret, &payload)?, peer, false)
+                .await;
+            assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+        }
     }
     assert_eq!(native.initialized.load(Ordering::Relaxed), 0);
     assert_eq!(native.calls.load(Ordering::Relaxed), 0);
@@ -435,7 +455,7 @@ async fn worker_ingress_fences_scope_and_calls_only_the_native_external_owner() 
     let mut schema = base.clone();
     schema["operation"] = json!("schema");
     let described = door
-        .handle(request(Some(CURRENT), &schema)?, loopback, false)
+        .handle(request(Some(CURRENT), SECRET, &schema)?, loopback, false)
         .await;
     assert_eq!(described.status(), StatusCode::OK);
     let description: Value = serde_json::from_slice(&to_bytes(described.into_body(), 8192).await?)?;
@@ -443,12 +463,23 @@ async fn worker_ingress_fences_scope_and_calls_only_the_native_external_owner() 
     assert_eq!(native.calls.load(Ordering::Relaxed), 0);
 
     let called = door
-        .handle(request(Some(CURRENT), &base)?, loopback, false)
+        .handle(request(Some(CURRENT), SECRET, &base)?, loopback, false)
         .await;
     assert_eq!(called.status(), StatusCode::OK);
     let result: Value = serde_json::from_slice(&to_bytes(called.into_body(), 8192).await?)?;
     assert_eq!(result["content"][0]["text"], TAG);
     assert_eq!(native.calls.load(Ordering::Relaxed), 1);
+
+    let mut pipeline = base;
+    pipeline["pipeline_execution_id"] = json!(execution_id);
+    pipeline["arguments"]["text"] = json!("pipeline-through-native");
+    let called = door
+        .handle(request(Some(CURRENT), SECRET, &pipeline)?, loopback, false)
+        .await;
+    assert_eq!(called.status(), StatusCode::OK);
+    let result: Value = serde_json::from_slice(&to_bytes(called.into_body(), 8192).await?)?;
+    assert_eq!(result["content"][0]["text"], "pipeline-through-native");
+    assert_eq!(native.calls.load(Ordering::Relaxed), 2);
     assert_eq!(legacy_hits.load(Ordering::Relaxed), 0);
     assert!(!world.home.path().join("launches").exists());
 

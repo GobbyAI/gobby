@@ -47,6 +47,7 @@ mod failure;
 mod lifecycle;
 mod repair;
 mod result_defaults;
+mod worker;
 
 pub(in crate::mcp) use connections::failure_text;
 use failure::{CANCELLED, FENCED, PREPARE_TIMEOUT, TIMEOUT, oauth_target, transport_failure};
@@ -282,8 +283,11 @@ impl ExternalBackend {
             matches!(
                 scope.authority().class(),
                 AuthorityClass::ApiKey | AuthorityClass::Browser
-            )
+            ) || context.worker_fence.is_some()
         };
+        if !super::intercept::admits_effect(&**self.policy(), context) {
+            return Err(FENCED);
+        }
         let expected = original
             .server
             .eq_ignore_ascii_case(&call.server)
@@ -385,7 +389,7 @@ impl ExternalBackend {
         budget: Duration,
         oauth_operator: bool,
     ) -> anyhow::Result<ToolChanges> {
-        self.refresh_selected(project, server, budget, oauth_operator, None)
+        self.refresh_selected(project, server, budget, oauth_operator, None, None)
             .await
     }
 
@@ -399,7 +403,7 @@ impl ExternalBackend {
         let expected = ServerIdentity::from(row);
         #[cfg(feature = "mcp-fixture")]
         let budget = self.inventory_fixture_budget.unwrap_or(budget);
-        self.refresh_selected(project, &row.name, budget, false, Some(&expected))
+        self.refresh_selected(project, &row.name, budget, false, Some(&expected), None)
             .await
     }
 
@@ -410,6 +414,7 @@ impl ExternalBackend {
         budget: Duration,
         oauth_operator: bool,
         expected: Option<&ServerIdentity>,
+        worker: Option<&gobby_terminals::write_api::Fence>,
     ) -> anyhow::Result<ToolChanges> {
         let deadline = Instant::now()
             .checked_add(budget)
@@ -420,6 +425,9 @@ impl ExternalBackend {
             self.prepare(project, server, expected, &fence, oauth_operator),
         )
         .await??;
+        if worker.is_some_and(|fence| !fence.holds()) {
+            bail!("external MCP worker generation retired");
+        }
         let request = McpRequest {
             call_id: Uuid::new_v4().to_string(),
             op: McpOp::ListTools,
