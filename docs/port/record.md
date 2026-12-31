@@ -12442,3 +12442,18 @@ The guard refuses a symlinked source `.gobby` or `project.json`, an unsafe lock 
 - PostgreSQL archive commands use the resolved maintenance home for Docker. Native pack reports that it skips Docker volume export. Native unpack refuses Docker volume members unless the operator explicitly chooses `--no-docker`, in which case it reports the skipped members.
 - The archived API key can be published only after the ordinary files have been restored and the archived machine ID matches the destination machine ID. Both checks use the same maintenance claim.
 - Before activation, run an isolated archive exercise with the installed gclient and its paired installed gdaemon. Confirm Git hook reinstallation after unpack and decide whether pack should include Docker volumes.
+
+### #27642 Aged attachment sweep on Windows
+
+- Windows gets Python's sweep of aged communications attachments (`cleanup_old`): the files directly in the storage directory, at most one batch per pass. The Unix sweep is unchanged.
+- **Oracle:** Python 3.14. Gobby requires 3.13 or later and runs 3.14.3 in its main checkout. An entry that cannot be read is skipped, as in 3.14; 3.13 can end the pass there.
+
+Deliberate differences from Python (coordinator rulings, December 30, 2026; to be named to Josh):
+
+- A linked file stays, as in the native Unix sweep. Python removes the link when its target is aged.
+- A file with more than one hard link stays on Windows. Python and the native Unix sweep remove it. No attachment writer makes hard links, and nothing is lost.
+- A file that a message row still names stays, as in the native Unix sweep (#27551). Python removes it by age alone.
+- A missing storage directory is not created, and one that is a link is not swept.
+- An aged file that cannot be opened for reading stays. Python needs only its attributes: it removes a file whose contents this user may not read, and fails and ends the pass on one that another process holds.
+
+Owed before the sweep is active on Windows: its Windows tests, and either proof that no other user can replace entries in the storage directory, or a removal through the same file handle whose age was checked.
