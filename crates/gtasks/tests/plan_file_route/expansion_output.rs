@@ -134,6 +134,82 @@ fn expansion_output_replays_the_recorded_cases() -> Result<()> {
     })
 }
 
+#[test]
+fn rewiring_legacy_output_preserves_declared_paths_with_two_checkouts() -> Result<()> {
+    database(async |client, pool| {
+        let sandbox = Temp::new()?;
+        let checkout = sandbox.0.join("repo");
+        let worktree = sandbox.0.join("worktree");
+        let sibling = sandbox.0.join("sibling");
+        fs::create_dir(&checkout)?;
+        fs::create_dir(&worktree)?;
+        fs::create_dir(&sibling)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sibling, checkout.join("linked"))?;
+        let outside = sibling.join("fixture.txt");
+        let paths = [
+            "src/valid.rs",
+            "../sibling/fixture.txt",
+            #[cfg(unix)]
+            "linked/fixture.txt",
+            outside.to_str().context("synthetic absolute declaration")?,
+        ];
+        let registry = expansion_registry(pool)?;
+        seed_caller(&client).await?;
+        let (name, recording, sql) = WIRED;
+        let project = seed_case(&client, name, sql).await?;
+        let root = checkout.to_str().context("fixture checkout path")?;
+        let registered = client
+            .execute(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 SELECT machine_id, $1::text::uuid, $2 FROM sessions WHERE id = $3::text::uuid",
+                &[&project, &root, &CALLER],
+            )
+            .await?;
+        assert_eq!(registered, 1);
+        let path = worktree.to_str().context("fixture worktree path")?;
+        let registered = client
+            .execute(
+                "INSERT INTO worktrees (id, project_id, machine_id, worktree_path)
+                 SELECT gen_random_uuid(), $1::text::uuid, machine_id, $2
+                 FROM sessions WHERE id = $3::text::uuid",
+                &[&project, &path, &CALLER],
+            )
+            .await?;
+        assert_eq!(registered, 1);
+        let args = parsed(recording)["invocation"]["arguments"].clone();
+        let run = args["run_id"].as_str().context("run id")?;
+        client
+            .execute(
+                "UPDATE expansion_runs
+                 SET compiled_spec_json = jsonb_set(compiled_spec_json, '{tasks,0,affected_files}', $2)
+                 WHERE id = $1::text::uuid",
+                &[&run, &json!(paths)],
+            )
+            .await?;
+        let wired = registry
+            .call(OPS, WIRE, session_context(CALLER, project), args)
+            .await?;
+        assert_eq!(wired["wired"], 1);
+        let mut stored = rows(&client, "task_affected_files")
+            .await?
+            .into_iter()
+            .filter(|row| row["annotation_source"] == "expansion")
+            .map(|row| {
+                row["file_path"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("stored expansion path")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut expected = paths.map(str::to_owned);
+        stored.sort();
+        expected.sort();
+        assert_eq!(stored, expected);
+        Ok(())
+    })
+}
+
 /// `_affected_files.py:346-349,356-365`: a run that cannot be wired, and tasks that are skipped.
 #[test]
 fn wiring_reports_an_unusable_run_and_skipped_tasks() -> Result<()> {
