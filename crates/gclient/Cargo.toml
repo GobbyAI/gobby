@@ -58,9 +58,11 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 gobby-core = { path = "../gcore", features = ["activation-test-support"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 sha1 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
