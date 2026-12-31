@@ -58,6 +58,11 @@ const CALL_OPEN: u8 = 0;
 const CALL_CANCELLED: u8 = 1;
 const CALL_ANSWERED: u8 = 2;
 
+pub(super) enum ArgumentMode {
+    AsSupplied,
+    SchemaDeclared,
+}
+
 /// Writes the search vector of one stored external tool, behind the daemon-wide write permit.
 pub trait ToolVectors: Send + Sync {
     /// Succeeds only once the vector is stored. Run it to its end: dropping it frees the
@@ -240,6 +245,7 @@ impl ExternalBackend {
         call: &CanonicalCall,
         attempt: Attempt,
         cancel: ExternalCancel,
+        argument_mode: ArgumentMode,
     ) -> Result<Value, Failure> {
         let scope = context.authorized_scope.get().ok_or(REFUSED)?;
         if context.effect_authority.as_ref() != Some(scope.authority())
@@ -273,6 +279,51 @@ impl ExternalBackend {
         if cancel.cancelled() {
             return Err(CANCELLED);
         }
+        self.remember(attempt.project, &call.server, row.id);
+        let mut arguments = call.arguments.clone();
+        if matches!(argument_mode, ArgumentMode::SchemaDeclared) {
+            let discovery = McpRequest {
+                call_id: cancel.id.clone(),
+                op: McpOp::ListTools,
+                server: resolved.spec.clone(),
+                tool: None,
+                arguments: None,
+                uri: None,
+                timeout_ms: remaining_ms(attempt.deadline),
+            };
+            let result = self
+                .request(&discovery, &row, &attempt.fence, attempt.deadline)
+                .await?;
+            let schema = inventory(result)
+                .ok()
+                .and_then(|tools| tools.into_iter().find(|tool| tool.name == call.tool))
+                .and_then(|tool| tool.input_schema)
+                .filter(Value::is_object)
+                .ok_or_else(|| {
+                    Failure::new(
+                        "TOOL_SCHEMA_UNAVAILABLE",
+                        "External MCP tool input schema is unavailable",
+                    )
+                })?;
+            let properties = schema.get("properties").and_then(Value::as_object);
+            arguments.retain(|name, _| properties.is_some_and(|known| known.contains_key(name)));
+            if serde_json::to_vec(&arguments).map_or(0, |encoded| encoded.len()) > REQUEST_MAX_BYTES
+            {
+                return Err(Failure::new(
+                    "REQUEST_TOO_LARGE",
+                    "External MCP tool arguments exceed the request limit",
+                ));
+            }
+            if attempt.deadline <= Instant::now() {
+                return Err(TIMEOUT);
+            }
+            if !super::intercept::admits_effect(&**self.policy(), context) {
+                return Err(FENCED);
+            }
+            if cancel.cancelled() {
+                return Err(CANCELLED);
+            }
+        }
         if let Some(budget) = &context.request_budget {
             budget.dispatched(&call.server, &call.tool);
         }
@@ -281,11 +332,10 @@ impl ExternalBackend {
             op: McpOp::CallTool,
             server: resolved.spec,
             tool: Some(call.tool.clone()),
-            arguments: Some(call.arguments.clone()),
+            arguments: Some(arguments),
             uri: None,
             timeout_ms: remaining_ms(attempt.deadline),
         };
-        self.remember(attempt.project, &call.server, row.id);
         let reply = self
             .request(&request, &row, &attempt.fence, attempt.deadline)
             .await;
@@ -786,7 +836,14 @@ async fn dispatch_bound(
     }
     let deadline = attempt.deadline;
     let value = match external
-        .invoke(context, original, &call, attempt, cancel)
+        .invoke(
+            context,
+            original,
+            &call,
+            attempt,
+            cancel,
+            ArgumentMode::AsSupplied,
+        )
         .await
     {
         Ok(value) => value,
