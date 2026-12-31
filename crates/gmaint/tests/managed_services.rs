@@ -360,7 +360,7 @@ async fn restart_policy_is_persisted_before_updating_docker()
         "files_home: {}\ndatabase_url: postgresql://example:synthetic-policy-secret@127.0.0.1:1/example\n",
         home.display()
     );
-    fs::write(&bootstrap, &local)?;
+    fs::write(&bootstrap, local)?;
     fs::set_permissions(&bootstrap, fs::Permissions::from_mode(0o600))?;
 
     let docker = home.join("docker");
@@ -424,7 +424,10 @@ fi
         .expect_err("the fake Docker update must still fail");
     assert!(error.contains("stdout fallback"), "{error}");
 
-    fs::write(&bootstrap, format!("{local}datastore_mode: remote\n"))?;
+    fs::write(
+        &bootstrap,
+        "datastore_mode: remote\nhub_daemon_url: https://hub.example.test:60887\n",
+    )?;
     fs::remove_file(services.join("applied"))?;
     let error = installer
         .set_restart_policy(false, &cancel)
