@@ -48,6 +48,7 @@ pub enum HeldEditError {
     Parked {
         cause: FilesHomeError,
         restore: FilesHomeError,
+        durability: Durability,
     },
 }
 
@@ -119,17 +120,69 @@ impl HeldFolder {
 
     /// Captures the named entry and verifies its identity and contents before publishing a
     /// replacement. With no replacement, the verified original remains in the capture slot.
-    /// Callers revalidate the current parent, serialize cooperating writers, stage durable
-    /// replacement contents and retain the capture slot for recovery.
+    /// Each move requires an empty destination. On error after capture, the original entry is
+    /// restored where possible. A parked entry stays in the capture slot for caller recovery.
+    /// Callers revalidate the reachable parent immediately before this call, serialize cooperating
+    /// writers, and sync the staged replacement and staging directory entries before the edit.
     pub fn edit_owned_file(
         &self,
-        _name: &OsStr,
-        _expected: &Admitted<File>,
-        _capture: (&PrivateHeldFolder, &OsStr),
-        _replacement: Option<(&PrivateHeldFolder, &OsStr)>,
-        _verify: impl FnOnce(&File) -> io::Result<bool>,
+        name: &OsStr,
+        expected: &Admitted<File>,
+        capture: (&PrivateHeldFolder, &OsStr),
+        replacement: Option<(&PrivateHeldFolder, &OsStr)>,
+        verify: impl FnOnce(&File) -> io::Result<bool>,
     ) -> Result<Durability, HeldEditError> {
-        Err(HeldEditError::Capture(FilesHomeError::Unsupported))
+        let (reserve, captured_name) = capture;
+        if let Some((stage, staged_name)) = replacement {
+            if staged_name == captured_name
+                && stage.same_directory(reserve).map_err(HeldEditError::Capture)?
+            {
+                return Err(HeldEditError::Capture(FilesHomeError::InvalidPath));
+            }
+            stage.open_owned_admitted(staged_name).map_err(HeldEditError::Capture)?;
+        }
+        self.rename_new_into(name, reserve, captured_name)
+            .map_err(HeldEditError::Capture)?;
+
+        let edit = || -> Result<Durability, FilesHomeError> {
+            let captured = reserve.open_owned_admitted(captured_name)?;
+            if captured.identity() != expected.identity() {
+                return Err(FilesHomeError::IdentityChanged);
+            }
+            if !verify(captured.get())? {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "captured file contents changed").into());
+            }
+            self.sync_edit_directories(reserve)?;
+            if let Some((stage, staged_name)) = replacement {
+                stage.rename_new_into(staged_name, self, name)?;
+                return Ok(self.edit_durability(stage));
+            }
+            Ok(Durability::Complete)
+        };
+
+        match edit() {
+            Ok(durability) => Ok(durability),
+            Err(cause) => {
+                let restored = reserve.rename_new_into(captured_name, self, name);
+                let durability = self.edit_durability(reserve);
+                Err(match restored {
+                    Ok(()) => HeldEditError::Restored { cause, durability },
+                    Err(restore) => HeldEditError::Parked { cause, restore, durability },
+                })
+            }
+        }
+    }
+
+    fn sync_edit_directories(&self, other: &HeldFolder) -> Result<(), FilesHomeError> {
+        let source = self.sync();
+        source.and(other.sync())
+    }
+
+    fn edit_durability(&self, other: &HeldFolder) -> Durability {
+        match self.sync_edit_directories(other) {
+            Ok(()) => Durability::Complete,
+            Err(_) => Durability::Uncertain,
+        }
     }
 
     /// The names in this folder, in no particular order.
