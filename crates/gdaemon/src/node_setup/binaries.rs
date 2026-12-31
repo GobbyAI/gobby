@@ -35,7 +35,13 @@ pub enum BundleInstallError {
     )]
     InstalledIncomplete { cause: String },
     #[error(transparent)]
-    Promotion(#[from] BundlePromotionFailure),
+    Promotion(Box<BundlePromotionFailure>),
+}
+
+impl From<BundlePromotionFailure> for BundleInstallError {
+    fn from(failure: BundlePromotionFailure) -> Self {
+        Self::Promotion(Box::new(failure))
+    }
 }
 
 #[derive(Debug, Error)]
