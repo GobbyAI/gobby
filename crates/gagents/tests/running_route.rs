@@ -580,6 +580,10 @@ async fn cli_run_rows_keep_full_fields_with_the_stored_parent_for_operator_calle
         assert_eq!(row["sandbox"]["violation_count"], 2);
         assert!(row["sandbox"].get("violations").is_none());
     }
+    let mismatched_status = format!("{OPERATOR_RUNS}?session_id={DEAD}&status=success&limit=1");
+    let (status, body) = fixture.get(&mismatched_status).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["runs"], json!([]), "{body}");
     Ok(())
 }
 

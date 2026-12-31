@@ -723,6 +723,37 @@ async fn agent_definition_list_scopes_projects_deletions_and_filters() {
 }
 
 #[tokio::test]
+async fn agent_definition_cli_listing_resolves_project_over_global_before_validation() {
+    let Some(reads) = Reads::open().await else {
+        return;
+    };
+    let scoped = format!("/api/agents/definitions?resolved=true&project_id={PROJECT}");
+    for (uri, alpha_id, project_id) in [
+        (scoped.as_str(), PROJECT_ALPHA, json!(PROJECT)),
+        (
+            "/api/agents/definitions?resolved=true",
+            GLOBAL_ALPHA,
+            Value::Null,
+        ),
+    ] {
+        let (status, body) = reads.json(uri).await;
+        assert_eq!(status, 200, "{uri}: {body}");
+        let definitions = body["definitions"].as_array().expect("definitions array");
+        assert_eq!(definitions.len(), 2, "{uri}: {body}");
+        assert_eq!(body["count"], 2, "{uri}: {body}");
+        assert_eq!(definitions[0]["db_id"], alpha_id);
+        assert_eq!(definitions[0]["project_id"], project_id);
+        assert_eq!(definitions[1]["db_id"], BETA);
+        assert_eq!(definitions[1]["project_id"], Value::Null);
+        assert_eq!(
+            body["invalid_definitions"],
+            json!(["synthetic-broken", "synthetic-listed"])
+        );
+    }
+    common::assert_never_dialed(&reads.dialed, QUIET).await;
+}
+
+#[tokio::test]
 async fn agent_definition_get_by_name_shadows_globals_and_reads_step_workflows() {
     let Some(reads) = Reads::open().await else {
         return;

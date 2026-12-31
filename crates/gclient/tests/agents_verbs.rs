@@ -8,6 +8,7 @@ const DEFINITIONS: &str = "/api/agents/definitions";
 const DEFINITION: &str = "/api/agents/definitions/synthetic-checkout-agent";
 const MISSING: &str = "/api/agents/definitions/synthetic-unknown";
 const DEFINITION_ID: &str = "a3110000-0000-4000-8000-000000000002";
+const PROJECT_ID: &str = "00000000-0000-4000-8000-000000000e2e";
 const RUNS: &str = "/api/agents/operator/runs";
 const SESSION_LOOKUP: &str = "/api/mcp/gobby-sessions/tools/get_session";
 const RUN_MASKS: [(&str, &str); 4] = [
@@ -53,6 +54,7 @@ fn definition_item() -> Value {
         "source": "installed",
         "enabled": true,
         "db_id": DEFINITION_ID,
+        "project_id": null,
         "deleted_at": null,
         "tags": ["synthetic"],
         "sources": null,
@@ -101,7 +103,7 @@ async fn lists_installed_definitions_in_the_python_json_shape() {
     let requests = daemon.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method, "GET");
-    assert_eq!(requests[0].target, DEFINITIONS);
+    assert_eq!(requests[0].target, "/api/agents/definitions?resolved=true");
 }
 
 #[tokio::test]
@@ -147,6 +149,69 @@ async fn missing_definition_is_a_python_command_error() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[0].target, MISSING);
+}
+
+#[tokio::test]
+async fn definition_reads_pass_the_project_and_text_lists_report_invalid_rows() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    fake_bootstrap(home.path());
+    let metadata = home.path().join(".gobby");
+    std::fs::create_dir(&metadata).expect("create project marker directory");
+    std::fs::write(
+        metadata.join("project.json"),
+        json!({"id": PROJECT_ID}).to_string(),
+    )
+    .expect("write project marker");
+    let context = context(home.path(), &daemon);
+    daemon.enqueue(
+        "GET",
+        DEFINITIONS,
+        200,
+        json!({
+            "status": "success",
+            "definitions": [],
+            "count": 0,
+            "invalid_definitions": ["synthetic-broken"],
+        }),
+    );
+    let args = ["agents".to_owned(), "list".to_owned()];
+    let output = operator_dispatch::run(&args, &context).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(output.stdout, "No agent definitions found.\n");
+    assert_eq!(
+        output.stderr,
+        "Skipping invalid agent definition synthetic-broken\n"
+    );
+
+    daemon.enqueue(
+        "GET",
+        DEFINITION,
+        200,
+        json!({"status": "success", "definition": null}),
+    );
+    let case = golden("show_synthetic");
+    let output = operator_dispatch::run(&case.invocation.argv, &context).await;
+    assert_eq!(output.exit, 1);
+    assert!(output.stdout.is_empty());
+    assert!(output
+        .stderr
+        .starts_with("Failed to parse agent definition 'synthetic-checkout-agent'"));
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 2);
+    let target = reqwest::Url::parse(&format!("http://example.invalid{}", requests[0].target))
+        .expect("recorded list target");
+    assert_eq!(target.path(), DEFINITIONS);
+    let query = target
+        .query_pairs()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(query.len(), 2);
+    assert_eq!(query.get("resolved").map(AsRef::as_ref), Some("true"));
+    assert_eq!(query.get("project_id").map(AsRef::as_ref), Some(PROJECT_ID));
+    assert_eq!(
+        requests[1].target,
+        format!("{DEFINITION}?project_id={PROJECT_ID}")
+    );
 }
 
 #[tokio::test]
