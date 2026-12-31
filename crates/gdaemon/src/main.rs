@@ -31,6 +31,9 @@ use gobby_sessions::transcripts::paths::TranscriptFolders;
 #[path = "main/tests.rs"]
 mod tests;
 
+#[cfg(unix)]
+mod node_cli;
+
 #[derive(Debug, Parser)]
 #[command(name = "gdaemon", version, about = "Gobby schema authority")]
 struct Cli {
@@ -40,6 +43,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Inspect or set up a Gobby node.
+    #[cfg(unix)]
+    Node {
+        #[command(subcommand)]
+        command: node_cli::NodeCommand,
+    },
     Schema {
         #[command(subcommand)]
         command: SchemaCommand,
@@ -164,6 +173,8 @@ fn main() -> Result<()> {
         }
     );
     let result = match cli.command {
+        #[cfg(unix)]
+        Command::Node { command } => node_cli::run(command),
         Command::Schema {
             command: SchemaCommand::Version { json },
         } => print_schema_identity(json),

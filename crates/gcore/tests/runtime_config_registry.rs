@@ -4,8 +4,10 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use gobby_core::config::exact_key_default;
 use gobby_core::json::Json;
 use regex::Regex;
+use serde_json::json;
 
 #[path = "runtime_config_registry/docs.rs"]
 mod docs;
@@ -30,6 +32,25 @@ fn codex_thread_action_timeout_is_registered_with_bounds() -> Result<()> {
     assert_eq!(schema.at("ge").index(), 500);
     assert_eq!(schema.at("le").index(), 30_000);
     Ok(())
+}
+
+#[test]
+fn native_hook_inbox_drain_timings_have_runtime_defaults() {
+    let keys = [
+        "hooks.hook_inbox_barrier_budget_seconds",
+        "hooks.hook_inbox_barrier_hard_limit_seconds",
+        "hooks.hook_inbox_barrier_poll_ms",
+        "logging.allow_audit_drain_margin_seconds",
+    ];
+    assert_eq!(
+        keys.map(|key| exact_key_default(key).cloned()),
+        [
+            Some(json!(5.0)),
+            Some(json!(60.0)),
+            Some(json!(50)),
+            Some(json!(3))
+        ]
+    );
 }
 
 fn check_artifact(path: &Path, generated: &str) -> Result<()> {
@@ -147,6 +168,15 @@ fn generated_validation_carrier_matches_checked_in_bytes() -> Result<()> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../gruntime/assets/runtime_config_validation.json");
     check_artifact(&path, &render::carrier(&registry))
+}
+
+#[test]
+fn generated_web_codec_vectors_match_checked_in_bytes() -> Result<()> {
+    let registry = Registry::load()?;
+    registry.validate()?;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/runtimeConfigCodecVectors.gen.ts");
+    check_artifact(&path, &render::web_codec_vectors(&registry)?)
 }
 
 #[test]

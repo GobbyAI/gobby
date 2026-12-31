@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use gobby_agents::effects::CreateEffects;
+use gobby_agents::effects::{CreateEffects, IsolationMetadata};
 use gobby_core::config::exact_key_default;
 use gobby_core::git_child::{GitExit, run_git};
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
@@ -86,6 +86,7 @@ impl CreateEffects for CheckoutCreateEffects {
         source_root: &Path,
         checkout: &Path,
         base_commit: &str,
+        metadata: IsolationMetadata,
     ) -> BoxFut<'_, Result<(), String>> {
         let failed = format!(
             "Failed to write isolation marker in isolated environment {}",
@@ -96,9 +97,7 @@ impl CreateEffects for CheckoutCreateEffects {
         let base_commit = base_commit.to_owned();
         Box::pin(async move {
             let written = tokio::task::spawn_blocking(move || {
-                if !write_marker(project, &source, &checkout, &base_commit)? {
-                    return Ok(());
-                }
+                write_marker(&source, &checkout, &base_commit, &metadata)?;
                 // Never fatal: a checkout without the link builds in its own folder.
                 if checkout.join("Cargo.toml").is_file()
                     && let Err(error) = link_target(&home, &pool, project, &source, &checkout)
@@ -145,26 +144,13 @@ fn log_failure(step: &'static str, error: &anyhow::Error) {
     tracing::warn!(step, ?kind, "worktree create step failed");
 }
 
-/// Write the marker, and copy the project metadata when the checkout has none. False, with
-/// nothing written, when the source has no project metadata.
-fn write_marker(project: Uuid, source: &Path, checkout: &Path, base_commit: &str) -> Result<bool> {
-    let relative = Path::new(".gobby").join(PROJECT_JSON);
-    // A dangling link reads as absent, as it does to Python.
-    if !source.join(&relative).exists() {
-        return Ok(false);
-    }
-    let Some(metadata) = ProjectFiles::new(source)?.read_bounded(&relative, READ_LIMIT)? else {
-        return Ok(false);
-    };
-    let parsed: Value = serde_json::from_slice(&metadata)?;
-    let id = parsed
-        .get("id")
-        .and_then(Value::as_str)
-        .context("source project metadata has no id")?;
-    if id.parse::<Uuid>().ok() != Some(project) {
-        bail!("source project metadata names another project");
-    }
-
+/// Write the marker and copy its source snapshot when the checkout has no project metadata.
+fn write_marker(
+    source: &Path,
+    checkout: &Path,
+    base_commit: &str,
+    metadata: &IsolationMetadata,
+) -> Result<()> {
     let gobby = ProjectFiles::new(checkout)?.real_directory(Path::new(".gobby"))?;
     let name = OsStr::new(PROJECT_JSON);
     let absent = match gobby.kind(name)? {
@@ -173,11 +159,12 @@ fn write_marker(project: Uuid, source: &Path, checkout: &Path, base_commit: &str
         Some(_) => false,
     };
     if absent {
-        gobby.replace(name, &metadata)?;
+        gobby.replace(name, metadata.bytes())?;
     }
 
     let source = source.canonicalize()?;
     let source = source.to_str().context("source path is not UTF-8")?;
+    let id = metadata.project_id();
     let marker = json!({
         "parent_project_path": source,
         "parent_project_id": id,
@@ -190,7 +177,7 @@ fn write_marker(project: Uuid, source: &Path, checkout: &Path, base_commit: &str
         bail!("the isolation marker is not a file");
     }
     gobby.replace(name, format!("{marker:#}\n").as_bytes())?;
-    Ok(true)
+    Ok(())
 }
 
 /// Link `<checkout>/target` to the checkout's own folder under the build root, and hide the

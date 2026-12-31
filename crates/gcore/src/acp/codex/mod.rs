@@ -3,22 +3,23 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::future::Future;
+use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use tokio::process::Child;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use super::claude::terminate;
 use super::content::{py_str, truthy};
 use super::diagnostics::{diagnostic_excerpt, redact, redact_stderr};
-use super::launch::SandboxCleanup;
+use super::launch::{ProtocolChild, SandboxCleanup, launch_supervised_reporting};
 use super::transport::{StderrDrain, Writer};
-use super::{CallbackFuture, ChildEnvironment, ClientError, SandboxLaunch, SessionId};
+use super::{
+    CallbackFuture, ChildEnvironment, ClientError, SandboxLaunch, SessionId, SupervisorCommand,
+};
 use attach::Outbound;
 use notifications::NotificationContext;
 use process_launch::LaunchCommand;
@@ -27,16 +28,21 @@ use rpc::{Shared, lock};
 mod attach;
 #[cfg(test)]
 mod deadlines;
+mod lifecycle;
 mod notifications;
+mod passive_metadata;
 #[cfg(all(test, unix))]
 mod prepared_launch_tests;
 mod process_launch;
 mod rpc;
 mod run;
 mod sandbox_authority;
+mod thread_actions;
 
+pub use passive_metadata::CodexThreadMetadata;
 pub use run::CodexRun;
 pub use sandbox_authority::CodexSandboxAuthority;
+pub use thread_actions::{CodexThreadActionError, QueuePage, QueuedSubmission, RecentTurn};
 
 /// `SubprocessStderrDrain.wait_finished` and `compact_stderr` (`subprocess_stderr.py:17,119`).
 const STDERR_GRACE: Duration = Duration::from_millis(100);
@@ -139,8 +145,25 @@ pub struct CodexClient {
     shared: Arc<Shared>,
     /// Taken by the first `stop`.
     running: Mutex<Option<Running>>,
+    supervised: bool,
     /// Closes when the teardown has ended.
     stopped: watch::Receiver<()>,
+}
+
+/// The pending initialization exchange of an owned app-server.
+pub struct CodexInitialization {
+    experimental_api: bool,
+    credentials: Vec<String>,
+}
+
+impl CodexInitialization {
+    pub async fn run(self, client: &mut CodexClient) -> Result<(), ClientError> {
+        client
+            .complete_initialize(self.experimental_api, |error, stderr| {
+                start_failure(error, stderr, &self.credentials)
+            })
+            .await
+    }
 }
 
 impl CodexClient {
@@ -161,7 +184,14 @@ impl CodexClient {
         }
         match options.daemon_socket.clone() {
             Some(socket) => attach::connect(&socket, options, callbacks).await,
-            None => Self::spawn(options, callbacks).await,
+            None => {
+                let (mut client, initialize) = Self::spawn(options, callbacks, None).await?;
+                if let Err(error) = initialize.run(&mut client).await {
+                    client.stop().await?;
+                    return Err(error);
+                }
+                Ok(client)
+            }
         }
     }
 
@@ -244,29 +274,65 @@ impl CodexClient {
         }
     }
 
+    /// Starts a chat-owned app-server while leaving initialization to its owner.
+    pub async fn spawn_supervised(
+        mut options: CodexLaunchOptions,
+        callbacks: CodexCallbacks,
+        supervisor: &SupervisorCommand,
+    ) -> Result<(Self, CodexInitialization), ClientError> {
+        if options.daemon_socket.is_some() {
+            let _cleanup =
+                SandboxCleanup(options.prepared_launch.take().map(|launch| launch.cleanup));
+            return Err(ClientError::Refused(
+                "Cannot supervise an attached Codex daemon".into(),
+            ));
+        }
+        Self::spawn(options, callbacks, Some(supervisor)).await
+    }
+
     async fn spawn(
         options: CodexLaunchOptions,
         callbacks: CodexCallbacks,
-    ) -> Result<Self, ClientError> {
+        supervisor: Option<&SupervisorCommand>,
+    ) -> Result<(Self, CodexInitialization), ClientError> {
         let LaunchCommand {
-            mut command,
+            argv,
+            env,
+            cwd,
             credentials,
             cleanup,
             experimental_api,
         } = options.into_launch_command()?;
-        let spawned = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn();
-        let mut child =
-            spawned.map_err(|error| start_failure(&error.to_string(), &[], &credentials))?;
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+        let mut child = if let Some(supervisor) = supervisor {
+            let child = launch_supervised_reporting(supervisor, &argv, &env, &cwd)
+                .await
+                .map_err(|failure| {
+                    let error = failure.os.map_or_else(
+                        || io::Error::other(failure.error),
+                        io::Error::from_raw_os_error,
+                    );
+                    start_failure(&error.to_string(), &[], &credentials)
+                })?;
+            ProtocolChild::Supervised(Box::new(child))
+        } else {
+            let spawned = tokio::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .env_clear()
+                .envs(env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn();
+            ProtocolChild::Direct(
+                spawned.map_err(|error| start_failure(&error.to_string(), &[], &credentials))?,
+            )
+        };
+        let (Some(stdin), Some(stdout), Some(stderr)) = child.take_pipes() else {
+            if let ProtocolChild::Direct(child) = &mut child {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
             return Err(start_failure("stdio was not piped", &[], &credentials));
         };
         let writer = Outbound::Lines(Writer::new(stdin));
@@ -281,14 +347,18 @@ impl CodexClient {
                 .map(|_| tokio::runtime::Handle::current()),
             cleanup,
         };
-        Self::start(
+        let client = Self::start_running(
             shared,
             move |deliveries| tokio::spawn(rpc::read(reader, stdout, deliveries)),
             Some(process),
-            experimental_api,
-            |error, stderr| start_failure(error, stderr, &credentials),
-        )
-        .await
+        );
+        Ok((
+            client,
+            CodexInitialization {
+                experimental_api,
+                credentials,
+            },
+        ))
     }
 
     /// Start the reader and delivery tasks and complete `initialize`. A failed
@@ -301,25 +371,45 @@ impl CodexClient {
         experimental_api: bool,
         failure: impl FnOnce(&str, &[u8]) -> ClientError,
     ) -> Result<Self, ClientError> {
+        let mut client = Self::start_running(shared, reader, process);
+        if let Err(error) = client.complete_initialize(experimental_api, failure).await {
+            client.stop().await?;
+            return Err(error);
+        }
+        Ok(client)
+    }
+
+    fn start_running(
+        shared: Arc<Shared>,
+        reader: impl FnOnce(mpsc::UnboundedSender<rpc::Delivery>) -> JoinHandle<()>,
+        process: Option<Process>,
+    ) -> Self {
         let (deliveries, queue) = mpsc::unbounded_channel();
         let (stopping, stopped) = watch::channel(());
+        let supervised = process
+            .as_ref()
+            .is_some_and(|process| matches!(process.child, ProtocolChild::Supervised(_)));
         let running = Running {
             process,
             reader: reader(deliveries),
             delivery: tokio::spawn(rpc::deliver(shared.clone(), queue)),
             stopping,
         };
-        let mut client = Self {
+        Self {
             shared,
             running: Mutex::new(Some(running)),
+            supervised,
             stopped,
-        };
-        if let Err(error) = client.initialize(experimental_api).await {
-            let running = client
-                .running
-                .get_mut()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let Some(running) = running.as_mut() else {
+        }
+    }
+
+    async fn complete_initialize(
+        &mut self,
+        experimental_api: bool,
+        failure: impl FnOnce(&str, &[u8]) -> ClientError,
+    ) -> Result<(), ClientError> {
+        if let Err(error) = self.initialize(experimental_api).await {
+            let Some(running) = self.running.get_mut().as_mut() else {
                 return Err(error);
             };
             let mut stderr = Vec::new();
@@ -327,12 +417,10 @@ impl CodexClient {
                 drain.wait_finished(STDERR_GRACE).await;
                 stderr = drain.snapshot();
             }
-            let error = failure(&error.to_string(), &stderr);
-            client.stop().await?;
-            return Err(error);
+            return Err(failure(&error.to_string(), &stderr));
         }
-        client.shared.connected();
-        Ok(client)
+        self.shared.connected();
+        Ok(())
     }
 
     async fn initialize(&self, experimental_api: bool) -> Result<(), ClientError> {
@@ -656,20 +744,6 @@ impl CodexClient {
         let mut pending = self.shared.pending_answers.subscribe();
         let _ = pending.wait_for(|count| *count == 0).await;
     }
-
-    /// Stop the connection and reap the child (`client_lifecycle.py:109-165`). The
-    /// teardown runs on its own task, so it finishes even if this call is cancelled,
-    /// and every caller waits for the same one. It cancels running callbacks and
-    /// handlers, including one that called `stop`, and drops undelivered notifications.
-    pub async fn stop(&self) -> Result<(), ClientError> {
-        if let Some(running) = lock(&self.running).take() {
-            tokio::spawn(teardown(self.shared.clone(), running));
-        }
-        // The teardown drops the sender when it ends.
-        let mut stopped = self.stopped.clone();
-        while stopped.changed().await.is_ok() {}
-        Ok(())
-    }
 }
 
 /// What `stop` hands over to `teardown`.
@@ -684,79 +758,10 @@ struct Running {
 
 /// A spawned `codex app-server`.
 struct Process {
-    child: Child,
+    child: ProtocolChild,
     stderr: StderrDrain,
     cleanup_runtime: Option<tokio::runtime::Handle>,
     cleanup: SandboxCleanup,
-}
-
-/// Fail pending requests, stop the reader, callbacks and handlers, then terminate and
-/// reap a spawned child, and close the connection.
-async fn teardown(shared: Arc<Shared>, running: Running) {
-    let Running {
-        process,
-        reader,
-        delivery,
-        stopping,
-    } = running;
-    shared.disconnect();
-    reader.abort();
-    delivery.abort();
-    let _ = reader.await;
-    if let Some(mut tasks) = shared.take_tasks() {
-        tasks.shutdown().await;
-    }
-    match process {
-        Some(Process {
-            mut child,
-            stderr,
-            cleanup,
-            ..
-        }) => {
-            if matches!(child.try_wait(), Ok(None)) {
-                terminate(&mut child);
-            }
-            // One wait covers the child and the cancelled callback.
-            let ended = wait_for(CodexClock::ForcedClose, async {
-                let _ = tokio::join!(child.wait(), delivery);
-            });
-            if ended.await.is_err() {
-                // Python kills here without reaping; the native client also reaps.
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
-            stderr.stop_and_join().await;
-            drop(cleanup);
-        }
-        None => {
-            let _ = wait_for(CodexClock::ForcedClose, delivery).await;
-        }
-    }
-    shared.writer.close().await;
-    drop(stopping);
-}
-
-impl Drop for CodexClient {
-    fn drop(&mut self) {
-        self.shared.disconnect();
-        // A teardown that has started finishes by itself.
-        if let Some(running) = lock(&self.running).take() {
-            if let Some(runtime) = running
-                .process
-                .as_ref()
-                .and_then(|process| process.cleanup_runtime.clone())
-            {
-                runtime.spawn(teardown(self.shared.clone(), running));
-                return;
-            }
-            running.reader.abort();
-            running.delivery.abort();
-            if let Some(process) = &running.process {
-                process.stderr.stop();
-            }
-        }
-        drop(self.shared.take_tasks());
-    }
 }
 
 /// Withdraws a start's pending context however its request ends.

@@ -130,7 +130,14 @@ pub(super) fn check_recovery(dir: &Dir) -> Result<(), MetadataRefusal> {
 /// Opens project.json through the held directory as itself, refuses a reparse point, a
 /// directory, a foreign parent or a second link, and reads it. `None` when it does not exist.
 pub(super) fn read_metadata(dir: &Dir) -> Result<Option<Vec<u8>>, MetadataRefusal> {
-    let mut file = match OpenOptions::new()
+    read_metadata_bounded(dir, u64::MAX)
+}
+
+pub(super) fn read_metadata_bounded(
+    dir: &Dir,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, MetadataRefusal> {
+    let file = match OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(OPEN_FLAGS)
@@ -153,8 +160,12 @@ pub(super) fn read_metadata(dir: &Dir) -> Result<Option<Vec<u8>>, MetadataRefusa
         return Err(MetadataRefusal::MetadataInvalid);
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|error| MetadataRefusal::Unreadable(error.kind()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(MetadataRefusal::Unreadable(io::ErrorKind::InvalidData));
+    }
     Ok(Some(bytes))
 }
 

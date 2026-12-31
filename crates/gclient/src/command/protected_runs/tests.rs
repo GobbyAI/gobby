@@ -15,7 +15,9 @@ use super::{clear_protected_runs, clear_proved_runs, clear_with_probe};
 use crate::command::operator::probe::Probe;
 use crate::command::operator::OperatorClient;
 
-async fn serve(response: Option<(&'static str, &'static str)>) -> (OperatorClient, JoinHandle<()>) {
+pub(in crate::command) async fn serve(
+    response: Option<(&'static str, &'static str)>,
+) -> (OperatorClient, JoinHandle<()>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind fixture listener");

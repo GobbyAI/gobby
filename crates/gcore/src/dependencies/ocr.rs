@@ -6,7 +6,7 @@ use super::{
 use crate::version_pins::{OCR_LAUNCHER_SHA256, OCR_NATIVE_SHA256, OCR_PACKAGE, OCR_VERSION};
 
 /// Verify the npm installation without starting its launcher or native binary.
-pub(super) fn status(options: &DependencyOptions) -> DependencyStatus {
+pub fn status(options: &DependencyOptions) -> DependencyStatus {
     let Some(launcher) = node_tools::find(options, "ocr") else {
         return DependencyStatus {
             state: DependencyState::Missing,

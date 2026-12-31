@@ -65,6 +65,66 @@ fn one_line(cause: &str) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn bash_without_a_background_output_path_skips_the_job_tree_checkout() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let turns = RecordedTurns::default();
+        let session = SESSION.to_string();
+        let records = Records::default();
+        let _logs = tracing::subscriber::set_default(Registry::default().with(records.clone()));
+        with_tools(pool, &turns, Some(owner()), Some("call"), async |tools| {
+            for output in [
+                "done",
+                "Command running in background with ID: job",
+            ] {
+                let event = tool_event(
+                    HookEventType::AfterTool,
+                    json!({"tool_name": "Bash", "tool_response": output}),
+                );
+                let expired = pool
+                    .capture_fence()
+                    .with_cutoff(tokio::time::Instant::now(), Duration::from_secs(30));
+                let result = expired.scope(tools.receipt_job_tree(&event, &session)).await;
+                assert!(
+                    matches!(result, Ok(None)),
+                    "a Bash call without a background output path does not need owner admission: {result:?}"
+                );
+                assert!(records.take().is_empty());
+            }
+            anyhow::Ok(())
+        })
+        .await
+    })
+}
+
+#[test]
+fn bash_with_a_background_output_path_attempts_the_job_tree_checkout() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let turns = RecordedTurns::default();
+        let session = SESSION.to_string();
+        let records = Records::default();
+        let _logs = tracing::subscriber::set_default(Registry::default().with(records.clone()));
+        with_tools(pool, &turns, Some(owner()), Some("call"), async |tools| {
+            let event = tool_event(
+                HookEventType::AfterTool,
+                json!({
+                    "tool_name": "Bash",
+                    "tool_response": "Command running in background with ID: job. Output is being written to: /tmp/job-receipt-fixture.log."
+                }),
+            );
+            let _held = [pool.get().await?, pool.get().await?];
+            let cutoff = pool.capture_fence().with_cutoff(
+                tokio::time::Instant::now() + Duration::from_millis(250),
+                Duration::from_secs(30),
+            );
+            assert_unavailable(cutoff.scope(tools.receipt_job_tree(&event, &session)).await);
+            assert_checkout_refusal(&records, "receipt_job_tree", "hook cutoff expired", 2, true);
+            anyhow::Ok(())
+        })
+        .await
+    })
+}
+
+#[test]
 fn a_scoped_hook_cutoff_is_distinct_from_a_full_pool() -> anyhow::Result<()> {
     with_pool(json!({}), async |pool| {
         let turns = RecordedTurns::default();
@@ -83,7 +143,7 @@ fn a_scoped_hook_cutoff_is_distinct_from_a_full_pool() -> anyhow::Result<()> {
                     .await,
             );
             assert_eq!(
-                assert_checkout_refusal(&records, "hook cutoff expired", 0, false),
+                assert_checkout_refusal(&records, "finish_git_operation_call", "hook cutoff expired", 0, false),
                 0,
                 "an expired cutoff never starts a checkout"
             );
@@ -98,7 +158,7 @@ fn a_scoped_hook_cutoff_is_distinct_from_a_full_pool() -> anyhow::Result<()> {
                     .scope(tools.finish_git_operation_call(&session, "unrelated"))
                     .await,
             );
-            let wait = assert_checkout_refusal(&records, "hook cutoff expired", 2, true);
+            let wait = assert_checkout_refusal(&records, "finish_git_operation_call", "hook cutoff expired", 2, true);
             assert!((100..5_000).contains(&wait), "cutoff wait was {wait} ms");
 
             let live = pool.capture_fence().with_cutoff(
@@ -109,7 +169,7 @@ fn a_scoped_hook_cutoff_is_distinct_from_a_full_pool() -> anyhow::Result<()> {
                 live.scope(tools.finish_git_operation_call(&session, "unrelated"))
                     .await,
             );
-            let wait = assert_checkout_refusal(&records, "pool timeout", 2, true);
+            let wait = assert_checkout_refusal(&records, "finish_git_operation_call", "pool timeout", 2, true);
             assert!(
                 (5_000..15_000).contains(&wait),
                 "expected the 5 s pool budget to end the wait before the 30 s hook cutoff, waited {wait} ms"
@@ -126,7 +186,13 @@ fn a_scoped_hook_cutoff_is_distinct_from_a_full_pool() -> anyhow::Result<()> {
     })
 }
 
-fn assert_checkout_refusal(records: &Records, class: &str, in_use: u64, attempted: bool) -> u64 {
+fn assert_checkout_refusal(
+    records: &Records,
+    operation: &str,
+    class: &str,
+    in_use: u64,
+    attempted: bool,
+) -> u64 {
     let logs = records.take();
     assert_eq!(logs.len(), 1, "one warning per refusal: {logs:?}");
     let fields = &logs[0];
@@ -138,11 +204,19 @@ fn assert_checkout_refusal(records: &Records, class: &str, in_use: u64, attempte
         fields.contains(&format!("error_class={class}")),
         "{fields:?}"
     );
-    assert_eq!(fields.len(), 8, "unexpected fields in refusal: {fields:?}");
+    assert_eq!(
+        fields.len(),
+        9,
+        "unexpected fields outside HTTP delivery: {fields:?}"
+    );
     assert!(
         fields
             .iter()
             .any(|field| field == "owner=\"tool_hook_admission\""),
+        "{fields:?}"
+    );
+    assert!(
+        fields.contains(&format!("operation={operation:?}")),
         "{fields:?}"
     );
     assert!(
@@ -349,7 +423,13 @@ fn a_failed_tool_owner_logs_its_session_and_error_class_alone() -> anyhow::Resul
 
             let held = [pool.get().await?, pool.get().await?];
             assert_unavailable(tools.release_worktree_edit_calls(&event, &session).await);
-            assert_checkout_refusal(&records, "pool timeout", 2, true);
+            assert_checkout_refusal(
+                &records,
+                "release_worktree_edit_calls",
+                "pool timeout",
+                2,
+                true,
+            );
             drop(held);
 
             pool.get()

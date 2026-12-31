@@ -15,6 +15,10 @@ use tokio::net::{TcpListener as MockListener, TcpStream};
 
 use super::{request_stop, run, run_with_admission, OperatorContext, OperatorOutput, Options};
 
+#[cfg(unix)]
+#[path = "tests/listener_proof.rs"]
+mod listener_proof;
+
 const SEAT_PROBE: &str = "GOBBY_TEST_STOP_SEAT_PROBE";
 const HOLDER_PROBE: &str = "GOBBY_TEST_STOP_HOLDER_PROBE";
 const NO_REQUEST: Duration = Duration::from_millis(75);
@@ -285,7 +289,8 @@ async fn a_pending_handoff_holds_the_stop() -> anyhow::Result<()> {
                 &pid_file,
                 &identity,
                 &options,
-                &mut output
+                &mut output,
+                async || Ok(())
             ),
             server
         );
@@ -413,7 +418,9 @@ printf '%s\n' "$answer"
     let mut output = OperatorOutput::default();
     let result = tokio::select! {
         biased;
-        result = request_stop(&context, &client, &pid_file, &identity, &options, &mut output) => result,
+        result = request_stop(
+            &context, &client, &pid_file, &identity, &options, &mut output, async || Ok(()),
+        ) => result,
         ended = server => anyhow::bail!("the fixture daemon ended: {ended:?}"),
     };
     assert_eq!(read_checked_daemon(&pid_file)?.as_ref(), Some(&identity));
@@ -428,6 +435,29 @@ printf '%s\n' "$answer"
         arguments,
         identity,
     })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn checked_only_shutdown_refuses_503_without_signalling() -> anyhow::Result<()> {
+    for force in [false, true] {
+        let options = Options {
+            force,
+            checked_only: true,
+            ..Options::default()
+        };
+        // The fixture checks the exact force value on every shutdown request.
+        let seen = unavailable_shutdown(true, options, &[r#"{"status":"signalled"}"#]).await?;
+        assert_eq!(
+            seen.result.as_ref().err().map(String::as_str),
+            Some("the checked shutdown endpoint is unavailable")
+        );
+        assert!(
+            seen.arguments.is_empty(),
+            "a 503 must not invoke stop-signal"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -574,6 +604,10 @@ async fn a_replaced_daemon_is_not_stopped() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let (original, identity) = holder(home.path())?;
         let (listener, context) = mock(home.path()).await?;
+        fs::write(
+            home.path().join("bootstrap.yaml"),
+            format!("daemon_port: {}\n", listener.local_addr()?.port()),
+        )?;
         let server = async {
             let (request, socket) = receive(&listener).await?;
             assert!(request.starts_with(&format!("GET {PROTECTED_RUNS} HTTP/1.1")));
@@ -645,7 +679,8 @@ async fn mismatch_and_invalid_success_replies_refuse() -> anyhow::Result<()> {
                 &pid_file,
                 &identity,
                 &options,
-                &mut output
+                &mut output,
+                async || Ok(())
             ),
             server
         );
@@ -685,7 +720,8 @@ async fn a_lost_reply_does_not_authorize_another_request() -> anyhow::Result<()>
             &pid_file,
             &identity,
             &options,
-            &mut output
+            &mut output,
+            async || Ok(())
         ),
         server
     );

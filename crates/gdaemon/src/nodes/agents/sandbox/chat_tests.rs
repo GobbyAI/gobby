@@ -10,11 +10,14 @@ use gobby_ai::host::{
     AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
 };
 use gobby_chat::hosts::ProviderHost;
-use gobby_chat::hosts::claude::{Host, ports::ClaudePort};
+use gobby_chat::hosts::claude::Host;
+use gobby_chat::hosts::claude::ports::{
+    ClaudePort, ClaudeProcess, Paged, PreparedModel, StagedContext,
+};
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
 use gobby_chat::ws_config::ChatMode;
 use gobby_chat::ws_turn::{TurnIdentity, TurnRequest};
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::postgres_pool::{FenceCapture, Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::config::ActiveState;
 use gobby_runtime::secrets::SecretError;
@@ -34,8 +37,89 @@ use crate::chat_hosts::claude::ClaudeChatPort;
 use crate::sessions_ports::PoolContextOverridesRead;
 use crate::sessions_windows::AiModelWindows;
 
+/// The libtest executable cannot dispatch the daemon's child watchdog.
+struct FixturePort {
+    port: ClaudeChatPort,
+    watchdog: PathBuf,
+}
+
+impl ClaudePort for FixturePort {
+    fn process<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        launch: &'a ProviderLaunch,
+    ) -> BoxFut<'a, Result<ClaudeProcess, String>> {
+        Box::pin(async move {
+            let mut process = self.port.process(target, launch).await?;
+            process.supervisor.executable.clone_from(&self.watchdog);
+            Ok(process)
+        })
+    }
+
+    fn history<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        source_session_id: Option<&'a str>,
+    ) -> BoxFut<'a, LaunchHistory> {
+        self.port.history(target, source_session_id)
+    }
+
+    fn deliverable(&self, text: &str) -> bool {
+        self.port.deliverable(text)
+    }
+
+    fn lease(&self) -> Result<FenceCapture, String> {
+        self.port.lease()
+    }
+
+    fn page<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        staged: Option<&'a StagedContext>,
+        owed: &'a [Value],
+        parts: Vec<String>,
+    ) -> BoxFut<'a, Result<Paged, String>> {
+        self.port.page(target, staged, owed, parts)
+    }
+
+    fn commit<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        lease: &'a FenceCapture,
+        staged: &'a StagedContext,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.port.commit(target, lease, staged)
+    }
+
+    fn transcript<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        provider_session_id: &'a str,
+        path: &'a Path,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.port.transcript(target, provider_session_id, path)
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<PreparedModel, String>> {
+        self.port.prepare(target, model)
+    }
+
+    fn endpoint_identity(&self, model: &str) -> Option<u64> {
+        self.port.endpoint_identity(model)
+    }
+
+    fn context_window<'a>(&'a self, model: &'a PreparedModel) -> BoxFut<'a, Option<u64>> {
+        self.port.context_window(model)
+    }
+}
+
 const ENDPOINT_HOST: &str = "192.168.1.10";
 const ENDPOINT_KEY: &str = "synthetic-endpoint-key";
+const CLIENT_PASSPHRASE: &str = "synthetic-srt-client-passphrase";
 
 struct NoIo;
 
@@ -109,6 +193,12 @@ fn program(path: &Path, script: &str) -> Result<()> {
 
 #[tokio::test]
 async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() -> Result<()> {
+    let watchdog = std::env::var_os("GOBBY_CODE_INDEX_TEST_WATCHDOG")
+        .filter(|path| !path.is_empty())
+        .context("set GOBBY_CODE_INDEX_TEST_WATCHDOG to the candidate gdaemon executable")?;
+    let watchdog = PathBuf::from(watchdog)
+        .canonicalize()
+        .context("resolve the candidate gdaemon watchdog executable")?;
     let temporary = tempfile::Builder::new()
         .prefix("gobby-chat-")
         .tempdir_in("/tmp")?;
@@ -147,6 +237,10 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
         ambient: BTreeMap::from([
             ("PATH".into(), paths::text(&bin)),
             ("HOME".into(), paths::text(&home)),
+            (
+                "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE".into(),
+                CLIENT_PASSPHRASE.into(),
+            ),
         ]),
         windows: Arc::new(AiModelWindows::new(pool.clone(), None)),
         overrides: Arc::new(PoolContextOverridesRead::new(pool)),
@@ -212,8 +306,15 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
         process.settings.is_none(),
         "enabled SRT must not depend on Claude settings"
     );
+    assert!(
+        process
+            .parent_env
+            .get(std::ffi::OsStr::new("CLAUDE_CODE_CLIENT_KEY_PASSPHRASE"))
+            .is_some_and(|value| value == CLIENT_PASSPHRASE),
+        "the passphrase is present in the Claude process environment"
+    );
     drop(process);
-    let host = Host::new(Arc::new(port));
+    let host = Host::new(Arc::new(FixturePort { port, watchdog }));
 
     // Use the real monitor probe, with a scoped fixture socket and no child monitor.
     let monitor = if cfg!(target_os = "macos") {
@@ -302,7 +403,9 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
         .context("masked endpoint key")?;
     assert_eq!(token["injectHosts"], json!([ENDPOINT_HOST]));
     assert_eq!(settings["credentials"]["allowPlaintextInject"], false);
-    assert!(!settings.to_string().contains(ENDPOINT_KEY));
+    let rendered = settings.to_string();
+    assert!(!rendered.contains(ENDPOINT_KEY));
+    assert!(!rendered.contains(CLIENT_PASSPHRASE));
 
     fs::remove_file(&output)?;
     let mut unsafe_grant = policy.clone();

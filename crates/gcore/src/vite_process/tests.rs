@@ -403,6 +403,80 @@ fn stop_refused_under_test_protect() {
     }
 }
 
+/// `_get_ui_pid` (`src/gobby/cli/ui.py:72-83`).
+#[test]
+fn only_the_recorded_live_process_is_running() {
+    let home = tempfile::tempdir().expect("temp dir");
+    let live = FakeProcesses::ui(home.path());
+    assert_eq!(running_pid(home.path(), &live), None);
+
+    let gone = FakeProcesses {
+        running: false,
+        ..FakeProcesses::ui(home.path())
+    };
+    for (record, processes, expected) in [
+        (RECORD, &live, Some(UI_PID)),
+        (r#"{"pid": 4242}"#, &live, Some(UI_PID)),
+        (r#"{"pid": 4242, "started_at": 1700000001.0}"#, &live, None),
+        ("4242", &live, None),
+        (RECORD, &gone, None),
+    ] {
+        let pid_file = home.path().join("ui.pid");
+        std::fs::write(&pid_file, record).expect("write ui.pid");
+        assert_eq!(running_pid(home.path(), processes), expected, "{record}");
+        assert!(pid_file.exists());
+        assert!(processes.signals().is_empty());
+    }
+}
+
+/// `_npm_install_plan` (`src/gobby/cli/utils_ui.py:206-253`).
+#[test]
+fn the_install_reason_names_the_first_three_differences() {
+    let web = tempfile::tempdir().expect("temp dir");
+    let plan = || install_plan(web.path()).map(|plan| (plan.reason, plan.verb));
+    assert_eq!(
+        plan(),
+        Some(("node_modules is missing".to_owned(), "install"))
+    );
+
+    std::fs::create_dir(web.path().join("node_modules")).expect("create node_modules");
+    assert_eq!(plan(), None);
+
+    let write = |locked: &str, installed: &str| {
+        std::fs::write(web.path().join("package-lock.json"), locked).expect("write lock");
+        std::fs::write(
+            web.path().join("node_modules/.package-lock.json"),
+            installed,
+        )
+        .expect("write installed lock");
+    };
+    write(
+        r#"{"packages": {"node_modules/a": {"version": "2.0.0"}, "node_modules/c": {},
+            "node_modules/d": {}, "node_modules/e": {"optional": true}}}"#,
+        r#"{"packages": {"node_modules/b": {}, "node_modules/a": {"version": "1.0.0"}}}"#,
+    );
+    assert_eq!(
+        plan(),
+        Some((
+            "node_modules is out of sync with package-lock.json (4: node_modules/a installed \
+             1.0.0, locked 2.0.0; node_modules/b installed but not locked; node_modules/c \
+             locked but not installed)"
+                .to_owned(),
+            "ci"
+        ))
+    );
+
+    write(
+        r#"{"packages": {"node_modules/a": {"version": "2.0.0"}}}"#,
+        r#"{"packages": {"node_modules/a": {}}}"#,
+    );
+    assert_eq!(
+        plan().expect("a missing version differs").0,
+        "node_modules is out of sync with package-lock.json (1: node_modules/a installed \
+         None, locked 2.0.0)"
+    );
+}
+
 /// `src/gobby/cli/utils_ui.py:358-361`.
 #[test]
 fn stop_without_pid_file_succeeds() {

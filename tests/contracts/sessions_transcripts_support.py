@@ -24,13 +24,11 @@ from pathlib import Path
 from typing import Any
 
 from gobby.sessions.transcripts import get_parser
-from gobby.sessions.transcripts.base import ParsedMessage, ParsedToolEvent
+from gobby.sessions.transcripts.base import ParsedGroupEnd, ParsedMessage, TranscriptRecord
 from tests.contracts.vector_clock import FIXED_INSTANT
 
 SESSION_ID = "synthetic-session"
 SECONDS_PER_DAY = 24 * 60 * 60
-
-TranscriptRecord = ParsedMessage | ParsedToolEvent
 
 
 def to_json(value: Any) -> Any:
@@ -115,7 +113,12 @@ def parse_case(case: Mapping[str, Any]) -> list[TranscriptRecord]:
 
 
 def record_json(record: TranscriptRecord) -> dict[str, Any]:
-    kind = "message" if isinstance(record, ParsedMessage) else "tool_event"
+    if isinstance(record, ParsedMessage):
+        kind = "message"
+    elif isinstance(record, ParsedGroupEnd):
+        kind = "group_end"
+    else:
+        kind = "tool_event"
     return {"record": kind, **to_json(record)}
 
 

@@ -16,7 +16,7 @@ use gobby_chat::lifecycle::LifecyclePort;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::domain_error::DomainError;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
-use gobby_core::recovery_step::RecoveryRegistry;
+use gobby_core::recovery_step::{RecoveryRegistry, RecoverySlot, StepTiming};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::activity_pulse::ActivityPulse;
@@ -41,7 +41,8 @@ use crate::front_door::sessions::TranscriptProcessorSlot;
 use crate::hold_open_interactions::ConversationLookup;
 use crate::hold_open_interactions::startup::{self, StartedInteractions, WebChatStart};
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
-use crate::hook_inbox_drain::{BARRIER_HARD_LIMIT, HubInboxDrain};
+use crate::hook_handoff_delivery::ProductionHandoff;
+use crate::hook_inbox_drain::HubInboxDrain;
 use crate::lifecycle::ownership::{ProcessorOwner, pending_interaction_cut};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::dispatch::PreDispatch;
@@ -62,10 +63,8 @@ mod composer_ledger_tests;
 const TARGET: &str = "gobby.hooks";
 // The worker still has direct ingest callers. The cut is exercised only in isolated fixtures.
 const NATIVE_PROCESSOR_CUT: bool = false;
-
-/// The most shutdown waits for the allow audit to drain. The audit stops sooner at its own
-/// configured deadline (2 s unless set; allow_audit.rs:27).
-const AUDIT_DRAIN_BOUND: Duration = Duration::from_secs(5);
+// Preserve the bounded shutdown of held interactions independently of the allow audit.
+const HOLD_DRAIN_BOUND: Duration = Duration::from_secs(5);
 
 /// The composed door and the hub inbox drain its recovery step bound, kept by serve for the
 /// daemon's lifetime.
@@ -358,7 +357,7 @@ fn bind_drain_consumers(
                 }
                 let pool = parts
                     .extensions
-                    .get::<crate::hook_inbox_drain::HookRecoveryPool>()
+                    .get::<crate::native_pools::ActiveLeasePool>()
                     .unwrap_or_default();
                 if let Err(error) = HubInboxDrain::register_classification(&registry, pool) {
                     tracing::warn!(target: TARGET, ?error, "native hook barrier classification registration refused");
@@ -695,14 +694,18 @@ pub(super) async fn shutdown(served: Option<ServedDoor>) {
     }
     let drain = served.drain.take();
     if let Some(holds) = served.holds.take() {
-        let bound = served.door.as_ref().map_or(AUDIT_DRAIN_BOUND, |door| {
-            door.audit_timeout().min(AUDIT_DRAIN_BOUND)
+        let bound = served.door.as_ref().map_or(HOLD_DRAIN_BOUND, |door| {
+            door.audit_timeout().min(HOLD_DRAIN_BOUND)
         });
         holds.stop(bound).await;
     }
     if let Some(door) = served.door.take() {
-        let counts = door.shutdown_audit(AUDIT_DRAIN_BOUND).await;
-        tracing::info!(target: TARGET, ?counts, "hook door allow audit drained");
+        if let Some(bound) = door.audit_bound {
+            #[cfg(test)]
+            let _ = tests::OBSERVED_AUDIT_BOUND.try_with(|seen| seen.set(Some(bound)));
+            let counts = door.shutdown_audit(bound).await;
+            tracing::info!(target: TARGET, ?counts, "hook door allow audit drained");
+        }
         stop_recovery(drain).await;
     }
     if let Some(processor) = served.processor.take() {
@@ -716,7 +719,7 @@ pub(super) async fn shutdown(served: Option<ServedDoor>) {
 /// Stops the hub inbox drain after the allow audit. Unbound: nothing to stop.
 async fn stop_recovery(drain: Option<Arc<HubInboxDrain>>) {
     if let Some(drain) = drain
-        && let Err(error) = drain.stop(BARRIER_HARD_LIMIT).await
+        && let Err(error) = drain.stop_for_shutdown().await
     {
         tracing::error!(target: TARGET, ?error, "hook inbox drain did not stop");
     }
@@ -773,16 +776,23 @@ async fn install_processor(
         .await
         .map_err(|_| "native processor registration snapshot unavailable")?;
     served.processor = Some(Arc::clone(&processor));
+    served.handoff_owner = parts.extensions.get();
+    // The last step that can fail: a refusal shuts the processor down before anything binds it.
+    if let Some(handoff) = parts.extensions.get::<ProductionHandoff>() {
+        parts
+            .extensions
+            .get::<RecoveryRegistry>()
+            .ok_or("native handoff recovery requires the recovery registry")?
+            .register(
+                "hooks",
+                RecoverySlot::DeadHandoffResume,
+                StepTiming::EveryStart,
+                handoff,
+            )
+            .map_err(|_| "native handoff recovery registration refused")?;
+    }
     if let Some(slot) = parts.extensions.get::<TranscriptProcessorSlot>() {
         slot.bind(&processor);
-    }
-    served.handoff_owner = parts.extensions.get();
-    if let Some(handoff) = parts
-        .extensions
-        .get::<crate::hook_handoff_delivery::ProductionHandoff>()
-        && let Err(error) = handoff.resume().await
-    {
-        tracing::warn!(target: TARGET, error_class = error.class().as_str(), "handoff recovery could not start");
     }
     parts.extensions.insert(ProcessorOwner::Native(processor));
     Ok(())

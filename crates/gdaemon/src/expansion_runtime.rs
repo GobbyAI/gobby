@@ -498,7 +498,12 @@ impl ExpansionRuntime {
                 &[&id],
             ).await?;
             match run {
-                Some(run) => Ok(Some(run)),
+                Some(run) => {
+                    let extra = serde_json::json!({});
+                    expansion_runs::append_log(tx, id, "info", "Starting expansion compile", extra)
+                        .await?;
+                    Ok(Some(run))
+                }
                 None => expansion_runs::get(tx, id).await,
             }
         }).await;

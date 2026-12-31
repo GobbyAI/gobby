@@ -28,7 +28,7 @@ use crate::lifecycle::ownership::{OwnerKey, ProcessorOwner};
 use crate::lifecycle::services::LifespanEntry;
 use crate::native_seat_repair::SystemProbe;
 
-#[cfg(test)]
+#[expect(dead_code, reason = "shared Codex activation is owned by P6")]
 pub(crate) mod codex_shared;
 
 pub(crate) const OWNER: OwnerKey = OwnerKey::Lifespan(LifespanEntry::SessionLivenessMonitor);

@@ -33,7 +33,7 @@ use super::policy::{PendingToolContexts, RegisteredTools, SessionActivation, rec
 use crate::front_door::hook_execution::lanes::{INLINE_CALLER, InlineCaller, claimed_run_matches};
 use crate::front_door::hook_execution::row_binding;
 use crate::hook_definition_reads::hook_definition_reads;
-use crate::hook_rule_queries::{HookRuleSessionQueries, HookRuleTaskQueries};
+use crate::hook_rule_queries::{HookRuleHost, HookRuleSessionQueries, HookRuleTaskQueries};
 use crate::mcp::authority::AuthorizedScope;
 use crate::mcp::dispatch::{
     CallContext, CanonicalCall, DirectCompletionTarget, InstalledScope, PolicyError, PolicyOutcome,
@@ -64,6 +64,8 @@ pub(super) struct GatewayPolicy {
     pub(super) scope: Arc<InstalledScope>,
     pub(super) pool: Arc<Pool>,
     pub(super) hub: Uuid,
+    /// Where the checkout and session folder helpers answer; without it they are unavailable.
+    pub(super) host: Option<HookRuleHost>,
 }
 
 impl PreDispatch for GatewayPolicy {
@@ -269,7 +271,8 @@ impl GatewayPolicy {
         // unavailable.
         let mut helpers = project.map(|id| {
             HookRuleHelperQueries::new(
-                HookRuleSessionQueries::new(&self.pool, ProjectScope::Confined(id)),
+                HookRuleSessionQueries::new(&self.pool, ProjectScope::Confined(id))
+                    .with_host(self.host.clone()),
                 hook_definition_reads(Arc::clone(&self.pool))(),
             )
         });

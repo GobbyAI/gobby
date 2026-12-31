@@ -1,5 +1,6 @@
 //! Dormant native management for external MCP registry rows.
 
+pub(crate) mod files;
 mod http;
 mod store;
 pub(crate) mod tools;
@@ -9,12 +10,14 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use gobby_ai::llm::{TextGenerationRequest, TextGenerationService};
 use gobby_core::admission::Caller;
+use gobby_core::config::exact_key_default;
 use gobby_core::domain_error::{DomainError, DomainErrorClass, http as http_error};
 use gobby_core::family::{ConfigEpoch, Extensions};
 use gobby_core::mcp::ToolCaller;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
+use gobby_obs::status::{ExternalMcpStatus, McpConnection};
 use hyper_rustls::ConfigBuilderExt;
 use serde_json::{Map, Value, json};
 use tokio_rustls::rustls::{ClientConfig, crypto::ring};
@@ -317,9 +320,17 @@ impl Service {
                     };
                     if operation == Operation::Add {
                         commit.reply.body["connected"] = json!(health.connected);
-                        commit.reply.body["needs_configuration"] =
-                            json!(health.needs_configuration);
-                        commit.reply.body["configure"] = json!(health.configure);
+                        if health.needs_configuration {
+                            commit.reply.body["needs_configuration"] = json!(true);
+                        }
+                        if let Some(configure) = commit.reply.body["configure"].as_array_mut() {
+                            for command in health.configure {
+                                let command = Value::String(command);
+                                if !configure.contains(&command) {
+                                    configure.push(command);
+                                }
+                            }
+                        }
                     }
                 }
                 commit.reply
@@ -356,10 +367,34 @@ impl Service {
                 });
             }
         }
-        let connected = entries.len();
+        let mut connected = entries.len();
+        let connections = self
+            .external
+            .as_ref()
+            .map(|backend| backend.connections())
+            .unwrap_or_default();
+        let listing_timeout = self.listing_timeout();
         for row in rows {
             let template = row.template_id.and_then(|id| template_names.get(&id));
-            entries.push(project_row(&row, template.map(String::as_str), surface));
+            let connection = connections.get(&row.id).copied().filter(|_| row.enabled);
+            connected += usize::from(connection.is_some_and(|status| status.connected));
+            let missing_secrets = self
+                .external
+                .as_ref()
+                .filter(|_| {
+                    surface == Surface::Http
+                        && connection.is_some_and(|status| status.needs_configuration)
+                })
+                .map(|backend| backend.missing_secrets(row.id))
+                .unwrap_or_default();
+            entries.push(project_row(
+                &row,
+                template.map(String::as_str),
+                surface,
+                connection,
+                &missing_secrets,
+                listing_timeout,
+            ));
         }
         let total = entries.len();
         let mut result = json!({
@@ -370,6 +405,19 @@ impl Service {
             result["issues"] = json!([]);
         }
         Reply::ok(result)
+    }
+
+    fn listing_timeout(&self) -> f64 {
+        let seconds = |key| {
+            self.epoch
+                .as_ref()
+                .and_then(|epoch| epoch.active_values.get(key))
+                .or_else(|| exact_key_default(key))
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(30.0)
+        };
+        seconds("mcp_client_proxy.connect_timeout").max(seconds("mcp_client_proxy.tool_timeout"))
     }
 
     async fn preview(self, project: Uuid, body: Map<String, Value>) -> anyhow::Result<Reply> {
@@ -417,8 +465,17 @@ impl Service {
     }
 }
 
-fn project_row(row: &ServerRow, template: Option<&str>, surface: Surface) -> Value {
-    let state = if row.enabled { "pending" } else { "disabled" };
+fn project_row(
+    row: &ServerRow,
+    template: Option<&str>,
+    surface: Surface,
+    connection: Option<McpConnection>,
+    missing_secrets: &[String],
+    listing_timeout: f64,
+) -> Value {
+    let initial_state = if row.enabled { "pending" } else { "disabled" };
+    let state = connection.map_or(initial_state, McpConnection::state);
+    let connected = connection.is_some_and(|status| status.connected);
     let timeout = row.connect_timeout.unwrap_or(30.0);
     if surface == Surface::Tool {
         return json!({
@@ -428,13 +485,13 @@ fn project_row(row: &ServerRow, template: Option<&str>, surface: Surface) -> Val
     }
     json!({
         "name": row.name, "id": row.id, "state": state, "transport": row.transport,
-        "connected": false, "available": true, "project_id": row.project_id,
+        "connected": connected, "available": true, "project_id": row.project_id,
         "scope": scope_label(row.project_id), "template": template,
-        "template_values": public_refs(row.template_values.as_ref()), "missing_secrets": [],
+        "template_values": public_refs(row.template_values.as_ref()), "missing_secrets": missing_secrets,
         "description": row.description, "url": row.url, "command": row.command, "args": row.args,
         "env": public_refs(row.env.as_ref()), "headers": public_refs(row.headers.as_ref()),
         "enabled": row.enabled, "requires_oauth": row.requires_oauth, "oauth_provider": row.oauth_provider,
-        "connect_timeout": timeout, "discovery_timeout": timeout + 30.0
+        "connect_timeout": timeout, "discovery_timeout": timeout + listing_timeout
     })
 }
 

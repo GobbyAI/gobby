@@ -1300,6 +1300,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "code_index.grep_statement_timeout_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "code_index.maintenance_index_timeout_seconds",
       "public": "plain",
       "removed": false
@@ -1604,6 +1612,62 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "communications.outbound_attachment_limits.default",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.outbound_attachment_limits.discord",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.outbound_attachment_limits.email",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.outbound_attachment_limits.slack",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.outbound_attachment_limits.sms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.outbound_attachment_limits.teams",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.outbound_attachment_limits.telegram",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "communications.retention_batch_limit",
       "public": "plain",
       "removed": false
@@ -1829,6 +1893,14 @@
       "export": "plain",
       "identityField": null,
       "key": "database_concurrency.executor_max_workers",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "database_concurrency.native_pool_max_size",
       "public": "plain",
       "removed": false
     },
@@ -2337,6 +2409,30 @@
       "removed": false
     },
     {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.hook_inbox_barrier_budget_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.hook_inbox_barrier_hard_limit_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.hook_inbox_barrier_poll_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
       "activation": "live",
       "export": "plain",
       "identityField": null,
@@ -2468,6 +2564,22 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hub_backup.volume_restart_health_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hub_backup.volume_stop_grace_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "import_mcp_server.candidates",
       "public": "plain",
       "removed": false
@@ -2549,6 +2661,14 @@
       "export": "plain",
       "identityField": null,
       "key": "knowledge_graph_queue.max_deterministic_attempts",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "logging.allow_audit_drain_margin_seconds",
       "public": "plain",
       "removed": false
     },

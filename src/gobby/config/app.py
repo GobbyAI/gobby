@@ -54,6 +54,7 @@ from gobby.config.hooks import (
     CodexHookObservationConfig,
     HookTimeoutConfig,
 )
+from gobby.config.hub_backup import HubBackupConfig
 from gobby.config.indexing import IndexingConfig
 from gobby.config.logging import LoggingSettings, common_log_parent
 from gobby.config.node_reports import NodeReportsConfig
@@ -395,6 +396,10 @@ class DaemonConfig(BaseModel):
     communications: CommunicationsConfig = Field(
         default_factory=CommunicationsConfig,
         description="Communications channel configuration",
+    )
+    hub_backup: HubBackupConfig = Field(
+        default_factory=HubBackupConfig,
+        description="Native hub backup timing limits",
     )
     recommend_tools: RecommendToolsConfig = Field(
         default_factory=RecommendToolsConfig,

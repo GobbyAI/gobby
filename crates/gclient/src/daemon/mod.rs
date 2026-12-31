@@ -363,9 +363,17 @@ pub trait Daemon: Send + Sync {
         cursor: Option<&str>,
     ) -> Result<Page<TerminalRow>, DaemonError>;
     async fn roster(&self) -> Result<Vec<RosterEntry>, DaemonError>;
-    async fn projects(&self) -> Result<Vec<ProjectRow>, DaemonError>;
-    async fn source_status(&self, project: &str) -> Result<SourceStatus, DaemonError>;
-    async fn worktrees(&self, project: &str) -> Result<Vec<WorktreeRow>, DaemonError>;
+    async fn projects(&self, machine: Option<&str>) -> Result<Vec<ProjectRow>, DaemonError>;
+    async fn source_status(
+        &self,
+        project: &str,
+        machine: Option<&str>,
+    ) -> Result<SourceStatus, DaemonError>;
+    async fn worktrees(
+        &self,
+        project: &str,
+        machine: Option<&str>,
+    ) -> Result<Vec<WorktreeRow>, DaemonError>;
     /// `POST /api/projects/init`: register the checkout at `path`.
     async fn init_project(&self, path: &str) -> Result<ProjectRow, DaemonError>;
     /// `POST /api/source-control/worktrees`: a client worktree of `project`
@@ -729,18 +737,26 @@ impl Daemon for ScriptedDaemon {
         )
     }
 
-    async fn projects(&self) -> Result<Vec<ProjectRow>, DaemonError> {
+    async fn projects(&self, _machine: Option<&str>) -> Result<Vec<ProjectRow>, DaemonError> {
         self.scripted_rows("/api/projects".into(), |rows| rows.projects.clone())
     }
 
-    async fn source_status(&self, project: &str) -> Result<SourceStatus, DaemonError> {
+    async fn source_status(
+        &self,
+        project: &str,
+        _machine: Option<&str>,
+    ) -> Result<SourceStatus, DaemonError> {
         self.scripted_rows(
             format!("/api/source-control/status?project_id={project}"),
             |rows| rows.statuses.get(project).cloned().unwrap_or_default(),
         )
     }
 
-    async fn worktrees(&self, project: &str) -> Result<Vec<WorktreeRow>, DaemonError> {
+    async fn worktrees(
+        &self,
+        project: &str,
+        _machine: Option<&str>,
+    ) -> Result<Vec<WorktreeRow>, DaemonError> {
         self.scripted_rows(
             format!("/api/source-control/worktrees?project_id={project}"),
             |rows| {
