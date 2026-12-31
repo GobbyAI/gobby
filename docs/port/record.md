@@ -5806,6 +5806,7 @@ completion message applies to the provider hook component.
 - kind: `verbs`
 - depends on: `REC-CLI`, `PLANS`, `B0-CLOSE`
 - python edits: None.
+- #26046: Native `plans validate --project X` prefers an existing folder X. Python refuses when X is both an initialized checkout and a project name, and uses the project name when the folder is uninitialized.
 
 #### Owned rows
 
