@@ -280,7 +280,19 @@ impl NativeTerminalStore {
                         .await?);
                 };
                 kept.extend(incoming.into_iter().filter(|(_, value)| !value.is_null()));
-                Ok(rows.replace_terminal_context_in(tx, session, &kept).await?)
+                let stored = rows.replace_terminal_context_in(tx, session, &kept).await?;
+                if stored.is_some() {
+                    tx.after_commit(Box::new(move || {
+                        tracing::info!(
+                            target: "gobby.hooks",
+                            session_id = %session,
+                            reason = "backfill_different_tty",
+                            "session pane context cleared"
+                        );
+                        Ok(())
+                    }));
+                }
+                Ok(stored)
             })
             .await
     }
