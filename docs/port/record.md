@@ -9894,6 +9894,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - **Dormant spoken replies of terminal sessions (#27414, slice 2).** Tests: `5475b4b03c431a472d9f71f41041abaa6c33a023`. A turn's Stop flushes its transcript, then the shared speech object speaks the last text of the turn's completed assistant message, without holding up the Stop. The object keeps that text only while a listener with speech on hears the session. A new user message, a failed flush or the session's release drops it unspoken. Ending a session stops only its speech; stopping the daemon ends all of it.
 
   Difference from Python (owner rulings 6c5d0eaa and b50d97ef): Python speaks every assistant message as it streams, also those before a tool call. Rust speaks only the final reply. The speech object exists only when the Voice route is explicitly native, so nothing changes before its activation, and the `VoiceWsHost::resolve` condition above applies to these replies too.
+- **Accepted Python difference (Josh, Q32, #27624).** Rust sends Telegram spoken replies to the originating group topic. For messages without an admitted topic, Rust omits the topic from voice attachment metadata as Python does (`src/gobby/communications/chat_backend.py:301–312`). A private reply with a conflicting attached topic follows Python's existing routing behavior.
 <!-- gport:end found:VOICE -->
 
 ### MCP-CRATE
@@ -12457,3 +12458,8 @@ Deliberate differences from Python (coordinator rulings, December 30, 2026; to b
 - An aged file that cannot be opened for reading stays. Python needs only its attributes: it removes a file whose contents this user may not read, and fails and ends the pass on one that another process holds.
 
 Owed before the sweep is active on Windows: its Windows tests, and either proof that no other user can replace entries in the storage directory, or a removal through the same file handle whose age was checked.
+
+### #27402 Web-chat wake recheck (dormant)
+
+- **Difference from Python:** Python dispatches a web-chat wake once per request. Rust repeats it with backoff while wake-requested mail stays unread, also after the chat accepted the wake. The delay is `session_lifecycle.wake_replay_delay`, by default 15 to 240 seconds. The mailbox acknowledgement ends the recheck, and pause, shutdown or a lost lease stops it.
+- Nothing registers the adapter `FencedWebChatWake` yet. Its registration is reviewed before activation, together with the four activation conditions in #27402.

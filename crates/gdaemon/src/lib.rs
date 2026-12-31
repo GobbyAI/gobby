@@ -129,6 +129,7 @@ pub mod ui_serving;
 pub(crate) mod unhealthy_ports;
 pub mod voice_audio;
 pub mod voice_speech;
+pub mod voice_ws_host;
 pub mod wake_host;
 pub mod web_chat_health;
 pub mod websocket;

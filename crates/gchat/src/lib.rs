@@ -23,6 +23,7 @@ pub mod tool_approval;
 pub mod turn_hooks;
 pub mod turn_output;
 mod turn_storage;
+pub mod voice_admission;
 pub mod wire;
 pub mod ws_config;
 pub mod ws_decisions;

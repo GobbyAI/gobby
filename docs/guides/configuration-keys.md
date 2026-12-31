@@ -246,6 +246,13 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `communications.chat_stop_timeout_seconds` | `integer` | `30` | ≥ `1` | live | public | Seconds a native chat command waits for a stopped turn to end |
 | `communications.enabled` | `boolean` | `false` | — | live | public | — |
 | `communications.operator_alert_channel` | `string` | `""` | — | live | public | — |
+| `communications.outbound_attachment_limits.default` | `integer` | `26214400` | ≥ `1` | live | public | Outbound attachment size limit in bytes for other platforms |
+| `communications.outbound_attachment_limits.discord` | `integer` | `26214400` | ≥ `1` | live | public | Outbound attachment size limit in bytes for Discord |
+| `communications.outbound_attachment_limits.email` | `integer` | `26214400` | ≥ `1` | live | public | Outbound attachment size limit in bytes for email |
+| `communications.outbound_attachment_limits.slack` | `integer` | `1073741824` | ≥ `1` | live | public | Outbound attachment size limit in bytes for Slack |
+| `communications.outbound_attachment_limits.sms` | `integer` | `5242880` | ≥ `1` | live | public | Outbound attachment size limit in bytes for SMS |
+| `communications.outbound_attachment_limits.teams` | `integer` | `262144000` | ≥ `1` | live | public | Outbound attachment size limit in bytes for Teams |
+| `communications.outbound_attachment_limits.telegram` | `integer` | `52428800` | ≥ `1` | live | public | Outbound attachment size limit in bytes for Telegram |
 | `communications.retention_batch_limit` | `integer` | `500` | ≥ `1`, ≤ `500` | live | public | Maximum messages and maximum orphan attachments removed per native retention pass |
 | `communications.retention_days` | `integer` | `30` | ≥ `1`, ≤ `3650` | live | public | Days the native retention pass keeps communications messages and attachments |
 | `communications.webhook_base_url` | `string` | `""` | — | live | public | — |
