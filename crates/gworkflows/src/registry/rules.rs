@@ -344,7 +344,7 @@ async fn import(services: &RuleServices, parts: &Parts, body: Body) -> Reply {
     .await
     .map_err(|error| {
         detail(
-            gobby_core::domain_error::status(error.class()),
+            gobby_core::domain_error::http::status(error.class()),
             error.message(),
         )
     })?;
