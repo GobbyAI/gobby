@@ -135,6 +135,7 @@ fn native_cron_mcp_keeps_null_update_and_missing_run_contracts() {
 fn native_cron_mcp_refuses_foreign_reads_and_agent_mutation() {
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use gobby_core::grant::AGENT_RUN_HEADER;
     use gobby_test_support::credentials::{
         AgentTokenClaims, mint_agent_token, write_capability_signing_key,
     };
@@ -210,6 +211,7 @@ fn native_cron_mcp_refuses_foreign_reads_and_agent_mutation() {
             .set("Authorization", &format!("Bearer {token}"))
             .set("X-Gobby-Session-Id", SESSION)
             .set("X-Gobby-Project-Id", PROJECT)
+            .set(AGENT_RUN_HEADER, RUN)
             .send_json(cron_request(PROJECT, tool, json!({"job_id": job_id})))
             .expect("the authenticated tool call returns an envelope")
             .into_json::<Value>()
