@@ -115,9 +115,8 @@ pub(crate) async fn locate(
     local: Uuid,
     reference: &str,
 ) -> Result<Result<Checkout, Value>, DomainError> {
-    Ok(locate_row(pool, kind, project, caller, local, reference)
-        .await?
-        .and_then(|row| checkout(kind, &row, local)))
+    let row = locate_row(pool, kind, project, caller, local, reference, false).await?;
+    Ok(row.and_then(|row| checkout(kind, &row, local)))
 }
 
 pub(crate) async fn locate_row(
@@ -127,20 +126,25 @@ pub(crate) async fn locate_row(
     caller: &Principal,
     local: Uuid,
     reference: &str,
+    allow_remote: bool,
 ) -> Result<Result<tokio_postgres::Row, Value>, DomainError> {
     let Ok((owner, confined)) = caller_owner(caller, project) else {
         return Ok(Err(route_refusal("machine_not_owned")));
     };
     let conn = pool.get().await.map_err(DomainError::internal)?;
-    let Some(machine) = conn
+    let local_refusal = match conn
         .query_opt("SELECT owner_user_id FROM machines WHERE id=$1", &[&local])
         .await
         .map_err(DomainError::internal)?
-    else {
-        return Ok(Err(route_refusal("machine_not_found")));
+    {
+        None => Some(route_refusal("machine_not_found")),
+        Some(row) if owner.is_some() && row.get::<_, Option<Uuid>>(0) != owner => {
+            Some(route_refusal("machine_not_owned"))
+        }
+        Some(_) => None,
     };
-    if owner.is_some() && machine.get::<_, Option<Uuid>>(0) != owner {
-        return Ok(Err(route_refusal("machine_not_owned")));
+    if !allow_remote && let Some(refusal) = local_refusal {
+        return Ok(Err(refusal));
     }
     let reference = match kind {
         Kind::Worktree => reference.trim(),
@@ -162,11 +166,11 @@ pub(crate) async fn locate_row(
         Kind::Clone => failure(format!("Clone not found: {reference}")),
     };
     if exact.is_none() && prefix.is_none() {
-        return Ok(Err(missing()));
+        return Ok(Err(local_refusal.unwrap_or_else(missing)));
     }
     let (table, path_column) = table(kind);
     let scope = confined.then_some(project);
-    let mut rows = conn
+    let rows = conn
         .query(
             &format!(
                 "SELECT w.id, w.machine_id, w.branch_name, w.{path_column} AS checkout_path,
@@ -179,8 +183,15 @@ pub(crate) async fn locate_row(
             &[&exact, &prefix, &scope],
         )
         .await
-        .map_err(DomainError::internal)?
-        .into_iter();
+        .map_err(DomainError::internal)?;
+    // A unique remote merge is authorized by the owner of that row's machine. The hub
+    // ownership gate still applies to local calls and to references with no unique owner.
+    if let Some(refusal) = local_refusal
+        && (rows.len() != 1 || rows[0].get::<_, Uuid>("machine_id") == local)
+    {
+        return Ok(Err(refusal));
+    }
+    let mut rows = rows.into_iter();
     let Some(row) = rows.next() else {
         return Ok(Err(missing()));
     };

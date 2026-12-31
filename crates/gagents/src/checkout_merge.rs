@@ -25,7 +25,6 @@ use gobby_core::postgres_pool::FenceCapture;
 #[cfg(not(unix))]
 use gobby_core::postgres_pool::TransactionError;
 use gobby_core::{
-    admission::Caller,
     domain_error::{DomainError, DomainErrorClass},
     family::FamilyContext,
     git_child::{GitChildError, GitExit},
@@ -111,20 +110,15 @@ async fn located(
     let Some(local) = local_machine(context) else {
         return Ok(Err(route_refusal("machine_not_found")));
     };
-    let row = match locate_row(&pool, kind, project, caller, local, reference).await? {
+    let allow_remote = effects.is_some();
+    let row = match locate_row(&pool, kind, project, caller, local, reference, allow_remote).await?
+    {
         Ok(row) => row,
         Err(reply) => return Ok(Err(reply)),
     };
     if let Some(effects) = effects
         && row.get::<_, Uuid>("machine_id") != local
-        && !matches!(caller, Principal::Unbound)
     {
-        if row.get::<_, Uuid>("project_id") != project
-            || matches!(caller, Principal::Route(Caller::ApiKey { machine_id, .. })
-                if machine_id.parse::<Uuid>() != Ok(local))
-        {
-            return Ok(Err(route_refusal("machine_not_owned")));
-        }
         return remote::merge(&pool, fence, &**effects, kind, &row, arguments)
             .await
             .map(Err);

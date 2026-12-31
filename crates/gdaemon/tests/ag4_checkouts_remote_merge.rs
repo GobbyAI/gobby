@@ -44,7 +44,7 @@ fn materialize(value: &Value) -> Result<Value> {
     Ok(serde_json::from_str(&text)?)
 }
 
-async fn seed(client: &Client, input: &Value) -> Result<()> {
+async fn seed(client: &Client, input: &Value, hub_owner: Uuid) -> Result<()> {
     client
         .execute(
             "INSERT INTO users(id, email, name, password_hash) VALUES
@@ -56,8 +56,8 @@ async fn seed(client: &Client, input: &Value) -> Result<()> {
     client
         .execute(
             "INSERT INTO machines(id, hostname, owner_user_id) VALUES
-             ($1, 'local', $3), ($2, 'remote', $3)",
-            &[&LOCAL, &REMOTE, &OWNER],
+             ($1, 'local', $3), ($2, 'remote', $4)",
+            &[&LOCAL, &REMOTE, &hub_owner, &OWNER],
         )
         .await?;
     client
@@ -148,7 +148,8 @@ enum Guard {
     ReboundBeforeReply,
     UnsafeTarget,
     ForeignRoot,
-    UnknownCallerMachine,
+    OwnerNodeKey,
+    OwnerOtherProject,
 }
 
 fn peer_reply(frame: &Value, result: &Value, guard: Guard) -> Result<ReplyFrame> {
@@ -189,8 +190,8 @@ async fn call_with_peer(
     };
     let caller = Caller::ApiKey {
         user_id: owner.to_string(),
-        machine_id: if matches!(guard, Guard::UnknownCallerMachine) {
-            Uuid::nil().to_string()
+        machine_id: if matches!(guard, Guard::OwnerNodeKey) {
+            REMOTE.to_string()
         } else {
             LOCAL.to_string()
         },
@@ -201,7 +202,12 @@ async fn call_with_peer(
     } else {
         "gobby-worktrees"
     };
-    let call = gobby_agents::mcp::call(context, PROJECT, &caller, server, tool, &args);
+    let project = if matches!(guard, Guard::OwnerOtherProject) {
+        db.other_project
+    } else {
+        PROJECT
+    };
+    let call = gobby_agents::mcp::call(context, project, &caller, server, tool, &args);
     tokio::pin!(call);
     let mut frames = Vec::new();
     let result = tokio::time::timeout(Duration::from_secs(10), async {
@@ -289,7 +295,12 @@ async fn run_case(db: &TestDb, case: &Value, guard: Guard) -> Result<()> {
     if matches!(guard, Guard::ForeignRoot) {
         input["seed"]["remote_checkout"] = json!(false);
     }
-    seed(client, &input).await?;
+    let hub_owner = if matches!(guard, Guard::OwnerNodeKey) {
+        FOREIGN
+    } else {
+        OWNER
+    };
+    seed(client, &input, hub_owner).await?;
     if matches!(guard, Guard::ForeignRoot) {
         let root = format!("/node-only/{REMOTE}/checkout");
         client
@@ -331,7 +342,10 @@ async fn run_case(db: &TestDb, case: &Value, guard: Guard) -> Result<()> {
         ))
         .await?;
 
-    if !matches!(guard, Guard::None) {
+    if !matches!(
+        guard,
+        Guard::None | Guard::OwnerNodeKey | Guard::OwnerOtherProject
+    ) {
         let expected_count = usize::from(matches!(
             guard,
             Guard::WrongReply | Guard::MissingSha | Guard::InvalidSha | Guard::ReboundBeforeReply
@@ -346,8 +360,7 @@ async fn run_case(db: &TestDb, case: &Value, guard: Guard) -> Result<()> {
             }
             Guard::UnsafeTarget => ("invalid_request", Some("none")),
             Guard::ForeignRoot => ("checkout_unresolved", None),
-            Guard::UnknownCallerMachine => ("machine_not_owned", Some("none")),
-            Guard::None => unreachable!(),
+            Guard::None | Guard::OwnerNodeKey | Guard::OwnerOtherProject => unreachable!(),
         };
         ensure!(
             result["success"] == false
@@ -450,7 +463,7 @@ async fn replay(shard: &str, select: impl Fn(&str) -> bool, expected_count: usiz
 }
 
 #[tokio::test]
-async fn remote_merge_refuses_unsafe_authority_and_replies() -> Result<()> {
+async fn remote_merge_checks_authority_and_replies() -> Result<()> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(CORPUS)
         .join("remote_merge.json");
@@ -471,7 +484,8 @@ async fn remote_merge_refuses_unsafe_authority_and_replies() -> Result<()> {
         Guard::ReboundBeforeReply,
         Guard::UnsafeTarget,
         Guard::ForeignRoot,
-        Guard::UnknownCallerMachine,
+        Guard::OwnerNodeKey,
+        Guard::OwnerOtherProject,
     ] {
         let db = TestDb::open().await?.context("isolated remote-merge hub")?;
         let outcome = run_case(&db, case, guard).await;
