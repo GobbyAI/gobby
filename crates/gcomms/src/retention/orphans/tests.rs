@@ -217,3 +217,20 @@ fn windows_spellings_of_a_reference_keep_the_file() -> io::Result<()> {
     }
     Ok(())
 }
+
+/// `Path.is_file` is false for an entry that cannot be read, so the pass goes on past it.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_is_skipped() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let storage = Storage::new()?;
+    let unreadable = storage.aged("unreadable.txt")?;
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0))?;
+    let orphan = storage.aged("orphan.txt")?;
+
+    assert_eq!(storage.sweep(500, &[])?, 1);
+    assert!(unreadable.exists());
+    assert!(!orphan.exists());
+    Ok(())
+}
