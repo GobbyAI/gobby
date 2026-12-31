@@ -104,10 +104,10 @@ pub fn prepare_missing_worktree(
         branch: Some(DirectRef { name, oid }),
         base,
     };
-    if let BranchDeletion::MergedInto(target) = policy {
-        if !witness.recorded_merge(source, target)? {
-            return Err(Unmerged);
-        }
+    if let BranchDeletion::MergedInto(target) = policy
+        && !witness.recorded_merge(source, target)?
+    {
+        return Err(Unmerged);
     }
 
     let metadata = if selected.is_some() {
