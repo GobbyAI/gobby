@@ -964,6 +964,36 @@ async fn cli_check_reads_definitions_in_scope_without_launching_them() -> TestRe
 }
 
 #[tokio::test]
+async fn cli_check_falls_back_for_invalid_default_but_refuses_a_retired_backend() -> TestResult {
+    let fixture = Fixture::open(0).await?;
+    let db = fixture.pool.get().await?;
+    let id = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, enabled, definition_json)
+         VALUES ($1, $2, 'default', true, $3)",
+        &[&id, &PROJECT, &json!({"workflows": 5})],
+    )
+    .await?;
+
+    let path = format!("{OPERATOR_CHECK}?name=default&project_id={PROJECT}");
+    let (status, body) = fixture.get(&path).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], true, "{body}");
+    assert_eq!(body["items"][0]["code"], "NO_STEP_WORKFLOW");
+
+    db.execute(
+        "UPDATE agent_definitions SET definition_json = $1 WHERE id = $2",
+        &[&json!({"terminal_backend": "fixture", "workflows": 5}), &id],
+    )
+    .await?;
+    let (status, body) = fixture.get(&path).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], false, "{body}");
+    assert_eq!(body["items"][0]["code"], "INVALID_AGENT_DEFINITION");
+    Ok(())
+}
+
+#[tokio::test]
 async fn cli_cleanup_preview_counts_all_machines_without_writes() -> TestResult {
     let fixture = Fixture::open(6).await?;
     let db = fixture.pool.get().await?;
