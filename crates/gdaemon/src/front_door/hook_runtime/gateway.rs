@@ -262,9 +262,12 @@ impl GatewayPolicy {
         };
         // The session helpers read within the call's project; without one they answer
         // unavailable.
+        let local_project_context =
+            speaks_for_row && row.as_ref().is_some_and(|row| row.machine_id == self.hub);
         let mut helpers = project.map(|id| {
             HookRuleHelperQueries::new(
-                HookRuleSessionQueries::new(&self.pool, ProjectScope::Confined(id)),
+                HookRuleSessionQueries::new(&self.pool, ProjectScope::Confined(id))
+                    .with_local_project_context(local_project_context),
                 hook_definition_reads(Arc::clone(&self.pool))(),
             )
         });

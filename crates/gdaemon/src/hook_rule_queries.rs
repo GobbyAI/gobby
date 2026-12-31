@@ -1,7 +1,16 @@
 //! Owner reads for the dormant native hook rule pass.
 
+use std::fs::OpenOptions;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::Arc;
 
+use gobby_agents::run_store::RunCandidateRead;
+use gobby_agents::runs::RunReadError;
+use gobby_agents::runs::store::HubRuns;
+use gobby_core::deployment::resolve_user_path;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
@@ -64,11 +73,21 @@ pub fn bind_hook_transcript_evidence(
 pub struct HookRuleSessionQueries<'a> {
     pool: &'a Pool,
     scope: ProjectScope,
+    local_project_context: bool,
 }
 
 impl<'a> HookRuleSessionQueries<'a> {
     pub fn new(pool: &'a Pool, scope: ProjectScope) -> Self {
-        Self { pool, scope }
+        Self {
+            pool,
+            scope,
+            local_project_context: false,
+        }
+    }
+
+    pub(crate) fn with_local_project_context(mut self, admitted: bool) -> Self {
+        self.local_project_context = admitted;
+        self
     }
 }
 
@@ -178,8 +197,30 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         unavailable()
     }
 
-    fn agent_run<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<AgentRunRecord>> {
-        unavailable()
+    fn agent_run<'a>(&'a mut self, run_id: &'a str) -> QueryFuture<'a, Option<AgentRunRecord>> {
+        Box::pin(async move {
+            let id = Uuid::parse_str(run_id).map_err(|_| HelperError::Exception)?;
+            self.pool
+                .read_snapshot(async |tx| {
+                    let Some(run) = HubRuns.run_row(tx, id).await? else {
+                        return Ok::<_, RunReadError>(None);
+                    };
+                    if let ProjectScope::Confined(project) = self.scope {
+                        let Some(child) = run.child_session_id else {
+                            return Ok(None);
+                        };
+                        if session_record(tx, child, Some(project)).await?.is_none() {
+                            return Ok(None);
+                        }
+                    }
+                    Ok(Some(AgentRunRecord {
+                        agent_name: run.agent_name,
+                        child_session_id: run.child_session_id.map(|id| id.to_string()),
+                    }))
+                })
+                .await
+                .map_err(|_| HelperError::Exception)
+        })
     }
 
     fn message<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<MessageRecord>> {
@@ -188,9 +229,17 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
 
     fn project_context<'a>(
         &'a mut self,
-        _: &'a str,
+        path: &'a str,
     ) -> QueryFuture<'a, Option<Map<String, Value>>> {
-        unavailable()
+        if !self.local_project_context {
+            return unavailable();
+        }
+        let path = path.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || local_project_identity(Path::new(&path)))
+                .await
+                .map_err(|_| HelperError::Exception)
+        })
     }
 
     fn assigned_run_checkout<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
@@ -204,6 +253,41 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
     ) -> QueryFuture<'a, bool> {
         unavailable()
     }
+}
+
+fn local_project_identity(path: &Path) -> Option<Map<String, Value>> {
+    const MAX_MARKER_BYTES: usize = 1024 * 1024;
+
+    let resolved = resolve_user_path(path);
+    let marker = resolved
+        .ancestors()
+        .map(|dir| dir.join(".gobby/project.json"))
+        .find(|marker| marker.exists())?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.open(marker).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_MARKER_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_MARKER_BYTES {
+        return None;
+    }
+    let mut marker: Map<String, Value> = serde_json::from_slice(&bytes).ok()?;
+    Some(
+        ["id", "project_id"]
+            .into_iter()
+            .filter_map(|key| match marker.remove(key) {
+                Some(value @ Value::String(_)) => Some((key.to_owned(), value)),
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 /// Task helper host for one pass.

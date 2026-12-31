@@ -11711,6 +11711,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### S4-HOOKS
 
 <!-- gport:kept found:S4-HOOKS -->
+- Resolve explicit `project_path` on the node before native spawn on nodes (#26058). Python resolves it there. The native hook currently refuses it without probing hub files or falling back to the parent project.
 <!-- gport:end found:S4-HOOKS -->
 
 ### S4-ATTACH

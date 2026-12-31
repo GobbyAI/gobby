@@ -127,6 +127,16 @@ fn native_spawn_reads_explicit_project_and_falls_back_to_parent() -> Result<()> 
     let unreadable = TempDir::new()?;
     std::fs::create_dir_all(unreadable.path().join(".gobby/project.json"))?;
     let project = PathBuf::from(&hub.project_dir);
+    #[cfg(unix)]
+    let linked = {
+        let linked = TempDir::new()?;
+        std::fs::create_dir(linked.path().join(".gobby"))?;
+        std::os::unix::fs::symlink(
+            project.join(".gobby/project.json"),
+            linked.path().join(".gobby/project.json"),
+        )?;
+        linked
+    };
     let rule = format!("Rule enforced by Gobby: [{RULE}]");
     let denied = spawn_decision(
         &port,
@@ -150,6 +160,8 @@ fn native_spawn_reads_explicit_project_and_falls_back_to_parent() -> Result<()> 
             false,
         ),
         ("explicit project alone", project.as_path(), None, false),
+        #[cfg(unix)]
+        ("linked project metadata", linked.path(), None, false),
         (
             "missing metadata with parent",
             absent.path(),
