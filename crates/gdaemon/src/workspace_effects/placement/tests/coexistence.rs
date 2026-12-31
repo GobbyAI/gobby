@@ -350,6 +350,36 @@ async fn assert_native_node_inventory(
             })
         );
     }
+    let overflow = "2147483648";
+    let conn = pool.get().await?;
+    conn.execute(
+        "UPDATE machines SET label = CASE WHEN id = $1 THEN '+9' ELSE $3 END
+         WHERE id IN ($1, $2)",
+        &[&MACHINE, &remote, &overflow],
+    )
+    .await?;
+    drop(conn);
+    let signed = registry
+        .call(
+            "gobby-workspaces",
+            "list_nodes",
+            context.clone(),
+            json!({"node": "+9"}),
+        )
+        .await?;
+    assert_eq!(signed["nodes"][0]["id"], json!(MACHINE));
+    let oversized_ref = registry
+        .call(
+            "gobby-workspaces",
+            "list_nodes",
+            context.clone(),
+            json!({"node": overflow}),
+        )
+        .await?;
+    assert_eq!(
+        oversized_ref,
+        json!({"success": false, "code": "not_found", "error": "Node '2147483648' not found"})
+    );
     Ok(())
 }
 
