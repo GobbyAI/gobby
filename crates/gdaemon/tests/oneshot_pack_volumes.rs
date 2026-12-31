@@ -14,6 +14,8 @@ const FALKORDB: &str = "fixture_falkordb";
 const QDRANT: &str = "fixture_qdrant";
 const FALKORDB_MEMBER: &str = "gobby/docker-volumes/gobby_falkordb_data.tar.gz";
 const QDRANT_MEMBER: &str = "gobby/docker-volumes/gobby_qdrant_data.tar.gz";
+/// Holds both trees of a swap inside its volume.
+const RECOVERY: &str = ".gobby-volume-restore";
 
 const ARCHIVE_FIXTURE: &str = r#"
 import io
@@ -40,10 +42,12 @@ import io
 import sys
 import tarfile
 
-def add(archive, name, data, kind=tarfile.REGTYPE, link=""):
+def add(archive, name, data, kind=tarfile.REGTYPE, link="", mode=0o644, pax=None):
     member = tarfile.TarInfo(name)
     member.type = kind
     member.linkname = link
+    member.mode = mode
+    member.pax_headers = pax or {}
     member.size = len(data)
     archive.addfile(member, io.BytesIO(data))
 
@@ -58,6 +62,14 @@ def volume(fault):
             add(archive, "./link", b"", tarfile.SYMTYPE, "/etc/hosts")
         if fault == "device":
             add(archive, "./null", b"", tarfile.CHRTYPE)
+        if fault == "setuid":
+            add(archive, "./tool", b"", mode=0o4755)
+        if fault == "setgid":
+            add(archive, "./shared", b"", tarfile.DIRTYPE, mode=0o2755)
+        if fault == "xattr":
+            add(archive, "./tool", b"", pax={"SCHILY.xattr.security.capability": "x"})
+        if fault == "reserved":
+            add(archive, "./.gobby-volume-restore/swap", b"")
     value = data.getvalue()
     return value[: len(value) // 2] if fault == "truncated" else value
 
@@ -160,9 +172,9 @@ for arg do
     type=bind,src=*) bind=${arg#type=bind,src=}; bind=${bind%%,*} ;;
     esac
 done
-[ -n "$volume" ] && [ -n "$bind" ] || exit 61
+[ -n "$volume" ] || exit 61
 for id in $(containers "$volume"); do
-    [ ! -f "$FIXTURE_ROOT/running/$id" ] || exit 68
+    [ "$id" = intruder ] || [ ! -f "$FIXTURE_ROOT/running/$id" ] || exit 68
 done
 if [ -f "$FIXTURE_ROOT/run-fails" ] && [ "$(cat "$FIXTURE_ROOT/run-fails")" = "$volume" ]; then
     exit 17
@@ -184,6 +196,11 @@ export COPYFILE_DISABLE=1 PATH="$FIXTURE_ROOT/tools:/usr/bin:/bin"
 if [ -f "$FIXTURE_ROOT/extract-fails" ] && [ "$(cat "$FIXTURE_ROOT/extract-fails")" = "$volume" ]; then
     PATH="$FIXTURE_ROOT/broken:$PATH"
 fi
+if [ -f "$FIXTURE_ROOT/intrudes" ] && [ "$(cat "$FIXTURE_ROOT/intrudes")" = "$volume" ]; then
+    /bin/rm "$FIXTURE_ROOT/intrudes"
+    printf 'other/app %s\n' "$volume" > "$FIXTURE_ROOT/containers/intruder"
+    : > "$FIXTURE_ROOT/running/intruder"
+fi
 exec /bin/sh -c "$script" fixture "$@"
 "#;
 
@@ -195,6 +212,17 @@ case "$2" in
 %a) exec /usr/bin/stat -f %Lp "$3" ;;
 esac
 exit 64
+"#;
+
+/// Moves until the calls that `moves-fail` names by their first and last number.
+const MV: &str = r#"#!/bin/sh
+if [ -f "$FIXTURE_ROOT/moves-fail" ]; then
+    read -r first last < "$FIXTURE_ROOT/moves-fail"
+    printf 'move\n' >> "$FIXTURE_ROOT/moves"
+    call=$(($(/usr/bin/wc -l < "$FIXTURE_ROOT/moves")))
+    if [ "$call" -ge "$first" ] && [ "$call" -le "$last" ]; then exit 1; fi
+fi
+exec /bin/mv "$@"
 "#;
 
 /// Fails after it wrote a part of the data, as tar does on a full disk.
@@ -237,6 +265,7 @@ impl Machine {
         for (path, script) in [
             ("docker", DOCKER),
             ("tools/stat", STAT),
+            ("tools/mv", MV),
             ("broken/tar", BROKEN_TAR),
         ] {
             fs::write(docker.join(path), script)?;
@@ -326,8 +355,10 @@ fn tar(arguments: &[&str]) -> anyhow::Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+type Tree = Vec<(PathBuf, Option<Vec<u8>>)>;
+
 /// Every path below `root` with the content of its files.
-fn tree(root: &Path) -> anyhow::Result<Vec<(PathBuf, Option<Vec<u8>>)>> {
+fn tree(root: &Path) -> anyhow::Result<Tree> {
     let mut found = Vec::new();
     let mut directories = vec![root.to_path_buf()];
     while let Some(directory) = directories.pop() {
@@ -462,6 +493,112 @@ fn a_failed_import_keeps_the_old_volume_and_the_rest_continues() -> anyhow::Resu
     Ok(())
 }
 
+/// An archive with older data than the volumes, and the graph volume as it is now.
+fn older_archive(machine: &Machine) -> anyhow::Result<(PathBuf, Tree)> {
+    let (archive, output) = machine.pack()?;
+    anyhow::ensure!(output.status.success(), "{}", text(&output));
+    fs::write(machine.volume(FALKORDB).join("data"), b"newer\n")?;
+    let newer = tree(&machine.volume(FALKORDB))?;
+    Ok((archive, newer))
+}
+
+/// The volume has three entries, so the second move is of old data and the fifth of new data.
+const MOVES: [u32; 2] = [2, 5];
+
+#[test]
+fn a_failed_move_puts_the_old_volume_back() -> anyhow::Result<()> {
+    for call in MOVES {
+        let machine = Machine::new()?;
+        let (archive, newer) = older_archive(&machine)?;
+        machine.fault("moves-fail", &format!("{call} {call}\n"))?;
+        let output = machine.unpack(&archive)?;
+        let shown = text(&output);
+        assert_eq!(output.status.code(), Some(4), "move {call}: {shown}");
+        assert!(
+            shown.contains(&format!("Warning: Failed to import {FALKORDB}")),
+            "move {call}: {shown}"
+        );
+        assert_eq!(tree(&machine.volume(FALKORDB))?, newer, "move {call}");
+        assert_eq!(machine.running()?, 2, "move {call}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_incomplete_swap_keeps_both_trees_and_its_service_down() -> anyhow::Result<()> {
+    for call in MOVES {
+        let machine = Machine::new()?;
+        let (archive, _) = older_archive(&machine)?;
+        machine.fault("moves-fail", &format!("{call} 99\n"))?;
+        let output = machine.unpack(&archive)?;
+        let shown = text(&output);
+        assert_eq!(output.status.code(), Some(4), "move {call}: {shown}");
+        assert!(shown.contains(RECOVERY), "move {call}: {shown}");
+        let graph = machine.docker().join("running").join("a".repeat(64));
+        assert!(!graph.exists(), "move {call}: the service was started");
+        assert_eq!(machine.running()?, 1, "move {call}");
+
+        let interrupted = tree(&machine.volume(FALKORDB))?;
+        for data in [&b"newer\n"[..], b"falkordb data\n"] {
+            assert!(
+                interrupted
+                    .iter()
+                    .any(|(_, content)| content.as_deref() == Some(data)),
+                "move {call} lost data"
+            );
+        }
+        // Nobody repaired the volume, yet the service was started by hand.
+        fs::remove_file(machine.docker().join("moves-fail"))?;
+        fs::write(&graph, [])?;
+        let output = machine.unpack(&archive)?;
+        let shown = text(&output);
+        assert_eq!(output.status.code(), Some(4), "move {call}: {shown}");
+        assert!(shown.contains(RECOVERY), "move {call}: {shown}");
+        assert_eq!(tree(&machine.volume(FALKORDB))?, interrupted, "move {call}");
+        assert!(!graph.exists(), "move {call}: the service was started");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_container_that_mounts_the_volume_during_extraction_stops_the_swap() -> anyhow::Result<()> {
+    let machine = Machine::new()?;
+    let (archive, newer) = older_archive(&machine)?;
+    machine.fault("intrudes", FALKORDB)?;
+    let output = machine.unpack(&archive)?;
+    let shown = text(&output);
+    assert_eq!(output.status.code(), Some(4), "{shown}");
+    assert!(
+        shown.contains("a running container still mounts"),
+        "{shown}"
+    );
+    assert_eq!(tree(&machine.volume(FALKORDB))?, newer);
+    assert_eq!(machine.running()?, 3);
+    Ok(())
+}
+
+#[test]
+fn services_that_were_stopped_stay_stopped() -> anyhow::Result<()> {
+    let machine = Machine::new()?;
+    for id in ["a", "b"] {
+        fs::remove_file(machine.docker().join("running").join(id.repeat(64)))?;
+    }
+    let before = tree(&machine.volume(FALKORDB))?;
+    let (archive, _) = older_archive(&machine)?;
+    let output = machine.unpack(&archive)?;
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(tree(&machine.volume(FALKORDB))?, before);
+    assert_eq!(machine.running()?, 0);
+    let calls = machine.calls()?;
+    assert!(
+        !calls
+            .lines()
+            .any(|call| call.starts_with("start ") || call.starts_with("stop ")),
+        "{calls}"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_failed_export_is_named_and_left_out_of_the_manifest() -> anyhow::Result<()> {
     let machine = Machine::new()?;
@@ -519,6 +656,10 @@ fn unsafe_volume_payloads_are_refused_before_anything_changes() -> anyhow::Resul
         ("duplicate", "more than once"),
         ("symlink", "linked or special member"),
         ("device", "linked or special member"),
+        ("setuid", "setuid or setgid"),
+        ("setgid", "setuid or setgid"),
+        ("xattr", "extended attributes"),
+        ("reserved", RECOVERY),
         ("empty", "0 members"),
         ("truncated", "gobby_qdrant_data"),
         ("unknown", "gobby_postgres_data"),
