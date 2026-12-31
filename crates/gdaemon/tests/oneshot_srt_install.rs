@@ -101,7 +101,10 @@ printf 'v21.0.0\n'
         )?;
         let module = package.join("lib/cli.js");
         fs::write(&module, "'use strict';\n")?;
-        symlink("../lib/node_modules/npm/bin/npm-cli.js", home.join("bin/npm"))?;
+        symlink(
+            "../lib/node_modules/npm/bin/npm-cli.js",
+            home.join("bin/npm"),
+        )?;
         Ok(module)
     }
 
