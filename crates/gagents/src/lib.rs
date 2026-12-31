@@ -44,6 +44,8 @@ pub mod init_timeout;
 pub mod mcp;
 pub mod messaging;
 pub mod node_cancel;
+mod operator_cleanup_preview;
+mod operator_run_reads;
 pub mod parked;
 pub mod personas;
 pub mod recovery;
