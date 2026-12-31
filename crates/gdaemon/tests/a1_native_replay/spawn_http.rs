@@ -360,6 +360,24 @@ fn spawn_http_preview_stays_read_only_without_the_lease() {
 }
 
 #[test]
+fn spawn_http_preview_gives_the_prompt_of_an_unstored_default() {
+    in_fresh_run(None, async |run| {
+        let case = spawn_case("agents_http_prompt_preview");
+        let raw = recording(&case.name);
+        seed_recording(run, &case, &raw).await?;
+        let family = Box::leak(Box::new(AgentsFamily::new()));
+        let (_lease, receiver) = watch::channel(LeaseState::Active);
+        let (door, _, _) = spawn_door(run, family, receiver).await?;
+        let answer = exchange(&door, &raw["request"], &[bearer(run.operator)]).await;
+        assert_eq!(answer.status, 200);
+        let mut expected = raw["response"]["body"].clone();
+        expected["preamble"] = json!("Work from the supplied task prompt.");
+        assert_eq!(answer.json(), expected);
+        Ok(())
+    });
+}
+
+#[test]
 fn spawn_http_refuses_managed_options_on_web_chat_before_effects() {
     in_fresh_run(None, async |run| {
         let case = spawn_case("agents_http_spawn_web_chat");
