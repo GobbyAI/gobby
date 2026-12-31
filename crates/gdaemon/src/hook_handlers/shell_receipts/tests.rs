@@ -49,6 +49,44 @@ fn shell_status_timeout_respects_the_receipt_settlement_budget() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_scan_cutoff_carries_status_and_fingerprint_timings() -> anyhow::Result<()> {
+    let checkout = tempfile::tempdir()?;
+    let root = checkout.path().canonicalize()?;
+    let git = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&root)
+        .status()?;
+    assert!(git.success());
+    std::fs::write(root.join("untracked"), b"content")?;
+
+    let cutoff = std::time::Instant::now() + Duration::from_secs(3);
+    let scan = super::dirty_digests_until(root.to_string_lossy().into_owned(), Some(cutoff));
+    let (reached, scan) = crate::hook_edit_owners::pause::while_parked(
+        crate::hook_edit_owners::pause::Point::ShellStatusScanned,
+        scan,
+        async {
+            tokio::time::sleep_until(cutoff.into()).await;
+            Ok(())
+        },
+    )
+    .await?;
+    assert!(reached, "Git status finished before the cutoff");
+    let error = scan.expect_err("fingerprinting starts after the cutoff");
+    assert!(matches!(
+        error.downcast_ref::<gobby_core::postgres_pool::TransactionError>(),
+        Some(gobby_core::postgres_pool::TransactionError::DeadlinePassed)
+    ));
+    let timing = error
+        .downcast_ref::<super::ShellScanTiming>()
+        .expect("cutoff carries phase timing");
+    assert!(timing.git_status_elapsed_ms < 3_000);
+    assert!(timing.fingerprint_queue_ms.is_some());
+    assert!(timing.fingerprint_run_ms.is_some());
+    Ok(())
+}
+
 fn names(values: &[&str]) -> BTreeSet<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }

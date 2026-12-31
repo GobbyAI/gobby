@@ -728,6 +728,15 @@ pub(crate) async fn dirty_digests(root: String) -> anyhow::Result<Option<store::
     dirty_digests_until(root, None).await
 }
 
+/// Elapsed scan phases attached to a receipt cutoff for the owner warning.
+#[derive(Debug, thiserror::Error)]
+#[error("shell receipt scan cutoff")]
+pub(super) struct ShellScanTiming {
+    pub(super) git_status_elapsed_ms: u64,
+    pub(super) fingerprint_queue_ms: Option<u64>,
+    pub(super) fingerprint_run_ms: Option<u64>,
+}
+
 #[cfg(unix)]
 async fn dirty_digests_until(
     root: String,
@@ -737,31 +746,48 @@ async fn dirty_digests_until(
     let Ok(checkout) = gobby_core::git_checkout::Checkout::open(Path::new(&root)).await else {
         return Ok(None);
     };
-    let timeout = shell_status_timeout(cutoff, Instant::now());
+    let status_started = Instant::now();
+    let timeout = shell_status_timeout(cutoff, status_started);
     if timeout.is_zero() {
         return Err(TransactionError::DeadlinePassed.into());
     }
-    let Ok((held, paths)) = checkout.dirty_paths(timeout).await else {
+    let paths = checkout.dirty_paths(timeout).await;
+    let millis = |elapsed: Duration| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let git_status_elapsed_ms = millis(status_started.elapsed());
+    let Ok((held, paths)) = paths else {
+        check_settlement_cutoff(cutoff).context(ShellScanTiming {
+            git_status_elapsed_ms,
+            fingerprint_queue_ms: None,
+            fingerprint_run_ms: None,
+        })?;
         return Ok(None);
     };
-    Ok(tokio::task::spawn_blocking(move || {
+    #[cfg(test)]
+    pause::at(pause::Point::ShellStatusScanned).await;
+    let fingerprint_queued = Instant::now();
+    tokio::task::spawn_blocking(move || {
+        let fingerprint_started = Instant::now();
         let Ok(fd) = held.try_clone() else {
             return Ok(None);
         };
         let fd = std::os::fd::OwnedFd::from(fd);
         let mut digests = store::Digests::new();
         for path in paths {
-            check_settlement_cutoff(cutoff)?;
+            check_settlement_cutoff(cutoff).with_context(|| ShellScanTiming {
+                git_status_elapsed_ms,
+                fingerprint_queue_ms: Some(millis(fingerprint_started - fingerprint_queued)),
+                fingerprint_run_ms: Some(millis(fingerprint_started.elapsed())),
+            })?;
             let Some(digest) = store::held_fingerprint(&fd, &path) else {
                 return Ok(None);
             };
             digests.insert(path, digest);
         }
-        Ok::<_, TransactionError>(
+        Ok::<_, anyhow::Error>(
             gobby_core::held_directory::still_names(Path::new(&root), &held).then_some(digests),
         )
     })
-    .await??)
+    .await?
 }
 
 #[cfg(unix)]
