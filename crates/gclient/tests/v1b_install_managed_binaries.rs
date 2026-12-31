@@ -1,18 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gobby_core::installed_set::{native_bin_name, validate_identity};
-use gobby_core::version_pins::MANAGED_BIN_VERSION_PINS;
-use serde_json::json;
-
-#[path = "../src/command/install/managed_binaries.rs"]
-mod managed_binaries;
-
-use managed_binaries::{
+use gobby_client::command::install::managed_binaries::{
     plan_native_install, promote_workspace_companion, promote_workspace_install,
     verify_homebrew_helpers, Acquisition, BinaryInstall, PromotionTarget, VerifiedHelper,
     WorkspaceCandidate,
 };
+use gobby_core::installed_set::{native_bin_name, validate_identity};
+use gobby_core::version_pins::MANAGED_BIN_VERSION_PINS;
+use serde_json::json;
 
 fn floor(name: &str) -> &'static str {
     MANAGED_BIN_VERSION_PINS
