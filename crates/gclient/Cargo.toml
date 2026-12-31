@@ -1,6 +1,6 @@
 [package]
 name = "gobby-client"
-version = "0.1.184"
+version = "0.1.185"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -33,11 +33,9 @@ console = { version = "0.16", default-features = false, features = ["std"] }
 dark-light = { version = "3", default-features = false, features = ["tokio"] }
 futures-util = "0.3"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process", "vite-process"] }
-gobby-skills = { path = "../gskills" }
-gobby-terminal = { path = "../gterminal", version = "0.1.0", default-features = false }
-gobby-terminals = { path = "../gterminals" }
+gobby-skills = { path = "../gskills", version = "0.5.0" }
+gobby-terminal = { path = "../gterminal", version = "0.1.66", default-features = false }
 libc = "0.2"
-percent-encoding = "2"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -64,6 +62,10 @@ tokio = { version = "1", features = ["test-util"] }
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
+
+[[test]]
+name = "node_verbs"
+path = "tests/node_verbs.rs"
 
 # Native platform integrations keep their unsafe boundaries local.
 [lints]

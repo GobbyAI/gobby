@@ -54,6 +54,7 @@ mod home;
 pub mod host_usage;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;
+pub mod install;
 pub mod installed_set;
 pub mod invisible_unicode;
 pub mod json;

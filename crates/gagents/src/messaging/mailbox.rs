@@ -763,10 +763,7 @@ pub(crate) async fn insert_in(
 }
 
 /// Read a stored row for trusted in-process callers. External admission is separate.
-pub(crate) async fn get_in(
-    tx: &Transaction<'_>,
-    id: Uuid,
-) -> Result<Option<Message>, TransactionError> {
+pub async fn get_in(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Message>, TransactionError> {
     tx.query_opt_as::<Message>(
         "SELECT id, from_session, to_session, content, priority, sent_at,
                 message_type, metadata_json, delivered_at
@@ -816,7 +813,8 @@ pub(crate) async fn pending_in(
     .await
 }
 
-pub(crate) async fn pending_count_in(
+/// The number of messages pending for the recipient.
+pub async fn pending_count_in(
     tx: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<i64, TransactionError> {
@@ -830,7 +828,8 @@ pub(crate) async fn pending_count_in(
     Ok(row.try_get(0).map_err(RowError::from)?)
 }
 
-pub(crate) async fn has_pending_in(
+/// Whether any message is pending for the recipient.
+pub async fn has_pending_in(
     tx: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<bool, TransactionError> {

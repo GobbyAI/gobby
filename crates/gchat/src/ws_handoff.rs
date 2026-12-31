@@ -73,19 +73,7 @@ impl<'a> WebChatHandoffDispatcher<'a> {
         let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
         targets.retain(|_, target| target.pending.is_some() || target.is_current(&chat));
 
-        let mut matches = chat
-            .conversations
-            .iter()
-            .filter(|(_, (live, _))| Uuid::parse_str(&live.session_id).ok() == Some(session_id));
-        let (id, (live, _)) = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        let predecessor = TurnIdentity {
-            conversation_id: id.clone(),
-            project_id: live.project_id.clone(),
-            session_id: live.session_id.clone(),
-        };
+        let predecessor = chat.conversation_for_session(session_id)?;
         let queued = is_active(&chat, &predecessor);
         // Conversation keys can be arbitrary strings. Keep the exact key behind
         // an opaque UUID so dispatch cannot re-resolve a different conversation.

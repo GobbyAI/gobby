@@ -37,9 +37,7 @@ use crate::condition::rule_queries::{AgentDefinitions, TaskQueries};
 use crate::definitions::RuleTriggerEvent;
 use crate::event::{HookEvent, HookEventType, SessionSource};
 use crate::matching::selectors::Selection;
-use crate::seams::{
-    CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
-};
+use crate::seams::{CheckoutReads, LocalCheckout, NodeCheckoutBackend};
 use crate::templates::Templates;
 
 mod base_merge;
@@ -54,6 +52,7 @@ mod path_host;
 mod prepared_event;
 mod project;
 mod project_path;
+use project_path::DeliveryNode;
 mod release_bounds;
 mod root_cache;
 mod rule_helpers;
@@ -586,7 +585,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         )?;
         let admitted_checkout = ownership.as_ref().map(|given| given.project_path.clone());
         let paths = path_host
-            .map(|host| path_host::DeliveryPaths::new(host, admitted_checkout).written_by(event));
+            .and_then(|host| path_host::DeliveryPaths::lend(host, admitted_checkout, &mut checkout))
+            .map(|paths| paths.written_by(event));
         let ownership = ownership.map(|given| ownership::LentOwnership::new(given, &prepared));
         let (mut base_merge_write, mut base_merge_git_step) = (false, false);
         if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)
@@ -954,18 +954,6 @@ fn block_audit_rows<'a>(gates: &'a [BlockGate], reason: Option<&'a str>) -> Vec<
         });
     }
     rows
-}
-
-/// An unconfigured remote reader refuses a checkout read without a local fallback.
-struct DeliveryNode(Option<Box<dyn NodeCheckoutBackend + Send>>);
-
-impl NodeCheckoutBackend for DeliveryNode {
-    fn read(&mut self, machine_id: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
-        self.0
-            .as_mut()
-            .ok_or(NodeReadError::TransportClosed)?
-            .read(machine_id, request)
-    }
 }
 
 fn pass_error(error: PassError) -> DriverError {

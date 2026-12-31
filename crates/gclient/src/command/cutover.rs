@@ -23,7 +23,9 @@ use {
         stage_component_candidate, ComponentStageRequest,
     },
     gobby_core::installed_set::promotion::stamps::{workspace_bin_dir, WorkspaceMetadata},
-    gobby_core::installed_set::promotion::swap::{swap_staged_component, ComponentSwapRequest},
+    gobby_core::installed_set::promotion::swap::{
+        client_alias_matches_source, swap_staged_component, ComponentSwapRequest,
+    },
     gobby_core::installed_set::{self, native_bin_name, validate_identity, Identity, SET_MEMBERS},
     gobby_core::pid_file::{probe_daemon_lock, ProbeState},
     std::ffi::OsString,
@@ -409,6 +411,8 @@ impl Target<'_> {
         if self.bin_dir.join(native_bin_name(name)).is_file()
             && fs::read_to_string(stamp)
                 .is_ok_and(|recorded| recorded.trim() == receipt.artifact_sha256)
+            && (name != "gclient"
+                || client_alias_matches_source(self.bin_dir, &receipt.artifact_sha256))
         {
             return Ok(false);
         }

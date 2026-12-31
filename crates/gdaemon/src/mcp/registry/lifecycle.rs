@@ -5,6 +5,7 @@ use gobby_ai::llm::{TextGenerationRequest, TextGenerationService};
 use gobby_core::config::exact_key_default;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Transaction;
+use gobby_templates::prompt_loader::PromptTemplate;
 use gobby_workflows::templates::{TemplateMode, Templates};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -71,6 +72,7 @@ pub enum ListToolsOutcome {
 pub struct ServerHealth {
     pub connected: bool,
     pub full_tool_schemas: Vec<Value>,
+    pub missing_secrets: Vec<String>,
     pub needs_configuration: bool,
     pub configure: Vec<String>,
 }
@@ -85,13 +87,17 @@ impl From<ListToolsOutcome> for ServerHealth {
             },
             ListToolsOutcome::MissingSecrets { names, global } => {
                 let scope = if global { " --global" } else { "" };
+                let missing_secrets: Vec<_> = names
+                    .into_iter()
+                    .filter(|name| secret_reference_name(name))
+                    .collect();
                 Self {
                     needs_configuration: true,
-                    configure: names
-                        .into_iter()
-                        .filter(|name| secret_reference_name(name))
+                    configure: missing_secrets
+                        .iter()
                         .map(|name| format!("gobby secrets set {name}{scope}"))
                         .collect(),
+                    missing_secrets,
                     ..Self::default()
                 }
             }
@@ -170,15 +176,24 @@ pub async fn describe_with_model(
     mut request: TextGenerationRequest,
     server: &ServerRow,
     health: &ServerHealth,
-    user_template: &str,
-    system_template: &str,
+    user_template: &PromptTemplate,
+    system_template: Option<&PromptTemplate>,
     limits: DescriptionLimits,
 ) -> Option<String> {
+    let templates = Templates::new();
+    let render = |source: &str, values: &Map<String, Value>| {
+        templates
+            .render(TemplateMode::Prompt, source, values)
+            .map_err(|error| error.to_string())
+    };
+    let system = system_template
+        .and_then(|template| template.render(&Map::new(), false, Some(&render)).ok())
+        .unwrap_or_else(|| "You write concise technical descriptions.".to_owned());
     describe_bounded(
         server,
         health,
-        user_template,
-        system_template,
+        |values| user_template.render(values, false, Some(&render)).ok(),
+        system,
         limits,
         async |prompt, system| {
             request.prompt = prompt;
@@ -201,11 +216,19 @@ pub async fn describe(
     system_template: &str,
     generate: impl AsyncFnOnce(String, String) -> Result<String>,
 ) -> Option<String> {
+    let templates = Templates::new();
+    let system = templates
+        .render(TemplateMode::Prompt, system_template, &Map::new())
+        .ok()?;
     describe_bounded(
         server,
         health,
-        user_template,
-        system_template,
+        |values| {
+            templates
+                .render(TemplateMode::Prompt, user_template, values)
+                .ok()
+        },
+        system,
         DescriptionLimits::default(),
         generate,
     )
@@ -215,8 +238,8 @@ pub async fn describe(
 async fn describe_bounded(
     server: &ServerRow,
     health: &ServerHealth,
-    user_template: &str,
-    system_template: &str,
+    render_user: impl Fn(&Map<String, Value>) -> Option<String>,
+    system: String,
     limits: DescriptionLimits,
     generate: impl AsyncFnOnce(String, String) -> Result<String>,
 ) -> Option<String> {
@@ -246,12 +269,6 @@ async fn describe_bounded(
         return None;
     }
 
-    let templates = Templates::new();
-    // The configured prompt uses the renderer's untrusted filter on both inputs.
-    let Ok(system) = templates.render(TemplateMode::Prompt, system_template, &Map::new()) else {
-        tracing::warn!(server_id = %server.id, "MCP server description prompt rendering failed");
-        return None;
-    };
     let available = limits.prompt_bytes.checked_sub(system.len())?;
     let mut name = bounded_prefix(&server.name, available);
     let mut tools = bounded_prefix(tools_list.trim_end(), available);
@@ -260,7 +277,7 @@ async fn describe_bounded(
             ("server_name".into(), Value::String(name.to_owned())),
             ("tools_list".into(), Value::String(tools.to_owned())),
         ]);
-        let Ok(prompt) = templates.render(TemplateMode::Prompt, user_template, &input) else {
+        let Some(prompt) = render_user(&input) else {
             tracing::warn!(server_id = %server.id, "MCP server description prompt rendering failed");
             return None;
         };

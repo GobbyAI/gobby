@@ -1,8 +1,10 @@
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
 
+from gobby.sessions.transcripts.base import ParsedMessage, TranscriptRecord
 from gobby.sessions.transcripts.claude import ClaudeTranscriptParser
 from gobby.sessions.transcripts.codex import CodexTranscriptParser
 from gobby.sessions.transcripts.droid import DroidTranscriptParser
@@ -11,8 +13,15 @@ from gobby.sessions.transcripts.grok import GrokTranscriptParser
 pytestmark = pytest.mark.unit
 
 
-def _line(data: dict[str, object]) -> str:
+def _line(data: Mapping[str, object]) -> str:
     return json.dumps(data)
+
+
+def _messages(records: Sequence[TranscriptRecord]) -> list[ParsedMessage]:
+    """``records``, all of which must be messages."""
+    messages = [record for record in records if isinstance(record, ParsedMessage)]
+    assert messages == records
+    return messages
 
 
 def test_codex_unknown_response_item_is_preserved() -> None:
@@ -24,7 +33,7 @@ def test_codex_unknown_response_item_is_preserved() -> None:
 
     msg = CodexTranscriptParser(session_id="session-1").parse_line(_line(raw), 3)
 
-    assert msg is not None
+    assert isinstance(msg, ParsedMessage)
     assert msg.content_type == "response_item/new_block"
     assert msg.raw_json == raw["payload"]
     assert msg.message_id == "payload-1"
@@ -45,7 +54,7 @@ def test_droid_unknown_blocks_keep_source_order() -> None:
         },
     }
 
-    messages = DroidTranscriptParser(session_id="session-1").parse_lines([_line(raw)])
+    messages = _messages(DroidTranscriptParser(session_id="session-1").parse_lines([_line(raw)]))
 
     assert [msg.content_type for msg in messages] == ["text", "mystery", "tool_use"]
     assert [msg.content for msg in messages] == ["before", "middle", ""]
@@ -78,10 +87,8 @@ def test_droid_unknown_assistant_block_receives_sidecar_usage(tmp_path: Path) ->
         },
     }
 
-    messages = DroidTranscriptParser(
-        session_id="session-1",
-        transcript_path=transcript_path,
-    ).parse_lines([_line(raw)])
+    parser = DroidTranscriptParser(session_id="session-1", transcript_path=transcript_path)
+    messages = _messages(parser.parse_lines([_line(raw)]))
 
     assert len(messages) == 1
     msg = messages[0]
@@ -101,7 +108,9 @@ def test_unknown_records_are_preserved_but_protocol_records_stay_skipped() -> No
     droid_parser = DroidTranscriptParser(session_id="session-1")
     codex_parser = CodexTranscriptParser(session_id="session-1")
 
-    messages = droid_parser.parse_lines([_line(unknown), _line(session_start), _line(todo_state)])
+    messages = _messages(
+        droid_parser.parse_lines([_line(unknown), _line(session_start), _line(todo_state)])
+    )
 
     assert [msg.content_type for msg in messages] == ["agent_event", "tool_use", "tool_result"]
     assert messages[0].content == "kept"
@@ -127,7 +136,7 @@ def test_grok_unknown_session_update_is_preserved() -> None:
 
     msg = GrokTranscriptParser(session_id="session-1").parse_line(_line(raw), 5)
 
-    assert msg is not None
+    assert isinstance(msg, ParsedMessage)
     assert msg.content_type == "new_update"
     assert msg.content == "new update body"
     assert msg.raw_json == raw["update"]
@@ -146,7 +155,7 @@ def test_claude_unknown_block_keeps_source_order() -> None:
         },
     }
 
-    messages = ClaudeTranscriptParser(session_id="session-1").parse_lines([_line(raw)])
+    messages = _messages(ClaudeTranscriptParser(session_id="session-1").parse_lines([_line(raw)]))
 
     assert [msg.content_type for msg in messages] == ["text", "mystery", "tool_use"]
     assert [msg.content for msg in messages] == ["before", "middle", ""]
@@ -166,7 +175,7 @@ def test_claude_unknown_block_flushes_text_before_thinking() -> None:
         },
     }
 
-    messages = ClaudeTranscriptParser(session_id="session-1").parse_lines([_line(raw)])
+    messages = _messages(ClaudeTranscriptParser(session_id="session-1").parse_lines([_line(raw)]))
 
     assert [msg.content_type for msg in messages] == ["text", "thinking", "mystery"]
     assert [msg.content for msg in messages] == ["visible", "hidden", "middle"]

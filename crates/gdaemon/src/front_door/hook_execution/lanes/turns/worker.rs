@@ -72,6 +72,8 @@ use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{
     ComposerOp, MIN_WRITE_BUDGET, OpError, WorkerOpClient, WorkerOps,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use native::LinkedLedger;
 pub(super) use native::NativeLedger;
 
 mod native;
