@@ -100,6 +100,58 @@ fn the_client_name_keeps_the_workspace_verbs() {
     assert_eq!(split.status.code(), Some(0));
 }
 
+/// Without words both names open the workspace. No stream here is a terminal, so a piped or
+/// scripted `gobby` answers as `gclient` does. Each case ends before the terminal is set up.
+#[test]
+fn both_names_open_the_workspace_without_arguments() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a port");
+    let url = format!("http://{}", listener.local_addr().expect("its address"));
+    drop(listener);
+    let run = |name: &str, pane: Option<&str>| {
+        let program = Program::named(name);
+        std::fs::write(
+            program.home.path().join("bootstrap.yaml"),
+            format!("daemon_url: '{url}'\napi_key: test-token\n"),
+        )
+        .expect("write the bootstrap file");
+        let mut command = Command::new(&program.path);
+        command
+            .current_dir(program.home.path())
+            .env("GOBBY_HOME", program.home.path())
+            .env_remove("GOBBY_PANE_ID");
+        for name in [
+            "GOBBY_DAEMON_URL",
+            "GOBBY_PORT",
+            "GOBBY_DAEMON_PORT",
+            "GOBBY_MANAGED_EXECUTION_BOOTSTRAP",
+            gobby_core::local_token::AGENT_API_TOKEN_ENV,
+        ] {
+            command.env_remove(name);
+        }
+        if let Some(pane) = pane {
+            command.env("GOBBY_PANE_ID", pane);
+        }
+        let output = command.output().expect("run the client");
+        (
+            output.status.code(),
+            text(&output.stdout),
+            text(&output.stderr),
+        )
+    };
+    for (pane, reason) in [
+        (None, format!("daemon unreachable at {url}")),
+        (
+            Some("test-parent-pane"),
+            "gclient cannot run as a child of another gclient process".to_owned(),
+        ),
+    ] {
+        let gclient = run("gclient", pane);
+        assert_eq!(gclient.0, Some(1), "{gclient:?}");
+        assert!(gclient.2.contains(&reason), "{gclient:?}");
+        assert_eq!(run("gobby", pane), gclient);
+    }
+}
+
 #[test]
 fn the_gobby_name_reads_operator_verbs() {
     let program = Program::named("gobby");
