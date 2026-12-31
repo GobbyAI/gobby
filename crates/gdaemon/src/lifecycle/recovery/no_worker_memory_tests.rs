@@ -239,7 +239,8 @@ async fn unavailable_dream_config_does_not_block_a_start_with_a_worker() {
         }
     })
     .await;
-    process.acquire(None).await;
+    // Dropping the lifetime would publish the lease as lost.
+    let _lifetime = process.acquire(None).await;
     process.rebind();
     let original = dream_run_rows(&process).await;
     publish_dream_config(&process, ConfigEpoch::unpublished()).await;
