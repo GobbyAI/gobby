@@ -12169,6 +12169,11 @@ Native related-memory lookup uses the verified session or agent project for conf
 - **Protocol probe** (`crates/gdaemon/src/mcp_client/probe.rs`): on stdio and streamable HTTP the client sends `server/discover` at 2026-07-28 first and gives it 10 seconds. As in Python, it then initializes at 2025-11-25 unless the server proves that it speaks the newer version, or names only versions that this client does not know, which fails the connect. A 401 and a transport error also fail the connect, a JSON answer that breaks off included; an event stream that breaks off and a redirect that is not followed lead to `initialize`. The legacy SSE transport always initializes. The client names itself `gobby`.
 - **Probe, differences from Python:** the one server kind that Python exempts from the probe is probed too; it answers with a refusal and is then initialized. When `initialize` itself is refused with -32022, there is no second probe; the connect retry covers it. A silent server uses up the 10 seconds first, so its connect fails when the connect timeout is about that long or shorter.
 
+### #27689 Rule and nested calls of external MCP servers (dormant)
+
+- With the shared `ExternalBackend`, a rule's call (inline or queued) and a native tool's nested call of an external server run on it (`crates/gdaemon/src/mcp/in_process/external_call.rs`). Without it they take the same paths as before.
+- **Not yet ported, required before the external MCP switch of #26038:** a rule's call sends an external tool only the arguments the rule wrote. As in Python, it must read the tool's own input schema from the backend, send the hook's facts (`session_id`, `project_path`, `query`) that the schema declares, and drop the others.
+
 ### #27256 Dispatch lease renewal by the agent monitor
 
 - The native `dispatch-mutex-refresh` step is registered under `CP-WAVE2-CUT` and dormant. Like Python, it renews at most 100 runs a pass and continues by offset, so a run can miss a pass when earlier runs in the list end between two passes. One difference from Python: each renewal first locks the run's row and requires the run to be still active, so a run that ended after the list was read does not keep or regain its lease for another ten minutes.

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Response, StatusCode, request::Parts};
-use gobby_core::admission::{AgentClaims, Refusal, py_strip};
+use gobby_core::admission::{self, Admission, AgentClaims, Caller, Refusal, py_strip};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
@@ -25,6 +25,15 @@ use crate::mcp::{rest_shapes, surface};
 pub(super) enum NoContext {
     Refused(Box<Response<Body>>),
     Unavailable(Box<Response<Body>>),
+}
+
+/// Break-glass admission carries no session for a REST wrapper to use.
+pub(super) fn break_glass_wrapper_refusal(parts: &Parts) -> Option<Response<Body>> {
+    (matches!(
+        admission::of(parts),
+        Admission::Admitted(Caller::BreakGlass)
+    ) && parts.headers.contains_key(super::WRAPPER_HEADER))
+    .then(|| surface::session_required(&parts.headers))
 }
 
 /// A fixture hold after the worker has returned context and before the route reads it.

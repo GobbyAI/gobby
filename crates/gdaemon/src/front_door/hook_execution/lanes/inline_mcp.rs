@@ -60,10 +60,10 @@ pub(in crate::front_door) enum InlineCaller {
     /// The API key or browser user whose gateway call the pass decides. Its calls run under that
     /// authority for the decided session, and never as the session.
     Operator(EffectAuthority),
-    /// The session the pass is bound to, on native tools only, while its row still names exactly
-    /// this run, or none.
+    /// The session the pass is bound to, on tools the daemon runs itself, while its row still
+    /// names exactly this run, or none.
     BoundRun(Option<Uuid>),
-    /// The session the pass is bound to, on native tools only.
+    /// The session the pass is bound to, on tools the daemon runs itself.
     Bound,
 }
 
@@ -220,7 +220,7 @@ impl BoundCalls {
         }
         let filled = self.filled(session, arguments);
         let call = async {
-            let proxy = match &self.caller {
+            let (agent, credential_ttl) = match &self.caller {
                 InlineCaller::Operator(operator) => {
                     return call_for_operator(
                         &self.pool,
@@ -228,18 +228,20 @@ impl BoundCalls {
                         operator,
                         session,
                         (server, tool),
-                        filled,
+                        (filled, arguments),
+                        timeout,
                     )
                     .await;
                 }
-                InlineCaller::Hook(agent) => Some(HookProxyCall {
-                    agent: agent.as_ref(),
-                    rule_arguments: Some(arguments),
-                    timeout,
-                    credential_ttl: limits.credential_ttl,
-                }),
-                InlineCaller::BoundRun(_) | InlineCaller::Bound => None,
+                InlineCaller::Hook(agent) => (agent.as_ref(), Some(limits.credential_ttl)),
+                InlineCaller::BoundRun(_) | InlineCaller::Bound => (None, None),
             };
+            let proxy = Some(HookProxyCall {
+                agent,
+                rule_arguments: Some(arguments),
+                timeout,
+                credential_ttl,
+            });
             call_for_hook_session(
                 &self.pool,
                 &self.tools,
