@@ -694,6 +694,12 @@ where
                         })
                     }
                 })?;
+                // The nightly dream goes native with Memory HTTP, or stays with Python.
+                if let Some(memory) = extensions.get::<mcp::registry_hook::ServeMemory>()
+                    && memory.0.serves_native_http()
+                {
+                    crate::cron_runtime::memory_dream::register(&mut handlers, memory.0)?;
+                }
                 extensions.insert(handlers);
             }
             let activation = crate::front_door::registry::activation_plan(

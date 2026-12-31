@@ -48,9 +48,14 @@ pub(crate) trait DreamService: Send + Sync {
         limit: i64,
     ) -> BoxFut<'_, Result<Value, DreamStoreError>>;
     fn revert(self: Arc<Self>, id: Uuid) -> BoxFut<'static, Result<Value, DreamApplyError>>;
+    fn run_nightly(self: Arc<Self>) -> BoxFut<'static, Result<String, super::NightlyDreamError>>;
 }
 
 impl<P: DreamPlanner + Send + 'static> DreamService for MemoryDreamService<P> {
+    fn run_nightly(self: Arc<Self>) -> BoxFut<'static, Result<String, super::NightlyDreamError>> {
+        Box::pin(async move { MemoryDreamService::run_nightly(&self).await })
+    }
+
     fn suspend(&self) -> BoxFut<'_, ()> {
         Box::pin(async { self.background.lock().await.suspend().await })
     }
