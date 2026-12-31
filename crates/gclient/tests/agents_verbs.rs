@@ -1,6 +1,7 @@
 use super::mock_daemon::MockDaemon;
 use super::sessions_verbs::cli_golden::CliGolden;
 use gobby_client::command::operator_dispatch::{self, OperatorContext};
+use gobby_core::pid_file::{claim_pid_file, PidFileClaim, Role};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -45,9 +46,12 @@ fn context(home: &Path, daemon: &MockDaemon) -> OperatorContext {
     }
 }
 
-fn fake_bootstrap(home: &Path) {
+fn prepare_fake_daemon_home(home: &Path) -> PidFileClaim {
     std::fs::write(home.join("bootstrap.yaml"), "api_key: fixture-token\n")
         .expect("fake bootstrap token");
+    claim_pid_file(&home.join("gobby.pid"), Role::Daemon)
+        .expect("claim fixture daemon PID file")
+        .expect("fixture daemon PID file available")
 }
 
 fn definition_item() -> Value {
@@ -120,7 +124,7 @@ async fn lifecycle_and_inspection_usage_errors_precede_daemon_access() {
 async fn lists_installed_definitions_in_the_python_json_shape() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    fake_bootstrap(home.path());
+    let _claim = prepare_fake_daemon_home(home.path());
     daemon.enqueue(
         "GET",
         DEFINITIONS,
@@ -143,7 +147,7 @@ async fn lists_installed_definitions_in_the_python_json_shape() {
 async fn shows_the_named_definition_with_python_defaults_and_metadata() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    fake_bootstrap(home.path());
+    let _claim = prepare_fake_daemon_home(home.path());
     daemon.enqueue(
         "GET",
         DEFINITION,
@@ -166,7 +170,7 @@ async fn shows_the_named_definition_with_python_defaults_and_metadata() {
 async fn missing_definition_is_a_python_command_error() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    fake_bootstrap(home.path());
+    let _claim = prepare_fake_daemon_home(home.path());
     daemon.enqueue(
         "GET",
         MISSING,
@@ -188,7 +192,7 @@ async fn missing_definition_is_a_python_command_error() {
 async fn definition_reads_pass_the_project_and_text_lists_report_invalid_rows() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    fake_bootstrap(home.path());
+    let _claim = prepare_fake_daemon_home(home.path());
     let metadata = home.path().join(".gobby");
     std::fs::create_dir(&metadata).expect("create project marker directory");
     std::fs::write(
@@ -251,7 +255,7 @@ async fn definition_reads_pass_the_project_and_text_lists_report_invalid_rows() 
 async fn runs_list_resolves_the_parent_and_prints_the_frozen_full_projection() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    fake_bootstrap(home.path());
+    let _claim = prepare_fake_daemon_home(home.path());
     let case = golden("runs_list_seeded");
     let parent = RUN_MASKS[1].1;
     daemon.enqueue(
@@ -329,7 +333,7 @@ async fn run_show_and_status_use_exact_lookup_and_preserve_their_own_output() {
     ] {
         let home = tempfile::tempdir().expect("temporary home");
         let daemon = MockDaemon::start("fixture-token").await;
-        fake_bootstrap(home.path());
+        let _claim = prepare_fake_daemon_home(home.path());
         daemon.enqueue("GET", RUN_DETAIL, status, body);
         let case = golden(name);
         let output =
@@ -364,7 +368,7 @@ async fn run_status_prints_ambiguous_ids_and_refuses_empty_references_locally() 
     );
     assert_eq!(daemon.http_request_count(), 0);
 
-    fake_bootstrap(home.path());
+    let _claim = prepare_fake_daemon_home(home.path());
     let second = RUN_MASKS[0].1;
     daemon.enqueue(
         "GET",
@@ -390,7 +394,7 @@ async fn run_status_prints_ambiguous_ids_and_refuses_empty_references_locally() 
 async fn stats_resolve_the_parent_and_preserve_the_global_success_rate_denominator() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    fake_bootstrap(home.path());
+    let _claim = prepare_fake_daemon_home(home.path());
     let context = context(home.path(), &daemon);
     let parent = RUN_MASKS[1].1;
     daemon.enqueue(
@@ -474,7 +478,7 @@ async fn stats_resolve_the_parent_and_preserve_the_global_success_rate_denominat
 async fn steps_resolve_explicit_sessions_and_render_absent_and_active_instances() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    fake_bootstrap(home.path());
+    let _claim = prepare_fake_daemon_home(home.path());
     let context = context(home.path(), &daemon);
     let session = RUN_MASKS[1].1;
     daemon.enqueue(
@@ -527,7 +531,7 @@ async fn steps_resolve_explicit_sessions_and_render_absent_and_active_instances(
 async fn check_reports_definition_evaluation_without_previewing_or_spawning() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    fake_bootstrap(home.path());
+    let _claim = prepare_fake_daemon_home(home.path());
     let context = context(home.path(), &daemon);
     for name in ["check_synthetic", "check_unknown"] {
         let case = golden(name);
@@ -554,7 +558,7 @@ async fn check_reports_definition_evaluation_without_previewing_or_spawning() {
 async fn stop_checks_run_status_and_relays_the_resolved_run_once() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    fake_bootstrap(home.path());
+    let _claim = prepare_fake_daemon_home(home.path());
     let context = context(home.path(), &daemon);
     let args = ["agents", "stop", "a311", "--yes"].map(str::to_owned);
     for (status, exit, stdout, stderr) in [
@@ -600,7 +604,7 @@ async fn stop_checks_run_status_and_relays_the_resolved_run_once() {
 async fn kill_relays_signal_and_workflow_flags_independently_without_retrying() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    fake_bootstrap(home.path());
+    let _claim = prepare_fake_daemon_home(home.path());
     let context = context(home.path(), &daemon);
     let cases = [
         (
@@ -658,7 +662,7 @@ async fn declined_stop_and_kill_preserve_lookup_order_and_send_no_mutation() {
 
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    fake_bootstrap(home.path());
+    let _claim = prepare_fake_daemon_home(home.path());
     let program = home
         .path()
         .join(format!("gobby{}", std::env::consts::EXE_SUFFIX));
@@ -712,7 +716,7 @@ async fn declined_stop_and_kill_preserve_lookup_order_and_send_no_mutation() {
 async fn cleanup_preview_reads_without_mutating_and_cleanup_posts_once() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    fake_bootstrap(home.path());
+    let _claim = prepare_fake_daemon_home(home.path());
     let context = context(home.path(), &daemon);
     let timestamp = "2026-12-30 09:00:00+00:00";
     daemon.enqueue(
@@ -808,7 +812,7 @@ async fn spawn_passes_the_resolved_parent_and_reports_the_upstream_outcome() {
     for (reply, exit, stdout, stderr) in cases {
         let home = tempfile::tempdir().expect("temporary home");
         let daemon = MockDaemon::start("fixture-token").await;
-        fake_bootstrap(home.path());
+        let _claim = prepare_fake_daemon_home(home.path());
         daemon.enqueue(
             "POST",
             SESSION_LOOKUP,
