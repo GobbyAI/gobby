@@ -12,6 +12,8 @@ const PROJECT_ID: &str = "00000000-0000-4000-8000-000000000e2e";
 const RUNS: &str = "/api/agents/operator/runs";
 const RUN_DETAIL: &str = "/api/agents/operator/run-detail";
 const RUN_STATS: &str = "/api/agents/operator/run-stats";
+const STEPS: &str = "/api/agents/operator/steps";
+const CHECK: &str = "/api/agents/operator/check";
 const EXACT_RUN: &str = "a3110000-0000-4000-8000-000000000002";
 const MISSING_RUN: &str = "a3110000-0000-4000-8000-000000000099";
 const SESSION_LOOKUP: &str = "/api/mcp/gobby-sessions/tools/get_session";
@@ -461,6 +463,86 @@ async fn stats_resolve_the_parent_and_preserve_the_global_success_rate_denominat
             "  Timeout: None\n",
             "  Cancelled: None\n",
         )
+    );
+}
+
+#[tokio::test]
+async fn steps_resolve_explicit_sessions_and_render_absent_and_active_instances() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    fake_bootstrap(home.path());
+    let context = context(home.path(), &daemon);
+    let session = RUN_MASKS[1].1;
+    daemon.enqueue(
+        "POST",
+        SESSION_LOOKUP,
+        200,
+        json!({"success": true, "result": {"found": true, "id": session}}),
+    );
+    daemon.enqueue(
+        "GET",
+        STEPS,
+        200,
+        json!({"session_id": session, "has_instance": false}),
+    );
+    let recorded = golden("steps_seeded");
+    let output = operator_dispatch::run(&recorded.invocation.argv, &context).await;
+    recorded.assert_output(
+        output.exit,
+        &output.stdout.replace(session, "@uuid:1@"),
+        &output.stderr,
+    );
+
+    daemon.enqueue(
+        "GET",
+        STEPS,
+        200,
+        json!({
+            "session_id": session, "has_instance": true, "agent_name": "synthetic-inspector",
+            "current_step": "inspect", "steps": ["inspect", "finish"],
+            "exit_condition": "done", "variables": {"complete": false, "limit": 3},
+        }),
+    );
+    let args = ["agents", "steps"].map(str::to_owned);
+    let output = operator_dispatch::run(&args, &context).await;
+    assert_eq!(output.exit, 0);
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        format!("Session: {session}\nAgent: synthetic-inspector\nCurrent step: inspect\nSteps: inspect, finish\nExit: done\nVariables:\n  complete = False\n  limit = 3\n")
+    );
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].target, SESSION_LOOKUP);
+    assert_eq!(requests[0].body, Some(json!({"session_id": session})));
+    assert_eq!(requests[1].target, format!("{STEPS}?session_id={session}"));
+    assert_eq!(requests[2].target, STEPS);
+}
+
+#[tokio::test]
+async fn check_reports_definition_evaluation_without_previewing_or_spawning() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    fake_bootstrap(home.path());
+    let context = context(home.path(), &daemon);
+    for name in ["check_synthetic", "check_unknown"] {
+        let case = golden(name);
+        let evaluation: Value = serde_json::from_str(&case.response.stdout).expect("evaluation");
+        daemon.enqueue("GET", CHECK, 200, evaluation);
+        let output = operator_dispatch::run(&case.invocation.argv, &context).await;
+        case.assert_output(output.exit, &output.stdout, &output.stderr);
+    }
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(
+        requests[0].target,
+        format!("{CHECK}?name=synthetic-checkout-agent")
+    );
+    assert_eq!(requests[1].method, "GET");
+    assert_eq!(
+        requests[1].target,
+        format!("{CHECK}?name=synthetic-unknown")
     );
 }
 

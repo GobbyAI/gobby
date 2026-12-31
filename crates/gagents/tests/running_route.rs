@@ -132,6 +132,7 @@ const PROJECTED_KEYS: [&str; 48] = [
 
 struct Fixture {
     family: AgentsFamily,
+    pool: Arc<Pool>,
     /// The daemon home the family serves under; the sandbox logs live beneath it.
     home: TempDir,
     _database: RunDatabase,
@@ -259,13 +260,14 @@ impl Fixture {
         })
         .await??;
         let family = AgentsFamily::new();
+        let pool = Arc::new(pool);
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let context = FamilyContext::new(ContextParts {
             publisher: FamilyContext::unconfigured().publisher(),
             backend: None,
             lease: None,
             budget: None,
-            serve_pool: Some(Arc::new(pool)),
+            serve_pool: Some(Arc::clone(&pool)),
             config,
             home: home.path().to_path_buf(),
             degraded: Default::default(),
@@ -277,6 +279,7 @@ impl Fixture {
         assert!(started.is_ok(), "the agents family starts");
         Ok(Self {
             family,
+            pool,
             home,
             _database: database,
         })
@@ -469,6 +472,8 @@ async fn the_run_list_still_answers_through_the_family() -> TestResult {
 const OPERATOR_RUNS: &str = "/api/agents/operator/runs";
 const OPERATOR_RUN_DETAIL: &str = "/api/agents/operator/run-detail";
 const OPERATOR_RUN_STATS: &str = "/api/agents/operator/run-stats";
+const OPERATOR_STEPS: &str = "/api/agents/operator/steps";
+const OPERATOR_CHECK: &str = "/api/agents/operator/check";
 
 #[test]
 fn the_cli_projection_has_an_exact_get_claim() {
@@ -703,5 +708,241 @@ async fn cli_run_detail_and_stats_refuse_browser_callers_before_reading_paramete
         assert!(body.get("run").is_none());
         assert!(body.get("total").is_none());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_steps_select_active_sessions_and_distinguish_a_missing_instance() -> TestResult {
+    let fixture = Fixture::open(0).await?;
+    let db = fixture.pool.get().await?;
+    db.execute(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, updated_at)
+         VALUES (gen_random_uuid(), 'newer-system-fixture', $1, 'system', $2,
+                 now() + interval '1 minute')",
+        &[&MACHINE_A, &PROJECT],
+    )
+    .await?;
+    drop(db);
+    for path in [
+        OPERATOR_STEPS.to_owned(),
+        format!("{OPERATOR_STEPS}?project_id={PROJECT}"),
+    ] {
+        let (status, body) = fixture.get(&path).await?;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(body, json!({"session_id": PARENT, "has_instance": false}));
+    }
+    let path = format!("{OPERATOR_STEPS}?project_id={PROJECT}&session_id={DEAD}");
+    let (status, body) = fixture
+        .get_as(&path, Admission::Admitted(Caller::BreakGlass))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"session_id": DEAD, "has_instance": false}));
+
+    let path = format!("{OPERATOR_STEPS}?project_id={}", Uuid::nil());
+    let (status, body) = fixture.get(&path).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.get("session_id").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_steps_and_check_refuse_nonoperators_before_parsing_the_query() -> TestResult {
+    let fixture = Fixture::open(0).await?;
+    let session = AgentClaims {
+        kind: "session".into(),
+        session_id: PARENT.to_string(),
+        project_id: PROJECT.to_string(),
+        machine_id: MACHINE_A.to_string(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: 0,
+    };
+    let run = AgentClaims {
+        kind: "agent_run".into(),
+        agent_run_id: Some(FIRST.to_string()),
+        ..session.clone()
+    };
+    let cases = [
+        (
+            Admission::Unauthenticated,
+            StatusCode::UNAUTHORIZED,
+            "missing_auth",
+        ),
+        (
+            Admission::Admitted(Caller::Agent(session)),
+            StatusCode::UNAUTHORIZED,
+            "route_not_permitted",
+        ),
+        (
+            Admission::Admitted(Caller::Agent(run)),
+            StatusCode::UNAUTHORIZED,
+            "route_not_permitted",
+        ),
+        (
+            Admission::Admitted(Caller::Browser {
+                user_id: OWNER.to_string(),
+            }),
+            StatusCode::FORBIDDEN,
+            "operator_required",
+        ),
+        (
+            Admission::Admitted(Caller::BrowserConfined(Confinement {
+                user_id: OWNER.to_string(),
+                project_id: PROJECT.to_string(),
+                session_id: Some(PARENT.to_string()),
+                run_id: Some(FIRST.to_string()),
+                expires_at: i64::MAX,
+            })),
+            StatusCode::FORBIDDEN,
+            "operator_required",
+        ),
+    ];
+    for (admission, expected, code) in cases {
+        for (route, query) in [
+            (OPERATOR_STEPS, "session_id=invalid"),
+            (
+                OPERATOR_CHECK,
+                "name=synthetic-inspector&project_id=invalid",
+            ),
+        ] {
+            let (status, body) = fixture
+                .get_as(&format!("{route}?{query}"), admission.clone())
+                .await?;
+            assert_eq!(status, expected, "{route}: {body}");
+            assert_eq!(body["code"], code, "{route}: {body}");
+            assert!(body.get("variables").is_none(), "{route}: {body}");
+            assert!(body.get("items").is_none(), "{route}: {body}");
+        }
+    }
+    Ok(())
+}
+
+const INSPECTOR: &str = "synthetic-operator-inspector";
+
+async fn seed_inspection_definitions(fixture: &Fixture) -> TestResult {
+    let db = fixture.pool.get().await?;
+    for (project, step, defaults) in [
+        (None, "global-step", json!({"global_only": true})),
+        (
+            Some(PROJECT),
+            "project-step",
+            json!({"project_only": true, "priority": "default"}),
+        ),
+    ] {
+        let definition = json!({
+            "name": INSPECTOR,
+            "enabled": false,
+            "prompts": {"agent": "Inspect the synthetic fixture."},
+            "workflows": {"rule_selectors": {}},
+        });
+        let id = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO agent_definitions (id, project_id, name, enabled, definition_json)
+             VALUES ($1, $2, $3, false, $4)",
+            &[&id, &project, &INSPECTOR, &definition],
+        )
+        .await?;
+        db.execute(
+            "INSERT INTO agent_step_workflows
+                (id, agent_definition_id, steps_json, variables_json, exit_condition)
+             VALUES (gen_random_uuid(), $1, $2, $3, $4)",
+            &[
+                &id,
+                &json!([{"name": step}]),
+                &defaults,
+                &format!("current_step == '{step}'"),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_steps_use_the_sessions_definition_and_keep_the_stored_state() -> TestResult {
+    let fixture = Fixture::open(0).await?;
+    seed_inspection_definitions(&fixture).await?;
+    let stored = json!({"priority": "instance", "stored_only": true});
+    let snapshot = json!({"steps": [{"name": "old-step"}], "variables": {}});
+    let db = fixture.pool.get().await?;
+    db.execute(
+        "INSERT INTO agent_step_instances
+            (id, session_id, agent_name, current_step, variables, snapshot_json)
+         VALUES (gen_random_uuid(), $1, $2, 'old-step', $3, $4)",
+        &[&PARENT, &INSPECTOR, &stored, &snapshot],
+    )
+    .await?;
+    let path = format!(
+        "{OPERATOR_STEPS}?session_id={PARENT}&project_id={}",
+        Uuid::nil()
+    );
+    let (status, body) = fixture.get(&path).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["current_step"], "old-step");
+    assert_eq!(body["steps"], json!(["project-step"]));
+    assert_eq!(body["exit_condition"], "current_step == 'project-step'");
+    assert_eq!(
+        body["variables"],
+        json!({"project_only": true, "priority": "instance", "stored_only": true})
+    );
+    let row = db
+        .query_one(
+            "SELECT variables, snapshot_json FROM agent_step_instances WHERE session_id = $1",
+            &[&PARENT],
+        )
+        .await?;
+    assert_eq!(row.get::<_, Value>(0), stored);
+    assert_eq!(row.get::<_, Value>(1), snapshot);
+    db.execute(
+        "UPDATE agent_step_instances SET enabled = false WHERE session_id = $1",
+        &[&PARENT],
+    )
+    .await?;
+    let (status, body) = fixture.get(&path).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["steps"], json!(["old-step"]));
+    assert_eq!(body["variables"], stored);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_check_reads_definitions_in_scope_without_launching_them() -> TestResult {
+    let fixture = Fixture::open(0).await?;
+    seed_inspection_definitions(&fixture).await?;
+    let global_path = format!("{OPERATOR_CHECK}?name={INSPECTOR}");
+    let project_path = format!("{global_path}&project_id={PROJECT}");
+    let (status, body) = fixture.get(&global_path).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], true, "{body}");
+    assert_eq!(body["step_trace"][0]["name"], "global-step");
+    assert_eq!(body["items"][0]["code"], "SEMANTIC_CHECKS_SKIPPED");
+
+    let (status, body) = fixture
+        .get_as(&project_path, Admission::Admitted(Caller::BreakGlass))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], true, "{body}");
+    assert_eq!(body["step_trace"][0]["name"], "project-step");
+
+    let (status, body) = fixture
+        .get(&format!("{OPERATOR_CHECK}?name=default"))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], true, "{body}");
+    assert_eq!(body["items"][0]["code"], "NO_STEP_WORKFLOW");
+
+    let db = fixture.pool.get().await?;
+    db.execute(
+        "UPDATE agent_definitions SET definition_json = '{\"name\": []}'::jsonb
+         WHERE name = $1 AND project_id = $2",
+        &[&INSPECTOR, &PROJECT],
+    )
+    .await?;
+    let (status, body) = fixture.get(&project_path).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], false, "{body}");
+    assert_eq!(body["step_trace"], json!([]));
+    assert_eq!(body["items"][0]["level"], "error");
     Ok(())
 }
