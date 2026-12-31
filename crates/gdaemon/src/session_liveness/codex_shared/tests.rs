@@ -1,47 +1,13 @@
+use super::binding::{
+    OriginalWorkerLiveness, QueueOperation, classify_original_worker, permits_queue_operation,
+};
 use super::*;
-
-#[derive(Clone, Copy, Debug)]
-enum QueueOperation {
-    List,
-    ReadHistory,
-    DeleteExact,
-    Add,
-}
-
-// The existing wake gate is the baseline before the checked queue port.
-fn permits_queue_operation(
-    captured: &CodexThreadSeatSnapshot,
-    current: &CodexThreadSeatLookup,
-    _operation: QueueOperation,
-) -> bool {
-    permits_action(captured, current, CodexThreadAction::Wake)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum OriginalWorkerLiveness {
-    Live,
-    ProvenDead,
-    Unknown,
-}
-
-// The current binary liveness check cannot establish a positive death proof.
-fn original_worker_liveness(
-    worker: Seat,
-    observed_birth: Result<f64, ProbeError>,
-) -> OriginalWorkerLiveness {
-    use gobby_ingress::sessions::cli_claim::create_time_matches;
-
-    if observed_birth.is_ok_and(|birth| create_time_matches(birth, worker.create_time)) {
-        OriginalWorkerLiveness::Live
-    } else {
-        OriginalWorkerLiveness::Unknown
-    }
-}
 
 #[test]
 fn checked_queue_allows_read_and_exact_cleanup_during_activity() {
     let captured = bound("root-thread", 4);
     let active = CodexThreadSeatSnapshot {
+        row_updated_at: captured.row_updated_at + chrono::TimeDelta::seconds(1),
         state: CodexThreadState::Active {
             turn_id: None,
             waiting_on_approval: true,
@@ -134,18 +100,30 @@ fn checked_queue_requires_positive_original_worker_death_evidence() {
         create_time: 1_800_000_000.0,
     };
     assert_eq!(
-        original_worker_liveness(worker, Ok(worker.create_time)),
+        classify_original_worker(worker, || Ok(worker.create_time)),
         OriginalWorkerLiveness::Live
     );
-    for observation in [Err(ProbeError::Unreadable), Ok(f64::NAN)] {
+    for observation in [Err(ProbeError::Unreadable), Ok(f64::NAN), Ok(0.0)] {
         assert_eq!(
-            original_worker_liveness(worker, observation),
+            classify_original_worker(worker, || observation),
+            OriginalWorkerLiveness::Unknown
+        );
+    }
+    for invalid_worker in [
+        Seat { pid: 0, ..worker },
+        Seat {
+            create_time: f64::INFINITY,
+            ..worker
+        },
+    ] {
+        assert_eq!(
+            classify_original_worker(invalid_worker, || Err(ProbeError::Gone)),
             OriginalWorkerLiveness::Unknown
         );
     }
     for observation in [Err(ProbeError::Gone), Ok(worker.create_time + 60.0)] {
         assert_eq!(
-            original_worker_liveness(worker, observation),
+            classify_original_worker(worker, || observation),
             OriginalWorkerLiveness::ProvenDead,
             "missing PID or conclusive birth mismatch must prove the original worker died"
         );
