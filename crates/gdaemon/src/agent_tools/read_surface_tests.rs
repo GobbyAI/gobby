@@ -37,8 +37,6 @@ const NOW: &str = "2100-01-01T00:00:00+00:00";
 const CAPTURE_CASES: &str =
     include_str!("../../../../tests/contracts/agents_launch/cases/agent_capture.json");
 const OUTPUT_CASES: &str =
-    include_str!("../../../../tests/contracts/agents_launch/cases/live_output_edges.json");
-const REMOTE_OUTPUT_CASES: &str =
     include_str!("../../../../tests/contracts/agents_launch/cases/live_output.json");
 const RESULT_CASES: &str =
     include_str!("../../../../tests/contracts/agents_launch/cases/agent_result.json");
@@ -220,7 +218,7 @@ async fn get_agent_live_output_matches_python() -> Result<()> {
 #[tokio::test]
 async fn get_agent_live_output_matches_reported_remote_tail() -> Result<()> {
     let fixture = Fixture::with_remote(Some(REMOTE_RUN)).await?;
-    let vector = case(REMOTE_OUTPUT_CASES, "remote-live-output-stored-tail")?;
+    let vector = case(OUTPUT_CASES, "remote-live-output-stored-tail")?;
     let mut expected = vector["expect"]["result"].clone();
     expected["run_id"] = json!(REMOTE_RUN);
     expected["last_progress_at"] = json!(NOW);
