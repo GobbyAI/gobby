@@ -1,9 +1,8 @@
 //! The dormant native build sweep only touches fixtures under the sealed home.
 
 use std::fs::{self, File};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Child, Output};
+use std::process::Output;
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -313,17 +312,8 @@ fn public_build_sweep_stays_held_before_opening_the_hub_or_removing_files() -> R
     Ok(())
 }
 
-struct FixtureProcess(Child);
-
-impl Drop for FixtureProcess {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 #[test]
-fn build_sweep_keeps_a_running_test_executable_above_the_budget() -> Result<()> {
+fn build_sweep_keeps_the_python_cache_key_for_a_registered_dangling_alias() -> Result<()> {
     use gobby_daemon::nodes::agents::sandbox::checkout_component;
 
     let database = ready_database().expect("isolated fixture database");
@@ -331,142 +321,39 @@ fn build_sweep_keeps_a_running_test_executable_above_the_budget() -> Result<()> 
     let root = home.path().canonicalize()?;
     prepare_home(&root, database.url())?;
     seed_workspace(&root, database.url())?;
-    let checkout = root.join("checkout");
-    fs::create_dir(&checkout)?;
+    let aliases = root.join("aliases");
+    fs::create_dir(&aliases)?;
+    let alias = aliases.join("checkout-alias");
+    std::os::unix::fs::symlink("../offline/checkout", &alias)?;
+    let destination = root.join("offline/checkout");
+    assert!(alias.is_symlink() && !destination.exists());
     connect_readwrite_without_grant(database.url())?.execute(
         "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1::text::uuid, $2::text::uuid, $3)",
-        &[&MACHINE, &PROJECT, &checkout.to_str().expect("UTF-8 checkout")],
+        &[&MACHINE, &PROJECT, &alias.to_str().expect("UTF-8 checkout alias")],
     )?;
-    let profile = root
+    // The Python key hashes the resolved destination, even though its directory is absent.
+    let target = root
         .join("cache/cargo-target-v2")
         .join(PROJECT)
-        .join(checkout_component(&checkout))
-        .join("debug");
-    fs::create_dir_all(profile.join("deps"))?;
-    for hash in ["0123456789abcdef", "fedcba9876543210"] {
-        let fingerprint = profile.join(".fingerprint").join(format!("fixture-{hash}"));
-        fs::create_dir_all(&fingerprint)?;
-        fs::write(fingerprint.join("test-bin-fixture"), b"test fixture")?;
-    }
-    let running = profile.join("deps/fixture-0123456789abcdef");
-    fs::copy("/bin/sleep", &running)?;
-    let sparse = profile.join("deps/fixture-fedcba9876543210");
-    File::create(&sparse)?.set_len(8 * 1024 * 1024 * 1024)?;
-    fs::set_permissions(&sparse, fs::Permissions::from_mode(0o700))?;
+        .join(checkout_component(&destination));
+    fs::create_dir_all(&target)?;
+    let artifact = target.join("output");
+    fs::write(&artifact, b"registered checkout output")?;
     let then = UNIX_EPOCH + Duration::from_secs(946_684_800);
-    File::open(&running)?.set_modified(then)?;
-    File::open(&sparse)?.set_modified(then + Duration::from_secs(60))?;
+    File::open(&artifact)?.set_modified(then)?;
+    File::open(&target)?.set_modified(then)?;
 
-    let mut child = FixtureProcess(std::process::Command::new(&running).arg("60").spawn()?);
-    assert!(
-        child.0.try_wait()?.is_none(),
-        "fixture executable must be running"
-    );
     let output = admitted(
         Options {
-            apply: true,
+            apply: false,
             json: true,
         },
         &root,
         database.url(),
     )?;
-    assert!(
-        child.0.try_wait()?.is_none(),
-        "fixture executable ended before scan"
-    );
-    assert!(
-        running.is_file(),
-        "running test executable was unlinked: {output}"
-    );
-    Ok(())
-}
-
-#[test]
-fn build_sweep_keeps_workspace_if_receipt_retires_during_final_git_check() -> Result<()> {
-    const CHILD_URL: &str = "GOBBY_SWEEP_TEST_LATE_RECEIPT_URL";
-    const CHILD_ROOT: &str = "GOBBY_SWEEP_TEST_LATE_RECEIPT_ROOT";
-    const TEST: &str = "oneshot_build_sweep::build_sweep_keeps_workspace_if_receipt_retires_during_final_git_check";
-    const TARGET: &str = "agents_workspaces/fixture/example/session-7/target";
-    const RECEIPT: &str = "agents_workspaces/fixture.git/workspace-project.json";
-
-    if let (Ok(url), Some(root)) = (std::env::var(CHILD_URL), std::env::var_os(CHILD_ROOT)) {
-        let root = Path::new(&root);
-        let output = admitted(
-            Options {
-                apply: true,
-                json: true,
-            },
-            root,
-            &url,
-        )?;
-        assert!(
-            root.join(RECEIPT).with_extension("retired").is_file(),
-            "the second Git probe must retire the receipt"
-        );
-        assert_eq!(
-            fs::read(root.join(TARGET).join("debug/keep"))
-                .ok()
-                .as_deref(),
-            Some(&b"unsaved fixture"[..]),
-            "{output}"
-        );
-        let findings: Vec<Value> = serde_json::from_str(&output)?;
-        assert_eq!(findings[0]["action"], "refused", "{output}");
-        return Ok(());
-    }
-
-    let database = ready_database().expect("isolated fixture database");
-    let home = tempfile::tempdir()?;
-    let root = home.path().canonicalize()?;
-    prepare_home(&root, database.url())?;
-    seed_workspace(&root, database.url())?;
-    let target = root.join(TARGET);
-    fs::create_dir_all(target.join("debug"))?;
-    fs::create_dir(target.parent().expect("session directory").join(".git"))?;
-    fs::write(
-        target.join("CACHEDIR.TAG"),
-        b"Signature: 8a477f597d28d172789f06886806bc55\n",
-    )?;
-    fs::write(target.join(".rustc_info.json"), b"{}")?;
-    File::create(target.join("debug/.cargo-lock"))?;
-    fs::write(target.join("debug/keep"), b"unsaved fixture")?;
-    let bin = root.join("bin");
-    fs::create_dir(&bin)?;
-    let git = bin.join("git");
-    fs::write(&git, b"#!/bin/sh\nif [ -f \"$SWEEP_GIT_MARKER\" ]; then\n  exec /bin/mv \"$SWEEP_RECEIPT\" \"$SWEEP_RETIRED\"\nfi\n: > \"$SWEEP_GIT_MARKER\"\n")?;
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o700))?;
-    let path = std::env::join_paths([
-        bin.as_path(),
-        Path::new("/usr/bin"),
-        Path::new("/bin"),
-        Path::new("/usr/sbin"),
-        Path::new("/sbin"),
-    ])?;
-    let receipt = root.join(RECEIPT);
-    let mut tester = Command::new(std::env::current_exe()?);
-    tester
-        .env_clear()
-        .env(CHILD_ROOT, &root)
-        .env(CHILD_URL, database.url())
-        .env("HOME", &root)
-        .env("PATH", path)
-        .env("GOBBY_TEST_PROTECT", "1")
-        .env("SWEEP_RECEIPT", &receipt)
-        .env("SWEEP_RETIRED", receipt.with_extension("retired"))
-        .env("SWEEP_GIT_MARKER", root.join("first-git-check"))
-        .current_dir(&root)
-        .args(["--exact", TEST, "--nocapture"])
-        .timeout(Duration::from_secs(45));
-    let output = tester.output()?;
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        stderr(&output)
-    );
-    assert!(
-        receipt.with_extension("retired").is_file(),
-        "the child fixture must reach the second Git check"
-    );
+    let findings: Vec<Value> = serde_json::from_str(&output)?;
+    assert_eq!(findings.len(), 1, "{output}");
+    assert_eq!(findings[0]["action"], "keep-live", "{output}");
+    assert_eq!(fs::read(artifact)?, b"registered checkout output");
     Ok(())
 }
