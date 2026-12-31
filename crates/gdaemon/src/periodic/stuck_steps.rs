@@ -848,7 +848,7 @@ pub(super) async fn candidates(
                     NOT IN ('prepared', 'launch_requested', 'runtime_persisted')
               ORDER BY started_at, CASE WHEN $2 THEN active.id END",
             &[&machine, &provider_order],
-        ).await.map_err(TransactionError::from)?;
+        ).await?;
         let mut runs = Vec::with_capacity(rows.len());
         let mut manifests = HashMap::new();
         for row in rows {
@@ -895,8 +895,7 @@ pub(super) async fn coordinated(pool: &Pool, session: Uuid) -> Result<bool, RunR
              )",
                 &[&session],
             )
-            .await
-            .map_err(TransactionError::from)?;
+            .await?;
         Ok(row.try_get(0).map_err(TransactionError::from)?)
     })
     .await
