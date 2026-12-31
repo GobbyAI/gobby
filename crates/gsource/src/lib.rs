@@ -9,6 +9,7 @@ mod http {
     pub(crate) mod branches;
     pub(crate) mod commits;
     pub(crate) mod diff;
+    pub(crate) mod operator_merge;
     pub(crate) mod resolve;
     pub(crate) mod service;
     pub(crate) mod status;
@@ -106,8 +107,15 @@ impl<S: Clone + Send + Sync + NodeStatus + 'static> RouteFamily<S> for SourceCon
                 if let Ok(Ok(machine)) = machine
                     && uuid::Uuid::parse_str(&machine).is_ok()
                 {
-                    self.checkouts
-                        .get_or_init(|| http::resolve::Checkouts::new(pool, machine));
+                    self.checkouts.get_or_init(|| {
+                        let checkouts = http::resolve::Checkouts::new(pool, machine);
+                        #[cfg(unix)]
+                        let checkouts = checkouts.with_merge_resolver(
+                            ctx.extension::<merge::MergeResolverSlot>()
+                                .map(|slot| Arc::clone(slot.as_ref())),
+                        );
+                        checkouts
+                    });
                     self.status.get_or_init(StatusDispatcher::default);
                 }
             }

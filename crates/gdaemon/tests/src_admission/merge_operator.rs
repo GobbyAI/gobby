@@ -317,3 +317,88 @@ fn merge_operator_pending_order_and_file_selection_stay_in_current_checkout() ->
         Ok(())
     })
 }
+
+#[cfg(unix)]
+#[test]
+fn merge_operator_fast_forward_abort_and_unavailable_provider() -> Result<()> {
+    with_checkout_database(|pool| async move {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let git = |args: &[&str]| -> Result<String> {
+            let output = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                    "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()?;
+            anyhow::ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
+        };
+        git(&["init", "-b", "main"])?;
+        git(&["commit", "--allow-empty", "-m", "base"])?;
+        git(&["switch", "-c", "topic"])?;
+        std::fs::write(root.join("tracked.txt"), "topic\n")?;
+        git(&["add", "tracked.txt"])?;
+        git(&["commit", "-m", "topic"])?;
+        let tip = git(&["rev-parse", "HEAD"])?;
+        seed_project(&pool, PROJECT, "merge-effects", false).await?;
+        let worktree = seed_worktree(&pool, &root, PROJECT, LOCAL_MACHINE, "topic").await?;
+        arm_checkout_fence(&pool).await?;
+        let (addr, mut proxy) = stub_backend().await?;
+        let door = native_door(started_family(pool.clone()).await?, operator_state(addr)?);
+        let call = |path, body| request(Method::POST, path, &[], body);
+        let scope = json!({"project_id": PROJECT, "cwd": root});
+        for (route, message) in [
+            (APPLY, "Error: No active merge operation found."),
+            (ABORT, "Error: No active merge operation to abort."),
+        ] {
+            let result = ok_json(door.handle(call(route, scope.clone())?, PEER, false).await).await?;
+            assert_eq!(result["cli_error"], message);
+        }
+        let db = pool.get().await?;
+        let apply_id = Uuid::new_v4();
+        let seed = "INSERT INTO merge_resolutions (id,worktree_id,source_branch,target_branch,status)
+                    VALUES ($1,$2,'topic','main','pending')";
+        db.execute(seed, &[&apply_id, &worktree]).await?;
+        drop(db);
+        let applied = ok_json(door.handle(call(APPLY, scope.clone())?, PEER, false).await).await?;
+        assert_eq!(applied["resolution_id"], apply_id.to_string());
+        assert_eq!(applied["result"]["success"], true);
+        assert_eq!(applied["result"]["merge_strategy"], "ff-only");
+        assert_eq!(applied["result"]["merge_sha"], tip);
+        assert_eq!(git(&["rev-parse", "main"])?, tip);
+        assert_eq!(git(&["branch", "--show-current"])?, "topic");
+        assert!(git(&["status", "--porcelain"])?.is_empty());
+
+        let abort_id = Uuid::new_v4();
+        let conflict_id = Uuid::new_v4();
+        let db = pool.get().await?;
+        db.execute(seed, &[&abort_id, &worktree]).await?;
+        db.execute(
+            "INSERT INTO merge_conflicts (id,resolution_id,file_path) VALUES ($1,$2,'tracked.txt')",
+            &[&conflict_id, &abort_id],
+        ).await?;
+        drop(db);
+        let mut payload = scope.clone();
+        payload["file_path"] = json!("tracked.txt");
+        payload["strategy"] = json!("ai");
+        let unavailable = ok_json(door.handle(call(RESOLVE, payload)?, PEER, false).await).await?;
+        assert_eq!(unavailable["provider_unavailable"], true);
+        let db = pool.get().await?;
+        let status = db.query_one("SELECT status FROM merge_conflicts WHERE id=$1", &[&conflict_id]).await?;
+        assert_eq!(status.get::<_, &str>(0), "pending");
+        drop(db);
+        let aborted = ok_json(door.handle(call(ABORT, scope)?, PEER, false).await).await?;
+        assert_eq!(aborted["result"]["success"], true);
+        assert_eq!(aborted["resolution_id"], abort_id.to_string());
+        let db = pool.get().await?;
+        for (table, id) in [("merge_resolutions", abort_id), ("merge_conflicts", conflict_id)] {
+            let row = db.query_opt(&format!("SELECT id FROM {table} WHERE id=$1"), &[&id]).await?;
+            assert!(row.is_none(), "abort did not remove {table} row");
+        }
+        assert_eq!(git(&["rev-parse", "HEAD"])?, tip);
+        assert!(git(&["status", "--porcelain"])?.is_empty());
+        assert!(proxy.try_recv().is_err(), "merge effects reached the worker");
+        Ok(())
+    })
+}
