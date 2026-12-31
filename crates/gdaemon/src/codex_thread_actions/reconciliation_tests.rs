@@ -117,6 +117,19 @@ async fn empty_queue_requires_a_successful_history_read() {
 }
 
 #[tokio::test]
+async fn absence_does_not_clear_a_wake_whose_add_may_still_arrive() {
+    // The caller has no positive completion or worker-death evidence for the prior add.
+    witness(
+        vec![
+            Step::Queue(None, Ok(page(&[], None))),
+            Step::Turns(Ok(Vec::new())),
+        ],
+        Reconciliation::Indeterminate,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn only_the_exact_client_id_in_full_history_proves_delivery() {
     witness(
         vec![
