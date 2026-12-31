@@ -252,6 +252,36 @@ async fn review_without_pending_rows_matches_the_recording() {
 }
 
 #[tokio::test]
+async fn review_reports_service_refusal_without_printing_gateway_details() {
+    let daemon = MockDaemon::start(TOKEN).await;
+    daemon.enqueue(
+        "POST",
+        "/api/feedback/review",
+        503,
+        json!({"detail": "feedback review service is unavailable"}),
+    );
+    daemon.enqueue(
+        "POST",
+        "/api/feedback/review",
+        503,
+        json!({"detail": "synthetic private gateway detail"}),
+    );
+    let program = OperatorProgram::new();
+    for diagnostic in [
+        "Error: feedback review service is unavailable\n",
+        "Error: daemon backend unavailable (HTTP 503)\n",
+    ] {
+        let output = program
+            .run(daemon.url(), Some(TOKEN), &["feedback", "review"])
+            .await;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(text(&output.stderr), diagnostic);
+    }
+    assert_eq!(daemon.requests().len(), 2);
+}
+
+#[tokio::test]
 async fn review_dry_run_reads_and_prints_the_completed_digest() {
     let daemon = MockDaemon::start(TOKEN).await;
     let digest_route = format!("/api/feedback/review/{RUN}");
