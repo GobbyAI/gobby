@@ -350,33 +350,47 @@ fn assert_private_filemode(
     directory: &Path,
     expected: &[u8],
 ) -> anyhow::Result<()> {
-    assert_private_filemode_with_home(checkout, directory, expected, None)
+    assert_eq!(private_filemode(checkout, directory, None)?, expected);
+    Ok(())
 }
 
 #[test]
 fn held_git_view_reads_relative_config_include() -> anyhow::Result<()> {
-    assert_active_include("include", "carried.conf")
+    assert_eq!(filemode_with_include("include", "carried.conf")?, b"true\n");
+    Ok(())
 }
 
 #[test]
 fn held_git_view_reads_gitdir_config_include() -> anyhow::Result<()> {
-    assert_active_include(
-        r#"includeIf "gitdir:**/worktrees/worktree""#,
-        "carried.conf",
-    )
+    assert_eq!(
+        filemode_with_include(
+            r#"includeIf "gitdir:**/worktrees/worktree""#,
+            "carried.conf"
+        )?,
+        b"true\n",
+    );
+    Ok(())
 }
 
 #[test]
 fn held_git_view_reads_branch_config_include() -> anyhow::Result<()> {
-    assert_active_include(r#"includeIf "onbranch:feature""#, "carried.conf")
+    assert_eq!(
+        filemode_with_include(r#"includeIf "onbranch:feature""#, "carried.conf")?,
+        b"true\n",
+    );
+    Ok(())
 }
 
 #[test]
 fn held_git_view_reads_home_relative_config_include() -> anyhow::Result<()> {
-    assert_active_include("include", "~/carried.conf")
+    assert_eq!(
+        filemode_with_include("include", "~/carried.conf")?,
+        b"true\n"
+    );
+    Ok(())
 }
 
-fn assert_active_include(section: &str, include_path: &str) -> anyhow::Result<()> {
+fn filemode_with_include(section: &str, include_path: &str) -> anyhow::Result<Vec<u8>> {
     let fixture = Fixture::new()?;
     git(
         &fixture.source,
@@ -412,17 +426,16 @@ fn assert_active_include(section: &str, include_path: &str) -> anyhow::Result<()
 
     let private = private_index_dir(&fixture.home)?;
     let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
-    assert_private_filemode_with_home(&checkout, private.path(), &effective, Some(&fixture.home))
+    private_filemode(&checkout, private.path(), Some(&fixture.home))
 }
 
-fn assert_private_filemode_with_home(
+fn private_filemode(
     checkout: &HeldCheckoutGit,
     directory: &Path,
-    expected: &[u8],
     home: Option<&Path>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<u8>> {
     checkout.write_effective_config(&directory.join("effective-config"), home)?;
-    let observed = git(
+    git(
         directory,
         &[
             "config",
@@ -431,9 +444,7 @@ fn assert_private_filemode_with_home(
             "--get",
             "core.filemode",
         ],
-    )?;
-    assert_eq!(observed, expected);
-    Ok(())
+    )
 }
 
 #[tokio::test]
