@@ -13,12 +13,21 @@ use gobby_core::bootstrap::{postgres_database_url_from_bootstrap_file, read_file
 use gobby_core::child::CancelSignal;
 use gobby_core::hub_identity::ensure_personal_project;
 use gobby_maintenance::services::environment::{Hub, Profile, SETTINGS};
-use gobby_maintenance::services::{InstallTarget, Services};
+use gobby_maintenance::services::{
+    FALKOR_INSTALL_PORT, FalkorInstallConfig, FalkorInstallOutcome, InstallTarget, Services,
+    validate_falkordb_install_password,
+};
 use gobby_runtime::secrets::SecretStore;
-use gobby_runtime::{config_write, json::Json, validation::candidate::ConfigPatch};
+use gobby_runtime::{
+    config_write,
+    json::Json,
+    validation::candidate::{ConfigPatch, StoredConfig},
+};
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::Caller;
+use super::datastores::{falkordb_host, falkordb_password_patch};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::logging;
 use crate::native_pools;
@@ -80,6 +89,8 @@ enum Action {
 enum Datastore {
     Postgres,
     Qdrant,
+    #[value(name = "falkordb")]
+    FalkorDb,
 }
 
 #[derive(Debug, clap::Args)]
@@ -198,6 +209,15 @@ fn perform(action: Action) -> Result<Option<String>, String> {
                             .await
                             .map(Some)
                     }
+                    Datastore::FalkorDb => {
+                        if port.is_some() {
+                            return Err("FalkorDB uses its managed default port".into());
+                        }
+                        let outcome = installer
+                            .install_falkordb(async || hub.prepare_falkordb().await, &cancel)
+                            .await?;
+                        Ok(Some(falkordb_install_message(outcome)))
+                    }
                 }
             }
             Action::EnvironmentCheck { assets, profiles } => {
@@ -260,6 +280,38 @@ impl OperatorHub<'_> {
             .map_err(|_| "the hub's database_url cannot be used".into())
     }
 
+    async fn prepare_falkordb(&self) -> Result<FalkorInstallConfig, String> {
+        self.apply_schema(false).await?;
+        let pool = self.pool()?;
+        let store = SecretStore::new(Arc::clone(&pool), self.home.to_owned());
+        let prepared: Result<_, config_write::ConfigWriteError> = pool
+            .transaction(None, async |tx| {
+                let snapshot = config_write::locked_snapshot(tx, &store).await?;
+                let config = match falkordb_install_config(&snapshot.stored) {
+                    Ok(config) => config,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                let patch = falkordb_password_patch(&config.host, &config.password);
+                config_write::commit_in(
+                    tx,
+                    &store,
+                    &config_write::ConfigWrite {
+                        patch: &patch,
+                        expected_revision: snapshot.revision,
+                        source: "cli",
+                        allow_internal: false,
+                        namespace: None,
+                    },
+                )
+                .await?;
+                Ok(Ok(config))
+            })
+            .await;
+        prepared
+            .map_err(|_| "Could not write FalkorDB configuration to the hub")?
+            .map_err(str::to_owned)
+    }
+
     async fn publish_qdrant(&self, port: u16) -> Result<String, String> {
         let pool = self.pool()?;
         let store = SecretStore::new(Arc::clone(&pool), self.home.to_owned());
@@ -307,6 +359,63 @@ impl OperatorHub<'_> {
             .await;
         written.map_err(|_| "Could not write Qdrant configuration to the hub".into())
     }
+}
+
+fn falkordb_install_config(stored: &StoredConfig) -> Result<FalkorInstallConfig, &'static str> {
+    const PASSWORD: &str = "databases.falkordb.password";
+    let configured = stored.overrides.iter().any(|(key, _)| {
+        matches!(
+            key.as_str(),
+            "databases.falkordb.host" | "databases.falkordb.port" | PASSWORD
+        )
+    });
+    let password = if configured {
+        let binding = stored
+            .bindings
+            .get(PASSWORD)
+            .ok_or("Stored FalkorDB configuration requires a SecretStore password reference")?;
+        let password = binding
+            .plaintext
+            .as_deref()
+            .ok_or("The stored FalkorDB secret is missing")?;
+        validate_falkordb_install_password(password)?;
+        password.to_owned()
+    } else {
+        format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+    };
+    Ok(FalkorInstallConfig {
+        host: falkordb_host(stored).to_owned(),
+        password,
+        generated: !configured,
+    })
+}
+
+fn falkordb_install_message(outcome: FalkorInstallOutcome) -> String {
+    let mut message = String::from("FalkorDB installed (docker mode)");
+    if let Some(password) = outcome.generated_password {
+        message.push_str(&format!("\n  Generated FalkorDB password: {password}"));
+    } else {
+        message.push_str("\n  Reusing existing FalkorDB password from config_store");
+    }
+    message.push_str(&format!(
+        "\n  Redis: redis://127.0.0.1:{FALKOR_INSTALL_PORT}\n  Browser: http://localhost:13000\n  Compose: {}",
+        outcome.manifest.display()
+    ));
+    let other_services: Vec<_> = outcome
+        .reconciliation
+        .changed_services
+        .iter()
+        .filter(|name| name.as_str() != Profile::FalkorDb.name())
+        .map(String::as_str)
+        .collect();
+    if outcome.reconciliation.had_deployed_manifest && !other_services.is_empty() {
+        message.push_str(&format!(
+            "\nManaged Compose definitions changed for {}; restart required to apply them.",
+            other_services.join(", ")
+        ));
+    }
+    message.push_str("\n\nRestart the daemon to apply: gobby restart");
+    message
 }
 
 async fn qdrant_install_message(

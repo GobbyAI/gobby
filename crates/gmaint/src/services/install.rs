@@ -176,14 +176,18 @@ impl Services {
         Ok(lock)
     }
 
-    async fn check_install_docker(&self) -> Result<(), String> {
+    pub(super) async fn check_install_docker(&self) -> Result<(), String> {
         match compose::install_refusal(&self.environment, &self.home, self.limits.query).await {
             Some(reason) => Err(reason),
             None => Ok(()),
         }
     }
 
-    fn install_assets(&self, home: &HeldFolder, services: &Path) -> Result<HeldFolder, String> {
+    pub(super) fn install_assets(
+        &self,
+        home: &HeldFolder,
+        services: &Path,
+    ) -> Result<HeldFolder, String> {
         if self.assets != services {
             return Err(
                 "Managed install assets must be in the Gobby home services directory".into(),
@@ -194,7 +198,9 @@ impl Services {
     }
 }
 
-fn read_bootstrap(home: &HeldFolder) -> Result<(Mapping, environment::Bootstrap), String> {
+pub(super) fn read_bootstrap(
+    home: &HeldFolder,
+) -> Result<(Mapping, environment::Bootstrap), String> {
     let mut file = home.open(OsStr::new("bootstrap.yaml"))
         .map_err(|_| "Local bootstrap must name an existing files_home. Run `gobby install --files-home <absolute-dir>`.")?;
     let metadata = file
