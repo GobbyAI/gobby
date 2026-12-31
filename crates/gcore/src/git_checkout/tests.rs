@@ -592,6 +592,64 @@ async fn held_git_layout_accepts_relative_worktree_extensions() -> anyhow::Resul
 }
 
 #[tokio::test]
+async fn registered_partial_clone_preserves_promisor_config() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let clone = fixture.home.join("blobless");
+    let origin = format!("file://{}", fixture.source.display());
+    git(
+        &fixture.source,
+        &["config", "uploadpack.allowFilter", "true"],
+    )?;
+    git(
+        &fixture.source,
+        &[
+            "clone",
+            "--quiet",
+            "--no-checkout",
+            "--filter=blob:none",
+            &origin,
+            clone.to_str().expect("utf-8 fixture path"),
+        ],
+    )?;
+    let oid = String::from_utf8(git(&fixture.source, &["rev-parse", "HEAD:tracked.txt"])?)?;
+    let objects = git(
+        &clone,
+        &["rev-list", "--objects", "--missing=print", "HEAD"],
+    )?;
+    let missing = format!("?{}", oid.trim());
+    assert!(
+        String::from_utf8(objects)?
+            .lines()
+            .any(|line| line == missing)
+    );
+
+    git(&clone, &["config", "filter.fixture.clean", "false"])?;
+    let checkout = HeldCheckoutGit::open(&clone, File::open(&clone)?)?;
+    let private = private_index_dir(&fixture.home)?;
+    let config = private.path().join("effective-config");
+    checkout.write_effective_config(&config).await?;
+    let config_name = config.to_str().expect("utf-8 fixture path");
+    for key in [
+        "remote.origin.url",
+        "remote.origin.promisor",
+        "remote.origin.partialclonefilter",
+    ] {
+        let expected = git(&clone, &["config", "--get", key])?;
+        let actual = anyhow::Context::with_context(
+            git(
+                private.path(),
+                &["config", "--file", config_name, "--get", key],
+            ),
+            || format!("carry {key} from the registered partial clone"),
+        )?;
+        assert_eq!(actual, expected, "{key}");
+    }
+    let settings = git(private.path(), &["config", "--file", config_name, "--list"])?;
+    assert!(!String::from_utf8(settings)?.contains("filter.fixture.clean"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn held_git_layout_refuses_an_unknown_version_one_extension() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     append(
