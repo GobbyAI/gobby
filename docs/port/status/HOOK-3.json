@@ -2,6 +2,11 @@
   "chunk": "HOOK-3",
   "rows": [
     {
+      "row": "HTTP POST /api/hooks/execute",
+      "status": "done",
+      "evidence": "red 38cd334f8d99734b70dc2878476673bf9fca47bc green c28c95c4f34b6bbd24b11528810aa0efff03ad9d (route); red e0485e1778aaa9a62f25b53786f69f66cacf36f6 green 4eee99d9a57efbc045d1aa505b41b0e6a16057dc (door composition, #26884, run R23395-4932: 109 of 109). Native by default since e83580ae36edc5c7ca0d8f8483ff2c020b382f12 (#27100). test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^hooks_ingress::/)'"
+    },
+    {
       "row": "HTTP POST /api/nodes/hooks/replay",
       "status": "done",
       "evidence": "red 5cc62c7e7c3f5df4149a77ad99254098c5d0a656 green 071b629691fbbba6d9aba1f334a7d6a9ad8b87b8 (decision); red 2d4ec458ec0ce13934b562f9ab13f41d79e6d437 green 5300868d1bb3612227e06b031e7d59ddebda25d8 (route, #26883, run GREEN 4928: every hooks_node_door, hooks_replay and hooks_receipts test passed). The hub and node pair test belongs to #26065. test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^hooks_(node_door|replay)::/)'"
