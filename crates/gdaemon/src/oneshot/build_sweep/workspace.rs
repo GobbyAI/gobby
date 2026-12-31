@@ -15,6 +15,10 @@ use super::fs::{self, Entries, Identity};
 use super::hub::Workspace;
 use super::{Clock, Finding, age};
 
+#[cfg(test)]
+#[path = "workspace_tests.rs"]
+mod tests;
+
 const TAG: &str = "CACHEDIR.TAG";
 const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n";
 const RUSTC: &str = ".rustc_info.json";

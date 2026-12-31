@@ -9,6 +9,10 @@ use rustix::fs::{AtFlags, Dev, FileType, fstat, unlinkat};
 use super::fs::{self, Entries, Identity};
 use super::{Clock, Finding, age};
 
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+mod tests;
+
 const QUIET_SECONDS: i64 = 24 * 60 * 60;
 const BUDGET: u64 = 8 * 1024 * 1024 * 1024;
 const LINK: &str = "symbolic link, not followed";
