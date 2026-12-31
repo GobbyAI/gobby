@@ -146,6 +146,7 @@ enum Guard {
     StaleBeforeSend,
     RevokedBeforeSend,
     ReboundBeforeReply,
+    SettlementWriteFails,
     UnsafeTarget,
     ForeignRoot,
     OwnerNodeKey,
@@ -238,6 +239,14 @@ async fn call_with_peer(
                     } else {
                         if matches!(guard, Guard::ReboundBeforeReply) {
                             rotate_lease(db).await?;
+                        }
+                        if matches!(guard, Guard::SettlementWriteFails) {
+                            db.client
+                                .batch_execute(
+                                    "ALTER TABLE worktrees ADD CONSTRAINT reject_merge_settlement \
+                                     CHECK (status IS DISTINCT FROM 'merged') NOT VALID",
+                                )
+                                .await?;
                         }
                         receiver.resolve(peer_reply(&frame, &input["script"]["result"], guard)?);
                     }
@@ -348,13 +357,18 @@ async fn run_case(db: &TestDb, case: &Value, guard: Guard) -> Result<()> {
     ) {
         let expected_count = usize::from(matches!(
             guard,
-            Guard::WrongReply | Guard::MissingSha | Guard::InvalidSha | Guard::ReboundBeforeReply
+            Guard::WrongReply
+                | Guard::MissingSha
+                | Guard::InvalidSha
+                | Guard::ReboundBeforeReply
+                | Guard::SettlementWriteFails
         ));
         let (code, stage) = match guard {
             Guard::WrongReply | Guard::MissingSha | Guard::InvalidSha => {
                 ("invalid_reply", Some("partial"))
             }
             Guard::ReboundBeforeReply => ("write_authority_lost", Some("partial")),
+            Guard::SettlementWriteFails => ("workspace_settlement_failed", Some("partial")),
             Guard::StaleBeforeSend | Guard::RevokedBeforeSend => {
                 ("write_authority_lost", Some("none"))
             }
@@ -482,6 +496,7 @@ async fn remote_merge_checks_authority_and_replies() -> Result<()> {
         Guard::StaleBeforeSend,
         Guard::RevokedBeforeSend,
         Guard::ReboundBeforeReply,
+        Guard::SettlementWriteFails,
         Guard::UnsafeTarget,
         Guard::ForeignRoot,
         Guard::OwnerNodeKey,
