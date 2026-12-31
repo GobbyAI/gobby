@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, to_bytes},
-    http::{Method, Request},
+    http::{Method, Request, header::CONTENT_TYPE},
 };
 use gobby_agents::AgentsFamily;
 use gobby_core::{
@@ -26,8 +26,12 @@ async fn run_detail_matches_python() -> Result<(), TestError> {
     replay(
         include_str!("../../../tests/contracts/v3/seeds/agents_http_run_detail.sql"),
         [
-            include_str!("../../../tests/contracts/v3/agents_http_run_detail.json"),
-            include_str!("../../../tests/contracts/v3/agents_http_run_detail_unknown.json"),
+            serde_json::from_str(include_str!(
+                "../../../tests/contracts/v3/agents_http_run_detail.json"
+            ))?,
+            serde_json::from_str(include_str!(
+                "../../../tests/contracts/v3/agents_http_run_detail_unknown.json"
+            ))?,
         ],
     )
     .await
@@ -38,14 +42,37 @@ async fn run_name_matches_python() -> Result<(), TestError> {
     replay(
         include_str!("../../../tests/contracts/v3/seeds/agents_http_run_name.sql"),
         [
-            include_str!("../../../tests/contracts/v3/agents_http_run_name.json"),
-            include_str!("../../../tests/contracts/v3/agents_http_run_name_unknown.json"),
+            serde_json::from_str(include_str!(
+                "../../../tests/contracts/v3/agents_http_run_name.json"
+            ))?,
+            serde_json::from_str(include_str!(
+                "../../../tests/contracts/v3/agents_http_run_name_unknown.json"
+            ))?,
         ],
     )
     .await
 }
 
-async fn replay(seed: &'static str, recordings: [&str; 2]) -> Result<(), TestError> {
+#[tokio::test]
+async fn malformed_and_missing_run_references_match_python() -> Result<(), TestError> {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/agent_run_http_errors.json"
+    ))?;
+    replay(
+        "",
+        fixture["cases"]
+            .as_array()
+            .expect("recorded HTTP cases")
+            .iter()
+            .cloned(),
+    )
+    .await
+}
+
+async fn replay(
+    seed: &'static str,
+    recordings: impl IntoIterator<Item = Value>,
+) -> Result<(), TestError> {
     let (database, pool) = tokio::task::spawn_blocking(move || {
         let url = database_url_for_tests()?;
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
@@ -94,8 +121,7 @@ async fn replay(seed: &'static str, recordings: [&str; 2]) -> Result<(), TestErr
     let family = AgentsFamily::new();
     <AgentsFamily as RouteFamily<()>>::start(&family, &context).await?;
 
-    for source in recordings {
-        let recording: Value = serde_json::from_str(source)?;
+    for recording in recordings {
         let path = recording["request"]["path"]
             .as_str()
             .expect("recorded path");
@@ -121,8 +147,16 @@ async fn replay(seed: &'static str, recordings: [&str; 2]) -> Result<(), TestErr
         .await
         .expect_err("the native family answers the claimed request");
         assert_eq!(recording["response"]["status"], response.status().as_u16());
+        let content_type = recording["response"]["content_type"].as_str();
+        if let Some(expected) = content_type {
+            assert_eq!(response.headers()[CONTENT_TYPE], expected, "{path}");
+        }
         let body = to_bytes(response.into_body(), usize::MAX).await?;
-        let actual: Value = serde_json::from_slice(&body)?;
+        let actual = if content_type.is_some_and(|kind| kind.starts_with("text/plain")) {
+            Value::String(String::from_utf8(body.to_vec())?)
+        } else {
+            serde_json::from_slice(&body)?
+        };
         assert_eq!(actual, recording["response"]["body"], "{path}");
     }
     drop(family);

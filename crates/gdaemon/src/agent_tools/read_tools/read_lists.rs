@@ -296,3 +296,14 @@ async fn claims(
     }
     Ok(by_session)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn compact_page_counts_bytes_like_python_ascii_json() {
+        let row = json!({"row": "\u{7f}é🙂"});
+        assert_eq!(super::pretty_ascii_len(&row), 39);
+    }
+}

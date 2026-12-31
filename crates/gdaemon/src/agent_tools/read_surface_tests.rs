@@ -73,10 +73,10 @@ struct Fixture {
 
 impl Fixture {
     async fn open() -> Result<Self> {
-        Self::with_remote(false).await
+        Self::with_remote(None).await
     }
 
-    async fn with_remote(remote: bool) -> Result<Self> {
+    async fn with_remote(reported_run: Option<Uuid>) -> Result<Self> {
         tokio::task::spawn_blocking(move || {
             let url = database_url_for_tests()?;
             let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
@@ -130,7 +130,7 @@ impl Fixture {
                 acquire_timeout: Duration::from_secs(5),
             })?);
             let mut extensions = Extensions::default();
-            if remote {
+            if let Some(reported_run) = reported_run {
                 client.batch_execute(&format!(
                     "INSERT INTO machines (id, owner_user_id) VALUES ('{REMOTE_MACHINE}', '{USER}');
                      INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, last_activity)
@@ -147,7 +147,7 @@ impl Fixture {
                 store.record_tail(
                     &REMOTE_TERMINAL.to_string(),
                     &REMOTE_MACHINE.to_string(),
-                    &REMOTE_RUN.to_string(),
+                    &reported_run.to_string(),
                     "synthetic remote line one\nsynthetic remote line two\n".to_owned(),
                 );
                 extensions.insert(store);
@@ -215,7 +215,7 @@ async fn get_agent_live_output_matches_python() -> Result<()> {
 
 #[tokio::test]
 async fn get_agent_live_output_matches_reported_remote_tail() -> Result<()> {
-    let fixture = Fixture::with_remote(true).await?;
+    let fixture = Fixture::with_remote(Some(REMOTE_RUN)).await?;
     let vector = case(REMOTE_OUTPUT_CASES, "remote-live-output-stored-tail")?;
     let mut expected = vector["expect"]["result"].clone();
     expected["run_id"] = json!(REMOTE_RUN);
@@ -224,6 +224,19 @@ async fn get_agent_live_output_matches_reported_remote_tail() -> Result<()> {
         .call("get_agent_live_output", json!({"run_id": REMOTE_RUN}))
         .await?;
     assert_eq!(actual, expected);
+    fixture.close()
+}
+
+#[tokio::test]
+async fn get_agent_live_output_omits_tail_reported_for_another_run() -> Result<()> {
+    let fixture = Fixture::with_remote(Some(CAPTURED)).await?;
+    let actual = fixture
+        .call("get_agent_live_output", json!({"run_id": REMOTE_RUN}))
+        .await?;
+    assert_eq!(actual["run_id"], json!(REMOTE_RUN));
+    assert_eq!(actual["live_output"]["available"], true);
+    assert_eq!(actual["live_output"]["content"], "");
+    assert_eq!(actual["live_output"]["char_count"], 0);
     fixture.close()
 }
 
@@ -246,6 +259,51 @@ async fn get_agent_result_matches_python() -> Result<()> {
     }
     expected["capture"]["capture_id"] = json!(RESULT_CAPTURE);
     assert_eq!(actual, expected);
+    fixture.close()
+}
+
+#[tokio::test]
+async fn get_agent_result_skips_checkouts_owned_by_another_machine() -> Result<()> {
+    const TASK: Uuid = Uuid::from_u128(15);
+    const WORKTREE: Uuid = Uuid::from_u128(16);
+    const CLONE: Uuid = Uuid::from_u128(17);
+
+    let fixture = Fixture::open().await?;
+    let checkout_parent = tempfile::tempdir()?;
+    let checkout_path = checkout_parent.path().join("unavailable-checkout");
+    let database_url = fixture.database.url().to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let path = checkout_path.to_str().context("fixture path")?;
+        let mut client = connect_readwrite_without_grant(&database_url)?;
+        client.batch_execute(&format!(
+            "INSERT INTO machines (id, owner_user_id) VALUES ('{REMOTE_MACHINE}', '{USER}');
+             INSERT INTO tasks (id, project_id, title, seq_num)
+               VALUES ('{TASK}', '{PROJECT}', 'Fixture task', 1);"
+        ))?;
+        client.execute(
+            "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path, status)
+             VALUES ($1, $2, $3, 'fixture-worktree', $4, 'active')",
+            &[&WORKTREE, &PROJECT, &REMOTE_MACHINE, &path],
+        )?;
+        client.execute(
+            "INSERT INTO clones (id, project_id, machine_id, branch_name, clone_path, status)
+             VALUES ($1, $2, $3, 'fixture-clone', $4, 'active')",
+            &[&CLONE, &PROJECT, &REMOTE_MACHINE, &path],
+        )?;
+        client.batch_execute(&format!(
+            "UPDATE agent_runs SET task_id = '{TASK}', worktree_id = '{WORKTREE}' WHERE id = '{CAPTURED}';
+             UPDATE agent_runs SET task_id = '{TASK}', clone_id = '{CLONE}' WHERE id = '{COMPLETED}';"
+        ))?;
+        Ok(())
+    }).await??;
+
+    for run_id in [CAPTURED, COMPLETED] {
+        let actual = fixture
+            .call("get_agent_result", json!({"run_id": run_id}))
+            .await?;
+        assert_eq!(actual["success"], true, "{run_id}");
+        assert_eq!(actual["dirty_paths"], json!([]), "{run_id}");
+    }
     fixture.close()
 }
 
