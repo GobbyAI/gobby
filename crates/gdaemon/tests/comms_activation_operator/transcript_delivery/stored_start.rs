@@ -103,11 +103,40 @@ async fn an_attachment_to_an_empty_transcript_has_a_known_start() -> Result<()> 
     Ok(())
 }
 
-/// Row 25: until a new owner has restored a chat, the session its stored target names answers a
-/// retryable error, so no pass moves past its replies. A session without a target, and one
-/// whose channel is disabled, go on.
+/// Starts the channel as it is stored, which restores its chats.
+async fn start_stored_channel(rig: &Rig, owner: &CommsActivation, name: &str) -> Result<()> {
+    let stored = store::channel_by_name(&rig.pool, name)
+        .await?
+        .context("stored transcript channel")?;
+    owner
+        .operator_io()
+        .context("restarted native operator")?
+        .start_channel(&stored)
+        .await
+        .map_err(sink_failure)
+}
+
+/// Leaves the stored target without a start, as a writer that knows none does.
+async fn forget_start(rig: &Rig, channel: &ChannelConfig) -> Result<()> {
+    let changed = rig
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE comms_channels SET config_json = config_json - 'telegram_agent_target_starts' \
+             WHERE id = $1",
+            &[&channel.id],
+        )
+        .await?;
+    assert_eq!(changed, 1, "the stored channel");
+    Ok(())
+}
+
+/// Row 25: a new owner that has not restored a chat yet answers the start from the stored
+/// target, so a channel that never comes up holds no pass. A session without a target, and
+/// one whose channel is disabled, have no start.
 #[tokio::test]
-async fn a_new_owner_reads_no_start_before_it_restored_the_chat() -> Result<()> {
+async fn a_new_owner_answers_a_start_before_it_restored_the_chat() -> Result<()> {
     let (rig, telegram, session, channel) = attached_at_size(500).await?;
     let project = rig.project().await?;
     let unattached = rig.session(project, "active", "codex", None).await?;
@@ -116,14 +145,17 @@ async fn a_new_owner_reads_no_start_before_it_restored_the_chat() -> Result<()> 
     let restarted = restart_transcript_owner(&rig, &telegram)?;
     let mirror = restarted.new_transcript_mirror();
     let session_id = session.to_string();
-    let early = mirror.transcript_mirror_start_offset(&session_id).await;
-    assert!(matches!(early, Err(MirrorError::Failed(_))), "{early:?}");
+    let early = mirror
+        .transcript_mirror_start_offset(&session_id)
+        .await?
+        .context("the stored target has a start")?;
+    assert_eq!((early.offset, early.expired), (500, false));
     let other = mirror
         .transcript_mirror_start_offset(&unattached.to_string())
         .await?;
     assert_eq!(other, None, "a session no target names");
 
-    for (enabled, waits) in [(false, false), (true, true)] {
+    for (enabled, start) in [(false, None), (true, Some(500))] {
         rig.pool
             .get()
             .await?
@@ -132,24 +164,198 @@ async fn a_new_owner_reads_no_start_before_it_restored_the_chat() -> Result<()> 
                 &[&channel.id, &enabled],
             )
             .await?;
-        let answer = mirror.transcript_mirror_start_offset(&session_id).await;
-        assert_eq!(answer.is_err(), waits, "enabled {enabled}: {answer:?}");
+        let answer = mirror.transcript_mirror_start_offset(&session_id).await?;
+        assert_eq!(
+            answer.map(|known| known.offset),
+            start,
+            "enabled {enabled}"
+        );
     }
 
-    let stored = store::channel_by_name(&rig.pool, &channel.name)
-        .await?
-        .context("enabled transcript channel")?;
-    restarted
-        .operator_io()
-        .context("restarted native operator")?
-        .start_channel(&stored)
-        .await
-        .map_err(sink_failure)?;
+    start_stored_channel(&rig, &restarted, &channel.name).await?;
     let known = mirror
         .transcript_mirror_start_offset(&session_id)
         .await?
         .context("the restored holder has a start")?;
     assert_eq!((known.offset, known.expired), (500, false));
+    restarted.runtime().stop().await;
+    Ok(())
+}
+
+/// While the chat is not restored, a reply reaches no owner: the answer says so, which keeps
+/// the later replies of the pass behind it. Once the channel is up it is sent once.
+#[tokio::test]
+async fn a_reply_to_a_chat_that_is_not_restored_yet_reaches_no_owner() -> Result<()> {
+    let (rig, telegram, session, channel) = attached_at_size(500).await?;
+    rig.activation.runtime().stop().await;
+
+    let restarted = restart_transcript_owner(&rig, &telegram)?;
+    let mirror = restarted.new_transcript_mirror();
+    let session_id = session.to_string();
+    let order = block_order(0);
+    let sent = mirror
+        .mirror_session_message(&session_id, "turn-b#0", "synthetic", Some(&order))
+        .await;
+    assert_eq!(sent, Err(MirrorError::SeamUnavailable), "send");
+    let held = mirror
+        .hold_transcript_message(&session_id, "turn-b#0", "synthetic", &order)
+        .await;
+    assert_eq!(held, Err(MirrorError::SeamUnavailable), "hold");
+    assert!(telegram.calls("sendMessage").is_empty());
+
+    start_stored_channel(&rig, &restarted, &channel.name).await?;
+    for _ in 0..2 {
+        mirror
+            .mirror_session_message(&session_id, "turn-b#0", "synthetic", Some(&order))
+            .await?;
+    }
+    assert_eq!(telegram.calls("sendMessage").len(), 1);
+    restarted.runtime().stop().await;
+    Ok(())
+}
+
+/// A stored target without a start begins at the end of the transcript, which is stored at
+/// once, so a later read and the restore keep it although the transcript has grown.
+#[tokio::test]
+async fn a_stored_target_without_a_start_keeps_the_first_end_it_is_given() -> Result<()> {
+    let (rig, telegram, session, channel) = attached_at_size(500).await?;
+    rig.activation.runtime().stop().await;
+    forget_start(&rig, &channel).await?;
+
+    let restarted = restart_transcript_owner(&rig, &telegram)?;
+    let mirror = restarted.new_transcript_mirror();
+    let session_id = session.to_string();
+    let first = mirror
+        .transcript_mirror_start_offset(&session_id)
+        .await?
+        .context("the stored target has a start")?;
+    assert_eq!((first.offset, first.expired), (500, false));
+    let conversation = format!("dm:{CHAT}");
+    let start = rig.config(&channel).await?["telegram_agent_target_starts"][&conversation].clone();
+    assert_eq!(start["session"], json!(session));
+    assert_eq!(start["offset"], 500, "the new start is stored at once");
+
+    let transcript = rig.home.path().canonicalize()?.join("attached.jsonl");
+    std::fs::write(&transcript, vec![b'x'; 900])?;
+    let again = mirror.transcript_mirror_start_offset(&session_id).await?;
+    assert_eq!(again.map(|known| known.offset), Some(500), "before");
+    start_stored_channel(&rig, &restarted, &channel.name).await?;
+    let restored = mirror.transcript_mirror_start_offset(&session_id).await?;
+    assert_eq!(restored.map(|known| known.offset), Some(500), "restored");
+    restarted.runtime().stop().await;
+    Ok(())
+}
+
+/// A start that cannot be read or stored fails the read, which the next pass repeats. It is
+/// never answered as "no attachment".
+#[tokio::test]
+async fn a_start_that_cannot_be_read_or_stored_fails_the_read() -> Result<()> {
+    let (rig, telegram, session, channel) = attached_at_size(500).await?;
+    rig.activation.runtime().stop().await;
+
+    let restarted = restart_transcript_owner(&rig, &telegram)?;
+    let mirror = restarted.new_transcript_mirror();
+    let session_id = session.to_string();
+    let root = rig.home.path().canonicalize()?;
+    let (transcript, away) = (root.join("attached.jsonl"), root.join("away.jsonl"));
+    std::fs::rename(&transcript, &away)?;
+    let unreadable = mirror.transcript_mirror_start_offset(&session_id).await;
+    assert!(
+        matches!(unreadable, Err(MirrorError::Failed(_))),
+        "{unreadable:?}"
+    );
+    std::fs::rename(&away, &transcript)?;
+    let known = mirror.transcript_mirror_start_offset(&session_id).await?;
+    assert_eq!(known.map(|known| known.offset), Some(500), "readable again");
+
+    forget_start(&rig, &channel).await?;
+    fixture_schema_change(
+        &rig,
+        format!(
+            "ALTER TABLE comms_channels ADD CONSTRAINT refuse_transcript_start CHECK \
+             (id <> '{}'::uuid OR config_json #>> \
+                 '{{telegram_agent_target_starts,dm:{CHAT}}}' IS NULL)",
+            channel.id,
+        ),
+    )
+    .await?;
+    let refused = mirror.transcript_mirror_start_offset(&session_id).await;
+    assert!(
+        matches!(refused, Err(MirrorError::Failed(_))),
+        "{refused:?}"
+    );
+    fixture_schema_change(
+        &rig,
+        "ALTER TABLE comms_channels DROP CONSTRAINT refuse_transcript_start".to_owned(),
+    )
+    .await?;
+    let stored = mirror.transcript_mirror_start_offset(&session_id).await?;
+    assert_eq!(stored.map(|known| known.offset), Some(500), "stored again");
+    let start =
+        rig.config(&channel).await?["telegram_agent_target_starts"][&format!("dm:{CHAT}")].clone();
+    assert_eq!(start["offset"], 500);
+    restarted.runtime().stop().await;
+    Ok(())
+}
+
+/// A start read that waits for the gate behind a detach finds the target gone and does not
+/// write it back.
+#[tokio::test]
+async fn a_start_read_after_a_detach_leaves_the_target_cleared() -> Result<()> {
+    let (rig, telegram, session, channel) = attached_at_size(500).await?;
+    let project = serde_json::from_value(channel.config_json["operator_project_id"].clone())?;
+    rig.activation.runtime().stop().await;
+    forget_start(&rig, &channel).await?;
+
+    let restarted = restart_transcript_owner(&rig, &telegram)?;
+    let mirror = restarted.new_transcript_mirror();
+    let session_id = session.to_string();
+    let operator = restarted.operator_io().context("restarted operator")?;
+    let tools = binding_registry(operator)?;
+    let mut connection = rig.pool.get().await?;
+    let locker = backend_pid(&connection).await?;
+    let transaction = connection.transaction().await?;
+    transaction
+        .query_one(
+            "SELECT id FROM comms_channels WHERE id = $1 FOR UPDATE",
+            &[&channel.id],
+        )
+        .await?;
+
+    // The restore holds the gate while it waits to store the missing start.
+    let start = start_stored_channel(&rig, &restarted, &channel.name);
+    tokio::pin!(start);
+    tokio::select! {
+        blocked = wait_until_blocks(&rig, locker) => blocked?,
+        finished = &mut start => anyhow::bail!("restored without storing a start: {finished:?}"),
+    }
+    let detach = tools.call(
+        "gobby-communications",
+        "detach_conversation",
+        binding_context(&rig, project, session),
+        json!({"channel": channel.name, "conversation_id": format!("dm:{CHAT}")}),
+    );
+    tokio::pin!(detach);
+    let read = mirror.transcript_mirror_start_offset(&session_id);
+    tokio::pin!(read);
+    // The gate is fair, so the detach that queues first also ends first.
+    let queued = std::time::Duration::from_millis(500);
+    let early = tokio::time::timeout(queued, &mut detach).await;
+    assert!(early.is_err(), "the detach waits for the gate: {early:?}");
+    let early = tokio::time::timeout(queued, &mut read).await;
+    assert!(early.is_err(), "the read waits for the gate: {early:?}");
+    transaction.commit().await?;
+    drop(connection);
+
+    let (started, detached, answer) = tokio::join!(start, detach, read);
+    started?;
+    let detached = detached?;
+    assert_ne!(detached["success"], json!(false), "{detached}");
+    assert_eq!(answer?, None, "the chat is gone");
+    assert_eq!(
+        rig.config(&channel).await?["telegram_agent_targets"],
+        json!({})
+    );
     restarted.runtime().stop().await;
     Ok(())
 }

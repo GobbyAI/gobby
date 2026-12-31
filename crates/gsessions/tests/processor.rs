@@ -3270,8 +3270,10 @@ struct FakeMirror {
     /// A message whose delivery never answers, and the signal that it was asked for.
     unanswered: Mutex<Option<String>>,
     asked: tokio::sync::Notify,
-    /// While nonzero, the owner refuses every send, hold and ledger retry.
+    /// How many more sends, holds and ledger retries do not reach the owner.
     refusing: Arc<AtomicUsize>,
+    /// The start read never answers.
+    start_silent: Mutex<bool>,
     /// What the pass had waited before each call. Every call adds 1 ms.
     waits: Arc<Mutex<Vec<Duration>>>,
 }
@@ -3285,10 +3287,13 @@ impl FakeMirror {
     }
 
     fn admit(&self) -> Result<(), MirrorError> {
-        if self.refusing.load(Ordering::SeqCst) == 0 {
-            Ok(())
-        } else {
-            Err(MirrorError::SeamUnavailable)
+        let fewer = |left: usize| left.checked_sub(1);
+        match self
+            .refusing
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, fewer)
+        {
+            Ok(_) => Err(MirrorError::SeamUnavailable),
+            Err(_) => Ok(()),
         }
     }
 }
@@ -3329,6 +3334,10 @@ impl TranscriptMirror for FakeMirror {
     ) -> Effect<'a, Option<MirrorStart>> {
         Box::pin(async move {
             self.record(json!(["floor", session_id]));
+            let silent = *self.start_silent.lock().unwrap();
+            if silent {
+                std::future::pending::<()>().await;
+            }
             if *self.start_unknown.lock().unwrap() {
                 return Err(MirrorError::SeamUnavailable);
             }
@@ -3501,6 +3510,26 @@ impl MirrorFixture {
         }
         let trace = self.take_trace();
         mirror_block_calls(&trace).into_iter().cloned().collect()
+    }
+
+    /// Two passes that cannot read the start: each fails, sends nothing and moves nothing.
+    async fn poll_without_start(&self, processor: &Processor) {
+        self.know_start(false);
+        self.take_trace();
+        fs::create_dir_all(self.cache()).unwrap();
+        let files = || -> Vec<_> {
+            let paths = position_files(&self.cache()).into_iter();
+            paths.map(|path| fs::read(path).unwrap()).collect()
+        };
+        let (state, saved) = (processor.state(SESSION), files());
+        for _ in 0..2 {
+            let pass = processor.process(SESSION, false).await;
+            assert!(pass.is_err(), "a pass without a start fails: {pass:?}");
+        }
+        assert!(mirror_block_calls(&self.take_trace()).is_empty());
+        assert_eq!(processor.state(SESSION), state);
+        assert_eq!(files(), saved, "the saved position");
+        self.know_start(true);
     }
 
     /// The offset of the saved mirror position.
@@ -3874,10 +3903,10 @@ fn delivery_calls(trace: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
-/// A reply whose send and hold the owner both refused is kept. The next pass holds it once,
-/// before the ledger retry that sends it, and needs no new transcript line for that.
+/// A reply whose send and hold both missed the owner is kept. The next pass sends it once,
+/// after the ledger retry, and needs no new transcript line for that.
 #[tokio::test]
-async fn a_reply_refused_twice_is_held_once_by_the_next_pass() {
+async fn a_reply_refused_twice_is_sent_once_by_the_next_pass() {
     let mirror = FakeMirror::default();
     let refusing = mirror.refusing.clone();
     let fixture = MirrorFixture::new("", Some(mirror), false);
@@ -3889,7 +3918,7 @@ async fn a_reply_refused_twice_is_held_once_by_the_next_pass() {
         delivery_calls(fixture.take_trace())
     };
 
-    refusing.store(1, Ordering::SeqCst);
+    refusing.store(usize::MAX, Ordering::SeqCst);
     fixture.append(&mirror_record("assistant", "kept", &["first", "second"]));
     fixture.append(&mirror_record("user", "close-kept", &["Continue"]));
     let retry = json!(["retry", SESSION]);
@@ -3906,64 +3935,57 @@ async fn a_reply_refused_twice_is_held_once_by_the_next_pass() {
     assert_eq!(
         pass("the owner answers again").await,
         [
-            block_call("hold", &id, &first, 0, "first"),
-            block_call("hold", &id, &id, 1, "second"),
             retry.clone(),
+            block_call("mirror", &id, &first, 0, "first"),
+            block_call("mirror", &id, &id, 1, "second"),
         ]
     );
     assert_eq!(pass("nothing is left").await, [retry]);
 }
 
-/// A later reply waits behind a kept one, so both reach the ledger in transcript order.
+/// A later reply waits behind one that did not reach the owner, also when the owner can be
+/// reached again before the pass ends. So the chat gets both in transcript order.
 #[tokio::test]
 async fn a_later_reply_does_not_overtake_a_kept_one() {
     let mirror = FakeMirror::default();
     let refusing = mirror.refusing.clone();
     let fixture = MirrorFixture::new("", Some(mirror), false);
     let processor = fixture.register().await;
-    let (earlier, later) = (assistant_id("earlier"), assistant_id("later"));
+    let earlier = assistant_id("earlier");
+    let retry = json!(["retry", SESSION]);
+    let refused = [
+        retry.clone(),
+        sent("earlier"),
+        block_call("hold", &earlier, &earlier, 0, "Text of earlier"),
+    ];
 
-    refusing.store(1, Ordering::SeqCst);
-    for (id, text) in [("earlier", "one"), ("later", "two")] {
-        fixture.append(&mirror_record("assistant", id, &[text]));
-        fixture.append(&mirror_record(
-            "user",
-            &format!("close-{id}"),
-            &["Continue"],
-        ));
-        observed(processor.process(SESSION, false).await, "a refused pass");
+    for (id, label) in [
+        ("earlier", "the owner is away"),
+        ("later", "the owner comes back in mid-pass"),
+    ] {
+        refusing.store(refused.len(), Ordering::SeqCst);
+        fixture.append(&reply(id));
+        observed(processor.process(SESSION, false).await, label);
+        assert_eq!(delivery_calls(fixture.take_trace()), refused, "{label}");
     }
-    let sent: Vec<_> = delivery_calls(fixture.take_trace())
-        .into_iter()
-        .filter(|call| call[0] == "mirror")
-        .collect();
-    assert_eq!(sent, [block_call("mirror", &earlier, &earlier, 0, "one")]);
 
-    refusing.store(0, Ordering::SeqCst);
     observed(processor.process(SESSION, false).await, "an answered pass");
     assert_eq!(
         delivery_calls(fixture.take_trace()),
-        [
-            block_call("hold", &earlier, &earlier, 0, "one"),
-            block_call("hold", &later, &later, 0, "two"),
-            json!(["retry", SESSION]),
-        ]
+        [retry, sent("earlier"), sent("later")]
     );
 }
 
-/// Control: a reply kept for one attachment never reaches a chat attached after it, wherever
-/// that one starts: a new transcript file can put it before the first.
+/// Control: a reply kept for one attachment never reaches a chat attached after it.
 #[tokio::test]
 async fn a_kept_reply_does_not_reach_a_later_attachment() {
     let history = mirror_record("assistant", "history", &["Before the first chat"])
         + &mirror_record("user", "history-question", &["Question"]);
     let start = history.len();
     let id = assistant_id("old");
-    for (kept_under, attached_later, delivered) in [
-        (0, None, false),
-        (start, Some(1), false),
-        (start, Some(start), true),
-    ] {
+    for (kept_under, attached_later, delivered) in
+        [(0, None, false), (start, Some(start), true)]
+    {
         let mirror = FakeMirror::default();
         let refusing = mirror.refusing.clone();
         let fixture = MirrorFixture::new(&history, Some(mirror), false);
@@ -3975,7 +3997,7 @@ async fn a_kept_reply_does_not_reach_a_later_attachment() {
         }
         fixture.take_trace();
 
-        refusing.store(1, Ordering::SeqCst);
+        refusing.store(usize::MAX, Ordering::SeqCst);
         fixture.append(&mirror_record("assistant", "old", &["for the first chat"]));
         fixture.append(&mirror_record("user", "close-old", &["Continue"]));
         observed(processor.process(SESSION, false).await, "a refused pass");
@@ -3987,7 +4009,8 @@ async fn a_kept_reply_does_not_reach_a_later_attachment() {
         refusing.store(0, Ordering::SeqCst);
         let retry = json!(["retry", SESSION]);
         let first = if delivered {
-            vec![hold, retry.clone()]
+            let send = block_call("mirror", &id, &id, 0, "for the first chat");
+            vec![retry.clone(), send]
         } else {
             vec![retry.clone()]
         };
@@ -3999,33 +4022,6 @@ async fn a_kept_reply_does_not_reach_a_later_attachment() {
                 "{label}, kept under {kept_under}, attached later at {attached_later:?}"
             );
         }
-    }
-}
-
-/// A kept reply that the owner itself fails to hold is given up, so it blocks nothing.
-#[tokio::test]
-async fn a_kept_reply_the_owner_fails_to_hold_is_dropped() {
-    let id = assistant_id("failing");
-    let mirror = FakeMirror {
-        fail_hold: Some(id.clone()),
-        ..FakeMirror::default()
-    };
-    let refusing = mirror.refusing.clone();
-    let fixture = MirrorFixture::new("", Some(mirror), false);
-    let processor = fixture.register().await;
-
-    refusing.store(1, Ordering::SeqCst);
-    fixture.append(&mirror_record("assistant", "failing", &["text"]));
-    fixture.append(&mirror_record("user", "close-failing", &["Continue"]));
-    observed(processor.process(SESSION, false).await, "a refused pass");
-    fixture.take_trace();
-
-    refusing.store(0, Ordering::SeqCst);
-    let retry = json!(["retry", SESSION]);
-    let hold = block_call("hold", &id, &id, 0, "text");
-    for expected in [vec![hold, retry.clone()], vec![retry]] {
-        observed(processor.process(SESSION, false).await, "an answered pass");
-        assert_eq!(delivery_calls(fixture.take_trace()), expected);
     }
 }
 
@@ -4776,7 +4772,46 @@ async fn a_dropped_pass_loses_no_reply() {
     assert!(fixture.poll(&processor).await.is_empty());
 }
 
-/// A reply read before the start was known holds the saved position at its own beginning.
+/// A registration asks the mirror's owner nothing, so a silent owner holds up no hook.
+#[tokio::test]
+async fn a_registration_does_not_wait_for_the_start() {
+    let fixture = MirrorFixture::attached(&reply("history"));
+    *fixture.mirror().start_silent.lock().unwrap() = true;
+    let registration = tokio::time::timeout(Duration::from_secs(5), fixture.register()).await;
+    assert!(registration.is_ok(), "the registration waited for the start");
+}
+
+/// Passes that cannot read the start leave everything to the first one that can, for the first
+/// pass of a registration and for a later one.
+#[tokio::test]
+async fn a_pass_without_a_start_moves_nothing() {
+    for first_pass in [true, false] {
+        let fixture = MirrorFixture::attached(&reply("history"));
+        let processor = fixture.register().await;
+        if !first_pass {
+            fixture.poll(&processor).await;
+        }
+        fixture.append(&reply("live"));
+        fixture.poll_without_start(&processor).await;
+        assert_eq!(fixture.poll(&processor).await, [sent("live")]);
+        assert_eq!(fixture.position(), fixture.size());
+        assert!(fixture.poll(&processor).await.is_empty());
+    }
+}
+
+/// Control: the first pass takes the start of an attachment made after the registration.
+#[tokio::test]
+async fn an_attachment_before_the_first_pass_gets_no_earlier_text() {
+    let fixture = MirrorFixture::new(&reply("history"), Some(FakeMirror::default()), false);
+    let processor = fixture.register().await;
+    fixture.append(&reply("earlier"));
+    fixture.attach_now();
+    fixture.append(&reply("later"));
+    assert_eq!(fixture.poll(&processor).await, [sent("later")]);
+}
+
+/// A reply that no pass could read without the start holds the saved position at its own
+/// beginning once it cannot be handed over.
 #[tokio::test]
 async fn a_reply_read_before_the_start_is_known_survives_a_second_restart() {
     let history = reply("history");
@@ -4786,11 +4821,9 @@ async fn a_reply_read_before_the_start_is_known_survives_a_second_restart() {
     drop(first);
 
     fixture.append(&reply("down"));
-    fixture.know_start(false);
     let second = fixture.register().await;
-    assert!(fixture.poll(&second).await.is_empty(), "the reply waits");
+    fixture.poll_without_start(&second).await;
     fixture.stick("down", MirrorError::Failed("hold failure".into()));
-    fixture.know_start(true);
     assert!(fixture.poll(&second).await.contains(&sent("down")));
     assert_eq!(fixture.position(), history.len());
     drop(second);
@@ -4800,7 +4833,8 @@ async fn a_reply_read_before_the_start_is_known_survives_a_second_restart() {
     assert_eq!(fixture.poll(&third).await, [sent("down")]);
 }
 
-/// A completed reply that waited for the start belongs to the chat it was written for.
+/// A turn cannot complete without the start, and its reply belongs to the chat it was written
+/// for.
 #[tokio::test]
 async fn a_chat_attached_while_the_start_is_unknown_gets_no_earlier_reply() {
     let fixture = MirrorFixture::attached(&reply("history"));
@@ -4808,15 +4842,9 @@ async fn a_chat_attached_while_the_start_is_unknown_gets_no_earlier_reply() {
     fixture.append(&mirror_record("assistant", "before", &["Text of before"]));
     fixture.know_start(false);
     let processor = fixture.register().await;
-    assert_eq!(
-        observed(
-            processor
-                .complete_turn(SESSION, Some("Text of before"))
-                .await,
-            "turn end"
-        ),
-        flush_result(true, None)
-    );
+    let turn_end = processor.complete_turn(SESSION, Some("Text of before"));
+    let turn_end = turn_end.await;
+    assert!(turn_end.is_err(), "the turn stays open: {turn_end:?}");
     fixture.attach_now();
     fixture.know_start(true);
     fixture.append(&reply("after"));
