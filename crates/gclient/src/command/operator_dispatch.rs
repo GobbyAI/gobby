@@ -178,6 +178,9 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "qdrant" => qdrant::run(rest, context).await,
         "restart" => restart::run(rest, context).await,
         "rollback" => rollback::run_operator(rest, context).await,
+        "rules" if matches!(rest.first().map(String::as_str), Some("import" | "export" | "audit")) => {
+            rules::run_file_verb(rest, context).await
+        }
         "schema" => schema::run(rest, context).await,
         "secrets" => super::secrets::run(rest, context).await,
         "service" => service::run(rest, context).await,
