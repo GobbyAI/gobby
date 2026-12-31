@@ -159,6 +159,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "datastores" => datastores::run(rest, context).await,
         "feedback" => feedback::run(rest, context).await,
         "health" => health::run(rest, context).await,
+        "hooks" => hooks::run_operator(rest, context).await,
         "hub-backup" => hub_backup::run(rest, context).await,
         "init" => super::init::run(rest, context).await,
         "install" => super::provider_hooks::install(rest, context).await,
@@ -193,11 +194,12 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "variables" => super::variables::run(rest, context).await,
         "wakes" => super::wakes::run(rest, context).await,
         "worktrees" => worktrees::run(rest, context).await,
-        "comms" | "cron" | "hooks" | "memory" | "plans" | "projects" | "rules" | "sessions"
-        | "tasks" => match context.client() {
-            Ok(client) => run_with_client(verb, rest, context, &client).await,
-            Err(error) => OperatorOutput::from_error(error),
-        },
+        "comms" | "cron" | "memory" | "plans" | "projects" | "rules" | "sessions" | "tasks" => {
+            match context.client() {
+                Ok(client) => run_with_client(verb, rest, context, &client).await,
+                Err(error) => OperatorOutput::from_error(error),
+            }
+        }
         _ => misused(&format!("No such command {}.", python_repr(verb))),
     }
 }
@@ -218,7 +220,6 @@ async fn run_with_client(
             }
         },
         "cron" => cron::run(arguments, cwd, client).await,
-        "hooks" => hooks::run(arguments, cwd, client).await,
         "memory" => memory::run(arguments, cwd, client).await,
         "plans" => plans::run(arguments, cwd, client).await,
         "projects" => projects::run(arguments, cwd, &context.gobby_home, client).await,
