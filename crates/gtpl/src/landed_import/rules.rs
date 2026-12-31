@@ -320,10 +320,16 @@ pub async fn import_operator_rules(
         }
         return Ok(report);
     };
-    let Some(entries) = entry.get("rules").and_then(Value::as_object)
-        .filter(|_| !canonical || !entry.contains_key("name")) else {
+    let Some(entries) = entry
+        .get("rules")
+        .and_then(Value::as_object)
+        .filter(|_| !canonical || !entry.contains_key("name"))
+    else {
         if canonical {
-            return Err(ImportError::validation("Project rule file requires a grouped rules mapping").0);
+            return Err(ImportError::validation(
+                "Project rule file requires a grouped rules mapping",
+            )
+            .0);
         }
         return Ok(report);
     };
@@ -331,41 +337,58 @@ pub async fn import_operator_rules(
     entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
     if canonical {
         pool.transaction::<_, ImportError, _>(None, async |txn| {
-            lock_landed_definition_names(txn, entries.iter().map(|(name, _)| name.as_str())).await?;
+            lock_landed_definition_names(txn, entries.iter().map(|(name, _)| name.as_str()))
+                .await?;
             for (name, value) in &entries {
-                let override_requested = explicit_override(value.get("override").or_else(|| entry.get("override")));
+                let override_requested =
+                    explicit_override(value.get("override").or_else(|| entry.get("override")));
                 check_global_bundle(txn, Kind::Rule, name, override_requested).await?;
             }
             Ok(())
-        }).await.map_err(|error| error.0)?;
+        })
+        .await
+        .map_err(|error| error.0)?;
     }
     for (name, value) in entries {
         let prepared = document(value).and_then(|rule| {
-            if rule.get("sources").or_else(|| entry.get("sources"))
+            if rule
+                .get("sources")
+                .or_else(|| entry.get("sources"))
                 .is_some_and(|sources| !sources.is_null() && !strings(sources))
             {
-                return Err(ImportError::validation("Rule sources must be a list of strings"));
+                return Err(ImportError::validation(
+                    "Rule sources must be a list of strings",
+                ));
             }
             prepare_rule(name, rule, entry, true)
         });
         let rule = match prepared {
             Ok(rule) if admit(rule.name, &rule.definition.body).await => rule,
             Ok(_) => {
-                report.errors.push(format!("Invalid rule definition '{name}'"));
+                report
+                    .errors
+                    .push(format!("Invalid rule definition '{name}'"));
                 continue;
             }
             Err(error) => {
-                report.errors.push(format!("Rule '{name}': {}", error.0.message()));
+                report
+                    .errors
+                    .push(format!("Rule '{name}': {}", error.0.message()));
                 continue;
             }
         };
-        match pool.transaction::<_, ImportError, _>(None, async |txn| {
-            write_operator_rule(txn, project, canonical, rule, extract).await
-        }).await {
+        match pool
+            .transaction::<_, ImportError, _>(None, async |txn| {
+                write_operator_rule(txn, project, canonical, rule, extract).await
+            })
+            .await
+        {
             Ok(Some(true)) => report.synced += 1,
             Ok(Some(false)) => report.updated += 1,
-            Ok(None) => {},
-            Err(error) => report.errors.push(format!("Rule '{name}': {}", error.0.message())),
+            Ok(None) => {}
+            Err(error) => report
+                .errors
+                .push(format!("Rule '{name}': {}", error.0.message())),
         }
     }
     Ok(report)
@@ -380,9 +403,11 @@ async fn write_operator_rule(
 ) -> Result<Option<bool>, ImportError> {
     lock_landed_definition_names(txn, [rule.name]).await?;
     let global = lock_existing(txn, Kind::Rule, None, rule.name, false).await?;
-    let global_bundle = global.as_ref().map(|row| {
-        Ok::<_, ImportError>(bundled(&row.source, &row.tags()?))
-    }).transpose()?.unwrap_or(false);
+    let global_bundle = global
+        .as_ref()
+        .map(|row| Ok::<_, ImportError>(bundled(&row.source, &row.tags()?)))
+        .transpose()?
+        .unwrap_or(false);
     if global_bundle && !rule.override_requested {
         if canonical {
             check_global_bundle(txn, Kind::Rule, rule.name, false).await?;
@@ -405,7 +430,10 @@ async fn write_operator_rule(
     if let Some(row) = &existing {
         let tags = row.tags()?;
         let is_bundle = bundled(&row.source, &tags);
-        if !is_bundle && (row.source != "installed" || !has_tag(&tags, USER_TAG) && !has_tag(&tags, PROJECT_IMPORT_TAG)) {
+        if !is_bundle
+            && (row.source != "installed"
+                || !has_tag(&tags, USER_TAG) && !has_tag(&tags, PROJECT_IMPORT_TAG))
+        {
             return Ok(None);
         }
         if is_bundle && !rule.override_requested {
