@@ -98,6 +98,11 @@ async fn dispatch(
             if crate::write::is_stale(&error) {
                 DomainError::new(Class::Unavailable, error.message())
                     .with_detail(json!({"code": crate::write::SCHEDULER_UNAVAILABLE}))
+            } else if tool == "run_cron_job"
+                && error.class() == Class::Unavailable
+                && error.detail().is_none()
+            {
+                error.with_detail(json!({"code": crate::write::SCHEDULER_UNAVAILABLE}))
             } else {
                 error
             }
@@ -177,7 +182,7 @@ async fn dispatch_tool(
         "update_cron_job" => {
             let id = job_id(args)?;
             let mut fields = args.clone();
-            fields.remove("job_id");
+            fields.retain(|field, value| field != "job_id" && !value.is_null());
             if fields
                 .get("action_type")
                 .is_some_and(|value| value == "handler")
@@ -226,24 +231,33 @@ async fn dispatch_tool(
                 .await?
             {
                 ManualAdmission::Admitted(claim) => claim.run,
-                ManualAdmission::Missing => return Err(job_missing()),
+                ManualAdmission::Missing => {
+                    return Err(DomainError::new(
+                        Class::Missing,
+                        format!("Cron job not found: {id}"),
+                    )
+                    .with_detail(json!({"code": "cron_job_not_found"})));
+                }
                 ManualAdmission::Active => {
                     return Err(DomainError::new(
                         Class::Conflict,
-                        "Cron job already has an active run",
-                    ));
+                        format!("Cron job already has an active run: {id}"),
+                    )
+                    .with_detail(json!({"code": "cron_job_already_running"})));
                 }
-                ManualAdmission::AtCapacity { .. } => {
+                ManualAdmission::AtCapacity { running, maximum } => {
                     return Err(DomainError::new(
                         Class::Capacity,
-                        "Too many concurrent cron jobs",
-                    ));
+                        format!("Cron scheduler is at max concurrency ({running}/{maximum})"),
+                    )
+                    .with_detail(json!({"code": "cron_max_concurrent_jobs"})));
                 }
-                ManualAdmission::Retired { .. } => {
+                ManualAdmission::Retired { name } => {
                     return Err(DomainError::new(
                         Class::Forbidden,
-                        "Cron job targets retired automation",
-                    ));
+                        format!("Cron job '{name}' targets retired automation"),
+                    )
+                    .with_detail(json!({"code": "cron_job_retired"})));
                 }
             };
             Ok(json!({"success": true, "run": run}))
