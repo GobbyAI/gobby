@@ -79,7 +79,7 @@ fn xml(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn plist(daemon: &str, log: &str, values: &[(&str, &str); 5]) -> String {
+fn plist(daemon: &str, log: &str, values: &[(&str, &str)]) -> String {
     let daemon = xml(daemon);
     let log = xml(log);
     let home = xml(values[0].1);
@@ -124,7 +124,7 @@ fn scalar(path: &str) -> io::Result<String> {
     Ok(path.replace('%', "%%"))
 }
 
-fn systemd(daemon: &str, log: &str, values: &[(&str, &str); 5]) -> io::Result<String> {
+fn systemd(daemon: &str, log: &str, values: &[(&str, &str)]) -> io::Result<String> {
     if daemon.contains(['\'', '"', '\\']) {
         return Err(invalid_value());
     }

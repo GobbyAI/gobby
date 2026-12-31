@@ -17,6 +17,7 @@ use super::{post_exit_disposition, Backend, CheckedDaemonIdentity, ServicePaths,
 
 fn paths(home: &Path) -> ServicePaths {
     ServicePaths {
+        config_path: None,
         home: home.to_path_buf(),
         config_home: None,
         gobby_home: home.join(".gobby"),
