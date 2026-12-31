@@ -1,35 +1,63 @@
+use std::fs;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow, ensure};
 use gobby_core::checkout_paths::Target;
 use uuid::Uuid;
 
+use crate::nodes::agents::checkouts::held_marker_project;
+
 /// Local directory custody for a source checkout selected by registration.
-pub struct HeldSource(OwnedFd);
+pub struct HeldSource {
+    root: PathBuf,
+    directory: OwnedFd,
+}
 
 impl HeldSource {
+    /// The caller supplies the registered root and project for the selected source.
     pub fn open(
-        _registered_root: &Path,
-        _project: Uuid,
+        registered_root: &Path,
+        project: Uuid,
         requested: &Path,
-        _marker_limit: NonZeroU32,
+        marker_limit: NonZeroU32,
     ) -> Result<Self> {
-        Target::hold_root(requested)
-            .map(Self)
-            .map_err(|error| anyhow::anyhow!("hold source checkout directory: {error:?}"))
+        let requested = fs::canonicalize(requested).context("resolve requested source checkout")?;
+        let root = fs::canonicalize(registered_root).context("resolve registered source checkout")?;
+        let relative = requested
+            .strip_prefix(&root)
+            .context("source checkout is outside its registration")?;
+        let directory = Target::hold_root(&root)
+            .map_err(|error| anyhow!("hold source checkout directory: {error:?}"))?;
+
+        for ancestor in relative.ancestors() {
+            let marker = ancestor.join(".gobby/project.json");
+            let marker_project = held_marker_project(&directory, &marker, marker_limit)
+                .map_err(|error| anyhow!("read source checkout project marker: {error:?}"))?;
+            if let Some(marker_project) = marker_project {
+                ensure!(
+                    ancestor.as_os_str().is_empty() && marker_project.parse::<Uuid>()? == project,
+                    "source checkout's first project marker does not match its registration"
+                );
+                return Ok(Self { root, directory });
+            }
+        }
+        Err(anyhow!("source checkout has no project marker"))
     }
 
+    /// Return the original descriptor after checking that its registered name still identifies it.
     pub fn confirm(self) -> Result<OwnedFd> {
-        Ok(self.0)
+        Target::resolve_held(&self.directory, &self.root, ".")
+            .map_err(|error| anyhow!("confirm source checkout directory: {error:?}"))?;
+        Ok(self.directory)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File};
-    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::fs::{MetadataExt as _, symlink};
     use std::path::PathBuf;
 
     use anyhow::ensure;
@@ -119,6 +147,19 @@ mod tests {
         assert!(
             fixture.open(&fixture.root).is_err(),
             "accepted a source with no project marker"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dangling_project_marker_stops_the_walk() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let nested = fixture.root.join("nested");
+        fs::create_dir_all(nested.join(".gobby"))?;
+        symlink("missing.json", nested.join(".gobby/project.json"))?;
+        assert!(
+            fixture.open(&nested).is_err(),
+            "walk continued past a linked marker to the registered project"
         );
         Ok(())
     }
