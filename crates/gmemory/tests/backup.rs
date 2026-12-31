@@ -231,7 +231,7 @@ async fn projectless_operators_restore_configured_records_without_borrowing_a_pr
 }
 
 /// Neither tool runs for `caller`: the configured file and the stored memories stay as they are.
-async fn assert_configured_backup_refused(caller: ToolContext) {
+async fn check_configured_backup_refusal(caller: ToolContext) -> axum::http::StatusCode {
     let db = database(true).await;
     let home = BackupFile::new();
     let path = home.0.join("operator-memories.jsonl");
@@ -248,13 +248,13 @@ async fn assert_configured_backup_refused(caller: ToolContext) {
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), contents);
     let (status, _) = get(&family, &format!("/api/memories/{id}")).await;
-    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    status
 }
 
 #[tokio::test]
 async fn a_projectless_bound_caller_cannot_use_the_configured_backup_manager() {
     let session = uuid::Uuid::new_v4().to_string();
-    assert_configured_backup_refused(ToolContext {
+    let status = check_configured_backup_refusal(ToolContext {
         session_id: Some(session.clone()),
         caller: Some(ToolCaller::Session {
             session_id: session,
@@ -264,15 +264,17 @@ async fn a_projectless_bound_caller_cannot_use_the_configured_backup_manager() {
         ..ToolContext::default()
     })
     .await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn an_operator_with_an_invalid_project_does_not_get_all_projects() {
-    assert_configured_backup_refused(ToolContext {
+    let status = check_configured_backup_refusal(ToolContext {
         project_id: Some("not-a-project-id".to_owned()),
         ..backup_tool_caller()
     })
     .await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
 }
 
 async fn check_served_backup_config(epoch: ConfigEpoch, usable: bool) -> [Value; 2] {
@@ -674,8 +676,16 @@ async fn offline_backup_round_trips_and_refuses_a_foreign_destination() -> anyho
     let foreign = format!("{}\n", json!({"project_id": OTHER_BACKUP_PROJECT}));
     fs::write(&path, &foreign)?;
 
-    let refusal = backup_to_path(&source_pool, &path, Some(project)).await.unwrap_err();
-    assert_eq!(refusal.to_string(), format!("memory backup file {} may hold another project's memories", path.display()));
+    let refusal = backup_to_path(&source_pool, &path, Some(project))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        format!(
+            "memory backup file {} may hold another project's memories",
+            path.display()
+        )
+    );
     assert_eq!(fs::read_to_string(&path)?, foreign);
     fs::remove_file(&path)?;
 

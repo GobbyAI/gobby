@@ -92,23 +92,45 @@ async fn memory_backup_dispatches_scoped_and_projectless_paths_offline() -> anyh
     fs::write(&count, "2\n")?;
 
     let run = |arguments: &[&str]| {
-        let arguments = arguments.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+        let arguments = arguments
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>();
         let context = &context;
         async move { crate::command::operator_dispatch::run(&arguments, context).await }
     };
-    let scoped_path = context.gobby_home.join("backups").join(PROJECT).join("memories.jsonl");
+    let scoped_path = context
+        .gobby_home
+        .join("backups")
+        .join(PROJECT)
+        .join("memories.jsonl");
     let scoped = run(&["memory", "backup"]).await;
     assert_eq!(scoped.exit, 0);
-    assert_eq!(scoped.stdout, format!("Backed up 2 memories to {}\n", scoped_path.display()));
+    assert_eq!(
+        scoped.stdout,
+        format!("Backed up 2 memories to {}\n", scoped_path.display())
+    );
     assert!(scoped.stderr.is_empty());
-    assert_eq!(fs::read_to_string(&argv)?, format!("memory-backup\n--output\n{}\n--project-id\n{PROJECT}\n", scoped_path.display()));
+    assert_eq!(
+        fs::read_to_string(&argv)?,
+        format!(
+            "memory-backup\n--output\n{}\n--project-id\n{PROJECT}\n",
+            scoped_path.display()
+        )
+    );
 
     symlink("new/memories.jsonl", context.cwd.join("export.jsonl"))?;
     let explicit = run(&["memory", "--", "backup", "-qoexport.jsonl"]).await;
     assert_eq!(explicit.exit, 0);
     assert!(explicit.stdout.is_empty());
     assert!(explicit.stderr.is_empty());
-    assert_eq!(fs::read_to_string(&argv)?, format!("memory-backup\n--output\n{}\n--project-id\n{PROJECT}\n", context.cwd.join("new/memories.jsonl").display()));
+    assert_eq!(
+        fs::read_to_string(&argv)?,
+        format!(
+            "memory-backup\n--output\n{}\n--project-id\n{PROJECT}\n",
+            context.cwd.join("new/memories.jsonl").display()
+        )
+    );
 
     fs::remove_file(marker)?;
     fs::write(count, "0\n")?;
@@ -116,7 +138,13 @@ async fn memory_backup_dispatches_scoped_and_projectless_paths_offline() -> anyh
     assert_eq!(all.exit, 0);
     assert_eq!(all.stdout, "No memories to backup.\n");
     assert!(all.stderr.is_empty());
-    assert_eq!(fs::read_to_string(argv)?, format!("memory-backup\n--output\n{}\n", context.gobby_home.join("backups/memories.jsonl").display()));
+    assert_eq!(
+        fs::read_to_string(argv)?,
+        format!(
+            "memory-backup\n--output\n{}\n",
+            context.gobby_home.join("backups/memories.jsonl").display()
+        )
+    );
     Ok(())
 }
 

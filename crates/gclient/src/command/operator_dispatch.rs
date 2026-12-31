@@ -194,11 +194,12 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "variables" => super::variables::run(rest, context).await,
         "wakes" => super::wakes::run(rest, context).await,
         "worktrees" => worktrees::run(rest, context).await,
-        "comms" | "cron" | "hooks" | "plans" | "projects" | "rules" | "sessions"
-        | "tasks" => match context.client() {
-            Ok(client) => run_with_client(verb, rest, context, &client).await,
-            Err(error) => OperatorOutput::from_error(error),
-        },
+        "comms" | "cron" | "hooks" | "plans" | "projects" | "rules" | "sessions" | "tasks" => {
+            match context.client() {
+                Ok(client) => run_with_client(verb, rest, context, &client).await,
+                Err(error) => OperatorOutput::from_error(error),
+            }
+        }
         _ => misused(&format!("No such command {}.", python_repr(verb))),
     }
 }

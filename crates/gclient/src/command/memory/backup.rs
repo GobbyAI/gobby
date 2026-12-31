@@ -110,7 +110,10 @@ async fn backup(
         target.as_os_str().to_owned(),
     ];
     if let Some(id) = project {
-        arguments.extend([OsString::from("--project-id"), OsString::from(id.to_string())]);
+        arguments.extend([
+            OsString::from("--project-id"),
+            OsString::from(id.to_string()),
+        ]);
     }
     let reply = context.gdaemon()?.read(arguments, &[]).await?;
     if reply.exit != 0 {

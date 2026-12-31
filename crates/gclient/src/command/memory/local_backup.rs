@@ -17,8 +17,8 @@ pub(super) fn project_id(cwd: &Path) -> Result<Option<Uuid>, CommandError> {
     let Some(data) = marker.and_then(|path| std::fs::read(path).ok()) else {
         return Ok(None);
     };
-    let text = std::str::from_utf8(&data)
-        .map_err(|_| error(".gobby/project.json is not valid UTF-8"))?;
+    let text =
+        std::str::from_utf8(&data).map_err(|_| error(".gobby/project.json is not valid UTF-8"))?;
     let project = serde_json::from_str::<Value>(text).ok();
     match project.as_ref().and_then(|project| project.get("id")) {
         None | Some(Value::Null | Value::Bool(false)) => Ok(None),
@@ -40,7 +40,8 @@ pub(super) fn backup_path(
         }
         return Ok(context.cwd.join(directory).join("memories.jsonl"));
     };
-    let path = Path::new(explicit).strip_prefix(".").unwrap_or_else(|_| Path::new(explicit));
+    let path = Path::new(explicit);
+    let path = path.strip_prefix(".").unwrap_or(path);
     let expanded = if path.as_os_str().to_string_lossy().starts_with('~') {
         gobby_core::python_gobby_home(Some(path.as_os_str()))
             .map_err(|_| error("the output path's home directory cannot be resolved"))?

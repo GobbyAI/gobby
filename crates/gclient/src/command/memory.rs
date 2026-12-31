@@ -61,7 +61,10 @@ const STATS_HELP: &str = concat!(
 );
 
 /// Run the dormant memory group. Arguments begin after the group name.
-pub(super) async fn run_operator(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
+pub(super) async fn run_operator(
+    arguments: &[String],
+    context: &OperatorContext,
+) -> OperatorOutput {
     if let Some(arguments) = backup::arguments(arguments) {
         return backup::run(arguments, context).await;
     }
