@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, bail};
 use gobby_ai::llm::TextGenerationService;
 use gobby_core::embedding_generation::EmbeddingGenerationState;
 use gobby_core::family::ConfigEpoch;
@@ -36,7 +35,6 @@ use super::preflight::Served;
 use super::proxy_backend::{RestAnswer, RestForm, legacy_tool_result};
 use super::registry::lifecycle::lock_matching_connection;
 use super::registry::spec::{ResolvedSpec, SpecError, build_spec_in, build_spec_with_bearer};
-use super::registry::write::{CachedTool, ToolChanges, replace_tools};
 use super::registry::{self, ServerRow};
 use super::rest::break_glass::ExternalRestScope;
 use super::rest_shapes;
@@ -44,6 +42,7 @@ use super::session::{SessionTable, Ticket};
 
 mod connections;
 mod failure;
+mod inventory;
 mod lifecycle;
 mod repair;
 mod result_defaults;
@@ -51,6 +50,7 @@ mod result_defaults;
 pub(in crate::mcp) use connections::failure_text;
 use failure::{CANCELLED, FENCED, PREPARE_TIMEOUT, TIMEOUT, oauth_target, transport_failure};
 pub(in crate::mcp) use failure::{Failure, REFUSED};
+use inventory::parse_inventory;
 pub(crate) use lifecycle::RegistryEffectContext;
 pub(in crate::mcp) use lifecycle::refresh_budget;
 
@@ -58,6 +58,11 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_OPEN: u8 = 0;
 const CALL_CANCELLED: u8 = 1;
 const CALL_ANSWERED: u8 = 2;
+
+pub(super) enum ArgumentMode {
+    AsSupplied,
+    SchemaDeclared,
+}
 
 /// Writes the search vector of one stored external tool, behind the daemon-wide write permit.
 pub trait ToolVectors: Send + Sync {
@@ -267,6 +272,7 @@ impl ExternalBackend {
         call: &CanonicalCall,
         attempt: Attempt,
         cancel: ExternalCancel,
+        argument_mode: ArgumentMode,
     ) -> Result<Value, Failure> {
         let allow_stored_oauth = if attempt.break_glass {
             // Preparation may read a stored bearer. It never starts an OAuth flow.
@@ -306,6 +312,51 @@ impl ExternalBackend {
         if cancel.cancelled() {
             return Err(CANCELLED);
         }
+        self.remember(attempt.project, &call.server, row.id);
+        let mut arguments = call.arguments.clone();
+        if matches!(argument_mode, ArgumentMode::SchemaDeclared) {
+            let discovery = McpRequest {
+                call_id: cancel.id.clone(),
+                op: McpOp::ListTools,
+                server: resolved.spec.clone(),
+                tool: None,
+                arguments: None,
+                uri: None,
+                timeout_ms: remaining_ms(attempt.deadline),
+            };
+            let result = self
+                .request(&discovery, &row, &attempt.fence, attempt.deadline)
+                .await?;
+            let schema = parse_inventory(result)
+                .ok()
+                .and_then(|tools| tools.into_iter().find(|tool| tool.name == call.tool))
+                .and_then(|tool| tool.input_schema)
+                .filter(Value::is_object)
+                .ok_or_else(|| {
+                    Failure::new(
+                        "TOOL_SCHEMA_UNAVAILABLE",
+                        "External MCP tool input schema is unavailable",
+                    )
+                })?;
+            let properties = schema.get("properties").and_then(Value::as_object);
+            arguments.retain(|name, _| properties.is_some_and(|known| known.contains_key(name)));
+            if serde_json::to_vec(&arguments).map_or(0, |encoded| encoded.len()) > REQUEST_MAX_BYTES
+            {
+                return Err(Failure::new(
+                    "REQUEST_TOO_LARGE",
+                    "External MCP tool arguments exceed the request limit",
+                ));
+            }
+            if attempt.deadline <= Instant::now() {
+                return Err(TIMEOUT);
+            }
+            if !super::intercept::admits_effect(&**self.policy(), context) {
+                return Err(FENCED);
+            }
+            if cancel.cancelled() {
+                return Err(CANCELLED);
+            }
+        }
         if let Some(budget) = &context.request_budget {
             budget.dispatched(&call.server, &call.tool);
         }
@@ -314,11 +365,10 @@ impl ExternalBackend {
             op: McpOp::CallTool,
             server: resolved.spec,
             tool: Some(call.tool.clone()),
-            arguments: Some(call.arguments.clone()),
+            arguments: Some(arguments),
             uri: None,
             timeout_ms: remaining_ms(attempt.deadline),
         };
-        self.remember(attempt.project, &call.server, row.id);
         let reply = self
             .request(&request, &row, &attempt.fence, attempt.deadline)
             .await;
@@ -368,107 +418,6 @@ impl ExternalBackend {
         Ok(result)
     }
 
-    pub async fn refresh(
-        &self,
-        project: Uuid,
-        server: &str,
-        budget: Duration,
-    ) -> anyhow::Result<ToolChanges> {
-        self.refresh_as(project, server, budget, false).await
-    }
-
-    /// `oauth_operator` admits servers that need the operator's stored authorization.
-    pub(super) async fn refresh_as(
-        &self,
-        project: Uuid,
-        server: &str,
-        budget: Duration,
-        oauth_operator: bool,
-    ) -> anyhow::Result<ToolChanges> {
-        self.refresh_selected(project, server, budget, oauth_operator, None)
-            .await
-            .map(|(changes, _)| changes)
-    }
-
-    /// Discover tools for a row already selected by the evaluation's project scope.
-    pub(super) async fn refresh_inventory(
-        &self,
-        project: Uuid,
-        row: &ServerRow,
-        budget: Duration,
-    ) -> anyhow::Result<ToolChanges> {
-        let expected = ServerIdentity::from(row);
-        #[cfg(feature = "mcp-fixture")]
-        let budget = self.inventory_fixture_budget.unwrap_or(budget);
-        self.refresh_selected(project, &row.name, budget, false, Some(&expected))
-            .await
-            .map(|(changes, _)| changes)
-    }
-
-    pub(super) async fn refresh_inventory_as(
-        &self,
-        project: Uuid,
-        row: &ServerRow,
-        budget: Duration,
-        oauth_operator: bool,
-    ) -> anyhow::Result<Vec<CachedTool>> {
-        let expected = ServerIdentity::from(row);
-        self.refresh_selected(project, &row.name, budget, oauth_operator, Some(&expected))
-            .await
-            .map(|(_, tools)| tools)
-    }
-
-    async fn refresh_selected(
-        &self,
-        project: Uuid,
-        server: &str,
-        budget: Duration,
-        oauth_operator: bool,
-        expected: Option<&ServerIdentity>,
-    ) -> anyhow::Result<(ToolChanges, Vec<CachedTool>)> {
-        let deadline = Instant::now()
-            .checked_add(budget)
-            .context("invalid inventory budget")?;
-        let fence = self.capture();
-        let (row, resolved) = timeout_at(
-            deadline,
-            self.prepare(project, server, expected, &fence, oauth_operator),
-        )
-        .await??;
-        let request = McpRequest {
-            call_id: Uuid::new_v4().to_string(),
-            op: McpOp::ListTools,
-            server: resolved.spec,
-            tool: None,
-            arguments: None,
-            uri: None,
-            timeout_ms: remaining_ms(deadline),
-        };
-        self.remember(project, server, row.id);
-        let mut result = self.request(&request, &row, &fence, deadline).await?;
-        redact(&mut result, &resolved.redactions);
-        let inventory = inventory(result)?;
-        let changes = fence
-            .clone()
-            .scope(
-                self.db
-                    .transaction_finalizing_until(deadline, budget, None, true, async |tx| {
-                        if !self
-                            .connection_matches(tx, &row, Some(&request.server))
-                            .await?
-                        {
-                            bail!("external MCP server changed during discovery");
-                        }
-                        fence.with_current_binding(&self.db, || ())?;
-                        let changes = replace_tools(tx, &self.journal, row.id, &inventory).await?;
-                        fence.with_current_binding(&self.db, || ())?;
-                        Ok(changes)
-                    }),
-            )
-            .await?;
-        Ok((changes, inventory))
-    }
-
     pub async fn shutdown(&self) {
         self.clients.shutdown().await;
         self.seen
@@ -483,21 +432,6 @@ impl ExternalBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-    }
-
-    pub(super) fn empty_inventory_current(&self, server: Uuid, revision: &str) -> bool {
-        self.empty_inventory
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&server)
-            .is_some_and(|cached| cached == revision)
-    }
-
-    pub(super) fn remember_empty_inventory(&self, server: Uuid, revision: String) {
-        self.empty_inventory
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(server, revision);
     }
 
     pub(crate) fn capture(&self) -> FenceCapture {
@@ -735,44 +669,6 @@ fn redact_text(text: &mut String, secrets: &[String]) {
     }
 }
 
-fn inventory(result: Value) -> anyhow::Result<Vec<CachedTool>> {
-    if result
-        .get("nextCursor")
-        .is_some_and(|cursor| !cursor.is_null())
-    {
-        bail!("external MCP inventory is incomplete");
-    }
-    let tools = result
-        .get("tools")
-        .and_then(Value::as_array)
-        .context("external MCP inventory is invalid")?;
-    tools
-        .iter()
-        .map(|tool| {
-            let name = tool
-                .get("name")
-                .and_then(Value::as_str)
-                .context("external MCP tool has no name")?;
-            let description = tool
-                .get("description")
-                .and_then(Value::as_str)
-                .map(|text| gobby_core::invisible_unicode::strip_invisible_unicode(text).0);
-            let input_schema = tool
-                .get("inputSchema")
-                .map(|schema| {
-                    gobby_workflows::templates::clean_untrusted_value(schema, false, false, true)
-                        .map(|(clean, _)| clean)
-                })
-                .transpose()?;
-            Ok(CachedTool {
-                name: name.into(),
-                description,
-                input_schema,
-            })
-        })
-        .collect()
-}
-
 pub(super) struct GatewayCall {
     pub(super) context: CallContext,
     pub(super) caller: CanonicalCall,
@@ -902,7 +798,14 @@ async fn dispatch_bound(
     }
     let deadline = attempt.deadline;
     let value = match external
-        .invoke(context, original, &call, attempt, cancel)
+        .invoke(
+            context,
+            original,
+            &call,
+            attempt,
+            cancel,
+            ArgumentMode::AsSupplied,
+        )
         .await
     {
         Ok(value) => value,
