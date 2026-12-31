@@ -24,13 +24,23 @@ use crate::websocket::broker::BroadcastBroker;
 
 mod assignment;
 mod attachment_facts;
+pub(crate) use attachment_facts::MailboxFacts;
 pub(crate) mod attachment_wakes;
 mod attachments;
+pub(crate) mod checkpoint;
 pub mod coordination_wait;
 pub(crate) mod daemon_notices;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod end_run;
 mod messaging;
 mod spawn;
 mod spawn_preview;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod termination;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod termination_admission;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod unregister;
 mod wait;
 
 pub use assignment::install_assignment_notifier;
@@ -69,6 +79,12 @@ pub(crate) fn family(
     #[cfg(unix)] worker_ops: crate::lifecycle::worker_ops::WorkerOps,
 ) -> Box<dyn ToolFamily> {
     let wait_terminals = wait::TerminalRuntime::new(&pool, services);
+    let checkpoint = checkpoint::Runtime::new(Arc::clone(&pool), services);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let termination =
+        termination::Runtime::new(Arc::clone(&pool), services, wait_terminals.native());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let unregister = unregister::Runtime::new(Arc::clone(&pool), services);
     let wakes = Arc::new(attachment_wakes::WorkerWake {
         pool: Arc::clone(&pool),
         #[cfg(unix)]
@@ -84,6 +100,11 @@ pub(crate) fn family(
         broker,
         workspaces,
         wait_terminals,
+        checkpoint,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        termination,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        unregister,
         spawn,
         capabilities,
     })
@@ -99,6 +120,11 @@ struct AgentTools {
     /// workspace routes are native.
     workspaces: Option<Arc<WorkspaceRead>>,
     wait_terminals: wait::TerminalRuntime,
+    checkpoint: checkpoint::Runtime,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    termination: termination::Runtime,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    unregister: unregister::Runtime,
 }
 
 #[derive(Deserialize)]
@@ -172,6 +198,13 @@ impl ToolFamily for AgentTools {
             self.wait_terminals.clone(),
         ));
         tools.push(spawn::tool(self.spawn.clone()));
+        tools.push(self.checkpoint.tool());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            tools.extend(termination::tools(self.termination.clone()));
+            tools.push(end_run::tool(self.termination.clone()));
+            tools.push(unregister::tool(self.unregister.clone()));
+        }
         ToolServer::new(SERVER, DESCRIPTION, tools)
     }
 }

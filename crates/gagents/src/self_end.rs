@@ -162,11 +162,7 @@ pub async fn end_agent_run(
             return json!({"success": false, "error": error, "error_code": "invalid_handoff"});
         }
     };
-    let run = match execution
-        .pool
-        .transaction(None, async |tx| lookup(tx, caller).await)
-        .await
-    {
+    let run = match read_end_run(&execution.pool, caller).await {
         Ok(Ok(run)) => run,
         Ok(Err(answer)) => return answer,
         Err(_) => return json!({"success": false, "error": "agent run lookup failed"}),
@@ -216,6 +212,21 @@ pub async fn end_agent_run(
             "self_end_interrupted",
         )
     })
+}
+
+/// Read the run authorized by the trusted tool context for collecting exit facts.
+///
+/// The end operation checks the binding again before it stores the handoff.
+///
+/// # Errors
+///
+/// Returns a storage error when the caller's run cannot be read.
+pub async fn read_end_run(
+    pool: &Pool,
+    caller: Caller,
+) -> Result<Result<AgentRunRow, Value>, RunReadError> {
+    pool.transaction(None, async |tx| lookup(tx, caller).await)
+        .await
 }
 
 async fn record_and_finish(

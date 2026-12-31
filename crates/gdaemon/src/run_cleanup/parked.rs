@@ -21,10 +21,6 @@ const REAP_LIMIT: i64 = 100;
 /// The start of the error a refused relaunch stores.
 const DEFINITION_UNAVAILABLE: &str = "resume_agent_definition_unavailable:";
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "dormant until native kill activation")
-)]
 impl RunCleanup {
     /// Reaps the parked runs of `machine` that ended longer than `max_age` ago or whose reap
     /// was requested, at most `limit`, and answers how many it reaped. A run that fails is

@@ -29,31 +29,35 @@ use crate::run_terminal::RunTerminals;
 
 #[derive(Clone)]
 pub(super) struct Runtime {
-    definitions: Arc<MailboxFacts>,
-    ports: Option<Arc<Ports>>,
+    pub(super) definitions: Arc<MailboxFacts>,
+    pub(super) ports: Option<Arc<Ports>>,
 }
 
-struct Ports {
-    handles: Arc<LaneHandles>,
-    terminals: Arc<RunTerminals>,
-    delivery: Arc<dyn CompletionDelivery>,
-    sessions: StatusSink,
-    cleanup: Arc<RunCleanup>,
+pub(super) struct Ports {
+    pub(super) handles: Arc<LaneHandles>,
+    pub(super) terminals: Arc<RunTerminals>,
+    pub(super) delivery: Arc<dyn CompletionDelivery>,
+    pub(super) sessions: StatusSink,
+    pub(super) cleanup: Arc<RunCleanup>,
     nodes: ConnectedNodes,
-    occupancy: Option<Arc<SpawnOccupancy>>,
+    pub(super) occupancy: Option<Arc<SpawnOccupancy>>,
 }
 
 impl Runtime {
-    pub(super) fn new(pool: Arc<Pool>, services: &Extensions) -> Self {
+    pub(super) fn new(
+        pool: Arc<Pool>,
+        services: &Extensions,
+        terminals: Option<Arc<RunTerminals>>,
+    ) -> Self {
         Self {
             definitions: Arc::new(MailboxFacts(pool)),
-            ports: Ports::bind(services).map(Arc::new),
+            ports: terminals.and_then(|terminals| Ports::bind(services, terminals).map(Arc::new)),
         }
     }
 }
 
 impl Ports {
-    fn bind(services: &Extensions) -> Option<Self> {
+    fn bind(services: &Extensions, terminals: Arc<RunTerminals>) -> Option<Self> {
         let handles = services.get::<LaneHandles>()?;
         let sessions = gobby_sessions::status_sink_from(
             Arc::clone(&handles.publisher),
@@ -62,7 +66,7 @@ impl Ports {
         );
         Some(Self {
             handles,
-            terminals: services.get()?,
+            terminals,
             delivery: Arc::clone(services.get::<Arc<dyn CompletionDelivery>>()?.as_ref()),
             sessions,
             cleanup: services.get()?,

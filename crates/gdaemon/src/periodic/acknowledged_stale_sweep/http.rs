@@ -6,28 +6,28 @@ use gobby_core::route_family::BoxFut;
 use tokio::sync::watch;
 
 use super::*;
-use crate::front_door::hook_execution::lanes::LaneHandles;
+use crate::lifecycle::stop::control::StopControl;
 
-struct CleanupFence(WriteFence);
+struct CleanupScope {
+    fence: WriteFence,
+    stop: StopControl,
+}
 
-pub(crate) fn install(extensions: &mut Extensions, fence: WriteFence) {
-    extensions.insert(CleanupFence(fence));
+pub(crate) fn install(extensions: &mut Extensions, fence: WriteFence, stop: StopControl) {
+    extensions.insert(CleanupScope { fence, stop });
     extensions.insert(CleanupHandler(|family, timeout| -> BoxFut<'_, _> {
         Box::pin(cleanup(family, timeout))
     }));
 }
 
 async fn cleanup(family: &FamilyContext, timeout_minutes: u64) -> anyhow::Result<Vec<Uuid>> {
-    let handles = family
-        .extension::<LaneHandles>()
+    let scope = family
+        .extension::<CleanupScope>()
         .ok_or_else(|| anyhow::anyhow!("daemon lifecycle is unavailable"))?;
-    let Some(hold) = handles.stop.hold_end() else {
+    let Some(hold) = scope.stop.hold_end() else {
         return Ok(Vec::new());
     };
-    let fence = family
-        .extension::<CleanupFence>()
-        .ok_or_else(|| anyhow::anyhow!("cleanup lease is unavailable"))?;
-    let sweep = build(family, &fence.0)?;
+    let sweep = build(family, &scope.fence)?;
     let capture = sweep.lease.capture()?.apart();
     let timeout_minutes = i32::try_from(timeout_minutes)?;
     tokio::spawn(capture.scope(async move {

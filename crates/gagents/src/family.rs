@@ -2,7 +2,7 @@
 
 use crate::{
     admission::agent_http_admission_class,
-    checkout_cleanup, checkout_create,
+    agent_mutation_routes, checkout_cleanup, checkout_create,
     checkout_gate::Principal,
     checkout_queries, checkout_sync,
     deletion::{self, Kind as CheckoutKind, Options, Outcome},
@@ -216,6 +216,8 @@ const AGENT_CLAIMS: &[RouteClaim] = &[
     spawn_claim(SPAWN),
     spawn_claim(SPAWN_BATCH),
     spawn_claim(SPAWN_PREVIEW),
+    agent_mutation_routes::CLAIM,
+    agent_mutation_routes::CLEANUP_CLAIM,
 ];
 
 /// The agents family, declared and not registered.
@@ -273,9 +275,8 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AgentsFamily {
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
             let (parts, body) = request.into_parts();
-            if let Err(refusal) = agent_http_admission_class(&parts) {
-                return Err(refusal.into_response());
-            }
+            let caller =
+                agent_http_admission_class(&parts).map_err(|refusal| refusal.into_response())?;
             let ctx = self
                 .context
                 .lock()
@@ -295,6 +296,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AgentsFamily {
                     ));
                 };
                 return Err((handler.0)(&ctx, route, Request::from_parts(parts, body)).await);
+            }
+            if let Some(run_id) = agent_mutation_routes::run_ref(parts.uri.path()) {
+                return Err(agent_mutation_routes::serve(&ctx, caller, run_id).await);
+            }
+            if parts.uri.path() == agent_mutation_routes::CLEANUP_PATH {
+                return Err(agent_mutation_routes::cleanup(&ctx, body).await);
             }
             let Some(pool) = ctx.serve_pool() else {
                 return Err(response(

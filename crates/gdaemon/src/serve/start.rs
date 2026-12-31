@@ -370,6 +370,9 @@ where
         }
         extensions.insert(crate::periodic::owners::PeriodicHealth::default());
         extensions.insert(gobby_sessions::activity_pulse::ActivityPulse::default());
+        if let NativeRoutes::Hub(nodes) = &native_routes {
+            extensions.insert_shared(Arc::clone(nodes));
+        }
         extensions.insert(Arc::new(crate::agent_effects::AgentEffects::new(
             home.to_owned(),
             match &native_routes {

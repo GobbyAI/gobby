@@ -47,6 +47,11 @@ pub(super) struct TerminalRuntime {
 }
 
 impl TerminalRuntime {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn native(&self) -> Option<Arc<crate::run_terminal::RunTerminals>> {
+        self.runtime.clone()
+    }
+
     pub(super) fn new(pool: &Arc<Pool>, services: &Extensions) -> Self {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {

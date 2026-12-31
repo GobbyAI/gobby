@@ -12,16 +12,19 @@ use gobby_agents::termination_execution::{Execution, cancel_over_http};
 use gobby_agents::unhealthy::process::SystemProcesses;
 use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use uuid::Uuid;
 
 use crate::agent_tools::MailboxFacts;
 use crate::front_door::hook_execution::lanes::LaneHandles;
+use crate::lifecycle::stop::control::StopControl;
 use crate::mcp::authority::verified_user_id;
 use crate::nodes::run_cancel::ConnectedNodes;
 use crate::run_terminal::RunTerminals;
 
-/// Install the cancellation seam in an explicitly constructed native context.
-pub fn install_cancel(extensions: &mut Extensions) {
+/// Bind the mutation services for a native route context. The front door still chooses Proxy.
+pub fn install(extensions: &mut Extensions, fence: WriteFence, stop: StopControl) {
+    crate::periodic::acknowledged_stale_sweep::http::install(extensions, fence, stop);
     extensions.insert(CancelHandler(|context, caller, run| -> BoxFut<'_, _> {
         let user = match verified_user_id(caller) {
             Some(user) => CallerUser::Bound(user.parse().ok()),
