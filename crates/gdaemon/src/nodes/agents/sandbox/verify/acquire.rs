@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use super::{
     BUNDLED_RUNNER, CONTENT_MANIFEST_NAME, SRT_RELEASE, SandboxError, build_srt_content_manifest,
-    install_root, lockout, paths, receipt_fields, restage::restage_runner, sha256_hex,
-    verify_locked, verify_node_health, verify_tree, walk, with_install_lock,
+    install_root, lockout, paths, receipt_fields,
+    restage::{RunnerRestage, restage_runner},
+    sha256_hex, verify_locked, verify_node_health, verify_tree, walk, with_install_lock,
 };
 
 const LOCKFILE: &[u8] = include_bytes!(concat!(
@@ -47,7 +48,7 @@ fn install_locked(root: &Path) -> Result<()> {
     if verified {
         return remove_tree(&previous).context("clean the previous managed SRT installation");
     }
-    if restage_runner(root)? {
+    if matches!(restage_runner(root)?, RunnerRestage::Restaged) {
         verify_locked(root)?;
         return remove_tree(&previous).context("clean the previous managed SRT installation");
     }

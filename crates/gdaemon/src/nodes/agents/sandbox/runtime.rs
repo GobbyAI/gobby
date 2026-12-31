@@ -8,6 +8,8 @@
 #[cfg(unix)]
 pub(crate) use super::verify::acquire::install_srt;
 #[cfg(unix)]
+pub(crate) use super::verify::restage::restage_srt_installation;
+#[cfg(unix)]
 pub use super::verify::{verify_srt_content, verify_srt_installation};
 #[cfg(unix)]
 use super::{

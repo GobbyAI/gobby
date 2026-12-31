@@ -2,20 +2,39 @@ use std::io::{self, Write};
 
 use super::{
     BUNDLED_RUNNER, CONTENT_MANIFEST_NAME, PROXY_PATCHES, Path, PermissionsExt, SRT_RELEASE,
-    SandboxError, Value, fs, lockout, read_json, receipt_fields, sha256_hex, string_map,
-    verify_node_health, verify_protected_content, verify_proxy_patch_with, verify_srt_content,
+    SandboxError, Value, fs, install_root, lockout, read_json, receipt_fields, sha256_hex,
+    string_map, verify_locked, verify_node_health, verify_protected_content,
+    verify_proxy_patch_with, verify_srt_content, with_install_lock,
 };
 
-pub(super) fn restage_runner(root: &Path) -> Result<bool, SandboxError> {
+pub(super) enum RunnerRestage {
+    Restaged,
+    Ineligible,
+    InvalidTree(SandboxError),
+}
+
+pub(crate) fn restage_srt_installation(home: &Path) -> Result<(), SandboxError> {
+    let root = install_root(home);
+    with_install_lock(&root, || match verify_locked(&root) {
+        Ok(_) => Ok(()),
+        Err(original) => match restage_runner(&root)? {
+            RunnerRestage::Restaged => verify_locked(&root).map(|_| ()),
+            RunnerRestage::Ineligible => Err(original),
+            RunnerRestage::InvalidTree(error) => Err(error),
+        },
+    })
+}
+
+pub(super) fn restage_runner(root: &Path) -> Result<RunnerRestage, SandboxError> {
     let failed = |_| lockout("failed to restage the managed SRT runner");
     if sha256_hex(BUNDLED_RUNNER) != SRT_RELEASE.runner_sha256 {
         return Err(lockout("bundled SRT runner checksum mismatch"));
     }
     let Ok(metadata) = fs::symlink_metadata(root) else {
-        return Ok(false);
+        return Ok(RunnerRestage::Ineligible);
     };
     if !metadata.is_dir() {
-        return Ok(false);
+        return Ok(RunnerRestage::Ineligible);
     }
     let runner = root.join("runner.mjs");
     let receipt = root.join("receipt.json");
@@ -24,7 +43,7 @@ pub(super) fn restage_runner(root: &Path) -> Result<bool, SandboxError> {
         .into_iter()
         .any(|file| !fs::symlink_metadata(file).is_ok_and(|metadata| metadata.is_file()))
     {
-        return Ok(false);
+        return Ok(RunnerRestage::Ineligible);
     }
     let (Some(mut receipt_data), Some(mut manifest_data), Some(package), Ok(old_runner)) = (
         read_json(&receipt).and_then(|value| value.as_object().cloned()),
@@ -32,7 +51,7 @@ pub(super) fn restage_runner(root: &Path) -> Result<bool, SandboxError> {
         read_json(&root.join("node_modules/@anthropic-ai/sandbox-runtime/package.json")),
         fs::read(&runner),
     ) else {
-        return Ok(false);
+        return Ok(RunnerRestage::Ineligible);
     };
     let fields = receipt_fields();
     if receipt_data
@@ -47,16 +66,15 @@ pub(super) fn restage_runner(root: &Path) -> Result<bool, SandboxError> {
         || manifest_data.get("package-lock.json").map(String::as_str)
             != Some(SRT_RELEASE.lockfile_sha256)
     {
-        return Ok(false);
+        return Ok(RunnerRestage::Ineligible);
     }
 
     manifest_data.insert("runner.mjs".to_owned(), sha256_hex(&old_runner));
-    if verify_proxy_patch_with(root, PROXY_PATCHES)
+    if let Err(error) = verify_proxy_patch_with(root, PROXY_PATCHES)
         .and_then(|()| verify_srt_content(root, &manifest_data))
         .and_then(|()| verify_protected_content(root, &manifest_data))
-        .is_err()
     {
-        return Ok(false);
+        return Ok(RunnerRestage::InvalidTree(error));
     }
     verify_node_health()?;
 
@@ -80,7 +98,7 @@ pub(super) fn restage_runner(root: &Path) -> Result<bool, SandboxError> {
         .and_then(|()| replace_file(&manifest, &manifest_data, 0o444));
     fs::set_permissions(root, permissions).map_err(failed)?;
     replaced.map_err(failed)?;
-    Ok(true)
+    Ok(RunnerRestage::Restaged)
 }
 
 fn replace_file(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
@@ -102,7 +120,7 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
 
-    use super::super::{acquire::install_srt, build_srt_content_manifest, install_root, walk};
+    use super::super::{acquire::install_srt, build_srt_content_manifest, walk};
     use super::*;
 
     struct Fixture {
@@ -166,7 +184,12 @@ mod tests {
 
         fs::set_permissions(&proxy, fs::Permissions::from_mode(0o644))?;
         let runner_inode = fs::metadata(&runner)?.ino();
-        assert!(!restage_runner(root)?);
+        let refusal = restage_srt_installation(fixture.home.path()).unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("managed SRT content is writable")
+        );
         assert_eq!(fs::metadata(&runner)?.ino(), runner_inode);
         assert_eq!(fs::metadata(&proxy)?.mode() & 0o777, 0o644);
         Ok(())
