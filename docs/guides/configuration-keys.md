@@ -27,6 +27,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `agent_sandbox.extra_read_paths` | `array` | `[]` | — | live | public | Additional filesystem paths to allow read access inside the sandbox. |
 | `agent_sandbox.extra_write_paths` | `array` | `[]` | — | live | public | Additional filesystem paths to allow write access inside the sandbox. |
 | `agent_sandbox.mode` | `string` | `"permissive"` | `"permissive"`, `"restrictive"` | live | public | Sandbox strictness level for daemon-owned runtimes. |
+| `agent_sandbox.startup_reap_artifact_bytes` | `integer` | `16777216` | ≥ `1`, ≤ `67108864` | restart_required | public | Total bytes copied from sandbox diagnostics during node startup cleanup. |
+| `agent_sandbox.startup_reap_entry_limit` | `integer` | `25000` | ≥ `1`, ≤ `100000` | restart_required | public | Maximum entries in each scan and tree-walk phase of node sandbox startup cleanup. |
 
 ### ai.decisions
 
@@ -362,6 +364,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.additional_context_limit` | `integer` | `9950` | — | live | public | Default additionalContext character limit for hook injection. Claude Code / Agent SDK hard-truncates at 10K; keep the default slightly below that. Raise a provider override when its CLI limit grows. |
 | `hooks.blocking_call_reserve` | `number` | `2.0` | ≥ `0` | live | public | Seconds the native hook door keeps free at the end of adapter_timeout, so a required rule call that runs out of time still blocks instead of timing the hook out. Python's own dispatcher does not read it. The default was chosen, not measured. |
 | `hooks.claude_saved_result_bytes` | `integer` | `16777216` | > `0` | live | public | Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice. |
+| `hooks.codex_thread_action_timeout_ms` | `integer` | `5000` | ≥ `500`, ≤ `30000` | live | public | Maximum duration in milliseconds for one Codex thread wake or stop action. |
 | `hooks.codex_window_code_lifetime_seconds` | `number` | `10.0` | > `0`, ≤ `60` | live | public | Seconds a printed Codex window code may link its thread to a pane after it was made. Python does not read it. |
 | `hooks.codex_window_failed_proofs` | `integer` | `3` | > `0`, ≤ `100` | live | public | Failed links in a row after which a Codex thread gets no window code until it starts again. Python does not read it. |
 | `hooks.codex_window_panes_at_once` | `integer` | `4` | > `0`, ≤ `16` | live | public | Panes read at once while the daemon looks for a Codex window code. Python does not read it. |
@@ -381,6 +384,10 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.pre_dispatch_error_queue_capacity` | `integer` | `256` | — | restart_required | public | Maximum pending Native pre-dispatch failure records. |
 | `hooks.pre_dispatch_error_writers` | `integer` | `4` | — | restart_required | public | Concurrent writers for Native pre-dispatch failure records. |
 | `hooks.provider_timeout` | `integer` | `120` | > `0` | live | public | Provider hook timeout in seconds emitted by supported installers. |
+| `hooks.quarantine_interval_seconds` | `integer` | `3600` | ≥ `5`, ≤ `31536000` | restart_required | public | Seconds between node-local hook quarantine retention passes. |
+| `hooks.quarantine_retention_seconds` | `integer` | `86400` | ≥ `1`, ≤ `31536000` | restart_required | public | Age in seconds before node-local quarantined hook files can be pruned. |
+| `hooks.quarantine_scan_limit` | `integer` | `100000` | ≥ `1`, ≤ `100000` | restart_required | public | Maximum entries examined per node-local hook quarantine retention pass. |
+| `hooks.quarantine_sidecar_bytes` | `integer` | `65536` | ≥ `128`, ≤ `1048576` | restart_required | public | Maximum sidecar bytes read for each node-local hook quarantine record. |
 | `hooks.terminal_probe_max_threads` | `integer` | `4` | ≥ `1`, ≤ `16` | restart_required | public | Threads that all pane proofs of native hooks may hold together. While each of them hangs, a further proof starts none and the stored pane stays as it is. A change needs a daemon restart. Python does not read it. |
 | `hooks.terminal_probe_timeout_ms` | `integer` | `100` | ≥ `1`, ≤ `1000` | live | public | Milliseconds a native hook may spend proving that its CLI runs in the pane it reports. Over it the stored pane stays as it is. Python does not read it. |
 

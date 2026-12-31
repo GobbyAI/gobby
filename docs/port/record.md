@@ -4655,6 +4655,10 @@ after the cut. The task-detail case reuses the existing browser recording.
 #### Debt not to port
 
 <!-- gport:kept debt:MEM-4 -->
+- #27609 stamps every eligible review lesson in one native backfill. The Python
+  command requests an unlimited list, but the repository caps it at 50. Stamping
+  updates the sort timestamp, so repeated calls can keep selecting recently
+  stamped lessons while older eligible lessons remain unstamped.
 <!-- gport:end debt:MEM-4 -->
 
 ### CIX-1: Code index 1: the /api/code-index routes
@@ -5782,6 +5786,14 @@ Differences from Python's `embed_all_tools`:
 - `CLI gobby ui stop`
 - `CLI gobby ui unexpose`
 - `CLI gobby uninstall`
+
+#### Provider hook activation
+
+The native named provider hook installer and remover land dormant. Keep Python's
+named install and uninstall active until the corresponding native component
+steps are ready, including statusline, auto memory, MCP entries, skills and
+commands, home trust, version checks, and settings backups. The current
+completion message applies to the provider hook component.
 
 #### Debt not to port
 
@@ -11542,6 +11554,18 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 
 - **A globals replay takes only a backup of trusted origin (#27376, for leaf 6.6 and the hub restore).** Advice of gobby#23418: the digest in a backup's manifest proves only that `globals.sql` is the file that the manifest lists. Whoever can write the backup can write both, and the replay runs the script with an administrator's rights. The caller of the replay therefore accepts only a backup directory that belongs to the operator and that nobody else can write.
 
+- **#27374, native `gobby rollback restore`.** A staged `gdaemon` must pass the
+  candidate proof and agree with the trusted checkout pin before the daemon
+  stops. Python's candidate proof uses the generation identity when present.
+  The native proof omits the explicit identity when the manifest lacks one so
+  the daemon uses its schema pin. A restore that excludes `gdaemon` proves
+  the installed set. Python checks the hub against the selected generation's
+  identity in that case. Restore resolves the trusted checkout from the
+  running `gclient` binary's build-source path and refuses if the checkout is
+  unavailable. Usage errors precede the operator admission check. The
+  command escapes stored control characters and prints swap warnings to
+  stderr. It also warns after a restored `gclient` because the installed
+  `gobby` alias may still point to the previous client.
 <!-- gport:end found:V1A -->
 
 ### V1B
@@ -11573,6 +11597,9 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### V4
 
 <!-- gport:kept found:V4 -->
+- **Skill hub configuration (#26048).** Python's `skills hub add --type github` writes `github`, which the configuration schema rejects. Rust keeps the CLI spelling and stores the valid `github-collection` type with the requested repository and branch. Python writes directly to the database and can run while the daemon is stopped. Native `skills hub add` requires the daemon and prints `gobby start` when it cannot reach it, as Josh approved for configuration writes in Q18 (December 30, 2026, 9:37 AM Central, Telegram `65d38894`, relayed by gobby#23332 in `8cf660ac`).
+- **Skill hub read diagnostics (#26048).** Native `skills hub list` and `skills search` give the same `gobby start` hint when their request receives no reply. Python gives a generic communication error when the request fails after its daemon health check.
+- **Skill scaffold descriptions (#26048).** Native `skills new` quotes frontmatter descriptions when plain YAML would break the document or change the value. Python writes the description as supplied and can produce an invalid `SKILL.md`.
 <!-- gport:end found:V4 -->
 
 ### V5A
@@ -12263,6 +12290,8 @@ Dec 29, 2026, 7:53 PM Central, Josh, Telegram `ab1cf136`:
 - **Accepted limit:** macOS has no signal call bound to a process birth. PID, birth and singleton are read immediately before SIGTERM. If the process exits and its PID is reused between that read and the call, the signal reaches the new process.
 - SIGKILL follows only after 75 seconds. It checks PID and birth again and leaves out the singleton, because a stopping daemon may already have released it.
 - Windows always refuses the signal. `--terminals` refuses too, because a signal cannot carry that choice to the daemon.
+- Before SIGTERM, `gdaemon stop-signal` writes the stop record, `cli_stop` or for a restart `cli_restart`, as Python's CLI does.
+- **Accepted limit:** when the signal is then refused, the record stays, as Python leaves it (#27373). While it is fresh, an exit of the daemon for another reason can count as that stop or restart. A later stop writes its own record over it.
 
 ### Native `gobby restart` (#27373, dormant)
 

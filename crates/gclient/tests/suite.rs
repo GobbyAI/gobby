@@ -35,6 +35,9 @@ mod config_verb;
 #[path = "feedback_verbs.rs"]
 mod feedback_verbs;
 
+#[path = "skills_verbs.rs"]
+mod skills_verbs;
+
 #[path = "memory_record_verbs.rs"]
 mod memory_record_verbs;
 
@@ -51,6 +54,10 @@ mod v1b_tokens;
 
 #[path = "v1b_ui.rs"]
 mod v1b_ui;
+
+#[cfg(unix)]
+#[path = "v1b_provider_hooks.rs"]
+mod v1b_provider_hooks;
 
 #[path = "sessions_verbs.rs"]
 mod sessions_verbs;

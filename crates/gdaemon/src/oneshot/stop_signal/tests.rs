@@ -188,6 +188,22 @@ impl HandoffGuardPort for Guards {
     }
 }
 
+struct Marker {
+    written: bool,
+    events: Events,
+}
+
+impl StopMarker for Marker {
+    fn publish(&self, restart: bool) -> bool {
+        lock(&self.events).push(match (self.written, restart) {
+            (true, true) => "restart_marker",
+            (true, false) => "marker",
+            (false, _) => "marker_failed",
+        });
+        self.written
+    }
+}
+
 /// When another start takes the singleton.
 #[derive(Clone, Copy, PartialEq)]
 enum Successor {
@@ -205,9 +221,13 @@ struct Scenario {
     successor: Successor,
     guard: Guard,
     exit: Exit,
+    restart: bool,
+    marker_written: bool,
 }
 
 const REFUSING_DAEMON: Scenario = Scenario {
+    restart: false,
+    marker_written: true,
     force: false,
     answer: UNAVAILABLE,
     closes: false,
@@ -341,11 +361,17 @@ async fn attempt(scenario: Scenario) -> anyhow::Result<Seen> {
         machine: MACHINE,
         identity: &identity,
         force: scenario.force,
+        restart: scenario.restart,
+    };
+    let marker = Marker {
+        written: scenario.marker_written,
+        events: events.clone(),
     };
     let ports = Ports {
         table: &table,
         guard: &guard,
         process: &process,
+        marker: &marker,
         exit_limit: EXIT_LIMIT,
     };
 
@@ -388,8 +414,8 @@ fn refused(reason: &'static str) -> Outcome {
 #[tokio::test]
 async fn the_proven_daemon_gets_one_sigterm() -> anyhow::Result<()> {
     for (force, events) in [
-        (false, vec!["guard", "term", "exit", "release"]),
-        (true, vec!["term", "exit"]),
+        (false, vec!["guard", "marker", "term", "exit", "release"]),
+        (true, vec!["marker", "term", "exit"]),
     ] {
         for answer in [UNAVAILABLE, Answer(503, "not json")] {
             let seen = attempt(Scenario {
@@ -602,7 +628,7 @@ async fn a_pending_handoff_or_an_unread_lock_holds_the_signal() -> anyhow::Resul
         })
         .await?;
         assert_eq!(forced.outcome, Outcome::Signalled);
-        assert_eq!(forced.events, ["term", "exit"]);
+        assert_eq!(forced.events, ["marker", "term", "exit"]);
     }
     Ok(())
 }
@@ -614,15 +640,20 @@ async fn a_daemon_that_outlives_the_limit_gets_one_sigkill() -> anyhow::Result<(
             false,
             Exit::AfterKill,
             Outcome::Killed,
-            vec!["guard", "term", "kill", "exit", "release"],
+            vec!["guard", "marker", "term", "kill", "exit", "release"],
         ),
         (
             true,
             Exit::AfterKill,
             Outcome::Killed,
-            vec!["term", "kill", "exit"],
+            vec!["marker", "term", "kill", "exit"],
         ),
-        (true, Exit::Never, Outcome::Incomplete, vec!["term", "kill"]),
+        (
+            true,
+            Exit::Never,
+            Outcome::Incomplete,
+            vec!["marker", "term", "kill"],
+        ),
     ] {
         let started = Instant::now();
         let seen = attempt(Scenario {
@@ -675,6 +706,7 @@ async fn an_address_outside_loopback_is_never_dialled() -> anyhow::Result<()> {
                 machine: MACHINE,
                 identity: &identity,
                 force: true,
+                restart: true,
             },
             &Ports {
                 table: &Table {
@@ -689,6 +721,10 @@ async fn an_address_outside_loopback_is_never_dialled() -> anyhow::Result<()> {
                     exit: Exit::AfterTerm,
                     events: events.clone(),
                 },
+                marker: &Marker {
+                    written: true,
+                    events: events.clone(),
+                },
                 exit_limit: EXIT_LIMIT,
             },
         ),
@@ -696,5 +732,143 @@ async fn an_address_outside_loopback_is_never_dialled() -> anyhow::Result<()> {
     .await?;
     assert_eq!(outcome, refused("not_loopback"));
     assert_eq!(*lock(&events), [""; 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restart_is_asked_for_and_recorded_before_the_signal() -> anyhow::Result<()> {
+    for (force, marker_written, events) in [
+        (
+            false,
+            true,
+            vec!["guard", "restart_marker", "term", "exit", "release"],
+        ),
+        (true, true, vec!["restart_marker", "term", "exit"]),
+        // The stop goes on without the record.
+        (true, false, vec!["marker_failed", "term", "exit"]),
+    ] {
+        let seen = attempt(Scenario {
+            force,
+            marker_written,
+            restart: true,
+            ..REFUSING_DAEMON
+        })
+        .await?;
+        assert_eq!(seen.outcome, Outcome::Signalled);
+        assert_eq!(seen.events, events, "force={force}");
+        assert_eq!(
+            seen.request.lines().next(),
+            Some(
+                format!(
+                    "POST /api/admin/shutdown/checked?force={force}&terminals=false\
+                     &restart_supervisor=true HTTP/1.1"
+                )
+                .as_str()
+            )
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_signal_refused_at_the_last_proof_leaves_a_record() -> anyhow::Result<()> {
+    use Owners::{Nobody, Other, Own};
+    let restart = Scenario {
+        force: true,
+        restart: true,
+        ..REFUSING_DAEMON
+    };
+    // Each proof reads the table twice. The third proof belongs to the signal itself.
+    let changed_before_the_signal = Scenario {
+        owners: &[Own, Own, Own, Own, Other],
+        ..restart
+    };
+    for (index, (scenario, expected, events)) in [
+        (
+            changed_before_the_signal,
+            refused("owner_mismatch"),
+            vec!["restart_marker"],
+        ),
+        (
+            Scenario {
+                restart: false,
+                ..changed_before_the_signal
+            },
+            refused("owner_mismatch"),
+            vec!["marker"],
+        ),
+        (
+            Scenario {
+                owners: &[Own, Own, Nobody],
+                ..restart
+            },
+            refused("no_owner"),
+            vec![],
+        ),
+        (
+            Scenario {
+                successor: Successor::BeforeTheAnswer,
+                ..restart
+            },
+            Outcome::IdentityChanged,
+            vec![],
+        ),
+        (
+            Scenario {
+                force: false,
+                guard: Guard::Blocked,
+                ..restart
+            },
+            Outcome::HandoffPending,
+            vec![],
+        ),
+        (
+            Scenario {
+                force: false,
+                guard: Guard::Unavailable,
+                ..restart
+            },
+            refused("guard_unavailable"),
+            vec![],
+        ),
+        (
+            Scenario {
+                answer: Answer(200, r#"{"status":"shutting_down"}"#),
+                ..restart
+            },
+            Outcome::ShuttingDown,
+            vec![],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seen = attempt(scenario).await?;
+        assert_eq!(seen.outcome, expected, "case {index}");
+        assert_eq!(seen.events, events, "case {index}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_home_marker_records_the_stop_or_the_restart() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let paths =
+        ["shutdown_source.json", "shutdown_intent_active.json"].map(|name| home.path().join(name));
+    let marker = HomeMarker(home.path());
+
+    for (restart, source, intent, scope) in [
+        (false, "cli_stop", "stop", Value::Null),
+        (true, "cli_restart", "restart", "supervisor".into()),
+    ] {
+        assert!(marker.publish(restart), "{source} is written");
+        for path in &paths {
+            let record: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            assert_eq!(record["source"], source);
+            assert_eq!(record["intent"], intent);
+            assert_eq!(record["sender_pid"], std::process::id());
+            assert_eq!(record["details"]["restart_scope"], scope);
+        }
+    }
     Ok(())
 }

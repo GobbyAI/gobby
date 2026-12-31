@@ -398,8 +398,16 @@ impl NativeSeatRepair {
 }
 
 impl AutomaticTerminalRepair for NativeSeatRepair {
-    fn repair<'a>(&'a self, session: &'a SessionRow) -> BoxFut<'a, Result<(), DomainError>> {
-        Box::pin(async move { self.outcome(session).await.map(|_| ()) })
+    fn repair<'a>(
+        &'a self,
+        session: &'a SessionRow,
+    ) -> BoxFut<'a, Result<Option<String>, DomainError>> {
+        Box::pin(async move {
+            Ok(match self.outcome(session).await? {
+                RepairOutcome::Bound { .. } => None,
+                RepairOutcome::Refused(refusal) => Some(format!("{refusal:?}")),
+            })
+        })
     }
 }
 

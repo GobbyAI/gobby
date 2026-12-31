@@ -1,9 +1,9 @@
 //! Provider trust seeds: the port of `pre_approve_directory` for claude and codex.
 use super::repair::{update_claude_config, update_provider_config};
 use anyhow::{Context, Result};
+use gobby_core::provider_hook_config::is_stale_generated_path;
 use serde_json::{Map, Value};
 use std::{
-    ffi::OsString,
     fs,
     path::{Path, PathBuf},
 };
@@ -76,10 +76,14 @@ fn seed_codex(home: &Path, paths: &[String]) -> Result<()> {
         });
         if pending {
             // Only deleted generated worktrees, clones and temp workspaces leave; other entries stay.
+            let user_home = std::env::var_os("HOME").map(PathBuf::from);
             let stale: Vec<String> = projects
                 .iter()
                 .map(|(key, _)| key.to_string())
-                .filter(|key| !paths.contains(key) && is_stale_generated_path(Path::new(key)))
+                .filter(|key| {
+                    !paths.contains(key)
+                        && is_stale_generated_path(Path::new(key), user_home.as_deref())
+                })
                 .collect();
             for key in &stale {
                 projects.remove(key);
@@ -91,54 +95,6 @@ fn seed_codex(home: &Path, paths: &[String]) -> Result<()> {
         }
         Ok(config.to_string())
     })
-}
-
-/// Port of `is_stale_generated_path`: a path that no longer exists under a Gobby-generated
-/// root (`~/.gobby/worktrees`, `~/.gobby/clones`, the temp dir, or `/tmp/gobby-*`).
-fn is_stale_generated_path(path: &Path) -> bool {
-    if path.exists() {
-        return false;
-    }
-    let resolved = realpath(path);
-    let gobby = std::env::var_os("HOME").map(|home| Path::new(&home).join(".gobby"));
-    let mut roots = vec![std::env::temp_dir()];
-    if let Some(gobby) = gobby {
-        roots.push(gobby.join("worktrees"));
-        roots.push(gobby.join("clones"));
-    }
-    if roots
-        .iter()
-        .any(|root| root.is_dir() && resolved.starts_with(realpath(root)))
-    {
-        return true;
-    }
-    [realpath(Path::new("/tmp")), PathBuf::from("/private/tmp")]
-        .iter()
-        .any(|tmp_root| {
-            resolved.strip_prefix(tmp_root).is_ok_and(|rest| {
-                rest.components()
-                    .next()
-                    .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with("gobby-"))
-            })
-        })
-}
-
-/// `os.path.realpath` for a path that may not exist: resolves the longest existing prefix.
-fn realpath(path: &Path) -> PathBuf {
-    let mut existing = path.to_path_buf();
-    let mut missing: Vec<OsString> = Vec::new();
-    loop {
-        if let Ok(real) = fs::canonicalize(&existing) {
-            return missing.iter().rev().fold(real, |acc, name| acc.join(name));
-        }
-        match (existing.file_name(), existing.parent()) {
-            (Some(name), Some(parent)) => {
-                missing.push(name.to_os_string());
-                existing = parent.to_path_buf();
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
 }
 
 /// Returns `item` as a table, converting an inline table `key = { ... }` in place.
