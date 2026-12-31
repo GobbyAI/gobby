@@ -21,7 +21,8 @@ pub(super) fn find_absolute_tool(search: &OsStr, name: &str) -> Option<PathBuf> 
 }
 
 pub(super) fn admit_node(candidate: &Path) -> Result<PathBuf> {
-    let node = resolve_trusted(candidate).context("managed SRT Node.js executable is not trusted")?;
+    let node =
+        resolve_trusted(candidate).context("managed SRT Node.js executable is not trusted")?;
     let metadata = fs::metadata(&node)?;
     ensure!(
         metadata.is_file() && metadata.mode() & 0o111 != 0,
@@ -99,10 +100,8 @@ fn check_entry(path: &Path, metadata: &Metadata, ancestor: bool) -> Result<()> {
         // Trust the name's protected parent and owner, then check the target separately.
         return Ok(());
     }
-    let sticky_ancestor = ancestor
-        && metadata.is_dir()
-        && metadata.uid() == 0
-        && metadata.mode() & 0o1000 != 0;
+    let sticky_ancestor =
+        ancestor && metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o1000 != 0;
     ensure!(
         (metadata.is_file() || metadata.is_dir())
             && (sticky_ancestor || metadata.mode() & 0o022 == 0),
@@ -189,10 +188,16 @@ fn verify_tree(root: &Path, budget: &mut usize) -> Result<()> {
         check_entry(&path, &metadata, false)?;
         if metadata.is_symlink() {
             let target = resolve_trusted(&path)?;
-            ensure!(target.starts_with(root), "npm link leaves its verified lookup root");
+            ensure!(
+                target.starts_with(root),
+                "npm link leaves its verified lookup root"
+            );
         } else if metadata.is_dir() {
             for entry in fs::read_dir(&path)? {
-                ensure!(pending.len() < *budget, "npm distribution exceeds admission limits");
+                ensure!(
+                    pending.len() < *budget,
+                    "npm distribution exceeds admission limits"
+                );
                 pending.push((entry?.path(), depth + 1));
             }
         }

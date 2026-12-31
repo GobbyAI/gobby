@@ -17,8 +17,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::{
-    BUNDLED_RUNNER, CONTENT_MANIFEST_NAME, NODE_PROBE_TIMEOUT, NODE_VERSION_OUTPUT_LIMIT, SRT_RELEASE,
-    SandboxError, build_srt_content_manifest, install_root, lockout, receipt_fields,
+    BUNDLED_RUNNER, CONTENT_MANIFEST_NAME, NODE_PROBE_TIMEOUT, NODE_VERSION_OUTPUT_LIMIT,
+    SRT_RELEASE, SandboxError, build_srt_content_manifest, install_root, lockout, receipt_fields,
     require_supported_node_version,
     restage::{RunnerRestage, restage_runner},
     sha256_hex, verify_tree, walk, with_install_lock,
@@ -272,14 +272,18 @@ async fn acquire_package(staging: &Path, node: &Path, npm: &Path) -> Result<()> 
         stderr: Capture::Head(0),
         leader_exit: LeaderExit::AwaitEof,
     };
-    match run(spec, Instant::now() + Duration::from_secs(180), CancelSignal::new()).await {
+    match run(
+        spec,
+        Instant::now() + Duration::from_secs(180),
+        CancelSignal::new(),
+    )
+    .await
+    {
         RunOutcome::Exited {
             code: 0,
             capture,
             cleanup: Cleanup::Confirmed,
-        } if capture.io.is_none() => {
-            home.close().context("clean managed SRT npm home")
-        }
+        } if capture.io.is_none() => home.close().context("clean managed SRT npm home"),
         RunOutcome::TimedOut { .. } => bail!("npm timed out installing managed SRT"),
         RunOutcome::Exited { code, .. } if code != 0 => {
             bail!("npm failed to install managed SRT (exit code {code})")
