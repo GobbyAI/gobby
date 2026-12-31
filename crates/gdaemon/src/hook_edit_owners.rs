@@ -2,12 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use gobby_core::git_child::GitExit;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
@@ -26,12 +25,14 @@ use uuid::Uuid;
 use crate::hook_fact_reads::HookFactReads;
 use crate::hook_handlers::shell_receipts::{CheckoutRetry, CheckoutTries, lock_checkout, overlaps};
 use claim::{CLAIM_BUDGET, ClaimLimit, claim_is_current, hold_claim_with_limit};
+use diagnostic::{CreditReason, CreditRejection};
 use ledger::{CALLS, EDIT_KEYS};
 
 pub(crate) use claim::{ClaimSpent, structured_claim_wait};
 pub(crate) use ledger::{checkout_task, edit_call_key};
 
 mod claim;
+mod diagnostic;
 mod ledger;
 #[cfg(test)]
 pub(crate) mod pause;
@@ -233,10 +234,10 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             return Ok(());
         }
         let id = ledger::execution_id(event).filter(|_| !tool.eq_ignore_ascii_case("Bash"));
-        let paths = self.targets(&reads, scope, event, true).await;
+        let (paths, _) = self.targets(&reads, scope, event, true).await;
         let legacy_targets =
             if id.is_some() && !canonical && ledger::canonical_paths(event).is_some() {
-                Some(self.targets(&reads, scope, event, false).await)
+                Some(self.targets(&reads, scope, event, false).await.0)
             } else {
                 None
             };
@@ -338,49 +339,19 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
         event: &HookEvent,
         is_canonical_edit: bool,
     ) -> anyhow::Result<()> {
-        let (completion_status, outcome) = if event.metadata.get("is_failure") == Some(&json!(true))
-        {
-            ("failed", Ok(false))
-        } else if event.data.get("_verification_pending") == Some(&json!(true)) {
-            ("pending", Ok(false))
-        } else {
-            (
-                "completed",
-                self.credit_file_mutation(scope, event, is_canonical_edit)
-                    .await,
-            )
-        };
-        if tracing::enabled!(target: "gobby", tracing::Level::INFO) {
-            let tool_name = event
-                .data
-                .get("_original_tool_name")
-                .and_then(Value::as_str)
-                .filter(|name| ledger::is_named_edit(name))
-                .unwrap_or_else(|| ledger::tool_name(event));
-            let tool_name = if ledger::is_named_edit(tool_name) || is_shell_tool(tool_name) {
-                tool_name
+        let (completion_status, reason, outcome) =
+            if event.metadata.get("is_failure") == Some(&json!(true)) {
+                ("failed", CreditReason::NotCompleted, Ok(()))
+            } else if event.data.get("_verification_pending") == Some(&json!(true)) {
+                ("pending", CreditReason::NotCompleted, Ok(()))
             } else {
-                "unknown"
+                let (reason, outcome) = self
+                    .credit_file_mutation(scope, event, is_canonical_edit)
+                    .await;
+                ("completed", reason, outcome)
             };
-            // The provider can supply the request ID. Use a daemon-local value to join
-            // multiple writer observations of the same call without emitting that text.
-            static CALL_CORRELATION: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-            let call_correlation = event
-                .lifecycle
-                .request_id
-                .as_deref()
-                .map(|id| CALL_CORRELATION.hash_one((scope.session, id)));
-            tracing::info!(
-                target: "gobby",
-                hook_type = ?event.event_type,
-                tool_name,
-                call_correlation = ?call_correlation,
-                completion_status,
-                credited = outcome.as_ref().is_ok_and(|credited| *credited),
-                "edit attribution"
-            );
-        }
-        outcome.map(|_| ())
+        diagnostic::emit(scope.session, event, completion_status, reason);
+        outcome
     }
 
     async fn credit_file_mutation(
@@ -388,19 +359,23 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
         mut scope: HookEditScope,
         event: &HookEvent,
         is_canonical_edit: bool,
-    ) -> anyhow::Result<bool> {
-        self.pool
+    ) -> (CreditReason, anyhow::Result<()>) {
+        if let Err(error) = self
+            .pool
             .read_snapshot(async |tx| admitted_workspace(tx, scope, event, false).await)
-            .await?;
+            .await
+        {
+            return (CreditReason::ProofUnavailable, Err(error));
+        }
         let reads = self.reads(scope);
-        let targets = self.targets(&reads, scope, event, is_canonical_edit).await;
+        let (targets, unavailable) = self.targets(&reads, scope, event, is_canonical_edit).await;
         if targets.is_empty() {
             if event.data.get("canonical_structured_mutation") == Some(&json!(true))
                 && ledger::edit_paths(event, is_canonical_edit).is_empty()
             {
                 tracing::warn!(session_id = %scope.session, "successful structured mutation had no attributable paths");
             }
-            return Ok(false);
+            return (CreditReason::no_credit(unavailable), Ok(()));
         }
         let structured = !is_shell_tool(ledger::tool_name(event));
         if structured && let Some(cutoff) = self.structured_cutoff {
@@ -419,14 +394,15 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
         // A shell retry records matching content unclaimed without reading a task row.
         let first = Mutex::new(BTreeMap::<String, EditSnapshot>::new());
         let attempt = async |rerun: Option<&BTreeMap<String, EditSnapshot>>| {
-            self.pool.transaction_until(scope.deadline.into(), Some(&lock), async |tx| -> anyhow::Result<bool> {
-                admitted_workspace(tx, scope, event, true).await?;
+            self.pool.transaction_until(scope.deadline.into(), Some(&lock), async |tx| -> anyhow::Result<CreditReason> {
+                admitted_workspace(tx, scope, event, true).await.map_err(CreditRejection::Proof)?;
                 let variables = full_layered_variables(tx, scope.session).await?;
                 let started = ledger::tool_start(&variables, event)
                     .filter(|_| structured || rerun.is_none());
                 if started.is_none() && rerun.is_none() {
                     tracing::warn!(session_id = %scope.session, "edit has no proven tool-start task binding");
                 }
+                let mut unavailable = unavailable;
                 let mut observed = Vec::new();
                 for (root, named) in &targets {
                     let mut paths = named.clone();
@@ -455,7 +431,10 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                         match digest {
                             Read::Available(digest) => Some((path, json!(digest))),
                             Read::Missing => Some((path, Value::Null)),
-                            _ => None,
+                            _ => {
+                                unavailable = true;
+                                None
+                            }
                         }
                     }).collect::<Map<_, _>>();
                     match rerun {
@@ -515,7 +494,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                         {
                             let reason = conflict.message_in(tx, &scope.session.to_string(), root)
                                 .await.unwrap_or_else(|_| conflict.to_string());
-                            bail!("{reason}");
+                            return Err(CreditRejection::Refused(reason).into());
                         }
                         edits.push((root, named, task, paths, digests));
                     }
@@ -542,7 +521,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 if rerun.is_none() || (structured && edits.iter().any(|(_, _, task, paths, _)| task.is_some() && !paths.is_empty())) {
                     mark_had_edits(tx, scope.session, scope.project).await?;
                 }
-                Ok(credited)
+                Ok(if credited { CreditReason::Credited } else { CreditReason::no_credit(unavailable) })
             }).await
         };
         let outcome = match attempt(None).await {
@@ -558,17 +537,27 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             }
             outcome => outcome,
         };
-        let credited = match outcome {
-            Err(error)
-                if structured
+        let reason = match outcome {
+            Ok(reason) => reason,
+            Err(error) => {
+                let (reason, error) = match error.downcast::<CreditRejection>() {
+                    Ok(CreditRejection::Proof(error)) => (CreditReason::ProofUnavailable, error),
+                    Ok(CreditRejection::Refused(reason)) => {
+                        (CreditReason::Conflict, anyhow::anyhow!(reason))
+                    }
+                    Err(error) => (CreditReason::PersistenceFailed, error),
+                };
+                let error = if structured
                     && matches!(
                         error.downcast_ref::<TransactionError>(),
                         Some(TransactionError::DeadlinePassed)
-                    ) =>
-            {
-                return Err(ClaimSpent.into());
+                    ) {
+                    ClaimSpent.into()
+                } else {
+                    error
+                };
+                return (reason, Err(error));
             }
-            outcome => outcome?,
         };
         // The paths came from this checkout epoch. Publish only after the locked
         // admission check and ledger transaction have both succeeded.
@@ -584,7 +573,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 }
             }
         }
-        Ok(credited)
+        (reason, Ok(()))
     }
 
     fn reads(&self, scope: HookEditScope) -> HookFactReads<B> {
@@ -642,24 +631,32 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
         scope: HookEditScope,
         event: &HookEvent,
         canonical: bool,
-    ) -> Vec<(String, Vec<String>)> {
+    ) -> (Vec<(String, Vec<String>)>, bool) {
         let cwd = self.effective_cwd(scope, event).await;
+        let project = scope.project.to_string();
+        let mut unavailable = false;
         let mut targets: Vec<(String, Vec<String>)> = Vec::new();
         for raw in ledger::edit_paths(event, canonical) {
-            if let Some((root, path)) =
-                resolve_target(reads, scope, raw, cwd.as_deref().and_then(Path::to_str)).await
+            match reads
+                .resolve_edit_target(raw, cwd.as_deref().and_then(Path::to_str), &project)
+                .await
             {
-                if let Some((_, paths)) = targets.iter_mut().find(|(checkout, _)| *checkout == root)
-                {
-                    if !paths.contains(&path) {
-                        paths.push(path);
+                Ok(Some((root, path))) => {
+                    if let Some((_, paths)) =
+                        targets.iter_mut().find(|(checkout, _)| *checkout == root)
+                    {
+                        if !paths.contains(&path) {
+                            paths.push(path);
+                        }
+                    } else {
+                        targets.push((root, vec![path]));
                     }
-                } else {
-                    targets.push((root, vec![path]));
                 }
+                Ok(None) => {}
+                Err(_) => unavailable = true,
             }
         }
-        targets
+        (targets, unavailable)
     }
 }
 

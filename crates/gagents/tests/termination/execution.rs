@@ -28,7 +28,8 @@ mod stops;
 #[path = "watchdog_writes.rs"]
 mod watchdog_writes;
 
-pub(super) use process_stops::NO_PROCESSES;
+use process_stops::NO_PROCESSES;
+pub(super) use process_stops::Untouched;
 
 const MACHINE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0001);
 const SEAT: Uuid = Uuid::from_u128(302);

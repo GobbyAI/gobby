@@ -13,16 +13,17 @@ mod yaml;
 
 pub use yaml::{YamlLoader, load as load_yaml};
 
-use std::collections::{BTreeSet, VecDeque};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_parser::{Mode, lexer};
 
+use crate::normalize::pyre::py_word_char;
 use crate::normalize::python_source::{ModuleAst, PythonSourceError, parse_module};
 
-/// `functools.lru_cache(maxsize=4)` of the catalog and the distinctive-name pattern.
+/// `functools.lru_cache(maxsize=4)` of the catalog.
 pub const CACHE_CAPACITY: usize = 4;
 
 /// `_SELECTION_FIELDS`, sorted as the fallback pattern joins them.
@@ -97,14 +98,10 @@ pub fn definition_pins_with(
     parse: SourceParser<'_>,
     yaml: YamlLoader<'_>,
 ) -> Result<Vec<String>, PinRefusal> {
-    let pattern = distinctive_name_pattern(names)?;
-    let mut mentions = Vec::new();
-    if let Some(pattern) = pattern.as_deref() {
-        for found in pattern.find_iter(source) {
-            let found = found.map_err(|_| PinRefusal::Resource)?;
-            mentions.push(format!("definition:{}", found.as_str()));
-        }
-    }
+    let mut mentions: Vec<String> = distinctive_names(source, names)
+        .into_iter()
+        .map(|name| format!("definition:{name}"))
+        .collect();
     match parse(source) {
         Ok(module) => analysis::module_pins(&module, names, yaml, mentions),
         Err(PythonSourceError::Syntax { .. }) => {
@@ -142,51 +139,60 @@ fn is_identifier(text: &str) -> bool {
         && range.end().to_usize() == text.len()
 }
 
-type Pattern = Option<Arc<fancy_regex::Regex>>;
-
-static PATTERNS: LazyLock<Mutex<PatternCache>> = LazyLock::new(Mutex::default);
-
-/// `_distinctive_name_pattern(names)`: compound names match even in prose. `None` when no name
-/// is compound, which Python spells `(?!)`.
-fn distinctive_name_pattern(names: &BTreeSet<String>) -> Result<Pattern, PinRefusal> {
-    let mut cache = PATTERNS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.pattern(names)
-}
-
-/// The distinctive-name patterns of the last `CACHE_CAPACITY` name sets.
-#[derive(Default)]
-pub struct PatternCache {
-    patterns: Lru<BTreeSet<String>, Pattern>,
-    compiled: usize,
-}
-
-impl PatternCache {
-    /// How many patterns this cache has compiled: one per miss.
-    pub fn compiled(&self) -> usize {
-        self.compiled
+/// `_distinctive_name_pattern(names).finditer(source)`: compound names match even in prose.
+///
+/// Python joins the sorted names into `(?<![\w-])(?:a|b)(?![\w-])`. This scan finds the same
+/// matches in one pass, so the length of an ordinary source cannot exhaust a regex step limit.
+fn distinctive_names<'s>(source: &'s str, names: &BTreeSet<String>) -> Vec<&'s str> {
+    let mut by_first: BTreeMap<char, Vec<&str>> = BTreeMap::new();
+    let mut has_empty = false;
+    for name in names.iter().filter(|name| !is_identifier(name)) {
+        match name.chars().next() {
+            Some(first) => by_first.entry(first).or_default().push(name),
+            None => has_empty = true,
+        }
     }
-
-    /// The pattern of `names`, compiled on a miss.
-    pub fn pattern(&mut self, names: &BTreeSet<String>) -> Result<Pattern, PinRefusal> {
-        let compiled = &mut self.compiled;
-        self.patterns.get_or_insert_with(names, || {
-            *compiled += 1;
-            let choices: Vec<String> = names
-                .iter()
-                .filter(|name| !is_identifier(name))
-                .map(|name| regex::escape(name))
-                .collect();
-            if choices.is_empty() {
-                return Ok(None);
+    let mut found = Vec::new();
+    // Python spells an empty join `(?!)`, which also covers a lone empty name.
+    if by_first.is_empty() {
+        return found;
+    }
+    let mut at = 0;
+    let mut previous = None;
+    loop {
+        let rest = &source[at..];
+        let next = rest.chars().next();
+        if is_name_border(previous) {
+            // The empty name sorts first. After its match Python still tries the others here.
+            if has_empty && is_name_border(next) {
+                found.push(&rest[..0]);
             }
-            let pattern = format!(r"(?<![\w-])(?:{})(?![\w-])", choices.join("|"));
-            fancy_regex::Regex::new(&pattern)
-                .map(|regex| Some(Arc::new(regex)))
-                .map_err(|_| PinRefusal::Resource)
-        })
+            let name = next
+                .and_then(|first| by_first.get(&first))
+                .into_iter()
+                .flatten()
+                .find(|name| {
+                    rest.strip_prefix(**name)
+                        .is_some_and(|after| is_name_border(after.chars().next()))
+                });
+            if let Some(name) = name {
+                found.push(&rest[..name.len()]);
+                at += name.len();
+                previous = name.chars().next_back();
+                continue;
+            }
+        }
+        let Some(ch) = next else {
+            return found;
+        };
+        at += ch.len_utf8();
+        previous = Some(ch);
     }
+}
+
+/// Whether the neighbour `ch` lets a name begin or end beside it: `[\w-]` does not.
+fn is_name_border(ch: Option<char>) -> bool {
+    ch.is_none_or(|ch| ch != '-' && !py_word_char(ch))
 }
 
 /// One catalog file as `discover_definition_names` keys it: path, mtime in nanoseconds, size.

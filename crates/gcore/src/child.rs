@@ -43,6 +43,8 @@ pub use run::{
     run_with_checked_stdin,
 };
 pub use staged::{LinePredicate, StageCause, StagedInput, run_staged};
+#[cfg(all(unix, feature = "acp-client"))]
+pub(crate) use unix::peer_pid;
 #[cfg(unix)]
 pub use unix::wait_child_exit_unreaped;
 pub use watchdog::{FRAME_LIMIT, WATCHDOG_ARG, WATCHDOG_REFUSED, dispatch_watchdog};

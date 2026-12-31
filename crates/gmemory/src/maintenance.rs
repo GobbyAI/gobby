@@ -22,7 +22,12 @@ use std::{
 };
 
 use axum::Router;
-use gobby_core::{family::FamilyContext, postgres_pool::FenceCapture};
+use gobby_core::{
+    embedding_generation::EmbeddingGenerationState,
+    family::FamilyContext,
+    postgres_pool::FenceCapture,
+    project_fence::{ProjectFenceError, ProjectWriteFence},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -33,8 +38,11 @@ use crate::{
     dream::DreamStoredVectors,
     graph::prompts::PromptError,
     store::{ListFilter, MemoryStore, RECORD, Result, StoreError, Visibility, decode},
-    write::projection::{
-        VectorRepairError, mark_recreated, rebuild_links, reconcile_vector, repair_vector,
+    write::{
+        projection::{
+            VectorRepairError, mark_recreated, rebuild_links, reconcile_vector, repair_vector,
+        },
+        store::append,
     },
 };
 pub(crate) use http::{maintenance_claims, maintenance_router, status_claims};
@@ -85,6 +93,45 @@ impl Maintenance {
             graph_exclusion: Arc::clone(&coordination.graph_exclusion),
             reindex: Reindex::default(),
         }))
+    }
+
+    async fn backfill_unscoped_lessons(&self, project: Option<Uuid>) -> Result<usize> {
+        let fence = ProjectWriteFence::new(self.store.shared_pool());
+        let generation = EmbeddingGenerationState::new(self.store.shared_pool());
+        fence
+            .writer_on_session(project, async |session| {
+                self.store
+                    .pool()
+                    .fenced_transaction_on(session, async |tx| {
+                        let stamped = tx
+                            .query(
+                                r#"UPDATE memories
+                                   SET tags = tags || '["scope:unscoped"]'::jsonb, updated_at = now()
+                                   WHERE deleted_at IS NULL AND memory_type = 'pattern'
+                                     AND ($1::uuid IS NULL OR (project_id = $1 AND NOT is_global))
+                                     AND tags @> '["review-lesson", "confirmed"]'::jsonb
+                                     AND NOT tags ? 'lesson-domain:plan'
+                                     AND NOT tags ? 'scope:unscoped'
+                                     AND NOT EXISTS (
+                                         SELECT 1 FROM jsonb_array_elements_text(tags) AS tag
+                                         WHERE starts_with(tag, 'path:')
+                                     )
+                                   RETURNING id"#,
+                                &[&project],
+                            )
+                            .await?;
+                        for row in &stamped {
+                            append(tx, &generation, row.try_get(0)?, false).await?;
+                        }
+                        Ok(stamped.len())
+                    })
+                    .await
+            })
+            .await
+            .map_err(|error| match error {
+                ProjectFenceError::MissingProject(_) => StoreError::NotFound,
+                _ => StoreError::Projection("Review lesson backfill project admission failed"),
+            })?
     }
 
     /// Ends with an error, and writes nothing more, once the pass no longer holds the write fence

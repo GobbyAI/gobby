@@ -10,6 +10,7 @@ use crate::capture::{
     TerminalIncarnation, end_admitted_run_in,
 };
 use crate::node_cancel::{NodeAnswer, NodeSignal, NodeStop};
+use crate::run_process::Processes;
 use crate::runs::completion::ComposedResult;
 use crate::runs::{AgentRunRow, RunReadError, RunStatus};
 use crate::termination::Admitted;
@@ -21,7 +22,7 @@ use crate::termination_requests::KillSignal;
 /// SIGKILL once when the run outlives the grace. No user is checked, as in Python, so only the
 /// run's own call may come here. An error leaves the run as it is.
 pub(super) async fn through_node(
-    execution: SelfEnd<'_>,
+    execution: &SelfEnd,
     run_id: Uuid,
     machine_id: Uuid,
     bound: &TerminalIncarnation,
@@ -33,7 +34,7 @@ pub(super) async fn through_node(
         signal,
         close_terminal: true,
     };
-    let (nodes, grace) = (execution.stops.nodes, execution.stops.processes.grace);
+    let (nodes, grace) = (execution.stops.nodes.as_ref(), execution.stops.grace);
     let mut answer = nodes.cancel(stop(NodeSignal::Term)).await;
     if answer == NodeAnswer::StillRunning {
         tokio::time::sleep(grace).await;
@@ -55,7 +56,7 @@ pub(super) async fn through_node(
 /// Ends the run its node stopped and closes its terminal in one transaction. A run or terminal
 /// that is no longer the one stopped keeps its state.
 pub(super) async fn end_stopped_by_node(
-    execution: SelfEnd<'_>,
+    execution: &SelfEnd,
     ending: &RunTermination<'_>,
     stopped: &StoppedTerminal,
     composed: &ComposedResult,
@@ -96,7 +97,7 @@ pub(super) async fn end_stopped_by_node(
 /// own call.
 pub(super) async fn node_signal(
     tx: &Transaction<'_>,
-    execution: SelfEnd<'_>,
+    execution: &SelfEnd,
     run: &AgentRunRow,
     terminal_id: Option<Uuid>,
     signal: KillSignal,
@@ -121,7 +122,7 @@ pub(super) async fn node_signal(
 
 /// Sends the command and answers in the words of `kill_agent`.
 pub(super) async fn signal_through_node(
-    execution: SelfEnd<'_>,
+    execution: &SelfEnd,
     run_id: Uuid,
     command: Result<NodeStop, Refusal>,
 ) -> Value {
@@ -140,12 +141,16 @@ pub(super) async fn signal_through_node(
 
 /// Signals the run's process on this machine and answers in the words of `kill_agent`.
 pub(super) async fn signal_process(
-    execution: SelfEnd<'_>,
+    execution: &SelfEnd,
     run_id: Uuid,
     target: &Target,
     signal: KillSignal,
 ) -> Value {
-    match process::stop(execution.stops.processes, target, signal, false).await {
+    let processes = Processes {
+        table: execution.stops.processes.as_ref(),
+        grace: execution.stops.grace,
+    };
+    match process::stop(processes, target, signal, false).await {
         Ok(process) => process.answer(),
         Err(refusal) => cleanup_error(refusal, run_id),
     }

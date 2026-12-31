@@ -3,7 +3,9 @@
 //! managed terminal, and on another machine.
 
 use gobby_agents::node_cancel::{CallerUser, NodeAnswer, NodeCancel, NodeSignal, NodeStop};
-use gobby_agents::self_end::{Caller, EndFacts, OwnStops, SelfEnd, end_agent_run, kill_own_run};
+use gobby_agents::self_end::{
+    Caller, EndFacts, OwnStops, SelfEnd, SelfEndJobs, end_agent_run, kill_own_run,
+};
 use gobby_agents::termination::{RunAttempt, settle_ended_session_attempt_in};
 
 use super::super::stops::{FakeNode, HUB, OUTSIDER, OWNER, command};
@@ -21,12 +23,15 @@ enum Tool<'a> {
 }
 
 /// A daemon that takes the call.
-struct Daemon<'a> {
+struct Daemon<'a, N> {
     machine_id: Uuid,
     user: CallerUser,
-    node: &'a dyn NodeCancel,
-    processes: &'a FakeProcesses,
+    node: &'a Arc<N>,
+    processes: &'a Arc<FakeProcesses>,
 }
+
+/// The pool of a call that ends its own run.
+const CALL: &str = "gobby-gdaemon-self-completion";
 
 /// A node that stops the run and reports its dead terminal before it replies.
 struct ReportingNode {
@@ -58,63 +63,177 @@ impl NodeCancel for ReportingNode {
     }
 }
 
-impl Daemon<'_> {
+fn exit_facts() -> EndFacts<'static> {
+    let (exit, _) = clean_exit(RUN);
+    EndFacts {
+        exit,
+        close_details: None,
+        counters: [7, 3],
+        sandbox_violations: None,
+    }
+}
+
+fn success_kill(run: &AgentRunRow) -> AdmittedKill {
+    AdmittedKill {
+        run: run.clone(),
+        signal: KillSignal::Term,
+        status: KillStatus::Success,
+    }
+}
+
+fn recorder(fixture: &Fixture) -> Arc<Tail> {
+    Arc::new(Tail {
+        observer: fixture.pool("gobby-gdaemon-self-completion-observer"),
+        run_id: RUN,
+        steps: Mutex::new(Vec::new()),
+        release_fails: false,
+        admission_closed: false,
+    })
+}
+
+impl<N: NodeCancel + 'static> Daemon<'_, N> {
+    fn execution(
+        &self,
+        fixture: &Fixture,
+        terminal: &Arc<FakeTerminal>,
+        tail: &Arc<Tail>,
+        grace: Duration,
+    ) -> SelfEnd {
+        SelfEnd {
+            pool: fixture.armed_pool(CALL),
+            terminal: terminal.clone(),
+            delivery: tail.clone(),
+            claims: tail.clone(),
+            sessions: ignore_transitions(),
+            machine_id: self.machine_id,
+            held_terminals: Vec::new(),
+            stops: OwnStops {
+                nodes: self.node.clone(),
+                user: self.user,
+                processes: self.processes.clone(),
+                grace,
+            },
+        }
+    }
+
     /// What the tool answers and what the waiters see. The local host is asked only when the
     /// run is on this machine.
     fn takes(&self, fixture: &Fixture, tool: &Tool<'_>) -> (Value, Vec<TailStep>) {
-        let terminal = FakeTerminal::live();
-        let (exit, _) = clean_exit(RUN);
-        let facts = EndFacts {
-            exit,
-            close_details: None,
-            counters: [7, 3],
-            sandbox_violations: None,
-        };
+        let terminal = Arc::new(FakeTerminal::live());
+        let facts = exit_facts();
+        let jobs = SelfEndJobs::default();
         let taken = runtime().block_on(async {
-            let pool = fixture.armed_pool("gobby-gdaemon-self-completion");
-            let tail = Tail {
-                observer: fixture.pool("gobby-gdaemon-self-completion-observer"),
-                run_id: RUN,
-                steps: Mutex::new(Vec::new()),
-                release_fails: false,
-                admission_closed: false,
-            };
-            let sessions = ignore_transitions();
-            let execution = SelfEnd {
-                pool: &pool,
-                terminal: &terminal,
-                delivery: &tail,
-                claims: &tail,
-                sessions: &sessions,
-                machine_id: self.machine_id,
-                held_terminals: &[],
-                stops: OwnStops {
-                    nodes: self.node,
-                    user: self.user,
-                    processes: Processes {
-                        table: self.processes,
-                        grace: Duration::from_millis(50),
-                    },
-                },
-            };
+            let tail = recorder(fixture);
+            let execution = self.execution(fixture, &terminal, &tail, Duration::from_millis(50));
             let answer = match tool {
                 Tool::Kill { run, caller, debug } => {
-                    let kill = AdmittedKill {
-                        run: (*run).clone(),
-                        signal: KillSignal::Term,
-                        status: KillStatus::Success,
-                    };
-                    kill_own_run(execution, *caller, &kill, *debug, &facts).await
+                    let kill = success_kill(run);
+                    kill_own_run(&jobs, execution, *caller, kill, *debug, &facts).await
                 }
-                Tool::EndRun(caller) => end_agent_run(execution, *caller, &handoff(), &facts).await,
+                Tool::EndRun(caller) => {
+                    end_agent_run(&jobs, execution, *caller, &handoff(), &facts).await
+                }
             };
-            (answer, tail.steps.into_inner().expect("tail recorder"))
+            let steps = std::mem::take(&mut *tail.steps.lock().expect("tail recorder"));
+            (answer, steps)
         });
         if self.machine_id != MACHINE {
             assert_eq!(terminal.calls(), [], "the host of another machine is asked");
         }
         taken
     }
+
+    /// Takes an own kill whose caller goes away once `left` is ready, runs `then`, lets the
+    /// work finish and returns what the waiters saw.
+    fn abandons(
+        &self,
+        fixture: &Fixture,
+        run: &AgentRunRow,
+        left: impl Future<Output = ()>,
+        then: impl FnOnce(),
+    ) -> Vec<TailStep> {
+        let terminal = Arc::new(FakeTerminal::live());
+        let facts = exit_facts();
+        let jobs = SelfEndJobs::default();
+        let runtime = runtime();
+        let tail = runtime.block_on(async {
+            let tail = recorder(fixture);
+            // Long enough for the caller to leave before a second signal.
+            let execution = self.execution(fixture, &terminal, &tail, Duration::from_millis(500));
+            let caller = Some(session_for(RUN));
+            tokio::select! {
+                () = left => {},
+                answer = kill_own_run(&jobs, execution, caller, success_kill(run), false, &facts) => {
+                    panic!("answered before the caller left: {answer}")
+                },
+            }
+            tail
+        });
+        then();
+        runtime.block_on(async {
+            jobs.drain_until(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await;
+        });
+        std::mem::take(&mut *tail.steps.lock().expect("tail recorder"))
+    }
+}
+
+#[test]
+fn an_own_kill_whose_caller_leaves_during_the_process_stop_ends_the_run_once() {
+    let (fixture, run) = own_run("running", false);
+    let node = Arc::new(FakeNode::new(&fixture, NodeAnswer::Stopped));
+    let outlives_term = Fake::ending_on(&[KillSignal::Kill]);
+    let processes = Arc::new(FakeProcesses::new(&fixture, &[(PID, outlives_term)]));
+    let daemon = Daemon {
+        machine_id: MACHINE,
+        user: CallerUser::Unbound,
+        node: &node,
+        processes: &processes,
+    };
+    let signalled = async {
+        while processes.sent().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let steps = daemon.abandons(&fixture, &run, signalled, || {
+        assert_eq!(processes.sent(), [(PID, KillSignal::Term)]);
+    });
+    assert_eq!(
+        processes.sent(),
+        [(PID, KillSignal::Term), (PID, KillSignal::Kill)]
+    );
+    assert_completed(&fixture, &steps);
+    fixture.teardown();
+}
+
+#[test]
+fn an_own_kill_whose_caller_leaves_before_the_run_is_locked_does_nothing() {
+    let (fixture, run) = own_run("running", false);
+    let before = stored_run(&fixture, RUN);
+    let node = Arc::new(FakeNode::new(&fixture, NodeAnswer::Stopped));
+    let processes = Arc::new(FakeProcesses::new(&fixture, &[(PID, Fake::reads_as(OWN))]));
+    let daemon = Daemon {
+        machine_id: MACHINE,
+        user: CallerUser::Unbound,
+        node: &node,
+        processes: &processes,
+    };
+    let url = fixture.database.url().to_owned();
+    let mut holder = connect_readwrite_without_grant(&url).expect("holder connection");
+    let mut lock = holder.transaction().expect("holder transaction");
+    lock.execute("SELECT 1 FROM agent_runs WHERE id = $1 FOR UPDATE", &[&RUN])
+        .expect("hold the run row");
+    let waiting = async {
+        let waited = tokio::task::spawn_blocking(move || waits_on_a_lock(&url, CALL));
+        assert!(waited.await.expect("observer"), "the kill never waited");
+    };
+    let steps = daemon.abandons(&fixture, &run, waiting, || {
+        lock.rollback().expect("release the run row");
+    });
+    assert_eq!(steps, []);
+    assert_eq!(processes.sent(), []);
+    assert_eq!(stored_run(&fixture, RUN), before);
+    fixture.teardown();
 }
 
 /// A run with a task, and a live terminal if `managed`.
@@ -164,8 +283,8 @@ fn assert_completed(fixture: &Fixture, steps: &[TailStep]) {
 #[test]
 fn an_own_kill_ends_the_run_as_a_success_without_a_handoff() {
     let (fixture, run) = own_run("running", true);
-    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
-    let processes = FakeProcesses::new(&fixture, &[]);
+    let node = Arc::new(FakeNode::new(&fixture, NodeAnswer::Stopped));
+    let processes = Arc::new(FakeProcesses::new(&fixture, &[]));
     let daemon = Daemon {
         machine_id: MACHINE,
         user: CallerUser::Unbound,
@@ -185,8 +304,8 @@ fn an_own_kill_ends_the_run_as_a_success_without_a_handoff() {
 fn an_own_debug_kill_signals_the_process_and_leaves_the_terminal() {
     let (fixture, run) = own_run("running", true);
     let before = terminal_row(&fixture);
-    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
-    let processes = FakeProcesses::new(&fixture, &[(PID, Fake::reads_as(OWN))]);
+    let node = Arc::new(FakeNode::new(&fixture, NodeAnswer::Stopped));
+    let processes = Arc::new(FakeProcesses::new(&fixture, &[(PID, Fake::reads_as(OWN))]));
     let daemon = Daemon {
         machine_id: MACHINE,
         user: CallerUser::Unbound,
@@ -212,8 +331,8 @@ fn an_own_run_without_a_terminal_succeeds_when_its_process_is_gone() {
         let (fixture, _) = own_run("running", false);
         fixture.change_binding(&update_run(change));
         let run = admitted(&fixture, RUN);
-        let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
-        let processes = FakeProcesses::new(&fixture, &[]);
+        let node = Arc::new(FakeNode::new(&fixture, NodeAnswer::Stopped));
+        let processes = Arc::new(FakeProcesses::new(&fixture, &[]));
         let daemon = Daemon {
             machine_id: MACHINE,
             user: CallerUser::Unbound,
@@ -230,9 +349,9 @@ fn an_own_run_without_a_terminal_succeeds_when_its_process_is_gone() {
 #[test]
 fn a_process_that_is_not_the_runs_is_reported_and_never_signalled() {
     let (fixture, run) = own_run("running", false);
-    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+    let node = Arc::new(FakeNode::new(&fixture, NodeAnswer::Stopped));
     let other = Fake::reads_as(ProcessIdentity::Mismatched);
-    let processes = FakeProcesses::new(&fixture, &[(PID, other)]);
+    let processes = Arc::new(FakeProcesses::new(&fixture, &[(PID, other)]));
     let daemon = Daemon {
         machine_id: MACHINE,
         user: CallerUser::Unbound,
@@ -251,8 +370,8 @@ fn a_process_that_is_not_the_runs_is_reported_and_never_signalled() {
 fn an_own_run_that_already_ended_keeps_its_ending() {
     let (fixture, run) = own_run("error", false);
     let before = stored_run(&fixture, RUN);
-    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
-    let processes = FakeProcesses::new(&fixture, &[]);
+    let node = Arc::new(FakeNode::new(&fixture, NodeAnswer::Stopped));
+    let processes = Arc::new(FakeProcesses::new(&fixture, &[]));
     let daemon = Daemon {
         machine_id: MACHINE,
         user: CallerUser::Unbound,
@@ -304,7 +423,8 @@ fn an_own_run_on_another_machine_ends_once_its_node_stopped_it() {
         if let Some(later) = later {
             node = node.then(later);
         }
-        let processes = FakeProcesses::new(&fixture, &[]);
+        let node = Arc::new(node);
+        let processes = Arc::new(FakeProcesses::new(&fixture, &[]));
         let daemon = Daemon {
             machine_id: HUB,
             user: CallerUser::Bound(user),
@@ -323,15 +443,15 @@ fn an_own_run_on_another_machine_ends_once_its_node_stopped_it() {
 #[test]
 fn a_nodes_report_during_an_own_remote_stop_leaves_the_success() {
     let (fixture, run) = own_run("running", true);
-    let node = ReportingNode {
+    let node = Arc::new(ReportingNode {
         pool: fixture.armed_pool("gobby-gdaemon-self-completion-node"),
         attempt: RunAttempt {
             terminal_id: Some(terminal_for(RUN)),
             started_at: run.started_at,
         },
         settled: Mutex::new(Vec::new()),
-    };
-    let processes = FakeProcesses::new(&fixture, &[]);
+    });
+    let processes = Arc::new(FakeProcesses::new(&fixture, &[]));
     let daemon = Daemon {
         machine_id: HUB,
         user: CallerUser::Bound(Some(OWNER)),
@@ -340,8 +460,8 @@ fn a_nodes_report_during_an_own_remote_stop_leaves_the_success() {
     };
     let (answer, steps) = daemon.takes(&fixture, &own_kill(&run, false));
     assert_eq!(answer, succeeded(json!({"terminal_killed": true})));
-    let settled = node.settled.into_inner().expect("node recorder");
-    assert_eq!(settled, [EndedRunOutcome::OwnedByTerminator]);
+    let settled = node.settled.lock().expect("node recorder");
+    assert_eq!(*settled, [EndedRunOutcome::OwnedByTerminator]);
     assert_completed(&fixture, &steps);
     assert_eq!(terminal_row(&fixture)["state"], "exited");
     fixture.teardown();
@@ -374,8 +494,8 @@ fn an_own_run_its_node_does_not_stop_stays_active_and_can_ask_again() {
     ] {
         let (fixture, run) = own_run("running", true);
         let before = [stored_run(&fixture, RUN), terminal_row(&fixture)];
-        let node = FakeNode::new(&fixture, answered);
-        let processes = FakeProcesses::new(&fixture, &[]);
+        let node = Arc::new(FakeNode::new(&fixture, answered));
+        let processes = Arc::new(FakeProcesses::new(&fixture, &[]));
         let daemon = Daemon {
             machine_id: HUB,
             user: CallerUser::Bound(Some(OWNER)),
@@ -396,7 +516,7 @@ fn an_own_run_its_node_does_not_stop_stays_active_and_can_ask_again() {
         assert_only_asked(&fixture, &before[0]);
         assert_eq!(terminal_row(&fixture), before[1]);
         assert_eq!(steps, []);
-        let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+        let node = Arc::new(FakeNode::new(&fixture, NodeAnswer::Stopped));
         let again = Daemon {
             node: &node,
             ..daemon
@@ -412,10 +532,12 @@ fn an_own_run_its_node_does_not_stop_stays_active_and_can_ask_again() {
 fn a_replaced_remote_terminal_gets_no_second_signal() {
     let (fixture, run) = own_run("running", true);
     let before = stored_run(&fixture, RUN);
+    let respawn = "UPDATE terminals SET attempt_generation = attempt_generation + 1";
     let node = FakeNode::new(&fixture, NodeAnswer::StillRunning)
         .then(NodeAnswer::Stopped)
-        .meanwhile("UPDATE terminals SET attempt_generation = attempt_generation + 1".to_owned());
-    let processes = FakeProcesses::new(&fixture, &[]);
+        .meanwhile(respawn.to_owned());
+    let node = Arc::new(node);
+    let processes = Arc::new(FakeProcesses::new(&fixture, &[]));
     let daemon = Daemon {
         machine_id: HUB,
         user: CallerUser::Bound(Some(OWNER)),
@@ -435,8 +557,8 @@ fn a_replaced_remote_terminal_gets_no_second_signal() {
 fn only_the_runs_own_session_ends_it_as_a_success() {
     let (fixture, run) = own_run("running", true);
     let before = stored_run(&fixture, RUN);
-    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
-    let processes = FakeProcesses::new(&fixture, &[]);
+    let node = Arc::new(FakeNode::new(&fixture, NodeAnswer::Stopped));
+    let processes = Arc::new(FakeProcesses::new(&fixture, &[]));
     let daemon = |machine_id| Daemon {
         machine_id,
         user: CallerUser::Bound(None),
@@ -480,8 +602,8 @@ fn only_the_runs_own_session_ends_it_as_a_success() {
 
     // The run id the server trusts is enough when no session contradicts it.
     let (fixture, _) = own_run("running", true);
-    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
-    let processes = FakeProcesses::new(&fixture, &[]);
+    let node = Arc::new(FakeNode::new(&fixture, NodeAnswer::Stopped));
+    let processes = Arc::new(FakeProcesses::new(&fixture, &[]));
     let daemon = Daemon {
         machine_id: HUB,
         user: CallerUser::Bound(None),
@@ -521,8 +643,8 @@ fn a_refused_remote_debug_stop_is_reported_and_the_run_still_succeeds() {
         ),
     ] {
         let (fixture, run) = own_run("running", managed);
-        let node = FakeNode::new(&fixture, NodeAnswer::StillRunning);
-        let processes = FakeProcesses::new(&fixture, &[]);
+        let node = Arc::new(FakeNode::new(&fixture, NodeAnswer::StillRunning));
+        let processes = Arc::new(FakeProcesses::new(&fixture, &[]));
         let daemon = Daemon {
             machine_id: HUB,
             user,
@@ -554,8 +676,8 @@ fn a_handoff_is_staged_without_a_terminal_and_on_another_machine() {
         } else {
             NodeAnswer::Unreadable
         };
-        let node = FakeNode::new(&fixture, answer);
-        let processes = FakeProcesses::new(&fixture, &[]);
+        let node = Arc::new(FakeNode::new(&fixture, answer));
+        let processes = Arc::new(FakeProcesses::new(&fixture, &[]));
         let daemon = Daemon {
             machine_id,
             user: CallerUser::Unbound,

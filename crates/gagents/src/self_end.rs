@@ -11,11 +11,15 @@
 //! A managed terminal that is not proven gone keeps the run open. A run without one, or one
 //! that keeps its terminal, ends as a success even when its process could not be stopped.
 //!
+//! An admitted ending runs in a job of [`SelfEndJobs`], so it finishes when the caller goes away.
+//!
 //! One difference from Python: Python answers `kill_failed` "agent run has no terminal" when
 //! the run's terminal row is gone. The terminal foreign key keeps a run from naming a missing
 //! row, so a missing row under the lock answers as a storage failure.
 
-use std::time::SystemTime;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_sessions::agent_end_stage::{
@@ -24,6 +28,9 @@ use gobby_sessions::agent_end_stage::{
 use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::repository::{State, get_for_update};
 use serde_json::{Map, Value, json};
+use tokio::sync::oneshot;
+use tokio::task::{JoinError, JoinSet};
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::capture::{
@@ -31,8 +38,8 @@ use crate::capture::{
     TerminalIncarnation, end_bound_run, stop_recorded,
 };
 use crate::node_cancel::{CallerUser, NodeCancel, NodeStop};
-use crate::run_process::Processes;
-use crate::runs::completion::{CompletionDelivery, ExitFacts, compose_exit};
+use crate::run_process::RunProcesses;
+use crate::runs::completion::{CompletionDelivery, ComposedResult, ExitFacts, compose_exit};
 use crate::runs::store::HubRuns;
 use crate::runs::{AgentRunRow, RunReadError, RunRowRead, RunStatus, TerminalAction};
 use crate::structured_end::{ClaimRelease, settle};
@@ -53,27 +60,88 @@ const STATEMENT_BUDGET: &str = "5000ms";
 const CHANGED: &str = "agent run changed before its termination was recorded";
 
 /// What ending the caller's run needs from the daemon.
-#[derive(Clone, Copy)]
-pub struct SelfEnd<'a> {
-    pub pool: &'a Pool,
-    pub terminal: &'a dyn RunTerminal,
-    pub delivery: &'a dyn CompletionDelivery,
-    pub claims: &'a dyn ClaimRelease,
-    pub sessions: &'a StatusSink,
+pub struct SelfEnd {
+    pub pool: Pool,
+    pub terminal: Arc<dyn RunTerminal>,
+    pub delivery: Arc<dyn CompletionDelivery>,
+    pub claims: Arc<dyn ClaimRelease>,
+    pub sessions: StatusSink,
     pub machine_id: Uuid,
     /// Terminals whose spawn is still in doubt, which keep their state.
-    pub held_terminals: &'a [Uuid],
-    pub stops: OwnStops<'a>,
+    pub held_terminals: Vec<Uuid>,
+    pub stops: OwnStops,
 }
 
 /// How a run that ends itself is stopped where this machine's terminal host cannot stop it.
 /// Every stop of another run takes [`crate::node_cancel::Reach`], whose user is always checked.
-#[derive(Clone, Copy)]
-pub struct OwnStops<'a> {
-    pub nodes: &'a dyn NodeCancel,
+pub struct OwnStops {
+    pub nodes: Arc<dyn NodeCancel>,
     /// Not checked for the calling session's own managed terminal, as in Python.
     pub user: CallerUser,
-    pub processes: Processes<'a>,
+    pub processes: Arc<dyn RunProcesses>,
+    /// How long a run may outlive SIGTERM before it is killed.
+    pub grace: Duration,
+}
+
+/// Owns admitted endings independently of the receiving tool call. The daemon must drain
+/// this owner before retiring its write fence. Work cut off at the deadline keeps its durable
+/// stop intent only when it stops a managed terminal. A stop by process stores none, so work
+/// cut off after its signal can leave the run active.
+pub struct SelfEndJobs(Mutex<Option<JoinSet<()>>>);
+
+impl Default for SelfEndJobs {
+    fn default() -> Self {
+        Self(Mutex::new(Some(JoinSet::new())))
+    }
+}
+
+impl SelfEndJobs {
+    fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) -> bool {
+        let mut owner = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(jobs) = owner.as_mut() else {
+            return false;
+        };
+        while let Some(result) = jobs.try_join_next() {
+            report_job(result);
+        }
+        jobs.spawn(work);
+        true
+    }
+
+    /// Closes admission and lets accepted jobs finish until the caller's shutdown deadline.
+    pub async fn drain_until(&self, deadline: Instant) {
+        let jobs = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut jobs) = jobs
+            && timeout_at(deadline, async {
+                while let Some(result) = jobs.join_next().await {
+                    report_job(result);
+                }
+            })
+            .await
+            .is_err()
+        {
+            tracing::warn!(reason = "drain_deadline", "Self-end work did not drain");
+            jobs.abort_all();
+        }
+    }
+}
+
+fn report_job(result: Result<(), JoinError>) {
+    if let Err(error) = result {
+        let reason = if error.is_cancelled() {
+            "cancelled"
+        } else {
+            "panicked"
+        };
+        tracing::warn!(reason, "Self-end job stopped unexpectedly");
+    }
 }
 
 /// Who is calling, as the request context names it.
@@ -96,17 +164,27 @@ pub struct EndFacts<'a> {
     pub sandbox_violations: Option<SandboxViolations>,
 }
 
+/// [`EndFacts`] composed into what the job stores and delivers.
+struct EndOutput {
+    result: ComposedResult,
+    message: String,
+    close_details: Option<String>,
+    counters: [i32; 2],
+    sandbox_violations: Option<SandboxViolations>,
+}
+
 /// Ends `caller`'s own run as a success, without a handoff, and answers as the kill tool does.
 /// `caller` is the session of the authenticated request, never an argument of it. `debug`
 /// signals the run's process with the admitted signal and leaves its terminal open.
 pub async fn kill_own_run(
-    execution: SelfEnd<'_>,
+    jobs: &SelfEndJobs,
+    execution: SelfEnd,
     caller: Option<Uuid>,
-    kill: &AdmittedKill,
+    kill: AdmittedKill,
     debug: bool,
     facts: &EndFacts<'_>,
 ) -> Value {
-    let run = &kill.run;
+    let run = kill.run;
     if caller.is_none() || caller != run.child_session_id {
         return Refusal::SuccessOfAnother.answer(run.id);
     }
@@ -115,7 +193,7 @@ pub async fn kill_own_run(
         signal: kill.signal,
         debug,
     };
-    match end_own_run(execution, run, request, facts).await {
+    match end_own_run(jobs, execution, run, request, facts).await {
         Ok(ended) => ended.answer,
         Err(answer) => answer,
     }
@@ -123,7 +201,8 @@ pub async fn kill_own_run(
 
 /// Ends the caller's own run with the handoff in `arguments` and answers as the tool does.
 pub async fn end_agent_run(
-    execution: SelfEnd<'_>,
+    jobs: &SelfEndJobs,
+    execution: SelfEnd,
     caller: Caller,
     arguments: &Map<String, Value>,
     facts: &EndFacts<'_>,
@@ -143,36 +222,36 @@ pub async fn end_agent_run(
         Ok(Err(answer)) => return answer,
         Err(_) => return json!({"success": false, "error": "agent run lookup failed"}),
     };
+    let run_id = run.id;
     let request = Request {
-        payload: Some(&payload),
+        payload: Some(payload),
         signal: KillSignal::Term,
         debug: false,
     };
-    let ended = match end_own_run(execution, &run, request, facts).await {
+    let ended = match end_own_run(jobs, execution, run, request, facts).await {
         Ok(ended) => ended,
         Err(answer) => return answer,
     };
     if ended.status != RunStatus::Success {
         return json!({
             "success": false,
-            "run_id": run.id,
+            "run_id": run_id,
             "status": stored_text(ended.status),
             "error": "Self-termination did not complete with success status",
         });
     }
     json!({
         "success": true,
-        "run_id": run.id,
+        "run_id": run_id,
         "status": "success",
         "handoff_id": ended.handoff_id,
     })
 }
 
 /// What the tool asked for.
-#[derive(Clone, Copy)]
-struct Request<'a> {
+struct Request {
     /// The handoff to stage, which only `end_agent_run` has.
-    payload: Option<&'a AgentEndPayload>,
+    payload: Option<AgentEndPayload>,
     /// For a run that is stopped by its process.
     signal: KillSignal,
     /// Leaves the terminal open.
@@ -187,13 +266,60 @@ struct Ended {
     answer: Value,
 }
 
-/// Ends `run`, which the caller was proven to be, or answers why it stays as it is.
+/// Ends `run`, which the caller was proven to be, in a job of `jobs`, or answers why it stays
+/// as it is.
 async fn end_own_run(
-    execution: SelfEnd<'_>,
-    run: &AgentRunRow,
-    request: Request<'_>,
+    jobs: &SelfEndJobs,
+    execution: SelfEnd,
+    run: AgentRunRow,
+    request: Request,
     facts: &EndFacts<'_>,
 ) -> Result<Ended, Value> {
+    let run_id = run.id;
+    let (result, message) = compose_exit(run_id, &facts.exit);
+    let output = EndOutput {
+        result,
+        message,
+        close_details: facts.close_details.map(str::to_owned),
+        counters: facts.counters,
+        sandbox_violations: facts.sandbox_violations,
+    };
+    let capture = execution.pool.effective_capture().apart();
+    let (reply, answer) = oneshot::channel();
+    if !jobs.spawn(capture.scope(async move {
+        if let Some(ended) = record_and_finish(execution, run, request, output, &reply).await {
+            let failed = !matches!(&ended, Ok(ended) if ended.status == RunStatus::Success);
+            if reply.send(ended).is_err() && failed {
+                tracing::warn!(
+                    reason = "unreceived_failure",
+                    "Self-end job failed after disconnect"
+                );
+            }
+        }
+    })) {
+        return Err(failure(
+            run_id,
+            "Agent ending is shutting down",
+            "self_end_shutting_down",
+        ));
+    }
+    answer.await.unwrap_or_else(|_| {
+        Err(failure(
+            run_id,
+            "Agent ending was interrupted",
+            "self_end_interrupted",
+        ))
+    })
+}
+
+/// The job's work. `None` when the caller went away before anything was recorded.
+async fn record_and_finish(
+    execution: SelfEnd,
+    run: AgentRunRow,
+    request: Request,
+    output: EndOutput,
+    reply: &oneshot::Sender<Result<Ended, Value>>,
+) -> Option<Result<Ended, Value>> {
     let intent = TerminationIntent {
         run_id: run.id,
         action: TerminalAction::Complete,
@@ -203,22 +329,22 @@ async fn end_own_run(
     let locked = execution
         .pool
         .fenced_transaction(None, async |tx| {
-            lock(tx, execution, run, request, &intent).await
+            lock(tx, &execution, &run, &request, &intent, reply).await
         })
         .await;
     let recorded = match locked {
         Ok(Locked::Recorded(recorded)) => *recorded,
-        Ok(Locked::Answered(answer)) => return Err(answer),
+        Ok(Locked::Answered(answer)) => return Some(Err(answer)),
+        Err(Aborted::Disconnected) => return None,
         Err(Aborted::Stage(error)) => {
-            return Err(failure(run.id, &error, "handoff_persistence_failed"));
+            return Some(Err(failure(run.id, &error, "handoff_persistence_failed")));
         }
         Err(Aborted::Read(error)) => {
-            return Err(stop_failure(run.id, &StopFailure::Storage(error)));
+            return Some(Err(stop_failure(run.id, &StopFailure::Storage(error))));
         }
     };
-    finish(execution, run, &intent, request.signal, facts, recorded)
-        .await
-        .map_err(|failed| stop_failure(run.id, &failed))
+    let ended = finish(&execution, &run, &intent, request.signal, output, recorded).await;
+    Some(ended.map_err(|failed| stop_failure(run.id, &failed)))
 }
 
 /// Finds the caller's run, or answers in Python's words.
@@ -296,6 +422,8 @@ enum Way {
 
 /// Why the locked transaction rolled back.
 enum Aborted {
+    /// The caller went away before the first write.
+    Disconnected,
     Read(RunReadError),
     Stage(String),
 }
@@ -318,10 +446,11 @@ impl From<RunReadError> for Aborted {
 /// same child session.
 async fn lock(
     tx: &Transaction<'_>,
-    execution: SelfEnd<'_>,
+    execution: &SelfEnd,
     run: &AgentRunRow,
-    request: Request<'_>,
+    request: &Request,
     intent: &TerminationIntent<'_>,
+    reply: &oneshot::Sender<Result<Ended, Value>>,
 ) -> Result<Locked, Aborted> {
     let changed = || {
         Ok(Locked::Answered(failure(
@@ -377,7 +506,12 @@ async fn lock(
             column: "terminal_id",
         }));
     }
-    let handoff_id = match request.payload {
+    // The run and its terminal are locked. A disconnect before this leaves no handoff, intent
+    // or signal. After it the job owns the recording and the resulting ending.
+    if reply.is_closed() {
+        return Err(Aborted::Disconnected);
+    }
+    let handoff_id = match &request.payload {
         Some(payload) => Some(
             stage_agent_end_handoff(tx, run.id, child, parent, payload)
                 .await
@@ -461,11 +595,11 @@ async fn lock(
 /// Stops the run the way the lock decided, stores its ending while it is still the one
 /// admitted, then releases its claim and hands its completion off.
 async fn finish(
-    execution: SelfEnd<'_>,
+    execution: &SelfEnd,
     run: &AgentRunRow,
     intent: &TerminationIntent<'_>,
     signal: KillSignal,
-    facts: &EndFacts<'_>,
+    output: EndOutput,
     recorded: Recorded,
 ) -> Result<Ended, StopFailure> {
     let run_id = run.id;
@@ -485,8 +619,8 @@ async fn finish(
         Way::Host(bound, state) => {
             if let Some(state) = state {
                 stopped = stop_recorded(
-                    execution.pool,
-                    execution.terminal,
+                    &execution.pool,
+                    execution.terminal.as_ref(),
                     intent,
                     state,
                     Some(&admitted),
@@ -508,15 +642,21 @@ async fn finish(
             answer = stops::signal_through_node(execution, run_id, command).await;
         }
     }
-    let (result, message) = compose_exit(run_id, &facts.exit);
+    let EndOutput {
+        result,
+        message,
+        close_details,
+        counters,
+        sandbox_violations,
+    } = output;
     let termination = RunTermination {
         intent: *intent,
         terminal_reason: result.terminal_reason.as_deref(),
-        close_details: facts.close_details,
-        counters: facts.counters,
-        sandbox_violations: facts.sandbox_violations,
+        close_details: close_details.as_deref(),
+        counters,
+        sandbox_violations,
         held_terminals: if closed.is_some() {
-            execution.held_terminals
+            execution.held_terminals.as_slice()
         } else {
             admitted.terminal_id.as_slice()
         },
@@ -526,7 +666,7 @@ async fn finish(
             .await?
     } else {
         end_bound_run(
-            execution.pool,
+            &execution.pool,
             execution.sessions.clone(),
             &termination,
             &stopped,
@@ -565,8 +705,8 @@ async fn finish(
     }
     if ended.ended_here {
         settle(
-            execution.claims,
-            execution.delivery,
+            execution.claims.as_ref(),
+            execution.delivery.as_ref(),
             run_id,
             ended,
             stored,

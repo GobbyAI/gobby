@@ -3,10 +3,10 @@
 //! machine, with Python's answers. `self_completions.rs` has the other runs.
 
 use gobby_agents::node_cancel::{CallerUser, NodeAnswer, NodeCancel, NodeStop};
-use gobby_agents::self_end::{Caller, EndFacts, OwnStops, SelfEnd, end_agent_run};
+use gobby_agents::self_end::{Caller, EndFacts, OwnStops, SelfEnd, SelfEndJobs, end_agent_run};
 use serde_json::Map;
 
-use super::execution::NO_PROCESSES;
+use super::execution::Untouched;
 use super::*;
 
 const MACHINE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0001);
@@ -52,10 +52,20 @@ impl NodeCancel for NoNode {
     }
 }
 
+/// Neither a node nor a process is asked for anything.
+fn no_stops() -> OwnStops {
+    OwnStops {
+        nodes: Arc::new(NoNode),
+        user: CallerUser::Unbound,
+        processes: Arc::new(Untouched),
+        grace: Duration::ZERO,
+    }
+}
+
 /// One call with a clean exit.
 fn end_with(
     fixture: &Fixture,
-    terminal: &FakeTerminal,
+    terminal: &Arc<FakeTerminal>,
     caller: Caller,
     arguments: &Map<String, Value>,
 ) -> (Value, Vec<TailStep>) {
@@ -68,34 +78,31 @@ fn end_with(
     };
     runtime().block_on(async {
         let pool = fixture.armed_pool(CANDIDATE);
-        let tail = Tail {
+        let tail = Arc::new(Tail {
             observer: fixture.pool("gobby-gdaemon-self-end-observer"),
             run_id: RUN,
             steps: Mutex::new(Vec::new()),
             release_fails: false,
             admission_closed: false,
-        };
-        let sessions = ignore_transitions();
+        });
         let execution = SelfEnd {
-            pool: &pool,
-            terminal,
-            delivery: &tail,
-            claims: &tail,
-            sessions: &sessions,
+            pool,
+            terminal: terminal.clone(),
+            delivery: tail.clone(),
+            claims: tail.clone(),
+            sessions: ignore_transitions(),
             machine_id: MACHINE,
-            held_terminals: &[],
-            stops: OwnStops {
-                nodes: &NoNode,
-                user: CallerUser::Unbound,
-                processes: NO_PROCESSES,
-            },
+            held_terminals: Vec::new(),
+            stops: no_stops(),
         };
-        let answer = end_agent_run(execution, caller, arguments, &facts).await;
-        (answer, tail.steps.into_inner().expect("tail recorder"))
+        let jobs = SelfEndJobs::default();
+        let answer = end_agent_run(&jobs, execution, caller, arguments, &facts).await;
+        let steps = std::mem::take(&mut *tail.steps.lock().expect("tail recorder"));
+        (answer, steps)
     })
 }
 
-fn end(fixture: &Fixture, terminal: &FakeTerminal, caller: Caller) -> (Value, Vec<TailStep>) {
+fn end(fixture: &Fixture, terminal: &Arc<FakeTerminal>, caller: Caller) -> (Value, Vec<TailStep>) {
     end_with(fixture, terminal, caller, &handoff())
 }
 
@@ -200,7 +207,7 @@ fn an_invalid_handoff_is_refused_and_nothing_is_written() {
         let Value::Object(arguments) = arguments else {
             unreachable!("a literal object")
         };
-        let terminal = FakeTerminal::live();
+        let terminal = Arc::new(FakeTerminal::live());
         let (answer, steps) = end_with(&fixture, &terminal, own_session(), &arguments);
         assert_eq!(
             answer,
@@ -247,7 +254,7 @@ fn each_failed_run_lookup_answers_in_pythons_words() {
     ];
     let before = stored_run(&fixture, RUN);
     for (caller, expected) in cases {
-        let terminal = FakeTerminal::live();
+        let terminal = Arc::new(FakeTerminal::live());
         let (answer, steps) = end(&fixture, &terminal, caller);
         assert_eq!(answer, expected, "{caller:?}");
         assert_untouched(&fixture, &terminal, &before, &steps);
@@ -262,7 +269,7 @@ fn a_run_without_its_child_session_is_refused() {
         "UPDATE agent_runs SET child_session_id = NULL WHERE id = '{RUN}'"
     ));
     let before = stored_run(&fixture, RUN);
-    let terminal = FakeTerminal::live();
+    let terminal = Arc::new(FakeTerminal::live());
     let trusted = Caller {
         run_id: Some(RUN),
         session_id: None,
@@ -283,7 +290,7 @@ fn a_run_without_its_child_session_is_refused() {
 #[test]
 fn a_clean_end_stages_the_handoff_succeeds_and_releases_before_delivering() {
     let fixture = seeded();
-    let terminal = FakeTerminal::live();
+    let terminal = Arc::new(FakeTerminal::live());
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(answer["success"], json!(true), "{answer}");
     assert_eq!(handoff_rows(&fixture), [1, 1]);
@@ -318,11 +325,86 @@ fn a_clean_end_stages_the_handoff_succeeds_and_releases_before_delivering() {
     fixture.teardown();
 }
 
+#[test]
+fn a_cancelled_call_still_ends_the_run() {
+    let fixture = seeded();
+    let terminal = Arc::new(FakeTerminal {
+        stop_gate: Some((tokio::sync::Notify::new(), tokio::sync::Notify::new())),
+        ..FakeTerminal::live()
+    });
+    runtime().block_on(async {
+        let (entered, release) = terminal.stop_gate.as_ref().expect("test gate");
+        let pool = fixture.armed_pool(CANDIDATE);
+        let tail = Arc::new(Tail {
+            observer: fixture.pool("gobby-gdaemon-self-end-observer"),
+            run_id: RUN,
+            steps: Mutex::new(Vec::new()),
+            release_fails: false,
+            admission_closed: false,
+        });
+        let execution = SelfEnd {
+            pool,
+            terminal: terminal.clone(),
+            delivery: tail.clone(),
+            claims: tail.clone(),
+            sessions: ignore_transitions(),
+            machine_id: MACHINE,
+            held_terminals: Vec::new(),
+            stops: no_stops(),
+        };
+        let (exit, _) = clean_exit(RUN);
+        let facts = EndFacts {
+            exit,
+            close_details: None,
+            counters: [7, 3],
+            sandbox_violations: None,
+        };
+        let arguments = handoff();
+        let jobs = SelfEndJobs::default();
+        let mut request = Box::pin(end_agent_run(
+            &jobs,
+            execution,
+            own_session(),
+            &arguments,
+            &facts,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = entered.notified() => {},
+                result = &mut request => panic!("self-end returned before pane stop: {result}"),
+            }
+        })
+        .await
+        .expect("self-end reached pane stop");
+        drop(request);
+        release.notify_one();
+
+        let committed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let run = read_row(&tail.observer, RUN).await.expect("seeded run");
+                if run["status"] == json!("success") {
+                    break run;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("self-end must finish after the caller disconnects");
+        jobs.drain_until(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await;
+        assert_eq!(committed["tool_calls_count"], json!(7));
+        assert!(!terminal.present.load(std::sync::atomic::Ordering::SeqCst));
+    });
+    assert_eq!(handoff_rows(&fixture), [1, 1]);
+    assert_eq!(without_id(staged(&fixture)), the_staged_handoff());
+    fixture.teardown();
+}
+
 /// The trusted run id alone names the run.
 #[test]
 fn a_trusted_run_ends_without_a_session() {
     let fixture = seeded();
-    let terminal = FakeTerminal::live();
+    let terminal = Arc::new(FakeTerminal::live());
     let trusted = Caller {
         run_id: Some(RUN),
         session_id: None,
@@ -338,8 +420,8 @@ fn a_trusted_run_ends_without_a_session() {
 #[test]
 fn a_retry_reuses_the_handoff_and_answers_the_ended_run() {
     let fixture = seeded();
-    let (first, _) = end(&fixture, &FakeTerminal::live(), own_session());
-    let terminal = FakeTerminal::live();
+    let (first, _) = end(&fixture, &Arc::new(FakeTerminal::live()), own_session());
+    let terminal = Arc::new(FakeTerminal::live());
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(
         answer,
@@ -361,7 +443,7 @@ fn an_ended_run_keeps_its_staged_handoff_and_its_ending() {
     fixture.seed_run(RUN, "error", None);
     fixture.seed_terminal(RUN, "exited");
     let before = stored_run(&fixture, RUN);
-    let terminal = FakeTerminal::live();
+    let terminal = Arc::new(FakeTerminal::live());
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(
         answer,
@@ -385,7 +467,7 @@ fn a_staged_handoff_for_another_parent_is_refused() {
         "UPDATE terminals SET agent_run_id = NULL WHERE id = '{}'",
         terminal_for(RUN)
     ));
-    let (first, _) = end(&fixture, &FakeTerminal::live(), own_session());
+    let (first, _) = end(&fixture, &Arc::new(FakeTerminal::live()), own_session());
     assert_eq!(first["success"], json!(false), "{first}");
     fixture.change_binding(&format!(
         "INSERT INTO sessions
@@ -397,7 +479,7 @@ fn a_staged_handoff_for_another_parent_is_refused() {
         "UPDATE agent_runs SET parent_session_id = '{OTHER_PARENT}' WHERE id = '{RUN}'"
     ));
     let before = stored_run(&fixture, RUN);
-    let terminal = FakeTerminal::live();
+    let terminal = Arc::new(FakeTerminal::live());
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(
         answer,
@@ -418,10 +500,10 @@ fn a_staged_handoff_for_another_parent_is_refused() {
 #[test]
 fn a_run_whose_host_fails_the_stop_is_not_ended() {
     let fixture = seeded();
-    let terminal = FakeTerminal {
+    let terminal = Arc::new(FakeTerminal {
         stop: StopReply::Fails,
         ..FakeTerminal::live()
-    };
+    });
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(answer, failure(&host_failure().code, "kill_failed"));
     assert_eq!(handoff_rows(&fixture), [1, 1]);
@@ -445,7 +527,7 @@ fn a_terminal_of_another_run_is_not_stopped() {
         "UPDATE terminals SET agent_run_id = NULL WHERE id = '{}'",
         terminal_for(RUN)
     ));
-    let terminal = FakeTerminal::live();
+    let terminal = Arc::new(FakeTerminal::live());
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(answer, failure(CHANGED, "capture_conflict"));
     assert_staged_only(&fixture, &terminal, &steps);
@@ -489,7 +571,7 @@ fn a_run_that_changes_before_it_is_locked_is_not_ended() {
         let mut lock = holder.transaction().expect("holder transaction");
         lock.execute("SELECT 1 FROM agent_runs WHERE id = $1 FOR UPDATE", &[&RUN])
             .expect("hold the run row");
-        let terminal = FakeTerminal::live();
+        let terminal = Arc::new(FakeTerminal::live());
         let (waited, (answer, steps)) = std::thread::scope(|scope| {
             let ending = scope.spawn(|| end(&fixture, &terminal, own_session()));
             let waited = waits_on_a_lock(&url, CANDIDATE);
@@ -526,7 +608,7 @@ fn set_attempt(fixture: &Fixture, attempt: i32) {
 fn every_host_call_is_bound_to_the_locked_attempt() {
     let fixture = seeded();
     set_attempt(&fixture, ATTEMPT);
-    let terminal = FakeTerminal::holding(ATTEMPT, None);
+    let terminal = Arc::new(FakeTerminal::holding(ATTEMPT, None));
     let (answer, _) = end(&fixture, &terminal, own_session());
     assert_eq!(answer["success"], json!(true), "{answer}");
     let bound = Some(TerminalIncarnation {
@@ -546,7 +628,7 @@ fn every_host_call_is_bound_to_the_locked_attempt() {
 fn a_replaced_attempt_is_neither_stopped_nor_ended() {
     let fixture = seeded();
     set_attempt(&fixture, ATTEMPT);
-    let terminal = FakeTerminal::holding(ATTEMPT, Some(0));
+    let terminal = Arc::new(FakeTerminal::holding(ATTEMPT, Some(0)));
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(answer, failure(CHANGED, "capture_conflict"));
     assert_eq!(terminal.effects(), Vec::<&str>::new());
@@ -584,8 +666,11 @@ fn assert_replacement_kept(fixture: &Fixture, steps: &[TailStep]) {
 fn an_attempt_replaced_after_the_stop_is_not_ended() {
     let fixture = seeded();
     set_attempt(&fixture, ATTEMPT);
-    let terminal =
-        FakeTerminal::holding(ATTEMPT, None).meanwhile(&fixture, "stop", retried_attempt());
+    let terminal = Arc::new(FakeTerminal::holding(ATTEMPT, None).meanwhile(
+        &fixture,
+        "stop",
+        retried_attempt(),
+    ));
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(answer, failure(CHANGED, "capture_conflict"));
     assert_eq!(terminal.effects(), ["stop"]);
@@ -616,7 +701,7 @@ fn an_attempt_replaced_without_a_host_call_is_not_ended() {
             retried_attempt()
         ))
         .expect("retry the attempt after the intent");
-    let terminal = FakeTerminal::live();
+    let terminal = Arc::new(FakeTerminal::live());
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(answer, failure(CHANGED, "capture_conflict"));
     assert!(terminal.calls().is_empty(), "{:?}", terminal.calls());
@@ -629,11 +714,11 @@ fn an_attempt_replaced_without_a_host_call_is_not_ended() {
 #[test]
 fn a_run_another_writer_ends_first_is_not_handed_off() {
     let fixture = seeded();
-    let terminal = FakeTerminal::live().meanwhile(
+    let terminal = Arc::new(FakeTerminal::live().meanwhile(
         &fixture,
         "present",
         format!("UPDATE agent_runs SET status = 'error' WHERE id = '{RUN}'"),
-    );
+    ));
     terminal.leave();
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(
@@ -667,7 +752,7 @@ fn a_handoff_storage_cannot_keep_is_refused_without_its_error() {
         )
         .expect("make handoff storage fail");
     let before = stored_run(&fixture, RUN);
-    let terminal = FakeTerminal::live();
+    let terminal = Arc::new(FakeTerminal::live());
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(
         answer,

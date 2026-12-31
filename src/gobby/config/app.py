@@ -32,7 +32,7 @@ from gobby.config.bootstrap import DEFAULT_DAEMON_BIND_HOST
 from gobby.config.code_index import CodeIndexConfig
 from gobby.config.communications import CommunicationsConfig
 from gobby.config.cron import CronConfig
-from gobby.config.daemon_sandbox import DaemonOwnedSandboxConfig
+from gobby.config.daemon_sandbox import AgentSandboxConfig, DaemonOwnedSandboxConfig
 from gobby.config.database_concurrency import DatabaseConcurrencyConfig
 from gobby.config.extensions import HookExtensionsConfig
 from gobby.config.feature_base import iter_feature_default_configs, validate_feature_candidates
@@ -381,8 +381,8 @@ class DaemonConfig(BaseModel):
         ),
         description="Daemon-owned sandbox defaults for web chat runtimes.",
     )
-    agent_sandbox: DaemonOwnedSandboxConfig = Field(
-        default_factory=lambda: DaemonOwnedSandboxConfig(
+    agent_sandbox: AgentSandboxConfig = Field(
+        default_factory=lambda: AgentSandboxConfig(
             backend="srt",
             allow_network=False,
         ),

@@ -16,6 +16,7 @@ use gobby_workflows::engine::driver::{
     BlockingBudget, DeliveryOwnership, DriverError, DriverInput, DriverOutcome, PassProject,
     RuleDriver, StopAnalysisHost,
 };
+use gobby_workflows::engine::lifecycle::git_activity_detected;
 use gobby_workflows::engine::native_driver::{
     DriverStore, HubDriverStore, NativeRuleDriver, OwnedHubDriverStore,
 };
@@ -189,7 +190,10 @@ impl RuleDriver for LendingDriver {
                 }
                 _ => None,
             };
-            let checkout = if matches!(event_kind, HookEventType::BeforeTool | HookEventType::Stop)
+            let needs_ownership = event_kind == HookEventType::BeforeTool
+                || (event_kind == HookEventType::AfterTool
+                    && matches!(git_activity_detected(input.event), Ok(true)));
+            let checkout = if (needs_ownership || event_kind == HookEventType::Stop)
                 && (!direct || input.event.cwd.is_some())
             {
                 let cwd = input.event.cwd.as_deref();
@@ -242,7 +246,7 @@ impl RuleDriver for LendingDriver {
                     queries
                         as &mut (dyn gobby_workflows::condition::rule_queries::TaskQueries + Send)
                 }),
-                ownership: if event_kind == HookEventType::BeforeTool {
+                ownership: if needs_ownership {
                     input.ownership.take().or_else(|| {
                         checkout.as_ref().map(|path| DeliveryOwnership {
                             reads: &reads,

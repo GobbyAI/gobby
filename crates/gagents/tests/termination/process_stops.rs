@@ -30,9 +30,9 @@ const EVERY: [KillSignal; 5] = [
 ];
 
 /// A table that no stop may touch.
-struct Untouched;
+pub(crate) struct Untouched;
 
-pub(crate) const NO_PROCESSES: Processes<'static> = Processes {
+pub(super) const NO_PROCESSES: Processes<'static> = Processes {
     table: &Untouched,
     grace: Duration::ZERO,
 };

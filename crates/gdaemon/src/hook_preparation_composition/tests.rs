@@ -53,10 +53,13 @@ const END: Uuid = Uuid::from_u128(108);
 struct RecordedTerminalRepair(Mutex<Vec<SessionRow>>);
 
 impl AutomaticTerminalRepair for RecordedTerminalRepair {
-    fn repair<'a>(&'a self, session: &'a SessionRow) -> BoxFut<'a, Result<(), DomainError>> {
+    fn repair<'a>(
+        &'a self,
+        session: &'a SessionRow,
+    ) -> BoxFut<'a, Result<Option<String>, DomainError>> {
         Box::pin(async move {
             self.0.lock().unwrap().push(session.clone());
-            Ok(())
+            Ok(None)
         })
     }
 }
