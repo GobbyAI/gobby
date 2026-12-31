@@ -14,11 +14,15 @@ use gobby_workflows::{
     event::{HookDecision, HookResponse},
 };
 
-async fn next_edit(fixture: &Fixture, path: &str) -> anyhow::Result<HookResponse> {
+async fn next_edit(
+    fixture: &Fixture,
+    source: SessionSource,
+    path: &str,
+) -> anyhow::Result<HookResponse> {
     let root = fixture.root()?;
     let mut edit = event(
         fixture,
-        SessionSource::Claude,
+        source,
         json!({
             "tool_name": "Edit", "canonical_tool_kind": "write",
             "canonical_file_paths": [path], "canonical_edit_file_paths": [path],
@@ -53,7 +57,7 @@ async fn next_edit(fixture: &Fixture, path: &str) -> anyhow::Result<HookResponse
                 session_id: OWNER,
                 machine_id: MACHINE,
                 project_id: PROJECT,
-                source: "claude".into(),
+                source: source.as_str().into(),
                 external_id: "attribution-owner".into(),
                 agent_matches: false,
             }),
@@ -75,6 +79,21 @@ async fn next_edit(fixture: &Fixture, path: &str) -> anyhow::Result<HookResponse
 }
 
 async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>> {
+    let direct_codex = case == "codex-rustfmt";
+    let source = if direct_codex {
+        SessionSource::Codex
+    } else {
+        SessionSource::Claude
+    };
+    let (owned_path, before, after) = if direct_codex {
+        ("nested/owned.rs", "fn edited(  ){}\n", "fn edited() {}\n")
+    } else {
+        (
+            "owned.rs",
+            "mod untouched;\nfn edited(  ){}\n",
+            "mod untouched;\nfn edited() {}\n",
+        )
+    };
     let fixture = Fixture::new().await?;
     let main_dir = tempfile::tempdir()?;
     let main = main_dir.path().canonicalize()?;
@@ -133,12 +152,23 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
         .await?;
     client
         .execute(
-            "UPDATE sessions SET workspace_path = $2 WHERE id = $1",
-            &[&OWNER, &root],
+            "UPDATE sessions SET workspace_path = $2, source = $3 WHERE id = $1",
+            &[&OWNER, &root, &source.as_str()],
         )
         .await?;
     drop(client);
-    fixture.seed(OWNER, &bound_call(root)).await?;
+    let mut bound = bound_call(root);
+    if direct_codex {
+        let bindings = bound["task_tool_bindings"]
+            .as_object_mut()
+            .context("tool bindings")?;
+        let call = bindings
+            .remove(&format!("claude:{CALL}"))
+            .context("fixture tool binding")?;
+        bindings.insert(format!("codex:{CALL}"), call);
+        fs::create_dir(fixture.root.join("nested"))?;
+    }
+    fixture.seed(OWNER, &bound).await?;
     fixture.write("peer.rs", "peer edit")?;
     fixture.write("unknown.rs", "unattributed edit")?;
     fixture
@@ -167,26 +197,38 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
     };
     let edit = event(
         &fixture,
-        SessionSource::Claude,
+        source,
         json!({
             "tool_name": "Edit", "canonical_structured_mutation": true,
-            "canonical_edit_file_paths": ["owned.rs"],
-            "tool_input": {"file_path": "owned.rs"}
+            "canonical_edit_file_paths": [owned_path],
+            "tool_input": {"file_path": owned_path}
         }),
     )?;
     let mut failures = Vec::new();
-    fixture.write("owned.rs", "mod untouched;\nfn edited(  ){}\n")?;
+    fixture.write(owned_path, before)?;
     edits.record_file_mutation(scope, &edit, true).await?;
     assert!(
-        fixture.claimed().await?.contains_key("owned.rs"),
+        fixture
+            .claimed()
+            .await?
+            .get(owned_path)
+            .is_some_and(|entry| entry.digest.as_ref() == Some(&blob(before))),
         "{case} edit"
     );
-    let command = if case == "formatter" {
-        "cargo fmt -p probe".to_owned()
+    let shell_input = if direct_codex {
+        json!({
+            "tool_name": "exec_command",
+            "tool_input": {"cmd": format!("rustfmt {owned_path}"), "workdir": root},
+        })
     } else {
-        format!("cd {root} && cargo fmt -p probe{suffix}")
+        let command = if case == "formatter" {
+            "cargo fmt -p probe".to_owned()
+        } else {
+            format!("cd {root} && cargo fmt -p probe{suffix}")
+        };
+        bash(&command)
     };
-    let mut shell = event(&fixture, SessionSource::Claude, bash(&command))?;
+    let mut shell = event(&fixture, source, shell_input)?;
     if case != "formatter" {
         shell.cwd = Some(main.to_str().context("main checkout")?.to_owned());
         shell.data.insert("cwd".into(), json!(shell.cwd));
@@ -212,7 +254,7 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
     }
     if should_register
         && begun["worktree_shell_calls"][CALL]["formatter"]["owned"]
-            != json!({"owned.rs": blob("mod untouched;\nfn edited(  ){}\n")})
+            != json!({(owned_path): blob(before)})
     {
         failures.push(format!("{case} did not capture just the owned preimage"));
     }
@@ -236,7 +278,7 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
     }
     fixture.write("new.rs", "new during call")?;
     // Supply the formatter's output after taking the receipt snapshot.
-    fixture.write("owned.rs", "mod untouched;\nfn edited() {}\n")?;
+    fixture.write(owned_path, after)?;
     fixture.write("untouched.rs", "fn untouched() {}\n")?;
     shell.event_type = HookEventType::AfterTool;
     receipts
@@ -250,20 +292,23 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
         failures.push(format!("{case} receipt did not settle"));
     }
     let claimed = fixture.claimed().await?;
-    let expected = blob("mod untouched;\nfn edited() {}\n");
-    let keep = matches!(case, "formatter" | "cd" | "status" | "redirect" | "pipe");
+    let expected = blob(after);
+    let keep = matches!(
+        case,
+        "formatter" | "codex-rustfmt" | "cd" | "status" | "redirect" | "pipe"
+    );
     if claimed
-        .get("owned.rs")
+        .get(owned_path)
         .is_some_and(|entry| entry.digest.as_ref() == Some(&expected))
         != keep
     {
         failures.push(format!(
-            "{case} wrong ownership of owned.rs (registered={registered})"
+            "{case} wrong ownership of {owned_path} (registered={registered})"
         ));
     }
     for (path, expected) in [
         (
-            "owned.rs",
+            owned_path,
             if keep {
                 HookDecision::Allow
             } else {
@@ -275,10 +320,10 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
         ("peer.rs", HookDecision::Block),
         ("unknown.rs", HookDecision::Block),
     ] {
-        if path != "owned.rs" && claimed.contains_key(path) {
+        if path != owned_path && claimed.contains_key(path) {
             failures.push(format!("{case} unexpected claim of {path}"));
         }
-        let response = next_edit(&fixture, path).await?;
+        let response = next_edit(&fixture, source, path).await?;
         if response.decision != expected
             || (expected == HookDecision::Block
                 && !response
@@ -305,6 +350,7 @@ async fn formatter_keeps_ownership_of_a_structured_edit_across_checkouts() -> an
     let mut failures = Vec::new();
     for (case, suffix) in [
         ("formatter", ""),
+        ("codex-rustfmt", ""),
         ("cd", ""),
         ("status", " && git status --short"),
         ("unbound", ""),
