@@ -92,13 +92,19 @@ pub(super) async fn evaluate(
     let stored = read_effective_agent_definition(services.pool(), &name, project)
         .await
         .map_err(|_| super::tools::raised())?;
-    let agent = stored.and_then(|mut stored| {
-        stored
-            .body
-            .entry("name")
-            .or_insert_with(|| stored.identity.name.into());
-        AgentDefinitionBody::validate(Value::Object(stored.body), InputMode::IgnoreExtras).ok()
-    });
+    let agent = stored
+        .and_then(|mut stored| {
+            stored
+                .body
+                .entry("name")
+                .or_insert_with(|| stored.identity.name.into());
+            AgentDefinitionBody::validate(Value::Object(stored.body), InputMode::IgnoreExtras).ok()
+        })
+        .or_else(|| {
+            (name == "default")
+                .then(builtin_default)
+                .and_then(|body| AgentDefinitionBody::validate(body, InputMode::IgnoreExtras).ok())
+        });
     let inventory = services
         .agent_mcp_inventory()
         .map(|reader| (reader, project));
