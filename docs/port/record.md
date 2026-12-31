@@ -12144,6 +12144,10 @@ Native related-memory lookup uses the verified session or agent project for conf
 - Differences from Python, sweep: each run's status is read right before its own roots are removed, under the deployment fence, and the run's row stays locked until they are gone. Python reads the active runs once, so a run resumed during a long sweep could lose its root. A failed read, or a lost lease, keeps the roots and counts them as skipped. One name's removal holds the fence for as long as it takes.
 - Difference from Python, boot rule: only runners and roots older than this daemon's start are leftovers. A live web chat has a runner and a root but no run row, so its age is the only sign that it is in use. A previous daemon's pre-commit spare is the exception, as in Python: it goes at any age until this daemon starts its own replenisher.
 - The exec grace of the per-run reap also holds here: a pruned root stays for an hour, and the sweep removes those past it.
+- Before the owner row's cut goes live, three conditions must be met:
+  - The row goes live together with the agents cut.
+  - Someone measures and records here how long removing the largest real sandbox root takes. A starting daemon waits at most 60 seconds in all for the start gate (`GATE_DEADLINE` in crates/gdaemon/src/startup/gate.rs), and one name's removal holds the deployment fence until it ends. A single removal longer than that makes the next daemon's start fail.
+  - This sweep and the node's `reap_node_startup_roots` (crates/gdaemon/src/nodes/agents/sandbox/reaper/startup.rs) are never both live on one Gobby home. The node's sweep spares only the runs in its own recovered ledger, so on a shared home it could remove the root of a run that the daemon still counts as active. It has no production caller yet.
 
 ### #27256 Termination retry and initialization timeout of the agent monitor
 
