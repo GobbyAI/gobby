@@ -2,14 +2,20 @@
 
     python3 -I scripts/port/rename_crate_folders.py apply <checkout>
     python3 -I scripts/port/rename_crate_folders.py check <checkout> --base <commit before apply>
+    python3 -I scripts/port/rename_crate_folders.py join <checkout> --tip <last unrenamed tip>
+        --renamed <rename commit> --tree <tree that apply printed>
 
 `apply` works on whatever clean tip it is given: it takes the folder names from the crate
 manifests, applies the reviewed edits of rename_crate_folders_edits.py, rewrites every path
-form, moves the folders, formats and stages. It commits nothing. A reviewed edit that no longer
+form, moves the folders, formats and stages. It also writes docs/port/crate-names.md, the old and
+new names for whoever follows an older plan. It commits nothing. A reviewed edit that no longer
 matches stops the run before anything changes, so drift on a newer tip is seen, never skipped.
 
-`check` fails on any remaining old path, a changed program name, a Cargo.lock change beyond the
-renamed crate, or a lost file.
+`check` fails on any remaining old path, a tracked file in an old folder, a changed program name,
+a Cargo.lock change beyond the renamed crate, or a lost file.
+
+`join` guards `git merge -s ours <rename commit>` on an open branch. It changes nothing. Run it
+before that merge and again after it.
 """
 
 from __future__ import annotations
@@ -23,8 +29,10 @@ from pathlib import Path
 
 RENAMED_CRATES = {"gobby-terminals": "gobby-terminal-host"}
 THIS_TOOL = ("scripts/port/rename_crate_folders.py", "scripts/port/rename_crate_folders_edits.py")
+NAMES_DOC = "docs/port/crate-names.md"
 # Records of what was true when they were written, and captured text that tests compare verbatim.
 HISTORY = (
+    NAMES_DOC,
     ".gobby/plans/",
     "docs/audits/",
     "docs/evidence/",
@@ -159,14 +167,35 @@ def edited(root: Path) -> dict[str, str]:
 
 
 def bump(name: str, text: str) -> str:
+    def next_patch(hit: re.Match[str]) -> str:
+        return f"{hit[1]}{int(hit[2]) + 1}{hit[3]}"
+
     for prefix, pattern in VERSIONED.items():
         if name.startswith(prefix):
-            text, bumped = re.subn(
-                pattern, lambda hit: f"{hit[1]}{int(hit[2]) + 1}{hit[3]}", text, count=1
-            )
+            text, bumped = re.subn(pattern, next_patch, text, count=1)
             if not bumped:
                 raise RenameError(f"{name}: no version to bump")
     return text
+
+
+def names_doc(names: dict[str, str]) -> str:
+    """How to read the old names in plans and port records, which keep their text and hashes."""
+    folders = "".join(f"| `crates/{old}` | `crates/{names[old]}` |\n" for old in sorted(names))
+    crates = "".join(
+        f"| `{was}` | `{now}` |\n| `{was.replace('-', '_')}` | `{now.replace('-', '_')}` |\n"
+        for was, now in RENAMED_CRATES.items()
+    )
+    return (
+        "# Crate names in older plans\n\n"
+        "Plans, evidence and port records written before #27638 keep their text, because their\n"
+        "hashes are recorded. Before you follow a path or run a command from one of them,\n"
+        "replace the old names with these. Program names such as `gcode` and `gterm` are\n"
+        "unchanged.\n\n"
+        "## Crate, in `cargo -p` and in Rust paths\n\n"
+        f"| Old | New |\n| --- | --- |\n{crates}\n"
+        "`gobby-terminal` is a different crate and keeps its name.\n\n"
+        f"## Folder\n\n| Old | New |\n| --- | --- |\n{folders}"
+    )
 
 
 def apply(root: Path) -> None:
@@ -175,6 +204,13 @@ def apply(root: Path) -> None:
     names = folder_names(manifests_at(root, "HEAD"))
     if not names:
         raise RenameError("every crate folder already carries its crate's name")
+    # A move carries a folder's whole content along. Ignored build output may go, work may not.
+    others = ("ls-files", "--others", "--exclude-standard")
+    places = [*(f"crates/{old}" for old in names), NAMES_DOC]
+    if untracked := git(root, *others, "--", *places):
+        raise RenameError(f"untracked files where the rename writes:\n{untracked}")
+    if ignored := git(root, *others, "--ignored", "--directory", "--", *places):
+        print(f"ignored content that moves along:\n{ignored}")
     taken = [new for new in names.values() if (root / "crates" / new).exists()]
     if taken:
         raise RenameError(f"target folders exist: {taken}")
@@ -199,7 +235,9 @@ def apply(root: Path) -> None:
     subprocess.run(["cargo", "fmt", "--all"], cwd=root, check=True)
     python = [name for name in moved if name.endswith(".py")]
     subprocess.run(["uv", "run", "--no-sync", "ruff", "format", *python], cwd=root, check=True)
+    (root / NAMES_DOC).write_text(names_doc(names))
     git(root, "add", "--update")
+    git(root, "add", NAMES_DOC)
     print(f"{len(names)} folders, {len(changed)} files rewritten")
     print("tree", git(root, "write-tree").strip())
 
@@ -235,6 +273,7 @@ def check(root: Path, base: str) -> None:
     if lock_packages(was) != lock_packages((root / "Cargo.lock").read_text()):
         problems.append("Cargo.lock changed beyond the renamed crate")
     files = tracked(root)
+    problems += [f"{name} is in an old folder" for name in files if rewriter.path(name) != name]
     listed = git(root, "ls-tree", "-r", "--name-only", "-z", base).split("\0")
     lost = {rewriter.path(name) for name in listed if name} - set(files)
     problems += [f"{name} is missing" for name in sorted(lost)]
@@ -256,6 +295,44 @@ def check(root: Path, base: str) -> None:
     print(f"clean: {len(names)} folders, {len(files)} tracked files")
 
 
+def join(root: Path, tip: str, renamed: str, tree: str) -> None:
+    """Prove that joining the rename commit with `-s ours` drops nothing, then that it did not."""
+
+    def commit(ref: str) -> str:
+        return git(root, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+
+    def parents(ref: str) -> list[str]:
+        return git(root, "rev-list", "--parents", "-n", "1", ref).split()[1:]
+
+    def tree_of(ref: str) -> str:
+        return git(root, "rev-parse", f"{ref}^{{tree}}").strip()
+
+    tip, renamed, applied = commit(tip), commit(renamed), commit("HEAD")
+    problems = []
+    if git(root, "status", "--porcelain", "--untracked-files=no"):
+        problems.append("the checkout has uncommitted changes")
+    if parents(renamed) != [tip]:
+        problems.append("the rename commit's only parent is not the last unrenamed tip")
+    joined = len(parents(applied)) == 2 and parents(applied)[1] == renamed
+    if joined:
+        applied, joined_tree = parents(applied)[0], tree_of(applied)
+        if joined_tree != tree_of(applied):
+            problems.append("the join changed the tree of its first parent")
+    before = parents(applied)
+    if len(before) != 1:
+        problems.append("the applied commit does not have exactly one parent")
+    elif git(root, "merge-base", tip, before[0]).strip() != tip:
+        problems.append("the branch did not contain the last unrenamed tip when it was renamed")
+    if tree_of(applied) != tree:
+        problems.append("the applied commit's tree is not the tree that apply printed")
+    if problems:
+        raise RenameError(f"{len(problems)} problems:\n  " + "\n  ".join(problems))
+    if joined:
+        print(f"joined: now read all of  git diff -M {renamed} HEAD")
+    else:
+        print(f"ready for  git merge -s ours {renamed}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -263,10 +340,19 @@ def main() -> int:
     checking = commands.add_parser("check")
     checking.add_argument("checkout", type=Path)
     checking.add_argument("--base", required=True)
+    joining = commands.add_parser("join")
+    joining.add_argument("checkout", type=Path)
+    for option in ("--tip", "--renamed", "--tree"):
+        joining.add_argument(option, required=True)
     options = parser.parse_args()
     root = options.checkout.resolve()
     try:
-        apply(root) if options.command == "apply" else check(root, options.base)
+        if options.command == "apply":
+            apply(root)
+        elif options.command == "check":
+            check(root, options.base)
+        else:
+            join(root, options.tip, options.renamed, options.tree)
     except RenameError as error:
         print(error, file=sys.stderr)
         return 1

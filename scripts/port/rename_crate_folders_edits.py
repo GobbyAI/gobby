@@ -286,6 +286,13 @@ EDITS: list[tuple[str, str, str, int]] = [
     ),
     # The source identity hashes of the synthetic workspaces cover the folder names.
     *((name, was, now, 1) for name in (GOLDENS_PY, WORKSPACE_TESTS) for was, now in HASHES),
+    (
+        "crates/AGENTS.md",
+        "the rebuild/reinstall new-inode requirement) live in `AGENTS.md`.\n",
+        "the rebuild/reinstall new-inode requirement) live in `AGENTS.md`. Older plans use\n"
+        "earlier folder and crate names; `docs/port/crate-names.md` maps them.\n",
+        1,
+    ),
     # A rename makes the commit hooks look at every moved file. This one is test data.
     (
         ".pre-commit-config.yaml",
