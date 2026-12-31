@@ -87,7 +87,7 @@ pub(super) async fn call(
     .with_authority(scope.authority().clone());
     let _ = context.authorized_scope.set(scope);
     let timeout = timeout.map(|timeout| timeout.as_secs_f64());
-    let attempt = match backend.begin(&context, &call, timeout).await {
+    let attempt = match backend.begin(&context, &call, timeout, None).await {
         Ok(attempt) => attempt,
         Err(failure) => return Ok(failure.reply(&call)),
     };
