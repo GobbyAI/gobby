@@ -16,8 +16,21 @@ use crate::{
 pub(super) struct McpBindHost(pub(super) String, pub(super) GatewayMount);
 
 pub(crate) async fn install_mcp_runtime(
+    parts: gobby_core::family::ContextParts,
+    activation: &[ActivationEntry<FrontDoorState>],
+) -> Result<gobby_core::family::ContextParts, gobby_core::family::lifecycle::StartFailure> {
+    install_mcp_runtime_with_pipeline_cut(
+        parts,
+        activation,
+        crate::pipeline_host::recovery::cut_active,
+    )
+    .await
+}
+
+async fn install_mcp_runtime_with_pipeline_cut(
     mut parts: gobby_core::family::ContextParts,
     activation: &[ActivationEntry<FrontDoorState>],
+    _pipeline_cut: impl FnOnce(&FamilyContext) -> bool,
 ) -> Result<gobby_core::family::ContextParts, gobby_core::family::lifecycle::StartFailure> {
     // Start with the prepared handles. The final context also owns the runtime itself.
     let ctx = FamilyContext::new(gobby_core::family::ContextParts {
@@ -66,3 +79,7 @@ pub(crate) async fn install_mcp_runtime(
     }
     Ok(parts)
 }
+
+#[cfg(test)]
+#[path = "mcp_runtime/pipeline_tests.rs"]
+mod pipeline_tests;
