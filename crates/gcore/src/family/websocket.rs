@@ -73,6 +73,11 @@ pub struct WsHandlerError;
 
 /// An unfiltered sender bound to one registration, safe to retain after the callback returns.
 pub trait WsSender: Send + Sync + 'static {
+    /// The transport's application message ceiling for this socket.
+    fn inbound_message_limit(&self) -> Option<usize> {
+        None
+    }
+
     /// Subscribes the current socket to workspace events. Senders without a live
     /// workspace-capable registration refuse the request.
     fn subscribe_workspace(

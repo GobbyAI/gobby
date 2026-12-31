@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{
-    WsConnection, WsConnectionId, WsDisconnectReason, WsFrame, WsLifecyclePort,
+    WsConnection, WsConnectionId, WsDisconnectReason, WsFrame, WsLifecyclePort, WsSendRefused,
+    WsSender,
 };
 use gobby_core::route_family::BoxFut;
 use tokio::sync::watch;
@@ -110,6 +111,33 @@ pub(super) struct Connection {
     _enrollment: Enrollment,
 }
 
+struct TransportSender {
+    sink: Arc<dyn WsSender>,
+    inbound_message_limit: usize,
+}
+
+impl WsSender for TransportSender {
+    fn inbound_message_limit(&self) -> Option<usize> {
+        Some(self.inbound_message_limit)
+    }
+
+    fn subscribe_workspace(
+        &self,
+        workspace_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<(), WsSendRefused> {
+        self.sink.subscribe_workspace(workspace_id, project_id)
+    }
+
+    fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        self.sink.send(frame)
+    }
+
+    fn close(&self, code: u16, reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        self.sink.close(code, reason)
+    }
+}
+
 impl Connection {
     pub(super) fn new(
         runtime: Arc<ConnectionRuntime>,
@@ -117,6 +145,7 @@ impl Connection {
         registration: Registration,
         caller: Caller,
         lifecycle: Vec<Arc<dyn WsLifecyclePort>>,
+        inbound_message_limit: usize,
     ) -> Option<Self> {
         let Some(enrollment) = runtime.enroll() else {
             broker.disconnect(&registration);
@@ -125,7 +154,10 @@ impl Connection {
         let context = Arc::new(WsConnection {
             id: WsConnectionId::new(registration.id().get()),
             caller,
-            sender: broker.sender(&registration),
+            sender: Arc::new(TransportSender {
+                sink: broker.sender(&registration),
+                inbound_message_limit,
+            }),
         });
         Some(Self {
             runtime,

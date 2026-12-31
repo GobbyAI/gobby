@@ -185,6 +185,8 @@ def test_two_stage_pool_and_executor_sizing() -> None:
             "pool_max_size": 40,
             "executor_max_workers": 12,
             "coverage_max_concurrency": 3,
+            "native_pool_share": 8,
+            "native_pool_max_size": 16,
         }
     )
     database = MagicMock()
@@ -211,6 +213,8 @@ def test_two_stage_pool_and_executor_sizing() -> None:
     assert runner.database_concurrency.pool_max_size == 40
     assert runner.database_concurrency.executor_max_workers == 12
     assert runner.database_concurrency.coverage_max_concurrency == 3
+    assert runner.database_concurrency.native_pool_max_size == 16
+    assert runner.database_concurrency.native_control_pools.active == 8
     assert runner.db_executor is database_executor.return_value
     assert runner.coverage_executor is coverage_executor.return_value
     assert runner.worktree_delete_executor is delete_executor.return_value

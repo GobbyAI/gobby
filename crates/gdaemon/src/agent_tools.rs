@@ -29,6 +29,9 @@ mod attachments;
 pub mod coordination_wait;
 pub(crate) mod daemon_notices;
 mod messaging;
+#[cfg(test)]
+mod read_surface_tests;
+mod read_tools;
 mod spawn;
 mod spawn_preview;
 mod wait;
@@ -69,6 +72,7 @@ pub(crate) fn family(
     #[cfg(unix)] worker_ops: crate::lifecycle::worker_ops::WorkerOps,
 ) -> Box<dyn ToolFamily> {
     let wait_terminals = wait::TerminalRuntime::new(&pool, services);
+    let reads = read_tools::ReadTools::new(Arc::clone(&pool), wait_terminals.clone(), services);
     let wakes = Arc::new(attachment_wakes::WorkerWake {
         pool: Arc::clone(&pool),
         #[cfg(unix)]
@@ -84,6 +88,7 @@ pub(crate) fn family(
         broker,
         workspaces,
         wait_terminals,
+        reads,
         spawn,
         capabilities,
     })
@@ -99,6 +104,7 @@ struct AgentTools {
     /// workspace routes are native.
     workspaces: Option<Arc<WorkspaceRead>>,
     wait_terminals: wait::TerminalRuntime,
+    reads: read_tools::ReadTools,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +163,7 @@ impl ToolFamily for AgentTools {
             ),
             attachments::get_tool(Arc::clone(&self.pool)),
         ];
+        tools.extend(self.reads.definitions());
         tools.extend(messaging::tools(
             Arc::clone(&self.pool),
             self.wakes.clone(),

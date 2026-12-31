@@ -29,6 +29,7 @@ pub struct McpTemplateExpansion {
     pub config: McpTemplateConfig,
     pub description: String,
     pub values: BTreeMap<String, String>,
+    pub missing_secrets: Vec<String>,
 }
 
 /// Expand an enabled template from the instance scope or the shared global scope.

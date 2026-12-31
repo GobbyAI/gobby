@@ -22,12 +22,13 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::mcp::{cancel::CallEntry, compat_client::CompatClient};
+use crate::websocket::broker::BroadcastBroker;
 
 use super::webhooks::PreparedWebhook;
 use super::{
     CompletionReads, ExecutionCompletions, NativePipelineRunHost, NativePipelineSessions,
     PipelineProjectContext, PipelinePromptRunner, PipelineRunServices, PipelineToolHost,
-    PipelineWaitHost, exec::PipelineCommandRunner,
+    PipelineWaitHost, events::PipelineEventHost, exec::PipelineCommandRunner,
 };
 
 pub struct WebhookSettings {
@@ -78,11 +79,15 @@ pub struct PipelineRuntime {
 }
 
 impl PipelineRuntime {
-    /// Compose against the daemon's serving pool and shared completion waiter.
+    /// Compose against the daemon's serving pool, completion waiter, and event broker.
     pub fn native(context: &FamilyContext, ports: NativeRuntimePorts) -> Option<Self> {
         let pool = context.serve_pool()?;
         let waiter = context.extension::<CompletionWaiter>()?;
         let registry = context.extension::<RecoveryRegistry>()?;
+        let events = ports.events.or_else(|| {
+            let broker = context.extension::<BroadcastBroker>()?;
+            Some(Arc::new(PipelineEventHost::new(broker.as_ref().clone())))
+        });
         let machine = ports.run_services.machine_id;
         let sessions = NativePipelineSessions::new(
             Arc::clone(&pool),
@@ -121,7 +126,7 @@ impl PipelineRuntime {
                 ))),
                 prompts,
                 settings: ports.settings,
-                events: ports.events,
+                events,
                 webhooks: ports.webhooks,
             },
         );
