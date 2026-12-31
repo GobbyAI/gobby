@@ -2,8 +2,9 @@
 //! `src/gobby/mcp_proxy/tools/agents_termination.py` does: through the kill tool, without a
 //! managed terminal, and on another machine.
 
-use gobby_agents::node_cancel::{CallerUser, NodeAnswer, NodeSignal};
+use gobby_agents::node_cancel::{CallerUser, NodeAnswer, NodeCancel, NodeSignal, NodeStop};
 use gobby_agents::self_end::{Caller, EndFacts, OwnStops, SelfEnd, end_agent_run, kill_own_run};
+use gobby_agents::termination::{RunAttempt, settle_ended_session_attempt_in};
 
 use super::super::stops::{FakeNode, HUB, OUTSIDER, OWNER, command};
 use super::*;
@@ -23,8 +24,38 @@ enum Tool<'a> {
 struct Daemon<'a> {
     machine_id: Uuid,
     user: CallerUser,
-    node: &'a FakeNode,
+    node: &'a dyn NodeCancel,
     processes: &'a FakeProcesses,
+}
+
+/// A node that stops the run and reports its dead terminal before it replies.
+struct ReportingNode {
+    pool: Pool,
+    attempt: RunAttempt,
+    settled: Mutex<Vec<EndedRunOutcome>>,
+}
+
+impl NodeCancel for ReportingNode {
+    fn cancel(&self, stop: NodeStop) -> BoxFut<'_, NodeAnswer> {
+        Box::pin(async move {
+            let died = EndedSessionRun {
+                action: EndedRunAction::Fail {
+                    reason: "terminal session died unexpectedly",
+                },
+                ..complete_request(stop.run_id)
+            };
+            let settled = self
+                .pool
+                .fenced_transaction(None, async |tx| {
+                    settle_ended_session_attempt_in(tx, ignore_transitions(), &died, self.attempt)
+                        .await
+                })
+                .await
+                .expect("the node's report");
+            self.settled.lock().expect("node recorder").push(settled);
+            NodeAnswer::Stopped
+        })
+    }
 }
 
 impl Daemon<'_> {
@@ -290,7 +321,50 @@ fn an_own_run_on_another_machine_ends_once_its_node_stopped_it() {
 }
 
 #[test]
-fn an_own_run_its_node_does_not_stop_stays_as_it_was() {
+fn a_nodes_report_during_an_own_remote_stop_leaves_the_success() {
+    let (fixture, run) = own_run("running", true);
+    let node = ReportingNode {
+        pool: fixture.armed_pool("gobby-gdaemon-self-completion-node"),
+        attempt: RunAttempt {
+            terminal_id: Some(terminal_for(RUN)),
+            started_at: run.started_at,
+        },
+        settled: Mutex::new(Vec::new()),
+    };
+    let processes = FakeProcesses::new(&fixture, &[]);
+    let daemon = Daemon {
+        machine_id: HUB,
+        user: CallerUser::Bound(Some(OWNER)),
+        node: &node,
+        processes: &processes,
+    };
+    let (answer, steps) = daemon.takes(&fixture, &own_kill(&run, false));
+    assert_eq!(answer, succeeded(json!({"terminal_killed": true})));
+    let settled = node.settled.into_inner().expect("node recorder");
+    assert_eq!(settled, [EndedRunOutcome::OwnedByTerminator]);
+    assert_completed(&fixture, &steps);
+    assert_eq!(terminal_row(&fixture)["state"], "exited");
+    fixture.teardown();
+}
+
+/// The run is as `before`, except that it now asks to be completed.
+#[track_caller]
+fn assert_only_asked(fixture: &Fixture, before: &Value) {
+    let mut run = stored_run(fixture, RUN);
+    assert_eq!(run["pending_terminal_action"], "complete");
+    assert!(run["termination_requested_at"].is_string(), "{run}");
+    for column in [
+        "pending_terminal_action",
+        "termination_requested_at",
+        "updated_at",
+    ] {
+        run[column] = before[column].clone();
+    }
+    assert_eq!(&run, before);
+}
+
+#[test]
+fn an_own_run_its_node_does_not_stop_stays_active_and_can_ask_again() {
     let term = command(NodeSignal::Term, true);
     let kill = command(NodeSignal::Kill, true);
     for (answered, sent) in [
@@ -319,8 +393,17 @@ fn an_own_run_its_node_does_not_stop_stays_as_it_was() {
             })
         );
         assert_eq!(node.sent(), sent);
-        assert_eq!([stored_run(&fixture, RUN), terminal_row(&fixture)], before);
+        assert_only_asked(&fixture, &before[0]);
+        assert_eq!(terminal_row(&fixture), before[1]);
         assert_eq!(steps, []);
+        let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+        let again = Daemon {
+            node: &node,
+            ..daemon
+        };
+        let (answer, steps) = again.takes(&fixture, &own_kill(&run, false));
+        assert_eq!(answer, succeeded(json!({"terminal_killed": true})));
+        assert_completed(&fixture, &steps);
         fixture.teardown();
     }
 }
@@ -342,7 +425,7 @@ fn a_replaced_remote_terminal_gets_no_second_signal() {
     let (answer, steps) = daemon.takes(&fixture, &own_kill(&run, false));
     assert_eq!(answer["error_code"], "capture_conflict", "{answer}");
     assert_eq!(node.sent(), [command(NodeSignal::Term, true)]);
-    assert_eq!(stored_run(&fixture, RUN), before);
+    assert_only_asked(&fixture, &before);
     assert_eq!(terminal_row(&fixture)["state"], "live");
     assert_eq!(steps, []);
     fixture.teardown();
