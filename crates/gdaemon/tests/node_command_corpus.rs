@@ -67,10 +67,7 @@ fn checkout_read_requires_v6_on_the_wire() {
         let mut value: serde_json::Value = serde_json::from_str(raw).expect("message json");
         value["v"] = serde_json::json!(6);
         let current = serde_json::to_string(&value).expect("v6 message json");
-        assert!(
-            round_trip_json(kind, &current).is_ok(),
-            "{name} refused v6"
-        );
+        assert!(round_trip_json(kind, &current).is_ok(), "{name} refused v6");
         value["v"] = serde_json::json!(5);
         let old = serde_json::to_string(&value).expect("v5 message json");
         assert!(round_trip_json(kind, &old).is_err(), "{name} accepted v5");
