@@ -142,6 +142,29 @@ fn unfilled_subcommands_refuse_without_a_hub() -> anyhow::Result<()> {
 }
 
 #[test]
+fn tasks_backup_rejects_an_invalid_project_before_opening_the_hub() -> anyhow::Result<()> {
+    let hub = Hub::listening()?;
+    let path = hub.home.path().join("tasks.jsonl");
+    let output = hub.run(
+        &[
+            "tasks-backup",
+            "--output",
+            path.to_str().expect("UTF-8 fixture path"),
+            "--project-id",
+            "invalid-project",
+        ],
+        None,
+    )?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--project-id"), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(!path.exists());
+    assert!(!hub.was_contacted()?);
+    Ok(())
+}
+
+#[test]
 fn the_agent_token_marks_a_spawned_caller() -> anyhow::Result<()> {
     let hub = Hub::listening()?;
     for name in unfilled() {
