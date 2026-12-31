@@ -110,7 +110,11 @@ impl HeldCheckoutGit {
     }
 
     #[cfg(test)]
-    pub(super) fn write_effective_config(&self, destination: &Path) -> io::Result<()> {
+    pub(super) fn write_effective_config(
+        &self,
+        destination: &Path,
+        _home: Option<&Path>,
+    ) -> io::Result<()> {
         let config = read_capped(&self.metadata.common, c"config", CONFIG_CAP)?;
         fs::write(destination, Carried::parse(&config)?.render())
     }

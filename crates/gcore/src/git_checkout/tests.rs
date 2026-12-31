@@ -46,11 +46,18 @@ impl Fixture {
 }
 
 fn git(root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    git_with_home(root, args, None)
+}
+
+fn git_with_home(root: &Path, args: &[&str], home: Option<&Path>) -> anyhow::Result<Vec<u8>> {
     let mut git = Command::new("git");
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"GIT_") {
             git.env_remove(name);
         }
+    }
+    if let Some(home) = home {
+        git.env("HOME", home);
     }
     let output = git
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -343,7 +350,78 @@ fn assert_private_filemode(
     directory: &Path,
     expected: &[u8],
 ) -> anyhow::Result<()> {
-    checkout.write_effective_config(&directory.join("effective-config"))?;
+    assert_private_filemode_with_home(checkout, directory, expected, None)
+}
+
+#[test]
+fn held_git_view_reads_relative_config_include() -> anyhow::Result<()> {
+    assert_active_include("include", "carried.conf")
+}
+
+#[test]
+fn held_git_view_reads_gitdir_config_include() -> anyhow::Result<()> {
+    assert_active_include(
+        r#"includeIf "gitdir:**/worktrees/worktree""#,
+        "carried.conf",
+    )
+}
+
+#[test]
+fn held_git_view_reads_branch_config_include() -> anyhow::Result<()> {
+    assert_active_include(r#"includeIf "onbranch:feature""#, "carried.conf")
+}
+
+#[test]
+fn held_git_view_reads_home_relative_config_include() -> anyhow::Result<()> {
+    assert_active_include("include", "~/carried.conf")
+}
+
+fn assert_active_include(section: &str, include_path: &str) -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    git(
+        &fixture.source,
+        &["config", "extensions.worktreeConfig", "true"],
+    )?;
+    git(
+        &fixture.source,
+        &["config", "--local", "core.filemode", "false"],
+    )?;
+    let own = fixture.worktree_metadata();
+    let include_file = if let Some(relative) = include_path.strip_prefix("~/") {
+        fixture.home.join(relative)
+    } else {
+        own.join(include_path)
+    };
+    fs::write(include_file, b"[core]\n\tfilemode = true\n")?;
+    fs::write(
+        own.join("config.worktree"),
+        format!("[{section}]\n\tpath = {include_path}\n"),
+    )?;
+    let effective = git_with_home(
+        &fixture.worktree,
+        &[
+            "config",
+            "--includes",
+            "--type=bool",
+            "--get",
+            "core.filemode",
+        ],
+        Some(&fixture.home),
+    )?;
+    assert_eq!(effective, b"true\n");
+
+    let private = private_index_dir(&fixture.home)?;
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    assert_private_filemode_with_home(&checkout, private.path(), &effective, Some(&fixture.home))
+}
+
+fn assert_private_filemode_with_home(
+    checkout: &HeldCheckoutGit,
+    directory: &Path,
+    expected: &[u8],
+    home: Option<&Path>,
+) -> anyhow::Result<()> {
+    checkout.write_effective_config(&directory.join("effective-config"), home)?;
     let observed = git(
         directory,
         &[
