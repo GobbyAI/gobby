@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, cast
@@ -85,6 +85,16 @@ def build_contract() -> dict[str, object]:
             patterns.append(entry)
         else:
             exact_keys.append({"key": key, **entry})
+    for row in _authored_entries():
+        if not row.get("rustOnly"):
+            continue
+        if row["visibility"] == ConfigVisibility.RESTRICTED.value:
+            print(
+                f"Restricted Rust-only key left out of the contract: {row['key']}", file=sys.stderr
+            )
+            continue
+        exact_keys.append(_rust_only_contract_entry(row))
+    exact_keys.sort(key=lambda entry: entry["key"])
 
     return {
         "version": 1,
@@ -186,7 +196,8 @@ def build_policy_vectors() -> dict[str, object]:
     """Record Python's own answers for every key the Rust contract resolves.
 
     Restricted keys are outside the contract by design, so their activation is
-    recorded as null; Python already skips them on both surfaces.
+    recorded as null; Python already skips them on both surfaces. Registry rows
+    marked rustOnly have no Python answer, so they are absent here.
     """
     vectors: list[dict[str, object]] = []
     for key in _probe_keys():
@@ -430,7 +441,61 @@ def _carrier_spec(spec: RegistrySpec) -> dict[str, Any]:
     return entry
 
 
-def _carrier_specs_in_authored_order() -> list[RegistrySpec]:
+def _has_function(schema: object) -> bool:
+    if isinstance(schema, dict):
+        return str(schema.get("type", "")).startswith("function-") or any(
+            _has_function(value) for value in schema.values()
+        )
+    return isinstance(schema, list) and any(_has_function(value) for value in schema)
+
+
+def _check_rust_only(row: dict[str, Any], python_keys: Set[str]) -> None:
+    """Refuse a marked row that Python defines or that needs Python to describe it."""
+    key = row["key"]
+    if row["rustOnly"] is not True:
+        raise ValueError(f"rustOnly must be true: {key}")
+    if key in python_keys:
+        raise ValueError(f"Rust-only registry key also defined by Python: {key}")
+    if row["pattern"]:
+        raise ValueError(f"Unsupported Rust-only pattern: {key}")
+    if row["fields"]:
+        raise ValueError(f"Unsupported Rust-only structured fields: {key}")
+    if _has_function(row["schema"]):
+        raise ValueError(f"Unsupported Rust-only function schema: {key}")
+
+
+def _rust_only_contract_entry(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "key": row["key"],
+        "activation": row["activation"],
+        "default": row["default"],
+        "description": row["description"],
+        "machineExport": row["machineExport"],
+        "namespace": row["namespace"],
+        "secrecy": row["secrecy"],
+        "visibility": row["visibility"],
+        "type": row.get("contractType", row["type"]),
+        "daemonKey": row["sourcePath"] is not None,
+    }
+
+
+def _rust_only_carrier_spec(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "key": row["key"],
+        "pattern": False,
+        "visibility": row["visibility"],
+        "activation": row["activation"],
+        "secrecy": row["secrecy"],
+        "sourcePath": row["sourcePath"],
+        "placeholders": [],
+        "referenceFields": [],
+        "schema": row["schema"],
+        "fields": [],
+    }
+
+
+def _authored_entries() -> list[dict[str, Any]]:
+    """The authored rows by sequence, once Python or a rustOnly mark accounts for each key."""
     entries = json.loads(AUTHORED_REGISTRY_PATH.read_bytes())["entries"]
     sequence_by_key: dict[str, int] = {}
     used_sequences: set[int] = set()
@@ -443,15 +508,27 @@ def _carrier_specs_in_authored_order() -> list[RegistrySpec]:
         sequence_by_key[key] = sequence
         used_sequences.add(sequence)
 
-    specs = {spec.key: spec for spec in CONFIG_REGISTRY.specs}
-    if sequence_by_key.keys() != specs.keys():
-        missing = ", ".join(sorted(specs.keys() - sequence_by_key.keys()))
-        unexpected = ", ".join(sorted(sequence_by_key.keys() - specs.keys()))
+    python_keys = {spec.key for spec in CONFIG_REGISTRY.specs}
+    rust_only = [entry for entry in entries if "rustOnly" in entry]
+    for entry in rust_only:
+        _check_rust_only(entry, python_keys)
+    explained = python_keys | {entry["key"] for entry in rust_only}
+    if sequence_by_key.keys() != explained:
+        missing = ", ".join(sorted(explained - sequence_by_key.keys()))
+        unexpected = ", ".join(sorted(sequence_by_key.keys() - explained))
         raise ValueError(
             f"Validation registry key mismatch (missing authored keys: {missing or 'none'}; "
             f"unexpected authored keys: {unexpected or 'none'})"
         )
-    return [specs[key] for key in sorted(specs, key=sequence_by_key.__getitem__)]
+    return sorted(entries, key=lambda entry: entry["seq"])
+
+
+def _carrier_specs() -> list[dict[str, Any]]:
+    specs = {spec.key: spec for spec in CONFIG_REGISTRY.specs}
+    return [
+        _rust_only_carrier_spec(row) if row.get("rustOnly") else _carrier_spec(specs[row["key"]])
+        for row in _authored_entries()
+    ]
 
 
 def build_validation_carrier() -> dict[str, object]:
@@ -461,7 +538,7 @@ def build_validation_carrier() -> dict[str, object]:
     return {
         "pydantic": pydantic.VERSION,
         "pydanticCore": pydantic_core.__version__,
-        "specs": [_carrier_spec(spec) for spec in _carrier_specs_in_authored_order()],
+        "specs": _carrier_specs(),
         "candidate": candidate_schema,
         "functions": sorted(candidate.functions),
     }
