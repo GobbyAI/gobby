@@ -219,7 +219,8 @@ async fn standalone_matrix_task_evidence_matches_local_python_outcomes() {
     *args.last_mut().expect("evidence value") = "bogus".into();
     args.extend(["--project-id".into(), PROJECT.into()]);
     let output = run(&args, &context(cwd)).await;
-    assert_eq!(output.exit, 6, "{}", output.stderr);
+    assert_eq!(output.exit, 3, "{}", output.stderr);
+    assert_eq!(output.stderr, "Error: Invalid evidence spec: bogus\n");
     assert_eq!(
         fs::read_to_string(&manifest).expect("unchanged manifest"),
         before
