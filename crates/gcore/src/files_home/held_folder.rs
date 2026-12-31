@@ -135,11 +135,15 @@ impl HeldFolder {
         let (reserve, captured_name) = capture;
         if let Some((stage, staged_name)) = replacement {
             if staged_name == captured_name
-                && stage.same_directory(reserve).map_err(HeldEditError::Capture)?
+                && stage
+                    .same_directory(reserve)
+                    .map_err(HeldEditError::Capture)?
             {
                 return Err(HeldEditError::Capture(FilesHomeError::InvalidPath));
             }
-            stage.open_owned_admitted(staged_name).map_err(HeldEditError::Capture)?;
+            stage
+                .open_owned_admitted(staged_name)
+                .map_err(HeldEditError::Capture)?;
         }
         self.rename_new_into(name, reserve, captured_name)
             .map_err(HeldEditError::Capture)?;
@@ -150,7 +154,11 @@ impl HeldFolder {
                 return Err(FilesHomeError::IdentityChanged);
             }
             if !verify(captured.get())? {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "captured file contents changed").into());
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "captured file contents changed",
+                )
+                .into());
             }
             self.sync_edit_directories(reserve)?;
             if let Some((stage, staged_name)) = replacement {
@@ -167,7 +175,11 @@ impl HeldFolder {
                 let durability = self.edit_durability(reserve);
                 Err(match restored {
                     Ok(()) => HeldEditError::Restored { cause, durability },
-                    Err(restore) => HeldEditError::Parked { cause, restore, durability },
+                    Err(restore) => HeldEditError::Parked {
+                        cause,
+                        restore,
+                        durability,
+                    },
                 })
             }
         }
