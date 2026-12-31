@@ -14,7 +14,7 @@ use serde_json::value::RawValue;
 use checkout_read::{CheckoutReadCommand, CheckoutReadResult};
 
 /// The contract version every frame and node body carries as `v`.
-pub const CONTRACT_VERSION: u64 = 5;
+pub const CONTRACT_VERSION: u64 = 6;
 
 pub(crate) const LIST_LIMIT: usize = 1000;
 const EVENT_LIMIT: usize = 100;

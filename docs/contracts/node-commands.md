@@ -1,6 +1,6 @@
 # Node commands
 
-Version 5 of the hub-node command contract. Spawn and resume carry the trusted
+Version 6 of the hub-node command contract. Spawn and resume carry the trusted
 registered `project_name` separately from the internal `project_id`; agent workspace
 directories use the name. A missing or unsafe name refuses launch. The golden messages live in
 `crates/gdaemon/tests/fixtures/node_commands/corpus.json`. The Rust types in
@@ -14,7 +14,7 @@ gives as "or null" accepts an explicit `null` and fails when it is missing.
 Values are not coerced: a string never parses as a number, and a number never
 parses as a boolean.
 
-Both sides define `CONTRACT_VERSION` as 5: a Rust `pub const` and a Python
+Both sides define `CONTRACT_VERSION` as 6: a Rust `pub const` and a Python
 module constant. Every frame and every node body carries it as `v`; answers
 carry no `v`. A new command or field bumps `v`. Every handler and route
 refuses a `v` other than `CONTRACT_VERSION` with `unsupported_version`: a node
@@ -27,19 +27,19 @@ request rather than fail in the parser.
 Hub to node:
 
 ```json
-{"type":"command","v":5,"request_id":"<uuid>","command":"<name>","payload":{}}
+{"type":"command","v":6,"request_id":"<uuid>","command":"<name>","payload":{}}
 ```
 
 Node to hub, success:
 
 ```json
-{"type":"reply","v":5,"request_id":"<uuid>","ok":true,"result":{}}
+{"type":"reply","v":6,"request_id":"<uuid>","ok":true,"result":{}}
 ```
 
 Node to hub, or gdaemon when it must answer for the node:
 
 ```json
-{"type":"reply","v":5,"request_id":"<uuid>","ok":false,"error":{"code":"<code>","message":"<text>","stage":"none"}}
+{"type":"reply","v":6,"request_id":"<uuid>","ok":false,"error":{"code":"<code>","message":"<text>","stage":"none"}}
 ```
 
 A command frame's fields are `type` (`"command"`), `v`, `request_id`,
@@ -415,6 +415,18 @@ project marker or a nonempty unowned `current`, `workspace_stale` for a fence
 below the stored fence or equal to it from a different session, and
 `workspace_unavailable` for filesystem or containment refusals. An older node
 answers `unknown_command`, which the hub treats as a refused bind.
+
+## v6 checkout transport
+
+The existing `checkout.read` shape travels over the authenticated machine
+channel. The hub selects the machine from the admitted request and uses the
+registered checkout. `cwd` is a lookup operand. The connection owns its pending
+request IDs, and replacement discards its pending requests. A checkout reply
+must match the pending ID and carry the current version. It contains a typed
+checkout result or an error with `stage` set to `"none"`. The hub returns
+`invalid_reply` when a correlated reply fails those checks. Both peers cap a
+WebSocket message at 16 MiB, including JSON and base64 expansion. The existing
+8 MiB checkout content budget still applies.
 
 ## Node bodies
 

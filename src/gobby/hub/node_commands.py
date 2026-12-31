@@ -26,7 +26,7 @@ from pydantic import (
 from gobby.agents.workspace_projects import validate_workspace_project_name
 from gobby.utils.terminal_output import redact_terminal_output
 
-CONTRACT_VERSION = 5
+CONTRACT_VERSION = 6
 
 _LIST_LIMIT = 1000
 _READ_BUDGET = 8_388_608
