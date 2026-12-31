@@ -11980,6 +11980,13 @@ Native related-memory lookup uses the verified session or agent project for conf
 - **Unreadable metadata, a difference from Python:** resume metadata that is no JSON object is an error and stays as stored, because it may hold a remote stop. Python treats it as empty. Readable metadata is merged key by key.
 - **Activation condition:** before any production caller is bound, the rollback reads `unrevoked_run_bindings` from schema step 521 (#27386) in place of `managed_binding_states`, that step is live, and the credential issuers take the run key. Until then the rollback sees only credentials issued by the successor's own machine.
 
+### #27671 Resume of parked runs in the agent monitor (dormant)
+
+- `crates/gdaemon/src/periodic/parked_resume.rs` is the native step `parked-non-task-resume` of the agent monitor. It is the first production caller of `settle_relaunches` and `retry_parked` (#27435). Its cut is `CP-WAVE5-CUT` and is off, so Python still runs the step.
+- **Settling on every pass, a difference from Python:** each pass first settles the successors an earlier launch left open, then retries parked runs that no task owns. There is no separate call at startup, because a successor whose terminal is in doubt must be looked at again later. If settling fails, the pass retries nothing.
+- A failed pass is logged as a warning and reports 0 relaunched runs, as in Python. Without a bound spawn host a pass does nothing. Without the spawn slot the step cannot be built.
+- **Activation condition:** the open test and the activation condition of #27435 come first.
+
 ### #27396 Native plan review manifest recovery
 
 - Migration 472 requires both static seat IDs and a reviewer session for a bound review. A manual review row has no static seat IDs. Rust and Python check the binding before the review mode, so applying repairs to an unbound manual row returns retryable `binding_pending`.
