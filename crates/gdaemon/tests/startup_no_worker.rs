@@ -164,7 +164,10 @@ fn ungated_native_hook_carries_mail_once_before_acknowledgement() -> Result<()> 
     )?;
     let mut boot = boot(&root, "mail");
     wait_accept(&mut boot, root.ports.http);
-    let row = wait_for_row(&mut boot, root.ports.http, BOOT_WAIT).map_err(anyhow::Error::msg)?;
+    let row = wait_for_row_matching(&mut boot, root.ports.http, BOOT_WAIT, |row| {
+        row["done"] == true
+    })
+    .map_err(anyhow::Error::msg)?;
     assert_eq!(row["done"], true);
 
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -510,7 +513,7 @@ fn assert_admitted_without_a_worker(
     let mut answers: Vec<String> = Vec::new();
     let row = loop {
         match get(port, "/api/admin/startup-progress") {
-            Some((200, body)) => break Some(body),
+            Some((200, body)) if body["done"] == true => break Some(body),
             Some(answer) => {
                 let answer = format!("{answer:?}");
                 if !answers.contains(&answer) {
@@ -525,7 +528,7 @@ fn assert_admitted_without_a_worker(
         std::thread::sleep(Duration::from_millis(100));
     };
     let row = row.with_context(|| {
-        format!("the native row answers 200 within {BOOT_WAIT:?}; it answered: {answers:?}")
+        format!("the native row reports done within {BOOT_WAIT:?}; it answered: {answers:?}")
     })?;
     assert_eq!(row["done"], Value::Bool(true), "the start is done: {row}");
 
@@ -2158,12 +2161,14 @@ fn hub_step_shows_on_the_live_row() -> Result<()> {
     let mut boot = boot(&root, "boot");
     wait_accept(&mut boot, root.ports.http);
 
-    let row = wait_for_row(&mut boot, root.ports.http, BOOT_WAIT);
+    let row = wait_for_row_matching(&mut boot, root.ports.http, BOOT_WAIT, |row| {
+        row["done"] == true
+    });
 
     let body = match row {
         Ok(body) => body,
         Err(seen) => panic!(
-            "the native row answers 200 within {BOOT_WAIT:?}; it answered:\n{seen}\n\
+            "the native row reports done within {BOOT_WAIT:?}; it answered:\n{seen}\n\
              fixture stderr:\n{}",
             boot.stderr()
         ),
@@ -2277,10 +2282,13 @@ fn admitted_no_worker_boot_forwards_nothing_to_the_backend_target() -> Result<()
     let mut boot = boot(&root, "boot");
     wait_accept(&mut boot, root.ports.http);
 
-    let row = match wait_for_row(&mut boot, root.ports.http, BOOT_WAIT) {
+    let ready = wait_for_row_matching(&mut boot, root.ports.http, BOOT_WAIT, |row| {
+        row["done"] == true
+    });
+    let row = match ready {
         Ok(body) => body,
         Err(seen) => panic!(
-            "the native row answers 200 within {BOOT_WAIT:?}; it answered:\n{seen}\n\
+            "the native row reports done within {BOOT_WAIT:?}; it answered:\n{seen}\n\
              fixture stderr:\n{}",
             boot.stderr()
         ),
