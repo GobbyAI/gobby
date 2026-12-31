@@ -767,7 +767,7 @@ fn grep_loads_chunks_of_files_containing_a_literal_with_context() {
     type ChunkFixture = (u32, u32, &'static str);
     let fixtures: [(&str, &[ChunkFixture]); 3] = [
         ("src/hit.rs", &[(0, 1, "prefilterneedle here")]),
-        ("src/miss.rs", &[(0, 1, "nothing relevant")]),
+        ("src/miss.rs", &[(0, 1, "gobby_grep_unrelated_probe_27596")]),
         (
             "src/context.rs",
             &[
@@ -903,18 +903,46 @@ fn grep_loads_chunks_of_files_containing_a_literal_with_context() {
         "case-insensitive greps keep the full chunk load"
     );
 
-    // Shadow only this connection's chunk relation. The sequence records reads
-    // of the unrelated file's content without changing the content returned.
+    // Count only actual literal comparisons against the marked chunk. Keep the
+    // base relation and strpos's planner properties intact.
     conn.batch_execute(
-        "CREATE TEMP SEQUENCE grep_unrelated_content_reads;
-         CREATE TEMP VIEW code_content_chunks AS
-         SELECT project_id, file_path, content_hash, line_start, chunk_index,
-                CASE WHEN file_path = 'src/miss.rs'
-                     THEN content || repeat('', nextval('pg_temp.grep_unrelated_content_reads')::int)
-                     ELSE content END AS content
-           FROM code_content_chunks;",
+        "BEGIN;
+         SET LOCAL track_functions = 'pl';
+         CREATE SCHEMA grep_probe;
+         CREATE FUNCTION grep_probe.marked_chunk_position(text, text) RETURNS integer
+           LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE COST 1
+           AS $$ BEGIN RETURN pg_catalog.strpos($1, $2); END; $$;
+         CREATE FUNCTION grep_probe.strpos(text, text) RETURNS integer
+           LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE COST 1
+           AS $$ BEGIN
+             IF $1 = 'gobby_grep_unrelated_probe_27596' THEN
+               RETURN grep_probe.marked_chunk_position($1, $2);
+             END IF;
+             RETURN pg_catalog.strpos($1, $2);
+           END; $$;
+         SET LOCAL search_path = grep_probe, pg_catalog, public;",
     )
-    .expect("instrument unrelated chunk content reads");
+    .expect("instrument literal comparisons in the fixture transaction");
+
+    let probe_calls = "SELECT calls FROM pg_stat_xact_user_functions
+        WHERE funcid = 'grep_probe.marked_chunk_position(text,text)'::regprocedure";
+    grep_repo(
+        &ctx,
+        &mut conn,
+        &GrepOptions {
+            paths: &["src/miss.rs".to_owned()],
+            ..prefilter_options("needle", true, false)
+        },
+    )
+    .expect("grep the marked file for a literal");
+    let initial_calls: i64 = conn
+        .query_one(probe_calls, &[])
+        .expect("find the in-scope literal comparison")
+        .get(0);
+    assert!(
+        initial_calls > 0,
+        "the probe must detect in-scope comparisons"
+    );
 
     let scoped = grep_repo(
         &ctx,
@@ -930,13 +958,13 @@ fn grep_loads_chunks_of_files_containing_a_literal_with_context() {
     let scoped_match = &scoped.matches[0];
     assert_eq!(scoped_match.path, "src/context.rs");
     assert_eq!(scoped_match.before, context_match.before);
-    let unrelated_content_read: bool = conn
-        .query_one(
-            "SELECT is_called FROM pg_temp.grep_unrelated_content_reads",
-            &[],
-        )
-        .expect("read the unrelated chunk probe")
+    let final_calls: i64 = conn
+        .query_one(probe_calls, &[])
+        .expect("read the marked chunk comparison count")
         .get(0);
+    conn.batch_execute("ROLLBACK")
+        .expect("remove the fixture probe");
+    let unrelated_content_read = final_calls > initial_calls;
     assert!(
         !unrelated_content_read,
         "a one-file literal grep evaluated another file's chunk content"
