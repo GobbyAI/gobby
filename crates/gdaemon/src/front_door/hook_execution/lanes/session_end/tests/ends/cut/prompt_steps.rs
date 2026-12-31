@@ -143,6 +143,29 @@ impl Runtime for Pane {
             answer.unwrap_or(Ok(Delivery::Delivered))
         })
     }
+
+    fn write_with_input_revision<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+        ledger: Arc<tokio::sync::Mutex<gobby_terminals::composer_ledger::ComposerLedger>>,
+        revision: u64,
+    ) -> BoxFut<'a, Result<Delivery, WriteFailure>> {
+        Box::pin(async move {
+            let current = ledger.lock().await.input_revision(
+                &terminal.id.to_string(),
+                terminal.host_epoch.as_deref().unwrap_or_default(),
+            );
+            if current != Some(revision) {
+                return Err(WriteFailure {
+                    stage: gobby_terminals::write::Stage::None,
+                    code: "composer_input_changed".into(),
+                    detail: "fixture input revision changed".into(),
+                });
+            }
+            self.write(terminal, step).await
+        })
+    }
 }
 
 struct Route(ResolvedRoute);
