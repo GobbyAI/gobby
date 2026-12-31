@@ -373,11 +373,31 @@ impl OperatorClient {
         deadline: Duration,
     ) -> Result<OperatorReply, CommandError> {
         let response = self.send(method, path, &[], None, body, deadline).await?;
-        if is_gateway_failure(response.status()) {
-            Self::bounded_reply(response).await
+        let status = response.status();
+        let http_error = status.as_u16() >= 400;
+        let limit = if http_error {
+            MAX_ERROR_BODY
         } else {
-            Self::read_reply(response).await
+            usize::MAX
+        };
+        let bytes = Self::read_body_up_to(response, limit)
+            .await?
+            .ok_or_else(|| {
+                CommandError::connection("daemon response exceeds the error body limit")
+            })?;
+        let mut body = serde_json::from_slice(&bytes).ok();
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if let Some(token) = self
+            .authorization
+            .as_ref()
+            .filter(|_| http_error)
+            .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+        {
+            body = body.map(|value| redact_response_json(value, token));
+            text = text.replace(token, "[REDACTED]");
         }
+        Ok(OperatorReply { status, body, text })
     }
 
     /// Send one request and hand back a successful response unread, so its body can stream.
@@ -476,28 +496,33 @@ impl OperatorClient {
 
     /// The body, or nothing when it is longer than `success_limit` for a success and
     /// [`MAX_ERROR_BODY`] for another status.
-    async fn read_body(
-        mut response: Response,
-        success_limit: usize,
-    ) -> Result<Vec<u8>, CommandError> {
+    async fn read_body(response: Response, success_limit: usize) -> Result<Vec<u8>, CommandError> {
         let limit = if response.status().is_success() {
             success_limit
         } else {
             MAX_ERROR_BODY
         };
+        Ok(Self::read_body_up_to(response, limit)
+            .await?
+            .unwrap_or_default())
+    }
+
+    async fn read_body_up_to(
+        mut response: Response,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, CommandError> {
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|_| CommandError::connection("could not read daemon response"))?
         {
-            if bytes.len() + chunk.len() > limit {
-                bytes.clear();
-                break;
+            if chunk.len() > limit - bytes.len() {
+                return Ok(None);
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
     async fn read_reply(response: Response) -> Result<OperatorReply, CommandError> {
@@ -553,6 +578,30 @@ impl OperatorClient {
                     .map_err(|_| CommandError::usage("invalid local project ID"))
             })
             .transpose()
+    }
+}
+
+fn redact_response_json(value: Value, token: &str) -> Value {
+    match value {
+        Value::String(text) => Value::String(text.replace(token, "[REDACTED]")),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| redact_response_json(item, token))
+                .collect(),
+        ),
+        Value::Object(entries) => Value::Object(
+            entries
+                .into_iter()
+                .map(|(key, item)| {
+                    (
+                        key.replace(token, "[REDACTED]"),
+                        redact_response_json(item, token),
+                    )
+                })
+                .collect(),
+        ),
+        other => other,
     }
 }
 

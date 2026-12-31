@@ -198,7 +198,7 @@ async fn switch(
 }
 
 fn render_switch(reply: OperatorReply) -> Result<OperatorOutput, OperatorOutput> {
-    if reply.status.is_client_error() || reply.status.is_server_error() {
+    if reply.status.as_u16() >= 400 {
         return Err(failure(&switch_error_detail(&reply)));
     }
 
