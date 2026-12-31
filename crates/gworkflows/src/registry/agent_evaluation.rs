@@ -5,7 +5,7 @@ mod trace;
 
 use gobby_core::mcp::{ToolContext, ToolError};
 use gobby_templates::{
-    agent_model::{AgentDefinitionBody, InputMode},
+    agent_model::{AgentDefinitionBody, InputMode, builtin_default},
     read_effective_agent_definition,
 };
 use schemars::JsonSchema;
@@ -89,13 +89,19 @@ pub(super) async fn evaluate(
     let stored = read_effective_agent_definition(services.pool(), &name, project)
         .await
         .map_err(|_| super::tools::raised())?;
-    let agent = stored.and_then(|mut stored| {
-        stored
-            .body
-            .entry("name")
-            .or_insert_with(|| stored.identity.name.into());
-        AgentDefinitionBody::validate(Value::Object(stored.body), InputMode::IgnoreExtras).ok()
-    });
+    let agent = stored
+        .and_then(|mut stored| {
+            stored
+                .body
+                .entry("name")
+                .or_insert_with(|| stored.identity.name.into());
+            AgentDefinitionBody::validate(Value::Object(stored.body), InputMode::IgnoreExtras).ok()
+        })
+        .or_else(|| {
+            (name == "default")
+                .then(builtin_default)
+                .and_then(|body| AgentDefinitionBody::validate(body, InputMode::IgnoreExtras).ok())
+        });
     let mut result = Evaluation::new(name.clone());
     let Some(agent) = agent else {
         result.finding(
