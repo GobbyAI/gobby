@@ -334,6 +334,40 @@ async fn create_sends_the_explicit_base_and_renders_the_recorded_json() {
 }
 
 #[tokio::test]
+async fn claim_sends_the_session_reference_and_renders_the_claimed_id() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
+    let target = "/api/mcp/gobby-worktrees/tools/claim_worktree";
+    let case = golden("claim_own_machine");
+    let session = case.invocation.argv[3].as_str();
+    daemon.enqueue("GET", LIST, 200, json!({"worktree": row(home.path())}));
+    daemon.enqueue(
+        "POST",
+        target,
+        200,
+        json!({"success": true, "result": {"event": {"session_id": session}}}),
+    );
+
+    let output = operator_dispatch::run(&case.invocation.argv, &context).await;
+    let stdout = output
+        .stdout
+        .replace(WORKTREE, "@uuid:1@")
+        .replace(session, "@uuid:2@");
+    case.assert_output(output.exit, &stdout, &output.stderr);
+
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].target, format!("{LIST}?worktree_id={WORKTREE}"));
+    assert_eq!(requests[1].target, target);
+    assert_eq!(
+        requests[1].body.as_ref(),
+        Some(&json!({"worktree_id": WORKTREE, "session_id": session}))
+    );
+}
+
+#[tokio::test]
 async fn list_and_show_match_the_recorded_worktree_projection() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
