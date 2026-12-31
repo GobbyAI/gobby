@@ -215,11 +215,8 @@ fn a_standalone_daemon_refuses_a_run_for_another_machine() {
     let parent = daemon.session_credential(SEED_PROJECT_ID);
     let (_, refused) = spawn(&daemon, &parent, Some(OTHER_MACHINE));
     let shown = masked(&refused).to_string().replace(&parent.token, MASK);
-    assert_eq!(refused["result"]["success"], false, "it answered {shown}");
-    assert_eq!(
-        refused["result"]["error_code"], "node_offline",
-        "it answered {shown}"
-    );
+    assert_eq!(refused["success"], false, "it answered {shown}");
+    assert_eq!(refused["error_code"], "node_offline", "it answered {shown}");
     let runs = daemon.query(
         "SELECT id::text FROM agent_runs WHERE parent_session_id = $1::text::uuid",
         &[&parent.session_id],
@@ -244,8 +241,8 @@ fn a_spawned_session_calls_a_tool_with_its_own_token() {
     let (status, spawned) = spawn(&daemon, &parent, None);
     let shown = masked(&spawned).to_string().replace(&parent.token, MASK);
     assert_eq!(status, 200, "the spawn answered {shown}");
-    let spawned = &spawned["result"];
     assert_eq!(spawned["success"], true, "the spawn answered {shown}");
+    let spawned = &spawned["result"];
     let id = |name: &str| spawned[name].as_str().expect("an id").to_owned();
     let (run, child) = (id("run_id"), id("child_session_id"));
 
