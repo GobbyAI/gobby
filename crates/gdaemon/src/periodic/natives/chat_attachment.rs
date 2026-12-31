@@ -6,8 +6,10 @@ use std::time::{Duration, SystemTime};
 
 use gobby_chat::sweep::StaleUploads;
 use gobby_core::family::{ConfigEpoch, FamilyContext};
+use gobby_core::postgres_pool::FenceCapture;
 
 use super::{AttemptContext, NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop};
+use crate::native_pools::ActiveLeasePool;
 
 pub(super) const GROUP: &str = "chat-attachment-cleanup";
 pub(super) const SWEEP: &str = "chat-attachment-sweep";
@@ -31,15 +33,21 @@ pub(super) fn sweep(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeSte
     let family = context
         .family
         .ok_or_else(|| io::Error::other("the family context is unavailable"))?;
-    let share = crate::native_pools::lease_pool_share(family.budget());
-    let pool = crate::native_pools::build_set(context.database_url, false, context.fence, share)
-        .map_err(io::Error::other)?
-        .active;
-    if context.fence.is_none() {
-        pool.revoke_fence();
-    }
+    let pool = family
+        .extension::<ActiveLeasePool>()
+        .and_then(|slot| slot.get())
+        .ok_or_else(|| {
+            io::Error::other("chat attachment sweep requires the lease's active pool")
+        })?;
+    let fence = context
+        .fence
+        .ok_or_else(|| io::Error::other("chat attachment sweep requires a lease fence"))?;
+    let capture = pool.capture_fence_for(fence).ok_or_else(|| {
+        io::Error::other("chat attachment sweep requires the matching active pool fence")
+    })?;
     Ok(Arc::new(ChatAttachmentSweep {
-        sweep: Arc::new(StaleUploads::new(Arc::new(pool), family)),
+        sweep: Arc::new(StaleUploads::new(pool, family)),
+        capture,
         family: family.clone(),
         clock: context.clock.unwrap_or(SystemTime::now),
     }))
@@ -47,6 +55,7 @@ pub(super) fn sweep(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeSte
 
 struct ChatAttachmentSweep {
     sweep: Arc<StaleUploads>,
+    capture: FenceCapture,
     family: FamilyContext,
     clock: fn() -> SystemTime,
 }
@@ -66,10 +75,11 @@ impl NativeStep for ChatAttachmentSweep {
             |context| (context.epoch.clone(), context.utc_anchor),
         );
         let sweep = Arc::clone(&self.sweep);
+        let capture = self.capture.clone();
         Box::pin(async move {
             let next_delay = Some(gobby_chat::sweep::interval(&epoch));
             let cutoff = gobby_chat::sweep::cutoff(&epoch, anchor);
-            match sweep.sweep(cutoff, &stop).await {
+            match capture.scope(sweep.sweep(cutoff, &stop)).await {
                 Ok(removed) => {
                     if removed > 0 {
                         tracing::info!(removed, "removed stale unbound chat attachments");
@@ -144,7 +154,6 @@ mod tests {
 
     #[test]
     fn sweep_retains_the_published_active_pool_for_its_lease() {
-        use crate::hook_inbox_drain::HookRecoveryPool;
         use gobby_core::family::{ContextParts, Extensions, FamilyContext, config_channel};
         use gobby_core::write_fence::WriteFence;
 
@@ -160,7 +169,7 @@ mod tests {
             .expect("build a lazy fenced pool")
             .active,
         );
-        let slot = Arc::new(HookRecoveryPool::default());
+        let slot = Arc::new(super::ActiveLeasePool::default());
         let mut extensions = Extensions::new();
         extensions.insert_shared(Arc::clone(&slot));
         let binding = slot.bind(Arc::clone(&active));
@@ -199,6 +208,22 @@ mod tests {
         assert!(active.capture_fence_for(&fence).is_some());
         drop(step);
         assert_eq!(Arc::strong_count(&active), initial_refs);
+        let other_fence = WriteFence::new("chat-attachment-sweep-fixture", 2);
+        assert!(
+            (entry.construct)(&super::NativeContext {
+                fence: Some(&other_fence),
+                ..context
+            })
+            .is_err()
+        );
+        assert!(
+            (entry.construct)(&super::NativeContext {
+                fence: None,
+                ..context
+            })
+            .is_err()
+        );
+        assert!(active.capture_fence_for(&fence).is_some());
         drop(binding);
         assert!((entry.construct)(&context).is_err());
     }

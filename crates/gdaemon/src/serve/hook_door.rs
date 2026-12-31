@@ -358,7 +358,7 @@ fn bind_drain_consumers(
                 }
                 let pool = parts
                     .extensions
-                    .get::<crate::hook_inbox_drain::HookRecoveryPool>()
+                    .get::<crate::native_pools::ActiveLeasePool>()
                     .unwrap_or_default();
                 if let Err(error) = HubInboxDrain::register_classification(&registry, pool) {
                     tracing::warn!(target: TARGET, ?error, "native hook barrier classification registration refused");
