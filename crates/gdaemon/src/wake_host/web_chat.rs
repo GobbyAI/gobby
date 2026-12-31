@@ -40,8 +40,10 @@ impl FencedWebChatWake {
         }
     }
 
-    /// Attach the published chat runtime.
-    pub fn bind(&self, _runtime: &Arc<ChatRuntime>) {}
+    /// Attach the published chat runtime. A process publishes one, so the first binding stays.
+    pub fn bind(&self, runtime: &Arc<ChatRuntime>) {
+        let _ = self.runtime.set(Arc::downgrade(runtime));
+    }
 }
 
 impl WebChatWake for FencedWebChatWake {
