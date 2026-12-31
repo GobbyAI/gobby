@@ -1,6 +1,7 @@
 //! One-shot workspace commands. Parsing is kept separate from the TUI startup parser.
 
 mod auth;
+mod build_sweep;
 pub(crate) mod click;
 pub mod comms;
 pub mod config;

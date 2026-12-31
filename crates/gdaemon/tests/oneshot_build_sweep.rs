@@ -8,11 +8,12 @@ use std::time::{Duration, UNIX_EPOCH};
 use anyhow::Result;
 use assert_cmd::Command;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_daemon::oneshot::build_sweep::{Options, run_admitted};
 use rustix::fs::{FlockOperation, flock};
 use serde_json::Value;
 
 use super::fixture_database::ready_database;
-use super::oneshot_content_sync::{stderr, stdout, write_bootstrap};
+use super::oneshot_content_sync::{stderr, write_bootstrap};
 
 const REPORT: &str = include_str!("../../../tests/contracts/v3/cli_v3_build_sweep_report.json");
 const APPLY: &str = include_str!("../../../tests/contracts/v3/cli_v3_build_sweep_apply_aged.json");
@@ -42,6 +43,13 @@ fn run(home: &Path, url: &str, options: &[&str]) -> Result<Output> {
     Ok(command.output()?)
 }
 
+fn admitted(options: Options, root: &Path, url: &str) -> Result<String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_admitted(options, root, root, url))
+}
+
 #[test]
 fn build_sweep_matches_the_python_recordings_in_a_temporary_home() -> Result<()> {
     let database = ready_database().expect("isolated fixture database");
@@ -51,10 +59,7 @@ fn build_sweep_matches_the_python_recordings_in_a_temporary_home() -> Result<()>
     prepare_home(root, database.url())?;
     let stale = root.join("cache/sandbox/cargo-target/cli-fixture-stale");
 
-    for (recording, options, apply) in [
-        (REPORT, &["--json"][..], false),
-        (APPLY, &["--apply", "--json"][..], true),
-    ] {
+    for (recording, apply) in [(REPORT, false), (APPLY, true)] {
         if apply {
             fs::create_dir_all(&stale)?;
             let artifact = stale.join("build.txt");
@@ -65,18 +70,13 @@ fn build_sweep_matches_the_python_recordings_in_a_temporary_home() -> Result<()>
         }
 
         let expected: Value = serde_json::from_str(recording)?;
-        let output = run(root, database.url(), options)?;
+        let output = admitted(Options { apply, json: true }, root, database.url())?;
         let name = expected["name"].as_str().expect("recording name");
         let response = &expected["response"];
+        assert_eq!(response["exit"], 0);
+        assert_eq!(response["stderr"], "");
         assert_eq!(
-            output.status.code().map(i64::from),
-            response["exit"].as_i64(),
-            "{name}: {}",
-            stderr(&output)
-        );
-        assert_eq!(stderr(&output), response["stderr"].as_str().unwrap());
-        assert_eq!(
-            stdout(&output).replace(root.to_str().expect("UTF-8 fixture"), "@root:home@"),
+            output.replace(root.to_str().expect("UTF-8 fixture"), "@root:home@"),
             response["stdout"].as_str().unwrap(),
             "{name}"
         );
@@ -102,9 +102,15 @@ fn build_sweep_keeps_cache_links_and_recent_builds_when_applying() -> Result<()>
     fs::write(outside.join("keep"), b"safe")?;
     std::os::unix::fs::symlink(&outside, cache.join("link"))?;
 
-    let output = run(root, database.url(), &["--apply", "--json"])?;
-    assert!(output.status.success(), "{}", stderr(&output));
-    let findings: Vec<Value> = serde_json::from_str(stdout(&output))?;
+    let output = admitted(
+        Options {
+            apply: true,
+            json: true,
+        },
+        root,
+        database.url(),
+    )?;
+    let findings: Vec<Value> = serde_json::from_str(&output)?;
     let actions: Vec<_> = findings
         .iter()
         .map(|finding| finding["action"].as_str().expect("finding action"))
@@ -117,15 +123,8 @@ fn build_sweep_keeps_cache_links_and_recent_builds_when_applying() -> Result<()>
     Ok(())
 }
 
-#[test]
-fn build_sweep_refuses_a_locked_target_in_a_completed_workspace() -> Result<()> {
-    let database = ready_database().expect("isolated fixture database");
-    let home = tempfile::tempdir()?;
-    let canonical_home = home.path().canonicalize()?;
-    let root = canonical_home.as_path();
-    prepare_home(root, database.url())?;
-
-    let mut client = connect_readwrite_without_grant(database.url())?;
+fn seed_workspace(root: &Path, url: &str) -> Result<()> {
+    let mut client = connect_readwrite_without_grant(url)?;
     client.execute(
         "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'fixture')",
         &[&PROJECT],
@@ -157,6 +156,17 @@ fn build_sweep_refuses_a_locked_target_in_a_completed_workspace() -> Result<()> 
         receipt.join("workspace-project.json"),
         serde_json::json!({"project_id": PROJECT, "name": "fixture"}).to_string(),
     )?;
+    Ok(())
+}
+
+#[test]
+fn build_sweep_refuses_a_locked_target_in_a_completed_workspace() -> Result<()> {
+    let database = ready_database().expect("isolated fixture database");
+    let home = tempfile::tempdir()?;
+    let canonical_home = home.path().canonicalize()?;
+    let root = canonical_home.as_path();
+    prepare_home(root, database.url())?;
+    seed_workspace(root, database.url())?;
     let target = root.join("agents_workspaces/fixture/example/session-7/target");
     fs::create_dir_all(target.join("debug/deps"))?;
     fs::write(
@@ -169,9 +179,15 @@ fn build_sweep_refuses_a_locked_target_in_a_completed_workspace() -> Result<()> 
     let lock = File::create(target.join("debug/.cargo-lock"))?;
     flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
 
-    let output = run(root, database.url(), &["--apply", "--json"])?;
-    assert!(output.status.success(), "{}", stderr(&output));
-    let findings: Vec<Value> = serde_json::from_str(stdout(&output))?;
+    let output = admitted(
+        Options {
+            apply: true,
+            json: true,
+        },
+        root,
+        database.url(),
+    )?;
+    let findings: Vec<Value> = serde_json::from_str(&output)?;
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0]["session"], 7);
     assert_eq!(findings[0]["action"], "refused");
@@ -181,5 +197,117 @@ fn build_sweep_refuses_a_locked_target_in_a_completed_workspace() -> Result<()> 
         format!("[Errno {errno}] Resource temporarily unavailable")
     );
     assert_eq!(fs::read(artifact)?, b"build data\n");
+    Ok(())
+}
+
+#[test]
+fn workspace_inventory_refuses_unknown_output_and_removes_only_recognized_output() -> Result<()> {
+    let database = ready_database().expect("isolated fixture database");
+    let home = tempfile::tempdir()?;
+    let root = home.path().canonicalize()?;
+    prepare_home(&root, database.url())?;
+    seed_workspace(&root, database.url())?;
+    let target = root.join("agents_workspaces/fixture/example/history/session-7/target");
+    let deps = target.join("debug/deps");
+    fs::create_dir_all(&deps)?;
+    let tag = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+    fs::write(target.join("CACHEDIR.TAG"), tag)?;
+    fs::write(target.join(".rustc_info.json"), b"{}")?;
+    File::create(target.join("debug/.cargo-lock"))?;
+    let outside = root.join("external");
+    fs::write(&outside, b"safe")?;
+    fs::write(deps.join("one"), b"Cargo output")?;
+    fs::hard_link(deps.join("one"), deps.join("two"))?;
+    let symlink = target.join("debug/outside");
+    std::os::unix::fs::symlink(&outside, &symlink)?;
+    fs::write(deps.join(".GIT"), b"foreign")?;
+
+    let options = || Options {
+        apply: true,
+        json: true,
+    };
+    let findings: Vec<Value> = serde_json::from_str(&admitted(options(), &root, database.url())?)?;
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["action"], "refused");
+    assert_eq!(
+        findings[0]["detail"],
+        "unrecognized Cargo output: debug/deps/.GIT"
+    );
+    assert_eq!(fs::read(deps.join(".GIT"))?, b"foreign");
+    fs::remove_file(deps.join(".GIT"))?;
+
+    let session = target.parent().expect("Cargo target parent");
+    let git = |args: &[&str]| -> Result<()> {
+        let output = std::process::Command::new("git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(session)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()?;
+        anyhow::ensure!(output.status.success(), "{}", stderr(&output));
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["add", "--", "target/debug/deps/one"])?;
+    let tracked: Vec<Value> = serde_json::from_str(&admitted(options(), &root, database.url())?)?;
+    assert_eq!(tracked.len(), 1);
+    assert_eq!(tracked[0]["action"], "refused");
+    assert_eq!(tracked[0]["detail"], "Git tracks files in the Cargo target");
+    assert_eq!(fs::read(deps.join("one"))?, b"Cargo output");
+    git(&["rm", "--cached", "--", "target/debug/deps/one"])?;
+
+    let report: Vec<Value> = serde_json::from_str(&admitted(
+        Options {
+            apply: false,
+            json: true,
+        },
+        &root,
+        database.url(),
+    )?)?;
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0]["action"], "would-remove");
+    let expected_size = tag.len() + 2 + b"Cargo output".len() + outside.as_os_str().len();
+    assert_eq!(report[0]["size_bytes"], expected_size);
+    assert_eq!(
+        report[0]["profile_files"],
+        serde_json::json!(["debug/outside"])
+    );
+    assert!(symlink.is_symlink());
+    let applied: Vec<Value> = serde_json::from_str(&admitted(options(), &root, database.url())?)?;
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0]["action"], "removed", "{applied:?}");
+    assert!(!target.exists());
+    assert_eq!(fs::read(outside)?, b"safe");
+    Ok(())
+}
+
+#[test]
+fn public_build_sweep_stays_held_before_opening_the_hub_or_removing_files() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path().canonicalize()?;
+    let target = root.join("cache/sandbox/cargo-target/stale");
+    fs::create_dir_all(&target)?;
+    let artifact = target.join("keep");
+    fs::write(&artifact, b"safe")?;
+    File::open(&artifact)?.set_modified(UNIX_EPOCH)?;
+    File::open(&target)?.set_modified(UNIX_EPOCH)?;
+
+    let output = run(&root, "invalid-hub-url", &["--apply", "--json"])?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = stderr(&output);
+    assert!(
+        error.contains("build-sweep is not active yet") || error.contains("spawned_agent_refused"),
+        "{error}"
+    );
+    assert_eq!(fs::read(artifact)?, b"safe");
     Ok(())
 }
