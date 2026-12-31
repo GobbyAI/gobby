@@ -4,6 +4,8 @@
 
 pub mod admin_lifecycle;
 pub mod agent_effects;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod agent_mutation_http;
 #[cfg(unix)]
 pub mod agent_prompt_sweep;
 pub mod agent_spawn;
@@ -11,6 +13,9 @@ pub(crate) mod agent_spawn_facts;
 pub mod agent_spawn_http;
 pub mod agent_spawn_preview;
 mod agent_tools;
+pub use agent_tools::checkpoint::CheckpointWrite;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use agent_tools::unregister::UnregisterServices;
 pub mod feedback_tools;
 pub mod review_launch;
 pub use agent_tools::coordination_wait;

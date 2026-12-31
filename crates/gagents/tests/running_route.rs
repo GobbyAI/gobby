@@ -462,3 +462,6 @@ async fn the_run_list_still_answers_through_the_family() -> TestResult {
     assert!(body.get("agents").is_none(), "{body}");
     Ok(())
 }
+
+#[path = "running_route/mutation_corpus.rs"]
+mod mutation_corpus;

@@ -5,7 +5,7 @@
 //! own tasks. Nothing here starts unless the runner mode is [`RunnerMode::Rust`].
 
 #[cfg(unix)]
-mod acknowledged_stale_sweep;
+pub(crate) mod acknowledged_stale_sweep;
 mod admission;
 pub(crate) mod agent_monitor;
 pub use agent_monitor::idle_watchdog;

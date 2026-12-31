@@ -100,7 +100,7 @@ impl<N: NodeCancel + 'static> Daemon<'_, N> {
         grace: Duration,
     ) -> SelfEnd {
         SelfEnd {
-            pool: fixture.armed_pool(CALL),
+            pool: Arc::new(fixture.armed_pool(CALL)),
             terminal: terminal.clone(),
             delivery: tail.clone(),
             claims: tail.clone(),
