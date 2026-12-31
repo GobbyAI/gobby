@@ -667,7 +667,8 @@ async fn empty_export_keeps_existing_backup() {
 }
 
 #[tokio::test]
-async fn offline_backup_round_trips_and_refuses_a_foreign_destination() -> anyhow::Result<()> {
+async fn offline_backup_round_trips_and_refuses_a_foreign_destination()
+-> Result<(), Box<dyn std::error::Error>> {
     let source = database(true).await;
     let source_pool = pool(source.url());
     let project = PROJECT.parse()?;
