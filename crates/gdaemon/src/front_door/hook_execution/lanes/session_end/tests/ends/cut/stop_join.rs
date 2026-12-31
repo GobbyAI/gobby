@@ -107,7 +107,8 @@ impl Daemon {
             tools: handles.tools.clone(),
             activation: Arc::new(UnboundActivation),
         });
-        let lifetime = Lifetime::over_extensions(fixture, hold, handles, None, extensions)?;
+        let lifetime =
+            Lifetime::over_extensions(fixture, hold, handles, None, extensions, REPLAY_GUARD)?;
         #[cfg(unix)]
         let lifetime = Lifetime {
             replay_worker: Some(worker),
@@ -158,7 +159,7 @@ impl Queued {
             envelope: &self.envelope,
             hub: uuid(HUB),
             session: Some(uuid(SESSION)),
-            timeout: Duration::from_secs(5),
+            timeout: REPLAY_GUARD,
         };
         let replay = self.ingress.replay(replay, |delivery| {
             let door = Arc::clone(&lifetime.door);

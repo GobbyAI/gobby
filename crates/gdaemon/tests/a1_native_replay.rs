@@ -1208,7 +1208,17 @@ fn compare(
                     "mcp_discovery",
                     json!({"failure_suggestion_timeout_ms": 5000, "vector_page_size": 100}),
                 ),
-                ("node", json!({"enrollment_max_response_bytes": 65536})),
+                (
+                    "node",
+                    json!({
+                        "enrollment_max_response_bytes": 65536,
+                        "service_command_timeout_seconds": 15,
+                    }),
+                ),
+                (
+                    "gobby-daemon",
+                    json!({"node_release_manifest_max_bytes": 1048576}),
+                ),
             ] {
                 if values.contains_key(namespace) {
                     return Err(format!(

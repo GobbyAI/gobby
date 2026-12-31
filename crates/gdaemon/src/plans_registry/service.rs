@@ -76,7 +76,7 @@ impl From<postgres::Error> for Refusal {
 }
 
 impl Refusal {
-    fn message(&self) -> String {
+    pub(super) fn message(&self) -> String {
         match self {
             Self::Database(_) | Self::Registration(RegistrationError::Database(_)) => {
                 "the plan database operation was refused".to_owned()
@@ -130,7 +130,7 @@ async fn read(
     context: &ToolContext,
     args: &Value,
 ) -> Result<Value, Refusal> {
-    require_owned_machine(tx, context).await?;
+    require_owner(tx, context).await?;
     if matches!(verb, Verb::ListReviewEvidence) {
         return review_evidence(tx, context, args).await;
     }
@@ -206,8 +206,8 @@ async fn review_evidence(
     Ok(json!({"evidence": evidence}))
 }
 
-async fn require_owned_machine(tx: &Transaction<'_>, context: &ToolContext) -> Result<(), Refusal> {
-    let user = match context.caller.as_ref() {
+pub(super) async fn require_owner(tx: &Transaction<'_>, ctx: &ToolContext) -> Result<(), Refusal> {
+    let user = match ctx.caller.as_ref() {
         Some(ToolCaller::ApiKey { user_id } | ToolCaller::Browser { user_id }) => user_id,
         Some(
             ToolCaller::Session {
@@ -228,10 +228,7 @@ async fn require_owned_machine(tx: &Transaction<'_>, context: &ToolContext) -> R
         ) => user_id,
         _ => return Err(Refusal::MachineOwnerRequired),
     };
-    let machine = context
-        .machine_id
-        .as_deref()
-        .ok_or(Refusal::MachineRequired)?;
+    let machine = ctx.machine_id.as_deref().ok_or(Refusal::MachineRequired)?;
     let owned: bool = tx
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM machines WHERE id::text = $1 AND owner_user_id::text = $2)",
@@ -460,7 +457,7 @@ async fn write(
     let mut pending_archive = None;
     let result = pool
         .fenced_transaction(None, async |tx| {
-            require_owned_machine(tx, context).await?;
+            require_owner(tx, context).await?;
             if matches!(verb, Verb::Create) {
                 return create(tx, context, args, max_plan_bytes).await;
             }
@@ -875,7 +872,7 @@ async fn validate_inner(
         .and_then(|id| Uuid::parse_str(id).ok())
         .ok_or(Refusal::MachineRequired)?;
     let (project, root) = pool.read_snapshot(async |tx| {
-        require_owned_machine(tx, &context).await?;
+        require_owner(tx, &context).await?;
         let bound = bound_project(&context)?;
         let project = if selector.is_none() && bound.is_some() {
             bound

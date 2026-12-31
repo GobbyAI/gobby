@@ -29,11 +29,20 @@ mod command_mode;
 #[path = "node_pane_refusal.rs"]
 mod node_pane_refusal;
 
+#[path = "nodes_verbs.rs"]
+mod nodes_verbs;
+
 #[path = "config_verb.rs"]
 mod config_verb;
 
 #[path = "embeddings_verbs.rs"]
 mod embeddings_verbs;
+
+#[path = "hooks_run_operator.rs"]
+mod hooks_run_operator;
+
+#[path = "webhook_verbs.rs"]
+mod webhook_verbs;
 
 #[path = "feedback_verbs.rs"]
 mod feedback_verbs;
@@ -84,6 +93,9 @@ mod v1b_ui_verbs;
 
 #[path = "sessions_verbs.rs"]
 mod sessions_verbs;
+
+#[path = "agents_verbs.rs"]
+mod agents_verbs;
 
 #[path = "sessions_dirty_paths.rs"]
 mod sessions_dirty_paths;

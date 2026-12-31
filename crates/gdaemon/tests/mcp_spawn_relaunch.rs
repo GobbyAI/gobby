@@ -30,6 +30,9 @@ use super::checkout_admission::{ExpiryFixture, git};
 use super::endpoints::{OWN_BASE, OWN_KEY, SELECTOR, answering, arguments, define, served, uses};
 use super::*;
 
+#[path = "mcp_spawn_parked_step.rs"]
+mod parked_step;
+
 const RECORDED: &str =
     include_str!("../../../tests/contracts/agents_completion/cases/relaunch.json");
 const THREAD: &str = "synthetic-thread";

@@ -45,8 +45,8 @@ pub struct NodeAgents {
     pub changed: Notify,
     /// Serializes node reports, so a slower report never posts after a newer one.
     pub report_lock: Mutex<()>,
-    /// Checkout roots the hub has accepted from this node. A root is added only after a 2xx.
-    pub registered: Mutex<std::collections::BTreeSet<PathBuf>>,
+    /// Checkout roots and project IDs the hub has accepted from this node.
+    pub registered: Mutex<std::collections::BTreeMap<PathBuf, uuid::Uuid>>,
     /// Checkout roots with a registration in flight. The flag records a hook that arrived during it.
     pub checkout_attempts: Mutex<std::collections::BTreeMap<PathBuf, bool>>,
     /// The node's services, set once they exist. Background delivery reaches the hub relay here.

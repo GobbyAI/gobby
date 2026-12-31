@@ -59,16 +59,14 @@ impl ToolScope {
                 session_id: Some(Uuid::parse_str(session_id).map_err(|_| refused())?),
                 session_exact: false,
             }),
-            // Daemon-owned work reaches only the write tools, through `of_write`.
+            // Tools that serve daemon-owned work request the verified run scope explicitly.
             ToolCaller::DaemonOwned { .. } => Err(refused()),
         }
     }
 
-    /// The scope of a write tool call: [`ToolScope::of`], except that a pipeline step,
-    /// a daemon-owned caller carrying its verified run fact, is held to that run's project
-    /// and the run session the gateway dispatched it for, and names no other session.
-    /// The gateway admits such a call only under its memory write policy.
-    pub(crate) fn of_write(context: &ToolContext) -> Result<Self, Value> {
+    /// [`ToolScope::of`], also admitting a daemon-owned pipeline step with a verified run fact.
+    /// The step is held to its run project and the exact run session from the gateway.
+    pub(crate) fn of_with_run(context: &ToolContext) -> Result<Self, Value> {
         let Some(ToolCaller::DaemonOwned { launcher }) = context.caller.as_ref() else {
             return Self::of(context);
         };

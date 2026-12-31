@@ -61,7 +61,7 @@ const CHANGED: &str = "agent run changed before its termination was recorded";
 
 /// What ending the caller's run needs from the daemon.
 pub struct SelfEnd {
-    pub pool: Pool,
+    pub pool: Arc<Pool>,
     pub terminal: Arc<dyn RunTerminal>,
     pub delivery: Arc<dyn CompletionDelivery>,
     pub claims: Arc<dyn ClaimRelease>,
@@ -213,11 +213,7 @@ pub async fn end_agent_run(
             return json!({"success": false, "error": error, "error_code": "invalid_handoff"});
         }
     };
-    let run = match execution
-        .pool
-        .transaction(None, async |tx| lookup(tx, caller).await)
-        .await
-    {
+    let run = match read_end_run(&execution.pool, caller).await {
         Ok(Ok(run)) => run,
         Ok(Err(answer)) => return answer,
         Err(_) => return json!({"success": false, "error": "agent run lookup failed"}),
@@ -310,6 +306,21 @@ async fn end_own_run(
             "self_end_interrupted",
         ))
     })
+}
+
+/// Read the run authorized by the trusted tool context for collecting exit facts.
+///
+/// The end operation checks the binding again before it stores the handoff.
+///
+/// # Errors
+///
+/// Returns a storage error when the caller's run cannot be read.
+pub async fn read_end_run(
+    pool: &Pool,
+    caller: Caller,
+) -> Result<Result<AgentRunRow, Value>, RunReadError> {
+    pool.transaction(None, async |tx| lookup(tx, caller).await)
+        .await
 }
 
 /// The job's work. `None` when the caller went away before anything was recorded.

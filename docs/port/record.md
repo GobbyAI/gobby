@@ -667,6 +667,8 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 **Resolved by:** none recorded
 
+The same local one-shot boundary applies to Tasks and Memory backup (#27681, #27682). The client resolves the caller's project and output path before any HTTP client initialization. The one-shot opens the local hub, writes the native JSONL backup under the caller's OS permissions, and returns only the count on stdout.
+
 ### D70: The app lifespan expires every pending interaction row on each start (src/gobby/servers/_app_lifecycle.py:120-131; src/gobby/servers/pending_interactions.py:385-420), so from CP-WAVE3-CUT a plain restart's new worker would expire CHAT-2's live rows. That call is neither on D4's list nor one of the two starts D98 lets R5 edit in that file. May R5 edit it too?
 
 **Default:** One D4 exception: R5 makes the lifespan's pending-interaction expire (:127) read the worker's start list, the list D98's two starts read. The edit is dormant until CP-RUNNER-CUT: with its entry on, or without the worker marker, the expire runs as it does today. CP-WAVE3-CUT's activation takes the entry off when CHAT-2's expire pass takes over, and S3-DELETE deletes the file. Alternative needing no edit to that file: the worker package replaces the manager's expire at boot, which hides the gate from anyone reading the lifespan.
@@ -6107,6 +6109,7 @@ completion message applies to the provider hook component.
 - depends on: `MCP-FLIP`, `REC-CLI`, `COMMS-2`, `PROJ-2`, `MUX-2`
 - python edits: None.
 - MCP registry CLI activation requires a real GitHub import, a real query import, and proof that registry requests are served without the Python worker.
+- Files migration activation (#27696) requires CP-PREDELETE-CUT commit A to land the `projects.files-migrate.final-layout` waiver, cite it from the recorded CLI case, and regenerate the parity ledger. The empty migration report records `_personal/attachments` in Python and `attachments` in Rust. Dormant validation preserves the Python recording and checks the native report byte for byte with that single entry changed.
 
 #### Owned rows
 
@@ -6317,6 +6320,11 @@ completion message applies to the provider hook component.
 #### Debt not to port
 
 <!-- gport:kept debt:S4-HOOKS -->
+
+- Q46 (#26062), approved by Josh with “46. Yes.” The port may refuse `extensions.compatObjectFormat`, `extensions.submodulePathConfig`, reftable, and explicit-path `extensions.refStorage`. The error must say that the repository format is unsupported. Support is tracked after the port in #27706.
+- Q48 (#26062). Josh said “48. No. Why are you wanting to make rust less functional by cutting features?” Native checkout reads preserve Git's lazy fetch for partial clones. Q56 governs fetch trust.
+- Q56 (#26062), approved by Josh with “56. Ok”. Python lets Git fetch missing objects using the checkout's effective settings. Native reads fetch automatically for registered repositories when their fetch settings come from protected origins. Other admitted partial clones read local objects and can fetch missing objects after the operator trusts the exact repository and settings on the executing machine. A missing-object refusal gives the trust command. Changes to the repository identity or fetch settings require renewed trust.
+
 <!-- gport:end debt:S4-HOOKS -->
 
 ### S4-ATTACH: Hub-wide terminal roster and remote attach
@@ -8203,7 +8211,7 @@ The exception covers the deletions and the rewrites they required, with no other
 - Activation requirement for `gobby-config:patch_config_values` (Josh's ruling 3f63e5fa, passed on by the coordinator and worded by its message 8e9e3469, 2026-12-03). The tool does not go Native until A1-SECRETS proves the spawned-session block and the scoped fail-closed refusal on the Native path. Before that it may be Proxy or Compare. Today it is Proxy, because GW-2's compiled table has no entry for it (`BackendTable::backend` in `crates/gdaemon/src/mcp/routing.rs`). Compare is allowed, as the map's CP-TEMPLATE-CUT row has it: a write under Compare runs once, in Python (`mcp_compare_tools::writes_and_unmarked_tools_run_python_once`), and Python's refusal of agent tokens applies there. Source reading for the refusal: the gateway forwards an agent's bearer to the endpoint with no key identity (`crates/gdaemon/src/front_door/internal_call.rs`), and the endpoint binds the request principal the tool reads (`src/gobby/servers/routes/mcp/endpoints/compat.py`).
   - Python's refusal of every agent token (`patch_config_values` in `src/gobby/mcp_proxy/tools/config.py`) is not ported to the Native handler. One versioned bundled rule replaces it and blocks the tool for spawned sessions, with one parity-waiver entry for the unspawned case. Direct HTTP `PATCH /api/config/values` stays closed to agent tokens: it has no row in the agent capability matrix (`_AGENT_CAPABILITY_MATRIX` in `src/gobby/servers/auth_service.py`, `crates/gdaemon/src/front_door/admission/matrix.rs`).
   - The tool goes Native only when native per-tool dispatch receives the daemon's before_tool verdict. GW-2 supplies that verdict through the worker op `mcp_tool_policy` (`src/gobby/worker/mcp_policy.py`), for each Native call that runs the pass: every `/mcp` call, and a REST call with the wrapper marker or a session-bound credential. In-process calls run no pass (`pass_runs` in `crates/gdaemon/src/mcp/preflight.rs`).
-  - The tool's owner, A1-SECRETS (docs/port/map-v2.md), must still prove on the Native path that the rule blocks a spawned session. No test covers that yet, because the rule does not exist.
+  - Proven on the Native path since (#27672): the handler asks the installed `config_patch_authorization` rules and denies by default, so no bundled block rule is needed. `config_patch_authorization::mcp_config_patch_uses_only_its_installed_authorization_policy` covers a spawned session with a block rule, with no matching rule and with a permit. For a run token on the REST route the run decides, through its live child session (`resolve_rest_agent`), and not the session the token names. `config_patch_authorization::mcp_config_patch_refuses_a_live_run_without_a_child_session_before_the_policy` deletes the session row, which first requires an empty child link: admission of the call ends with 403 `Invalid agent run identity`, nothing written, no worker call. That row proves the outcome on this route. The policy's own check for a missing row (`config_policy_unavailable`) is covered by source reading only. A session token whose row is gone is refused at admission with `run_inactive` (`mcp_rest::agent_caller::a_foreign_session_binding_and_a_missing_session_give_the_same_refusal`).
   - GW-2 supplied item 1 of the A1-SECRETS commits 25-26 dependency (coordinator ruling c57491ed) in #26164. A Native handler distinguishes a verified agent or session bearer from daemon-owned execution through `ToolContext.caller`: `ToolCaller::Agent` and `ToolCaller::Session` identify the respective bearers, and `ToolCaller::DaemonOwned` identifies daemon-owned work. A1-SECRETS specifies what the configuration tool does for daemon-owned calls.
   - Owed item 2: a refusal with no dispatch when the caller's session row cannot be found or no verdict was evaluated. It is scoped to this tool, as a tool that asks for it, and never goes in the shared pass for every tool. Native tests for a missing row, no session and no handler go with it. What the shared pass does today, from source reading except where a test is named:
     - No session: `apply_before_tool_enforcement` (`src/gobby/mcp_proxy/services/result_handling.py`) allows the call unevaluated, and so does the worker op (`tests/worker/test_mcp_policy.py::test_a_no_session_call_allows_with_no_evaluation`). On REST, the gateway relays a pass-running Native call with no session to Python instead of dispatching it (`mcp_rest::a_pass_running_native_call_with_no_session_relays_whole`). That is not a refusal.
@@ -9300,6 +9308,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - **#27457 worktree artifact cleanup.** Before native checkout activation, removal clears each task's matching worktree and integration-workspace references independently and counts the task once. Clone deletion preserves integration clone references.
 - **#27457 node creation at activation.** Before `CP-WAVE2-CUT`, hub and node launches keep accepting Git-resolvable bases such as `origin/main` and source configurations with filters. A workspace created from an unsupported base or configuration can lack a removal witness. Keep its tree and ref if there is no witness. After the cut, new creation must prove a direct local base and removal-safe source configuration before any tree or branch is created. Supporting other bases or filters after activation requires equivalent removal evidence.
 - **#27457 live hook cost.** A native start carrying a workspace path queries the local checkout registry and resolves candidate roots. A managed match adds a try-lock plus a row and identity recheck. Reviving an expired terminal with a stored workspace does the same work after its session lock, with a separate detached revival if admission refuses. Live starts without a path skip checkout admission. Delayed replay requires the same live workspace binding before admitting a managed start. Busy checkouts, missing bindings and failed reads keep the envelope queued. A session that has moved to another checkout or become terminal during dispatch gets a recorded refusal without adding occupancy. Replay of an unregistered path in the managed roots records a refusal without creating a checkout. A session that expires before dispatch is archived by the freshness fence in `crates/gingress/src/replay_decision.rs:326`, including an envelope that was waiting for a path.
+- **#26064 source checkout markers.** Python follows readable `.gobby` and `project.json` links and skips dangling ones. Dormant native admission stops at either kind of link and refuses without taking an ancestor's marker, following the D63 metadata guard's link handling used by #27607.
 - The checkout owner decides which ignored files, if any, can be proven disposable before activation. The current proof preserves worktrees with ignored files such as `target`, `.venv`, or `node_modules`, which can leave most eligible worktrees in place. Worktree expiry examines up to 1,000 rows in expiry order and removes up to 50 per pass. Rows beyond either bound wait until an earlier row leaves that part of the scan. The missing-record scan keeps Python's limit of 1,000 rows per kind.
 - The checkout owner must resolve how missing-record cleanup treats unmounted storage before activation. Both implementations can classify a checkout beneath an unmounted volume as missing when a higher ancestor is accessible. Python tests directory existence and independently checks that a missing worktree's branch is absent. Native expiry cleans derived Cargo targets after the removal commits. If that cleanup fails, the operator can reclaim unowned targets with `gobby build-sweep --apply` after its 24-hour quiet period. Missing-record cleanup keeps the registry row for a retry when target cleanup fails, as Python does.
 - Before activation, recursive removal of derived Cargo targets needs lease admission at the filesystem effect itself. A database check before or after the removal cannot authorize it across a lease loss. If Git times out after partially removing a worktree, a later pass may retain the partial checkout because it cannot prove the remaining state is safe to remove. The operator must inspect and resolve that checkout.
@@ -11744,6 +11753,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### S4-HOOKS
 
 <!-- gport:kept found:S4-HOOKS -->
+- #26062 holds the registered checkout root and Git metadata resolved at admission. If the `.git` pointer changes before launch, the current operation fails. A fresh admission resolves the checkout again. Python starts Git in the checkout, and Git resolves the pointer on each invocation.
 <!-- gport:end found:S4-HOOKS -->
 
 ### S4-ATTACH
@@ -12013,6 +12023,13 @@ Native related-memory lookup uses the verified session or agent project for conf
 - **Unreadable metadata, a difference from Python:** resume metadata that is no JSON object is an error and stays as stored, because it may hold a remote stop. Python treats it as empty. Readable metadata is merged key by key.
 - **Activation condition:** before any production caller is bound, the rollback reads `unrevoked_run_bindings` from schema step 521 (#27386) in place of `managed_binding_states`, that step is live, and the credential issuers take the run key. Until then the rollback sees only credentials issued by the successor's own machine.
 
+### #27671 Resume of parked runs in the agent monitor (dormant)
+
+- `crates/gdaemon/src/periodic/parked_resume.rs` is the native step `parked-non-task-resume` of the agent monitor. It is the first production caller of `settle_relaunches` and `retry_parked` (#27435). Its cut is `CP-WAVE5-CUT` and is off, so Python still runs the step.
+- **Settling on every pass, a difference from Python:** each pass first settles the successors an earlier launch left open, then retries parked runs that no task owns. There is no separate call at startup, because a successor whose terminal is in doubt must be looked at again later. If settling fails, the pass retries nothing.
+- A failed pass is logged as a warning and reports 0 relaunched runs, as in Python. Without a bound spawn host a pass does nothing. Without the spawn slot the step cannot be built.
+- **Activation condition:** the open test and the activation condition of #27435 come first.
+
 ### #27396 Native plan review manifest recovery
 
 - Migration 472 requires both static seat IDs and a reviewer session for a bound review. A manual review row has no static seat IDs. Rust and Python check the binding before the review mode, so applying repairs to an unbound manual row returns retryable `binding_pending`.
@@ -12161,6 +12178,11 @@ Native related-memory lookup uses the verified session or agent project for conf
 - **Protocol probe** (`crates/gdaemon/src/mcp_client/probe.rs`): on stdio and streamable HTTP the client sends `server/discover` at 2026-07-28 first and gives it 10 seconds. As in Python, it then initializes at 2025-11-25 unless the server proves that it speaks the newer version, or names only versions that this client does not know, which fails the connect. A 401 and a transport error also fail the connect, a JSON answer that breaks off included; an event stream that breaks off and a redirect that is not followed lead to `initialize`. The legacy SSE transport always initializes. The client names itself `gobby`.
 - **Probe, differences from Python:** the one server kind that Python exempts from the probe is probed too; it answers with a refusal and is then initialized. When `initialize` itself is refused with -32022, there is no second probe; the connect retry covers it. A silent server uses up the 10 seconds first, so its connect fails when the connect timeout is about that long or shorter.
 
+### #27689 Rule and nested calls of external MCP servers (dormant)
+
+- With the shared `ExternalBackend`, a rule's call (inline or queued) and a native tool's nested call of an external server run on it (`crates/gdaemon/src/mcp/in_process/external_call.rs`). Without it they take the same paths as before.
+- **Not yet ported, required before the external MCP switch of #26038:** a rule's call sends an external tool only the arguments the rule wrote. As in Python, it must read the tool's own input schema from the backend, send the hook's facts (`session_id`, `project_path`, `query`) that the schema declares, and drop the others.
+
 ### #27256 Dispatch lease renewal by the agent monitor
 
 - The native `dispatch-mutex-refresh` step is registered under `CP-WAVE2-CUT` and dormant. Like Python, it renews at most 100 runs a pass and continues by offset, so a run can miss a pass when earlier runs in the list end between two passes. One difference from Python: each renewal first locks the run's row and requires the run to be still active, so a run that ended after the list was read does not keep or regain its lease for another ten minutes.
@@ -12170,6 +12192,17 @@ Native related-memory lookup uses the verified session or agent project for conf
 - `find_stuck` and `is_quiet` in crates/gagents/src/stuck.rs port `StuckDetector.is_stuck` and `LifecycleMonitor._parked_on_completion`. They have no caller until the native `autonomous-stuck-agents` step exists.
 - Difference from Python: a stagnant session is quiet while it has a stored subscription to an agent run, pipeline or expansion that can still end, or that ended at most 600 seconds ago. Python asks its in-memory registry, which forgets the wait at the notice and after a restart. The 600 seconds are the stagnation threshold, counted from the end. They cover a notice that has not arrived yet, and one whose subscription was not deleted after it was stored; a leftover subscription protects no longer than that.
 - `find_stuck` takes the host's awake seconds from its caller, because Rust has no clock yet that leaves out host sleep (Python #23772). The step must supply it.
+
+### #27256 Startup reaping of sandbox leftovers
+
+- `SandboxReaping` in crates/gdaemon/src/run_cleanup/startup.rs ports `_reap_orphaned_srt_runners_on_startup` and `sweep_sandbox_run_roots`. Serve registers it for the recovery slot `sandbox_reaping`. It is dormant: the owner row's cut is off, so the worker still does this work.
+- Differences from Python, sweep: each run's status is read right before its own roots are removed, under the deployment fence, and the run's row stays locked until they are gone. Python reads the active runs once, so a run resumed during a long sweep could lose its root. A failed read, or a lost lease, keeps the roots and counts them as skipped. One name's removal holds the fence for as long as it takes.
+- Difference from Python, boot rule: only runners and roots older than this daemon's start are leftovers. A live web chat has a runner and a root but no run row, so its age is the only sign that it is in use. A previous daemon's pre-commit spare is the exception, as in Python: it goes at any age until this daemon starts its own replenisher.
+- The exec grace of the per-run reap also holds here: a pruned root stays for an hour, and the sweep removes those past it.
+- Before the owner row's cut goes live, three conditions must be met:
+  - The row goes live together with the agents cut.
+  - Someone measures and records here how long removing the largest real sandbox root takes. A starting daemon waits at most 60 seconds in all for the start gate (`GATE_DEADLINE` in crates/gdaemon/src/startup/gate.rs), and one name's removal holds the deployment fence until it ends. A single removal longer than that makes the next daemon's start fail.
+  - This sweep and the node's `reap_node_startup_roots` (crates/gdaemon/src/nodes/agents/sandbox/reaper/startup.rs) are never both live on one Gobby home. The node's sweep spares only the runs in its own recovered ledger, so on a shared home it could remove the root of a run that the daemon still counts as active. It has no production caller yet.
 
 ### #27256 Termination retry and initialization timeout of the agent monitor
 
@@ -12500,3 +12533,14 @@ Owed before the sweep is active on Windows: its Windows tests, and either proof 
   - The callers of the reap use 24 hours and 100 runs.
   - The daemon drains `SelfEndJobs` before it retires its write fence. The deadline covers the grace between SIGTERM and SIGKILL and the node command: a stop by process stores no intent, so work cut off after its signal can leave the run active.
   - The HTTP cancel route always passes a `Reach` with the request's own user, never none.
+
+### Native dependency writes (#26046, dormant)
+
+For distinct tasks, native `gobby tasks dep add --type` rejects unknown types with exit 1 and lists `blocks`, `related`, and `discovered-from`. Python accepts arbitrary type strings at the CLI. Josh accepted this difference on December 30, 2026 (Q31). Both commands check for a self-dependency after resolving both operands and before validating or writing the dependency type.
+
+### Native standalone plan coverage (#26046, dormant)
+
+- Database coverage uses the read-only `gobby-plans:get_coverage_snapshot` tool and the native Plans project selector. Under ruling 50, admitted managed and hand-started callers can explicitly select a registered project through that selector. This differs from the migration 490 own-project tool policy. A project-confined browser is refused before the tool runs.
+- Native coverage refuses an unregistered project UUID through the same selector as the sibling Plans routes. Python filters task rows by UUID and can evaluate an empty task set for an unregistered project.
+- If the daemon is unreachable, native database coverage exits 3 with `Error: daemon request failed`. Python reads the hub directly and also uses exit 3 for invalid coverage.
+- Matrix-file coverage runs locally and checks project scope before attempting to read task evidence. For database evidence, the requested task must belong to the selected project. The daemon returns the artifact path only when the stored checkout ID and path match a worktree or clone on the caller's machine. The checkout can have been reassigned in the meantime. The client runs Git locally.
