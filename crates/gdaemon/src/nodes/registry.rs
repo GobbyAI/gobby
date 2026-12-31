@@ -10,6 +10,8 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use uuid::Uuid;
 
+pub mod release_target_cache;
+
 #[cfg(test)]
 mod tests;
 
