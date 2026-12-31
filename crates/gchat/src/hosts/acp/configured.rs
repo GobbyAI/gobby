@@ -47,6 +47,15 @@ pub struct ConfiguredAcpHost {
 }
 
 impl ConfiguredAcpHost {
+    /// Prepare an AGY ACP host with its registered guard.
+    pub fn new_agy(
+        _config: AcpProviderConfig,
+        _guard: PathBuf,
+        _inner_deadline: Duration,
+    ) -> Result<Self, String> {
+        Err(UNAVAILABLE.into())
+    }
+
     pub fn new(config: AcpProviderConfig) -> Result<Self, String> {
         if config.name.trim().is_empty()
             || !config.executable.is_absolute()

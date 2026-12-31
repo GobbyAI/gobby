@@ -211,6 +211,7 @@ fn agy_acp_guard_forces_an_ask_for_a_registered_receipt() {
     let receipt: Value = serde_json::from_str(&line).expect("decode receipt");
     assert_eq!(receipt["toolCall"], input["toolCall"]);
     assert_eq!(receipt["conversationId"], input["conversationId"]);
+    assert_eq!(receipt["rootConversationId"], input["rootConversationId"]);
     stream
         .get_mut()
         .write_all(b"{\"registered\":true}\n")
