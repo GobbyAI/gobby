@@ -421,7 +421,11 @@ async fn write_operator_rule(
         && let Some(row) = global.filter(|row| row.source == "installed" && !global_bundle)
         && has_tag(&row.tags()?, USER_TAG)
     {
-        txn.execute("UPDATE rule_definitions SET project_id = $2::text::uuid WHERE id = $1::text::uuid", &[&row.id, &project]).await?;
+        txn.execute(
+            "UPDATE rule_definitions SET project_id = $2::text::uuid WHERE id = $1::text::uuid",
+            &[&row.id, &project],
+        )
+        .await?;
         existing = Some(row);
         adopted = true;
     }
