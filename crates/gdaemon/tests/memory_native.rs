@@ -204,6 +204,17 @@ def install_tool_steps(database_url, definitions, principals):
     finally:
         database.close()
 
+def missing_definition_outcome(run, exchange):
+    body = exchange.get("body", {})
+    with run.connect() as connection:
+        (runs,) = connection.execute("SELECT count(*) FROM memory_dream_runs").fetchone()
+    passed = (
+        exchange.get("status") == 200 and isinstance(body, dict)
+        and body.get("success") is False and body.get("error_code") == "TOOL_BLOCKED"
+        and "[unresolved-agent-definition]" in str(body.get("error", "")) and runs == 0
+    )
+    return {"outcome": "passed" if passed else "missing_definition_not_blocked", "dream_runs": runs}
+
 signal.alarm(1200)
 url, ws_port, project, pid, *paths = sys.argv[1:]
 home = Path(os.environ["GOBBY_HOME"])
@@ -421,7 +432,7 @@ for path in paths:
         phase = "compare_case"
         response = actual["response"]
         if missing_definition:
-            result = {"outcome": "missing_definition_not_blocked"}
+            result = missing_definition_outcome(run, evidence.exchange)
         elif surface_id:
             answer = response.get("result", {})
             if (response.get("success") is not True or answer.get("trigger") != "task"
@@ -529,15 +540,7 @@ for path in paths:
             ],
         }
         if missing_definition and isinstance(error, NormalizationError):
-            body = exchange.get("body", {})
-            with run.connect() as connection:
-                (runs,) = connection.execute("SELECT count(*) FROM memory_dream_runs").fetchone()
-            if (
-                exchange.get("status") == 200 and isinstance(body, dict)
-                and body.get("success") is False and body.get("error_code") == "TOOL_BLOCKED"
-                and "[unresolved-agent-definition]" in str(body.get("error", "")) and runs == 0
-            ):
-                result = {"outcome": "passed"}
+            result = missing_definition_outcome(run, exchange)
     finally:
         evidence.close()
     if result["outcome"] != "passed":
@@ -2127,6 +2130,21 @@ fn assert_proxy_replay(scope: ReplayScope<'_>) -> Result<()> {
         })),
         ..HarnessOptions::default()
     });
+    if matches!(scope, ReplayScope::Isolated(HTTP_DREAM_START)) {
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        loop {
+            let (status, health) = gateway.get("/api/health");
+            let admission = &health["gdaemon"]["admission"];
+            if admission["state"] == "open" {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Proxy worker admission did not open within {BOOT_TIMEOUT:?}: HTTP {status}, admission {admission}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     let (url, ws_port, home, project, pid) = gateway.replay_target();
     let result = replay_recorded_cases(
         ReplayTarget {
