@@ -88,7 +88,7 @@ async fn wrong_integer_version_precedes_model_validation() {
         );
     }
     assert_eq!(
-        read_report(Body::from(r#"{"v":5,"v":6}"#), CAP)
+        read_report(Body::from(r#"{"v":6,"v":7}"#), CAP)
             .await
             .unwrap_err(),
         UNSUPPORTED
