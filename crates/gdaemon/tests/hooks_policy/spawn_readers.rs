@@ -118,6 +118,14 @@ fn spawn_decision(
     ))
 }
 
+fn project_with_marker(bytes: &[u8]) -> Result<TempDir> {
+    let project = TempDir::new()?;
+    let metadata = project.path().join(".gobby");
+    std::fs::create_dir(&metadata)?;
+    std::fs::write(metadata.join("project.json"), bytes)?;
+    Ok(project)
+}
+
 #[test]
 fn native_spawn_reads_explicit_project_and_falls_back_to_parent() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
@@ -126,6 +134,11 @@ fn native_spawn_reads_explicit_project_and_falls_back_to_parent() -> Result<()> 
     let absent = TempDir::new()?;
     let unreadable = TempDir::new()?;
     std::fs::create_dir_all(unreadable.path().join(".gobby/project.json"))?;
+    let malformed = project_with_marker(b"{")?;
+    let invalid_utf8 = project_with_marker(b"{\"id\":\"\xff\"}")?;
+    let mut oversized_marker = json!({"id": PROJECT}).to_string().into_bytes();
+    oversized_marker.resize(1024 * 1024 + 1, b' ');
+    let oversized = project_with_marker(&oversized_marker)?;
     let project = PathBuf::from(&hub.project_dir);
     #[cfg(unix)]
     let linked = {
@@ -173,6 +186,24 @@ fn native_spawn_reads_explicit_project_and_falls_back_to_parent() -> Result<()> 
             unreadable.path(),
             Some(SESSION),
             false,
+        ),
+        (
+            "malformed JSON with parent",
+            malformed.path(),
+            Some(SESSION),
+            false,
+        ),
+        (
+            "invalid UTF-8 with parent",
+            invalid_utf8.path(),
+            Some(SESSION),
+            true,
+        ),
+        (
+            "oversized metadata with parent",
+            oversized.path(),
+            Some(SESSION),
+            true,
         ),
         ("missing metadata without parent", absent.path(), None, true),
     ] {
