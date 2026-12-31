@@ -42,7 +42,11 @@ async fn held_checkpoint_stages_locally_and_preserves_the_real_checkout() -> Res
     let head = commit_file(&cwd);
     let held = HeldCheckoutGit::open(&cwd, File::open(&cwd)?)?;
     let mut clean = CheckpointView::open(&held).await?;
-    assert!(stage_held_checkpoint(&mut clean, TASK, RUN).await?.is_none());
+    assert!(
+        stage_held_checkpoint(&mut clean, TASK, RUN)
+            .await?
+            .is_none()
+    );
     drop(clean);
 
     fs::write(cwd.join("tracked"), "staged\n")?;
