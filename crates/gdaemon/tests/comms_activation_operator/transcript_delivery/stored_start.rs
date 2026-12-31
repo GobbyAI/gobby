@@ -165,11 +165,7 @@ async fn a_new_owner_answers_a_start_before_it_restored_the_chat() -> Result<()>
             )
             .await?;
         let answer = mirror.transcript_mirror_start_offset(&session_id).await?;
-        assert_eq!(
-            answer.map(|known| known.offset),
-            start,
-            "enabled {enabled}"
-        );
+        assert_eq!(answer.map(|known| known.offset), start, "enabled {enabled}");
     }
 
     start_stored_channel(&rig, &restarted, &channel.name).await?;

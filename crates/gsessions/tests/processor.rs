@@ -3983,9 +3983,7 @@ async fn a_kept_reply_does_not_reach_a_later_attachment() {
         + &mirror_record("user", "history-question", &["Question"]);
     let start = history.len();
     let id = assistant_id("old");
-    for (kept_under, attached_later, delivered) in
-        [(0, None, false), (start, Some(start), true)]
-    {
+    for (kept_under, attached_later, delivered) in [(0, None, false), (start, Some(start), true)] {
         let mirror = FakeMirror::default();
         let refusing = mirror.refusing.clone();
         let fixture = MirrorFixture::new(&history, Some(mirror), false);
@@ -4778,7 +4776,10 @@ async fn a_registration_does_not_wait_for_the_start() {
     let fixture = MirrorFixture::attached(&reply("history"));
     *fixture.mirror().start_silent.lock().unwrap() = true;
     let registration = tokio::time::timeout(Duration::from_secs(5), fixture.register()).await;
-    assert!(registration.is_ok(), "the registration waited for the start");
+    assert!(
+        registration.is_ok(),
+        "the registration waited for the start"
+    );
 }
 
 /// Passes that cannot read the start leave everything to the first one that can, for the first
