@@ -1,5 +1,6 @@
-use super::{LocalEnrollment, Publication, durable_replace};
+use super::{LocalEnrollment, OperatorDirectory, Publication};
 use anyhow::anyhow;
+use gobby_core::durable_file::durable_replace;
 use reqwest::Url;
 use std::fs;
 use uuid::Uuid;
@@ -8,8 +9,9 @@ use uuid::Uuid;
 fn enrollment_settlement_keeps_referenced_pins() {
     for scenario in ["prior", "committed", "unresolved"] {
         let home = tempfile::tempdir().unwrap();
-        let bootstrap = home.path().join("bootstrap.yaml");
-        let tls = home.path().join("tls");
+        let home = fs::canonicalize(home.path()).unwrap();
+        let bootstrap = home.join("bootstrap.yaml");
+        let tls = home.join("tls");
         fs::create_dir(&tls).unwrap();
         let old_pin = tls.join("hub-old.pem");
         durable_replace(&old_pin, b"prior pin", 0o600).unwrap();
@@ -18,8 +20,9 @@ fn enrollment_settlement_keeps_referenced_pins() {
         durable_replace(&pending_pin, b"new pin", 0o600).unwrap();
         let prior_id = Uuid::new_v4();
         let enrollment = LocalEnrollment {
-            bootstrap: bootstrap.clone(),
-            tls,
+            home: OperatorDirectory::open(&home).unwrap(),
+            tls: Some(OperatorDirectory::open(&tls).unwrap()),
+            tls_path: tls,
             hub: Url::parse("https://hub.example.test").unwrap(),
             prior_key_id: Some(prior_id),
         };
@@ -33,12 +36,8 @@ fn enrollment_settlement_keeps_referenced_pins() {
             _ => unreachable!(),
         };
         durable_replace(&bootstrap, document.as_bytes(), 0o600).unwrap();
-        let outcome = enrollment.settle(
-            minted_id,
-            Some(&pending_pin),
-            Some(b"prior pin"),
-            anyhow!("write interrupted"),
-        );
+        let outcome =
+            enrollment.settle(minted_id, Some(&pending_pin), anyhow!("write interrupted"));
         match scenario {
             "prior" => {
                 assert!(matches!(outcome, Publication::RolledBack(_)));

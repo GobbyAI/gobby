@@ -1,11 +1,10 @@
-use std::fs::{self, DirBuilder, File};
-use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::ffi::OsStr;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use gobby_core::bootstrap::{RunMode, bootstrap_path, parse_hub_database_bootstrap};
-use gobby_core::durable_file::{durable_replace, exclusive_file_lock};
+use gobby_daemon::node_setup::operator_paths::{OperatorDirectory, resolve_or_create_home};
 use reqwest::Url;
 use serde_yaml::{Mapping, Value};
 use uuid::Uuid;
@@ -16,8 +15,9 @@ use super::MintedKey;
 mod tests;
 
 pub(super) struct LocalEnrollment {
-    bootstrap: PathBuf,
-    tls: PathBuf,
+    home: OperatorDirectory,
+    tls: Option<OperatorDirectory>,
+    tls_path: PathBuf,
     pub(super) hub: Url,
     pub(super) prior_key_id: Option<Uuid>,
 }
@@ -35,21 +35,22 @@ impl LocalEnrollment {
         let home = bootstrap
             .parent()
             .context("bootstrap.yaml has no home directory")?;
-        private_dir(home)?;
-        let mut enrollment = Self {
-            tls: home.join("tls"),
-            bootstrap,
-            hub: Url::parse(hub)
-                .map_err(|_| anyhow::anyhow!("--hub must be an HTTP or HTTPS URL"))?,
-            prior_key_id: None,
+        let home = if home.is_absolute() {
+            home.to_owned()
+        } else {
+            std::env::current_dir()?.join(home)
         };
+        let home = resolve_or_create_home(&home).context("resolve enrollment home")?;
+        let home_dir = OperatorDirectory::open(&home).context("open enrollment home")?;
+        let input =
+            Url::parse(hub).map_err(|_| anyhow::anyhow!("--hub must be an HTTP or HTTPS URL"))?;
         ensure!(
-            enrollment.hub.username().is_empty() && enrollment.hub.password().is_none(),
+            input.username().is_empty() && input.password().is_none(),
             "--hub must not contain credentials"
         );
         // Reuse the daemon's normalization and own-origin checks, including the
         // local ports saved in an existing bootstrap.
-        let prior = read_mapping(&enrollment.bootstrap)?;
+        let prior = read_mapping(&home_dir)?;
         let prior_hub = prior_origin(&prior)?;
         let mut candidate = prior.clone();
         insert(&mut candidate, "datastore_mode", "remote");
@@ -57,9 +58,30 @@ impl LocalEnrollment {
         let normalized = parsed(&candidate)?
             .and_then(|value| value.hub_daemon_url)
             .context("could not normalize --hub")?;
-        enrollment.hub = Url::parse(&normalized).context("invalid normalized hub origin")?;
+        let hub = Url::parse(&normalized).context("invalid normalized hub origin")?;
+        let tls_path = home.join("tls");
+        let tls = match OperatorDirectory::open(&tls_path) {
+            Ok(dir) => Some(dir),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if hub.scheme() == "https" {
+                    Some(
+                        OperatorDirectory::create(&tls_path)
+                            .context("create enrollment tls directory")?,
+                    )
+                } else {
+                    None
+                }
+            }
+            Err(error) => return Err(error).context("open enrollment tls directory"),
+        };
+        let enrollment = Self {
+            home: home_dir,
+            tls,
+            tls_path,
+            hub,
+            prior_key_id: key_id(&prior),
+        };
         enrollment.check_prior(prior_hub.as_deref())?;
-        enrollment.prior_key_id = key_id(&prior);
         Ok(enrollment)
     }
 
@@ -74,69 +96,66 @@ impl LocalEnrollment {
     }
 
     pub(super) fn machine_id(&self) -> Result<Uuid> {
-        let path = self.bootstrap.with_file_name("machine_id");
-        if let Some(id) = read_machine_id(&path)? {
+        if let Some(id) = read_machine_id(&self.home)? {
             return Ok(id);
         }
-        let _lock = exclusive_file_lock(&path).context("lock machine_id")?;
-        if let Some(id) = read_machine_id(&path)? {
+        let _lock = self
+            .home
+            .lock(OsStr::new(".machine_id.lock"))
+            .context("lock machine_id")?;
+        if let Some(id) = read_machine_id(&self.home)? {
             return Ok(id);
         }
         let id = Uuid::new_v4();
-        durable_replace(&path, id.to_string().as_bytes(), 0o600).context("write machine_id")?;
+        self.home
+            .replace(OsStr::new("machine_id"), id.to_string().as_bytes(), 0o600)
+            .context("write machine_id")?;
         Ok(id)
     }
 
     pub(super) fn publish(&self, pin: Option<&[u8]>, minted: &MintedKey) -> Publication {
-        let _lock = match exclusive_file_lock(&self.bootstrap).context("lock bootstrap.yaml") {
+        let _lock = match self
+            .home
+            .lock(OsStr::new(".bootstrap.yaml.lock"))
+            .context("lock bootstrap.yaml")
+        {
             Ok(lock) => lock,
             Err(error) => return Publication::RolledBack(error),
         };
-        let (document, previous_pin) = match self.publication_inputs(pin, minted) {
+        let pin_path = pin.map(|_| self.tls_path.join(format!("hub-{}.pem", minted.id)));
+        let document = match self.publication_document(pin_path.as_deref(), minted) {
             Ok(inputs) => inputs,
             Err(error) => return Publication::RolledBack(error),
         };
-        let pem = self.tls.join("hub.pem");
-        let write = || -> Result<()> {
-            if let Some(pin) = pin {
-                private_dir(&self.tls)?;
-                durable_replace(&pem, pin, 0o600).context("write hub certificate")?;
+        if let Some(pin) = pin {
+            let location = self
+                .tls
+                .as_ref()
+                .zip(pin_path.as_deref().and_then(Path::file_name));
+            let Some((directory, name)) = location else {
+                return Publication::RolledBack(anyhow::anyhow!("missing TLS pin directory"));
+            };
+            if let Err(outcome) = stage_pin(directory, name, pin) {
+                return outcome;
             }
-            durable_replace(&self.bootstrap, document.as_bytes(), 0o600)
-                .context("write bootstrap.yaml")
-        };
-        match write() {
+        }
+        match self
+            .home
+            .replace(OsStr::new("bootstrap.yaml"), document.as_bytes(), 0o600)
+            .context("write bootstrap.yaml")
+        {
             Ok(()) => Publication::Published,
-            Err(error) => self.settle(
-                minted.id,
-                pin.map(|_| pem.as_path()),
-                previous_pin.as_deref(),
-                error,
-            ),
+            Err(error) => self.settle(minted.id, pin_path.as_deref(), error),
         }
     }
 
-    fn publication_inputs(
-        &self,
-        pin: Option<&[u8]>,
-        minted: &MintedKey,
-    ) -> Result<(String, Option<Vec<u8>>)> {
-        let mut current = read_mapping(&self.bootstrap)?;
+    fn publication_document(&self, pin_path: Option<&Path>, minted: &MintedKey) -> Result<String> {
+        let mut current = read_mapping(&self.home)?;
         self.check_prior(prior_origin(&current)?.as_deref())?;
         ensure!(
             key_id(&current) == self.prior_key_id,
             "the prior enrollment changed during this request"
         );
-        let pem = self.tls.join("hub.pem");
-        let previous_pin = if pin.is_some() {
-            let previous = optional_read(&pem).context("read prior hub certificate")?;
-            if let Some(bytes) = previous.as_deref() {
-                std::str::from_utf8(bytes).context("prior hub certificate is not UTF-8")?;
-            }
-            previous
-        } else {
-            None
-        };
         if current.is_empty() {
             insert(&mut current, "datastore_mode", "remote");
             insert(
@@ -147,39 +166,61 @@ impl LocalEnrollment {
         }
         insert(&mut current, "api_key", &minted.key);
         insert(&mut current, "api_key_id", &minted.id.to_string());
-        if pin.is_some() {
+        if let Some(pin_path) = pin_path {
             insert(
                 &mut current,
                 "hub_cert",
-                pem.to_str().context("hub pin path is not UTF-8")?,
+                pin_path.to_str().context("hub pin path is not UTF-8")?,
             );
         } else {
             current.shift_remove("hub_cert");
         }
-        Ok((yaml(&current)?, previous_pin))
+        yaml(&current)
     }
 
     fn settle(
         &self,
         minted_id: Uuid,
         pending_pin: Option<&Path>,
-        previous_pin: Option<&[u8]>,
         error: anyhow::Error,
     ) -> Publication {
-        let current = match read_mapping(&self.bootstrap) {
+        let current = match read_mapping(&self.home) {
             Ok(current) => current,
             Err(settlement) => return Publication::Unresolved(settlement),
         };
-        if key_id(&current) == Some(minted_id) {
-            return Publication::Committed(error);
+        if let Err(settlement) = self.home.sync().context("sync bootstrap publication") {
+            return Publication::Unresolved(settlement);
         }
-        if pending_pin.is_some() {
-            let pem = self.tls.join("hub.pem");
-            let restored = match previous_pin {
-                Some(previous) => durable_replace(&pem, previous, 0o600),
-                None => remove_pin(&pem),
+        let referenced_pin = current
+            .get("hub_cert")
+            .and_then(Value::as_str)
+            .map(Path::new);
+        if key_id(&current) == Some(minted_id) {
+            return if referenced_pin == pending_pin {
+                Publication::Committed(error)
+            } else {
+                Publication::Unresolved(
+                    error.context("published bootstrap has an unexpected hub certificate"),
+                )
             };
-            if let Err(settlement) = restored.context("restore prior hub certificate") {
+        }
+        if let Some(pin) = pending_pin {
+            if referenced_pin == Some(pin) {
+                return Publication::Unresolved(
+                    error.context("bootstrap still references the staged hub certificate"),
+                );
+            }
+            let cleanup = self
+                .tls
+                .as_ref()
+                .zip(pin.file_name())
+                .context("missing TLS pin directory")
+                .and_then(|(directory, name)| {
+                    directory
+                        .remove_file(name)
+                        .context("remove staged hub certificate")
+                });
+            if let Err(settlement) = cleanup {
                 return Publication::Unresolved(settlement);
             }
         }
@@ -187,8 +228,53 @@ impl LocalEnrollment {
     }
 }
 
-fn read_machine_id(path: &Path) -> Result<Option<Uuid>> {
-    let Some(bytes) = optional_read(path).context("read machine_id")? else {
+fn stage_pin(
+    directory: &OperatorDirectory,
+    name: &OsStr,
+    contents: &[u8],
+) -> Result<(), Publication> {
+    let existing = directory
+        .open_file(name, true)
+        .context("check the new hub certificate");
+    match existing {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return Err(Publication::RolledBack(anyhow::anyhow!(
+                "new hub certificate already exists"
+            )));
+        }
+        Err(error) => return Err(Publication::RolledBack(error)),
+    }
+    let Err(error) = directory.create_file(name, contents, 0o600) else {
+        return Ok(());
+    };
+    let collision = error.kind() == io::ErrorKind::AlreadyExists;
+    let error = anyhow::Error::new(error).context("stage the new hub certificate");
+    if collision {
+        return Err(Publication::RolledBack(error));
+    }
+    let cleanup = (|| -> Result<()> {
+        if let Some(file) = directory.open_file(name, true)? {
+            let mut bytes = Vec::new();
+            file.take(contents.len() as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            ensure!(
+                bytes == contents,
+                "staged hub certificate differs from this enrollment"
+            );
+        }
+        directory
+            .remove_file(name)
+            .context("remove staged hub certificate")
+    })();
+    match cleanup {
+        Ok(()) => Err(Publication::RolledBack(error)),
+        Err(settlement) => Err(Publication::Unresolved(settlement)),
+    }
+}
+
+fn read_machine_id(home: &OperatorDirectory) -> Result<Option<Uuid>> {
+    let Some(bytes) = optional_read(home, "machine_id")? else {
         return Ok(None);
     };
     let id = std::str::from_utf8(&bytes).context("machine_id is not UTF-8")?;
@@ -197,8 +283,8 @@ fn read_machine_id(path: &Path) -> Result<Option<Uuid>> {
     ))
 }
 
-fn read_mapping(path: &Path) -> Result<Mapping> {
-    let Some(bytes) = optional_read(path).context("read bootstrap.yaml")? else {
+fn read_mapping(home: &OperatorDirectory) -> Result<Mapping> {
+    let Some(bytes) = optional_read(home, "bootstrap.yaml")? else {
         return Ok(Mapping::new());
     };
     match serde_yaml::from_slice(&bytes)
@@ -249,26 +335,15 @@ fn key_id(mapping: &Mapping) -> Option<Uuid> {
     Uuid::parse_str(mapping.get("api_key_id")?.as_str()?).ok()
 }
 
-fn private_dir(path: &Path) -> Result<()> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-        .with_context(|| format!("cannot create {}", path.display()))
-}
-
-fn optional_read(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn remove_pin(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => File::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
+fn optional_read(home: &OperatorDirectory, name: &str) -> Result<Option<Vec<u8>>> {
+    let Some(mut file) = home
+        .open_file(OsStr::new(name), true)
+        .with_context(|| format!("securely open {name}"))?
+    else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("read {name}"))?;
+    Ok(Some(bytes))
 }

@@ -5,12 +5,14 @@ mod tls;
 
 use std::io::{self, IsTerminal, Write};
 use std::net::IpAddr;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use gobby_core::api_key_format;
-use gobby_daemon::front_door::tls::{machine_hostname, pinned_client_config};
+use gobby_daemon::front_door::tls::machine_hostname;
+use gobby_daemon::node_setup::config::positive_limit;
 use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
 use reqwest::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
 use reqwest::{Client, Response, StatusCode, Url};
@@ -20,6 +22,7 @@ use uuid::Uuid;
 use self::local::{LocalEnrollment, Publication};
 
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RESPONSE_KEY: &str = "node.enrollment_max_response_bytes";
 const KEY_CLEANUP: &str = "the hub UI";
 const SESSION_COOKIE: &str = "gobby_session";
 
@@ -45,12 +48,13 @@ struct MintedKey {
 pub(super) fn run(options: Options) -> Result<()> {
     let local = LocalEnrollment::open(&options.hub)?;
     check_transport(&local.hub, options.fingerprint.as_deref(), options.insecure)?;
+    let max_response_bytes = positive_limit(None, MAX_RESPONSE_KEY)?;
     let machine_id = local.machine_id()?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("start the node enrollment runtime")?
-        .block_on(enroll(&local, options, machine_id))
+        .block_on(enroll(&local, options, machine_id, max_response_bytes))
 }
 
 fn check_transport(hub: &Url, fingerprint: Option<&str>, insecure: bool) -> Result<()> {
@@ -71,15 +75,20 @@ fn check_transport(hub: &Url, fingerprint: Option<&str>, insecure: bool) -> Resu
     Ok(())
 }
 
-async fn enroll(local: &LocalEnrollment, options: Options, machine_id: Uuid) -> Result<()> {
+async fn enroll(
+    local: &LocalEnrollment,
+    options: Options,
+    machine_id: Uuid,
+    max_response_bytes: NonZeroU64,
+) -> Result<()> {
     let mut client = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(NETWORK_TIMEOUT);
     let pin = if local.hub.scheme() == "https" {
-        let pin =
+        let (pin, config) =
             tls::approved_pin(&local.hub, options.fingerprint.as_deref(), NETWORK_TIMEOUT).await?;
-        client = client.use_preconfigured_tls(pinned_client_config(&pin)?);
+        client = client.use_preconfigured_tls(config);
         Some(pin)
     } else {
         None
@@ -106,7 +115,7 @@ async fn enroll(local: &LocalEnrollment, options: Options, machine_id: Uuid) -> 
         }),
     )
     .await?;
-    let minted = verified(response, machine_id, local.prior_key_id).await?;
+    let minted = verified(response, machine_id, local.prior_key_id, max_response_bytes).await?;
     match local.publish(pin.as_deref(), &minted) {
         Publication::Published => println!(
             "Enrolled with {}: API key {} (id {}).",
@@ -115,7 +124,7 @@ async fn enroll(local: &LocalEnrollment, options: Options, machine_id: Uuid) -> 
             minted.id
         ),
         Publication::Committed(error) => bail!(
-            "enrolled key id {}, but its publication could not be verified durable: {error}. Check `api_key_id` in bootstrap.yaml.",
+            "bootstrap.yaml selects enrolled key id {} after a publication error: {error}",
             minted.id
         ),
         Publication::Unresolved(error) => bail!(
@@ -150,7 +159,12 @@ async fn post_json(client: &Client, hub: &Url, path: &str, body: Value) -> Resul
         .context("cannot reach the hub")
 }
 
-async fn verified(response: Response, machine_id: Uuid, prior: Option<Uuid>) -> Result<MintedKey> {
+async fn verified(
+    response: Response,
+    machine_id: Uuid,
+    prior: Option<Uuid>,
+    max_response_bytes: NonZeroU64,
+) -> Result<MintedKey> {
     let status = response.status();
     ensure!(
         status != StatusCode::UNAUTHORIZED,
@@ -161,20 +175,27 @@ async fn verified(response: Response, machine_id: Uuid, prior: Option<Uuid>) -> 
         "the hub refused enrollment (HTTP {}).",
         status.as_u16()
     );
-    let bytes = read_reply(response, std::num::NonZeroU64::MAX).await?;
+    let bytes = read_reply(response, max_response_bytes).await?;
     let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
     verified_body(&body, machine_id, prior)
 }
 
-async fn read_reply(
-    response: Response,
-    _limit: std::num::NonZeroU64,
-) -> Result<hyper::body::Bytes> {
-    response
-        .bytes()
+async fn read_reply(mut response: Response, limit: NonZeroU64) -> Result<Vec<u8>> {
+    let limit = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
         .map_err(reqwest::Error::without_url)
-        .context("read hub enrollment reply")
+        .context("read hub enrollment reply")?
+    {
+        ensure!(
+            chunk.len() <= limit - body.len(),
+            "hub enrollment reply exceeded its {limit}-byte limit"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn verified_body(body: &Value, machine_id: Uuid, prior: Option<Uuid>) -> Result<MintedKey> {
@@ -253,16 +274,19 @@ fn read_password() -> Result<String> {
     let stdin = io::stdin();
     let mut value = String::new();
     if stdin.is_terminal() {
-        eprint!("Password: ");
-        io::stderr().flush()?;
+        {
+            let mut stderr = io::stderr().lock();
+            write!(stderr, "Password: ")?;
+            stderr.flush()?;
+        }
         let original = tcgetattr(&stdin).context("read terminal echo state")?;
         let mut hidden = original.clone();
         hidden.local_flags.remove(LocalFlags::ECHO);
         tcsetattr(&stdin, SetArg::TCSANOW, &hidden).context("disable terminal echo")?;
         let read = stdin.read_line(&mut value);
         let restore = tcsetattr(&stdin, SetArg::TCSANOW, &original);
-        eprintln!();
         restore.context("restore terminal echo")?;
+        writeln!(io::stderr().lock())?;
         read?;
     } else {
         stdin.read_line(&mut value)?;

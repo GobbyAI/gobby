@@ -12287,3 +12287,9 @@ Follow-up: #27597.
 - **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
 - **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
 - The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.
+
+### #26059 Atomic publication of node enrollment
+
+Plan 5.4 specified a fixed `tls/hub.pem` path. Native enrollment writes a new owner-only `tls/hub-<key-id>.pem`, then atomically publishes a bootstrap that selects the key and certificate together. Previously referenced certificates stay available to readers that already loaded an older bootstrap. On a failed publication, settlement reads the bootstrap while holding its lock. It cleans up the staged pin and revokes the new key only when publication rolled back.
+
+Native node startup and the native and Python key clients read the certificate path from `hub_cert`. The legacy Python enrollment writer still snapshots and writes `tls/hub.pem` before publishing its own bootstrap reference. It leaves the native certificate file intact, and a native reader follows the legacy bootstrap reference. Frozen HTTP auth guidance and its parity corpus change together at enrollment activation.
