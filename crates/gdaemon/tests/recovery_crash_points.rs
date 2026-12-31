@@ -209,9 +209,10 @@ fn needs_nothing(case: &Value) -> bool {
     case["needs"].as_array().is_some_and(Vec::is_empty)
 }
 
-/// The needs the Rust leg's worker provides: it runs the real Python worker, so its runner starts
-/// the terminal host and the hook manager as the full runner does.
-const RUST_LEG_PROVIDES: [&str; 2] = ["terminal_host", "hook_manager"];
+/// The needs the Rust leg provides. Its worker is the real Python worker, whose runner starts the
+/// terminal host and the hook manager. gdaemon itself serves the hook route and runs the periodic
+/// inbox drain.
+const RUST_LEG_PROVIDES: [&str; 4] = ["terminal_host", "hook_manager", "hook_route", "periodic"];
 
 /// Whether the Rust leg can replay the case: every need it names is one the Rust leg provides.
 fn rust_leg_serves(case: &Value) -> bool {
@@ -1116,6 +1117,8 @@ case_tests!(
     [
         barrier_empty_kill_before_drain,
         barrier_empty_kill_before_ready,
+        barrier_residue_replayed,
+        barrier_live_envelope_left_to_periodic_drain,
         barrier_timed_out_active_run_fenced,
         barrier_timed_out_kill_before_classification,
         barrier_timed_out_kill_before_ready,
@@ -1194,8 +1197,8 @@ fn recovery_replays_do_not_launch_the_retired_python_runner() {
     );
 }
 
-/// Each runnable corpus case has exactly one test in its replay list. The two hook cases without
-/// a native replay retain their recorded end states.
+/// Each corpus case has exactly one test in its replay list, and the Rust leg replays every case
+/// recorded on the Python leg.
 #[test]
 fn every_case_leg_has_its_own_test() {
     let cases = cases();
@@ -1216,21 +1219,7 @@ fn every_case_leg_has_its_own_test() {
     let recorded_only = |case: &Value| {
         has_leg(case, Leg::Python) && !(has_leg(case, Leg::Rust) && rust_leg_serves(case))
     };
-    assert_listed(
-        "recorded-only hook cases",
-        &[
-            "barrier_residue_replayed",
-            "barrier_live_envelope_left_to_periodic_drain",
-        ],
-        &recorded_only,
-    );
-    for case in cases.iter().filter(|case| recorded_only(case)) {
-        assert!(
-            case["expected"].is_object(),
-            "{} retains a recorded end state",
-            name(case)
-        );
-    }
+    assert_listed("recorded-only cases", &[], &recorded_only);
     assert_listed(
         "rust_leg_matches_the_recorded_end_state",
         rust_leg_matches_the_recorded_end_state::CASES,
