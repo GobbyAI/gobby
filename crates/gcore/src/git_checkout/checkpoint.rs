@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
@@ -41,7 +42,7 @@ impl CheckpointView {
             return Err(Unavailable);
         }
         let config = checkout.snapshot.path().join("checkpoint-config");
-        held.write_effective_config(&config, None)
+        held.write_checkpoint_config(&config)
             .await
             .map_err(|_| Unavailable)?;
         tokio::task::spawn_blocking(move || {
@@ -55,6 +56,7 @@ impl CheckpointView {
         .map_err(|_| Unavailable)?
     }
 
+    /// Monitor status, including the checkout's configured untracked-file policy.
     pub async fn status(&self) -> Result<Vec<u8>, Unavailable> {
         self.run(
             &["status", "--porcelain=v1", "-z"],
@@ -64,8 +66,14 @@ impl CheckpointView {
         .await
     }
 
+    /// Terminal checkpoint status with all untracked leaves and both rename paths.
     pub async fn status_all(&self) -> Result<Vec<u8>, Unavailable> {
-        Err(Unavailable)
+        self.run(
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            STATUS_TIMEOUT,
+            STATUS_CAP,
+        )
+        .await
     }
 
     pub async fn head(&self) -> Result<CheckpointCommit, Unavailable> {
@@ -83,12 +91,52 @@ impl CheckpointView {
         Ok(())
     }
 
+    /// Reset the private index to the pinned parent and stage the caller's admitted paths.
+    /// The caller must check the full terminal dirty set before and after staging.
     pub async fn stage_admitted(
         &mut self,
-        _parent: &CheckpointCommit,
-        _paths: &BTreeSet<String>,
+        parent: &CheckpointCommit,
+        paths: &BTreeSet<String>,
     ) -> Result<(), Unavailable> {
-        Err(Unavailable)
+        if paths.is_empty() || self.head().await? != *parent {
+            return Err(Unavailable);
+        }
+        let mut pathspecs = Vec::new();
+        for path in paths {
+            if path.as_bytes().contains(&0)
+                || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                || (pathspecs.len() as u64)
+                    .saturating_add(path.len() as u64)
+                    .saturating_add(1)
+                    > STATUS_CAP
+            {
+                return Err(Unavailable);
+            }
+            pathspecs.extend_from_slice(path.as_bytes());
+            pathspecs.push(0);
+        }
+        let directory = self.checkout.snapshot.path().to_owned();
+        let pathspec_file = tokio::task::spawn_blocking(move || {
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
+            file.write_all(&pathspecs)?;
+            Ok::<_, std::io::Error>(file)
+        })
+        .await
+        .map_err(|_| Unavailable)?
+        .map_err(|_| Unavailable)?;
+        let pathspec_arg = format!(
+            "--pathspec-from-file={}",
+            pathspec_file.path().to_str().ok_or(Unavailable)?
+        );
+        self.run(&["read-tree", parent.as_str()], STATUS_TIMEOUT, STATUS_CAP)
+            .await?;
+        self.run(
+            &["add", "-A", &pathspec_arg, "--pathspec-file-nul"],
+            STATUS_TIMEOUT,
+            STATUS_CAP,
+        )
+        .await?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -102,11 +150,43 @@ impl CheckpointView {
         parent: &CheckpointCommit,
         message: &str,
     ) -> Result<CheckpointCommit, Unavailable> {
-        self.object_id(&[
-            "-c",
-            "user.name=Gobby Coordinator",
-            "-c",
-            "user.email=gobby-coordinator@localhost",
+        self.commit_with_options(tree, parent, message, &[]).await
+    }
+
+    /// Write a terminal recovery commit with the coordinator's fixed identity.
+    pub async fn commit_terminal_tree(
+        &mut self,
+        tree: &CheckpointTree,
+        parent: &CheckpointCommit,
+        message: &str,
+    ) -> Result<CheckpointCommit, Unavailable> {
+        self.commit_with_options(
+            tree,
+            parent,
+            message,
+            &[
+                "-c",
+                "author.name=Gobby Coordinator",
+                "-c",
+                "author.email=gobby-coordinator@localhost",
+                "-c",
+                "committer.name=Gobby Coordinator",
+                "-c",
+                "committer.email=gobby-coordinator@localhost",
+            ],
+        )
+        .await
+    }
+
+    async fn commit_with_options(
+        &self,
+        tree: &CheckpointTree,
+        parent: &CheckpointCommit,
+        message: &str,
+        options: &[&str],
+    ) -> Result<CheckpointCommit, Unavailable> {
+        let mut args = options.to_vec();
+        args.extend_from_slice(&[
             "-c",
             "commit.gpgSign=false",
             "commit-tree",
@@ -115,18 +195,8 @@ impl CheckpointView {
             parent.as_str(),
             "-m",
             message,
-        ])
-        .await
-        .map(CheckpointCommit)
-    }
-
-    pub async fn commit_terminal_tree(
-        &mut self,
-        tree: &CheckpointTree,
-        parent: &CheckpointCommit,
-        message: &str,
-    ) -> Result<CheckpointCommit, Unavailable> {
-        self.commit_tree(tree, parent, message).await
+        ]);
+        self.object_id(&args).await.map(CheckpointCommit)
     }
 
     async fn object_id(&self, args: &[&str]) -> Result<String, Unavailable> {
