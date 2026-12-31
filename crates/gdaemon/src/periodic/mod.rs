@@ -16,6 +16,7 @@ mod native_tasks;
 pub mod natives;
 pub(crate) mod owners;
 mod parked_resume;
+pub(crate) mod prompt_steps;
 pub(crate) mod readiness;
 pub mod registry;
 pub(crate) mod run_endings;

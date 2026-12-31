@@ -54,9 +54,19 @@ pub(super) fn build(
     extensions: Extensions,
     construct: impl Fn(&NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>>,
 ) -> anyhow::Result<Arc<dyn NativeStep>> {
+    build_with(fixture, extensions, ConfigEpoch::unpublished(), construct)
+}
+
+/// `build` under the settings of `config`.
+pub(super) fn build_with(
+    fixture: &Fixture,
+    extensions: Extensions,
+    config: ConfigEpoch,
+    construct: impl Fn(&NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>>,
+) -> anyhow::Result<Arc<dyn NativeStep>> {
     let home = &fixture.homes.home;
     std::fs::write(home.join("machine_id"), HUB)?;
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let (config_publisher, config) = config_channel(config);
     let family = FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
         backend: None,

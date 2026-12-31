@@ -35,6 +35,7 @@ use crate::periodic::agent_monitor;
 use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
 use crate::periodic::dispatch_mutex_refresh;
 use crate::periodic::parked_resume;
+use crate::periodic::prompt_steps;
 use crate::periodic::run_endings;
 use crate::periodic::run_lease::RunLease;
 use crate::periodic::run_recovery;
@@ -383,6 +384,10 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     parked_resume::ENTRY,
     run_endings::RECONCILE,
     run_endings::INITIALIZATION_TIMEOUT,
+    prompt_steps::TRUST,
+    prompt_steps::APPROVAL,
+    prompt_steps::QUEUED_CONTINUATION,
+    prompt_steps::PERIODIC_ENTER,
     NativeEntry::existing(
         agent_monitor::GROUP,
         run_recovery::RUN_RECOVERY_STEP,
