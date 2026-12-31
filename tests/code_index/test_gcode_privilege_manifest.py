@@ -28,12 +28,14 @@ def _postgres_call_inventory() -> dict[str, dict[str, int]]:
             relative = path.relative_to(ROOT).as_posix()
             if (
                 "/tests/" in relative
+                or "_tests/" in relative
                 or path.name == "tests.rs"
                 or path.name.endswith("_tests.rs")
                 # External modules enabled only for tests/test support.
                 or relative
                 in {
                     "crates/gcode/src/graph/code_graph/read/support/falkor_store.rs",
+                    "crates/gcode/src/node/hub/job_labels/serial_db.rs",
                     "crates/gcode/src/visibility/grant_fixture.rs",
                     "crates/gcode/src/visibility/pin_fixture.rs",
                     "crates/gcode/src/test_env.rs",
@@ -99,7 +101,13 @@ def test_manifest_privileges_match_the_managed_relation_set() -> None:
         "code_communities",
         "code_overlay_pins",
         "code_overlay_pin_gaps",
+        "tasks",
+        "task_dependencies",
     }
+    for relation in ("tasks", "task_dependencies"):
+        assert relations[relation]["operations"] == ["SELECT"]
+        assert "column_operations" not in relations[relation]
+        assert relation not in manifest["explicitly_denied_relations"]
     assert relations["code_overlay_pins"] == {
         "relation": "code_overlay_pins",
         "operations": ["SELECT", "INSERT", "UPDATE", "DELETE"],
@@ -166,6 +174,15 @@ def test_manifest_privileges_match_the_managed_relation_set() -> None:
                 "returns only the requested path's pinned hashes across machines"
             ),
         },
+        {
+            "function": "gobby_admit_code_index_write(text, bigint)",
+            "operations": ["EXECUTE"],
+            "result": "boolean",
+            "scope_note": (
+                "migration 516: admits a managed code-index write only while the daemon epoch "
+                "is current; holds the shared deployment lock until the transaction ends"
+            ),
+        },
     ]
     sequences = {entry["sequence"]: entry["operations"] for entry in manifest["sequences"]}
     assert sequences == {
@@ -174,7 +191,6 @@ def test_manifest_privileges_match_the_managed_relation_set() -> None:
         "code_inheritance_id_seq": ["USAGE", "SELECT"],
     }
     assert "config_store" in manifest["explicitly_denied_relations"]
-    assert "tasks" in manifest["explicitly_denied_relations"]
     assert "sessions" in manifest["explicitly_denied_relations"]
     assert "schema_migrations" in manifest["explicitly_denied_relations"]
 
