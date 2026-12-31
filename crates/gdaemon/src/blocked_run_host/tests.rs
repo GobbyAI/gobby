@@ -14,6 +14,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::process_identity::group::System;
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::write_fence::WriteFence;
 use gobby_terminals::{SpawnOwners, Uncertain};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
@@ -40,6 +41,7 @@ const OWN: Uuid = Uuid::from_u128(0x27238000_0000_4000_8000_00000000000b);
 const FIRST: Uuid = Uuid::from_u128(0x27238000_0000_4000_8000_00000000000c);
 const LATER: Uuid = Uuid::from_u128(0x27238000_0000_4000_8000_00000000000d);
 const OTHER_RUN: Uuid = Uuid::from_u128(0x27238000_0000_4000_8000_00000000000e);
+const DEPLOYMENT: &str = "0123456789abcdef";
 
 fn no_fingerprint(_pid: u32) -> Option<u64> {
     None
@@ -86,14 +88,15 @@ async fn hub() -> Result<Hub> {
         )
     })
     .await??;
-    let pool = Arc::new(Pool::build(
+    let pool = Pool::build(
         database.url(),
         PoolSettings {
             max_size: 4,
             application_name: "gobby-gdaemon-blocked-run-host-test".into(),
             acquire_timeout: Duration::from_secs(5),
         },
-    )?);
+    )?;
+    let pool = Arc::new(pool.with_fence(WriteFence::new(DEPLOYMENT, 1)));
     let hub = Hub {
         database,
         home: tempfile::tempdir()?,
@@ -107,6 +110,8 @@ async fn hub() -> Result<Hub> {
              INSERT INTO machines (id, hostname, owner_user_id) VALUES
                  ('{HUB}', 'blocked-hub', '{USER}'),
                  ('{NODE}', 'blocked-node', '{USER}');
+             INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ('{DEPLOYMENT}', 1, 'synthetic');
              INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'blocked-run-host');
              INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
                  session_type, status)
