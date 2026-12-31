@@ -114,6 +114,34 @@ fn failed_publish_restores_the_previous_tree() -> Result<()> {
 }
 
 #[test]
+fn replaced_install_parent_is_refused_before_publication() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let parent = home.0.path().join("srt");
+    let moved = home.0.path().join("moved");
+    fs::create_dir(&parent)?;
+    let root = parent.join("install");
+    let previous = parent.join(".previous");
+
+    let result = stage_and_promote(&root, &previous, Path::new("/fixture/node"), |staging| {
+        fs::rename(&parent, &moved)?;
+        fs::create_dir_all(staging)?;
+        stage_package_inputs(staging)?;
+        stage_package(staging)
+    });
+
+    assert!(
+        !root.exists(),
+        "published into a directory that replaced the install parent"
+    );
+    let failure = format!("{:#}", result.unwrap_err());
+    assert!(
+        failure.contains("managed SRT install directory changed"),
+        "{failure}"
+    );
+    Ok(())
+}
+
+#[test]
 fn rollback_preserves_a_newly_occupied_destination_and_the_backup() -> Result<()> {
     let home = Home(tempfile::tempdir()?);
     let root = home.0.path().join("install");

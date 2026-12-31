@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 fn runtime_root(home: &Path) -> PathBuf {
     home.join("tools/srt").join(SRT_VERSION)
@@ -185,4 +186,94 @@ printf 'v21.0.0\n'
         assert!(!runtime_root(home.path()).exists());
         Ok(())
     }
+
+    fn setup_install_parent(home: &Path) -> Result<PathBuf> {
+        let parent = home.join("tools/srt");
+        fs::create_dir_all(&parent)?;
+        Ok(parent)
+    }
+
+    #[test]
+    fn refuses_other_account_writable_install_parent_before_node_invocation() -> Result<()> {
+        let home = fixture_home()?;
+        setup_node(home.path(), 0o700)?;
+        setup_linked_npm(home.path())?;
+        let parent = setup_install_parent(home.path())?;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777))?;
+
+        assert_unprobed_refusal(home.path(), "managed SRT install directory is not trusted")?;
+
+        assert_eq!(
+            fs::read_dir(parent)?.count(),
+            0,
+            "installer wrote into an untrusted directory"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn held_install_lock_is_refused_before_node_invocation() -> Result<()> {
+        let home = fixture_home()?;
+        setup_node(home.path(), 0o700)?;
+        setup_linked_npm(home.path())?;
+        let parent = setup_install_parent(home.path())?;
+        let lock = fs::File::create(parent.join(format!(".{SRT_VERSION}.lock")))?;
+        lock.try_lock()?;
+
+        assert_unprobed_refusal(
+            home.path(),
+            "managed SRT install lock could not be acquired",
+        )
+    }
+
+    #[test]
+    fn node_probe_descendants_end_with_the_probe() -> Result<()> {
+        for exit_code in [0, 70] {
+            let home = fixture_home()?;
+            setup_node(home.path(), 0o700)?;
+            setup_linked_npm(home.path())?;
+            fs::write(
+                home.path().join("bin/node"),
+                format!(
+                    "#!/bin/sh\n/bin/sleep 60 </dev/null >/dev/null 2>&1 &\n\
+                     printf '%s' \"$!\" > \"${{0%/*}}/descendant.pid\"\n\
+                     printf 'v21.0.0\\n'\nexit {exit_code}\n"
+                ),
+            )?;
+
+            let output = install_command(home.path()).output()?;
+
+            assert_eq!(output.status.code(), Some(1));
+            let pid: i32 = fs::read_to_string(home.path().join("bin/descendant.pid"))?.parse()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // SAFETY: signal 0 only checks whether the process exists.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "descendant {pid} outlived a probe that exited {exit_code}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn interrupted_promotion_restores_the_previous_tree_when_reinstall_fails() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = runtime_root(home.path());
+    let previous = root.with_file_name(format!(".{SRT_VERSION}.previous"));
+    fs::create_dir_all(&previous)?;
+    fs::write(previous.join("runner.mjs"), b"// previous runner\n")?;
+
+    assert_install_requires_npm(home.path())?;
+
+    assert!(
+        root.is_dir(),
+        "the tree moved aside by the interrupted promotion was not restored"
+    );
+    assert_eq!(fs::read(root.join("runner.mjs"))?, b"// previous runner\n");
+    assert!(!previous.exists());
+    Ok(())
 }
