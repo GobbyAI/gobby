@@ -270,6 +270,34 @@ pub(super) fn prepare_hub_project(
     prepare_project(&Folders::Hub, root, project_id, name).map_err(|_| unavailable())
 }
 
+/// [`prepare_hub_project`]'s project folder, with a refusal kept apart from a failed file
+/// operation: `None` where Python's `workspace_project_name` raises `ValueError`.
+pub(super) fn hub_project_anchor(
+    root: &Path,
+    project_id: Uuid,
+    name: &str,
+) -> Result<Option<PathBuf>, WorkspaceUnavailable> {
+    match prepare_project(&Folders::Hub, root, project_id, name) {
+        Ok((project, _)) => Ok(Some(project)),
+        Err(Conflict) => Ok(None),
+        Err(_) => {
+            let git = root.join(format!("{name}.git"));
+            let marker = git.join("workspace-project.json");
+            let refused = [root, &root.join(name), &git]
+                .into_iter()
+                .any(|path| fs::symlink_metadata(path).is_ok_and(|found| !found.is_dir()))
+                || marker.is_symlink()
+                || fs::read(&marker)
+                    .is_ok_and(|bytes| serde_json::from_slice::<Value>(&bytes).is_err());
+            if refused {
+                Ok(None)
+            } else {
+                Err(unavailable())
+            }
+        }
+    }
+}
+
 fn prepare_project(
     fs: &Folders<'_>,
     root: &Path,

@@ -244,6 +244,20 @@ async fn project_contexts<Q: SessionQueries + ?Sized>(reads: &mut Q, _: &Arc<Poo
         .expect("a nested folder belongs to its project");
     assert_eq!(found["id"], json!(PROJECT));
     assert_eq!(found["project_path"], json!(project));
+    assert!(!found.contains_key("parent_project_path"));
+
+    std::fs::write(
+        project.join(".gobby/isolation.json"),
+        json!({"parent_project_path": "/parent", "parent_project_id": ABSENT}).to_string(),
+    )
+    .expect("isolation marker");
+    let isolated = reads
+        .project_context(nested.to_str().expect("a UTF-8 folder"))
+        .await
+        .expect("the project read answers")
+        .expect("an isolated checkout belongs to its project");
+    assert_eq!(isolated["parent_project_path"], json!("/parent"));
+    assert_eq!(isolated["parent_project_id"], json!(ABSENT));
 
     assert_eq!(
         reads
@@ -450,5 +464,25 @@ async fn earlier_session_folders<Q: SessionQueries + ?Sized>(
         reads.predecessor_folder_readable(SESSION, &earlier).await,
         Ok(false),
         "a folder owned by another project of the same name is refused"
+    );
+
+    std::fs::remove_file(&receipt).expect("receipt removed");
+    assert_eq!(
+        reads.predecessor_folder_readable(SESSION, &earlier).await,
+        Ok(false),
+        "an existing folder without a receipt has no proven owner"
+    );
+    std::fs::remove_dir_all(&anchor).expect("project folder removed");
+    assert_eq!(
+        reads.predecessor_folder_readable(SESSION, &earlier).await,
+        Ok(true),
+        "an absent folder is claimed for the caller's project"
+    );
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receipt).expect("the claim's receipt"))
+            .expect("a JSON receipt");
+    assert_eq!(
+        written,
+        json!({"project_id": PROJECT, "name": "lookup-home"})
     );
 }
