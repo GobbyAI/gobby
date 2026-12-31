@@ -4,8 +4,7 @@ use super::{click_error, field, invalid_response, lookup, stdout, tool, DAYS_OPT
 use crate::command::{
     click::{Arguments, Click, ValueOption},
     operator::{
-        escape_terminal_text,
-        project_json_id,
+        escape_terminal_text, project_json_id,
         tasks::{resolve_task, Resolution},
         OperatorClient, OperatorOutput,
     },
