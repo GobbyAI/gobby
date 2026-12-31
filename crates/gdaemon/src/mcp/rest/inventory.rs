@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use gobby_core::project::GLOBAL_PROJECT_ID;
 use uuid::Uuid;
 
 use super::*;
