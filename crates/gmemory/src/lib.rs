@@ -22,6 +22,7 @@ pub mod session_reads;
 mod store;
 mod write;
 
+pub use backup::{BackupFileError, backup_to_path};
 pub use mcp::write_tools::BeforeMemoryWrite;
 
 use std::sync::{Arc, OnceLock};
@@ -240,7 +241,7 @@ impl MemoryFamily {
         after_first_page: impl std::future::Future<Output = ()> + Send,
     ) -> Result<usize, BackupFixtureError> {
         let store = self.record_store().ok_or(BackupFixtureError::Unavailable)?;
-        backup::export(store, path, project, after_first_page)
+        backup::export(store.pool(), path, project, after_first_page)
             .await
             .map_err(|_| BackupFixtureError::Failed)
     }

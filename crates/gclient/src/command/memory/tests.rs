@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use super::{run, OperatorClient, OperatorOutput};
+use super::{run, OperatorClient, OperatorContext, OperatorOutput};
 use crate::command::operator::cli_golden::CliGolden;
 use crate::mock_daemon::MockDaemon;
 
@@ -43,9 +43,81 @@ async fn memory_help_matches_recording_without_a_request() {
 
 #[tokio::test]
 async fn memory_backup_rejects_an_unknown_option_as_recorded() {
-    let (golden, output, daemon) = replay("cli_v4_memory_backup_unknown_option", None).await;
+    let golden = CliGolden::load("cli_v4_memory_backup_unknown_option").unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let daemon = MockDaemon::start("operator").await;
+    let context = OperatorContext {
+        cwd: cwd.path().to_owned(),
+        gobby_home: cwd.path().join("home"),
+        bin_dir: cwd.path().join("bin"),
+        search_path: None,
+        session: None,
+        daemon_url: Some(daemon.url().to_owned()),
+        cargo_target_dir: None,
+    };
+    let output = crate::command::operator_dispatch::run(&golden.invocation.argv, &context).await;
     golden.assert_output(output.exit, &output.stdout, &output.stderr);
     assert!(daemon.requests().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn memory_backup_dispatches_scoped_and_projectless_paths_offline() -> anyhow::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let context = OperatorContext {
+        cwd: root.join("project"),
+        gobby_home: root.join("home"),
+        bin_dir: root.join("bin"),
+        search_path: None,
+        session: None,
+        daemon_url: Some("invalid daemon URL".into()),
+        cargo_target_dir: None,
+    };
+    let marker = context.cwd.join(".gobby/project.json");
+    fs::create_dir_all(marker.parent().unwrap())?;
+    fs::write(&marker, json!({"id": PROJECT}).to_string())?;
+    fs::create_dir(&context.bin_dir)?;
+    let daemon = context.bin_dir.join("gdaemon");
+    fs::write(
+        &daemon,
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"${0%/*}/argv\"\nread -r count < \"${0%/*}/count\"\nprintf '%s\\n' \"$count\"\n",
+    )?;
+    fs::set_permissions(daemon, fs::Permissions::from_mode(0o700))?;
+    let argv = context.bin_dir.join("argv");
+    let count = context.bin_dir.join("count");
+    fs::write(&count, "2\n")?;
+
+    let run = |arguments: &[&str]| {
+        let arguments = arguments.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+        let context = &context;
+        async move { crate::command::operator_dispatch::run(&arguments, context).await }
+    };
+    let scoped_path = context.gobby_home.join("backups").join(PROJECT).join("memories.jsonl");
+    let scoped = run(&["memory", "backup"]).await;
+    assert_eq!(scoped.exit, 0);
+    assert_eq!(scoped.stdout, format!("Backed up 2 memories to {}\n", scoped_path.display()));
+    assert!(scoped.stderr.is_empty());
+    assert_eq!(fs::read_to_string(&argv)?, format!("memory-backup\n--output\n{}\n--project-id\n{PROJECT}\n", scoped_path.display()));
+
+    symlink("new/memories.jsonl", context.cwd.join("export.jsonl"))?;
+    let explicit = run(&["memory", "--", "backup", "-qoexport.jsonl"]).await;
+    assert_eq!(explicit.exit, 0);
+    assert!(explicit.stdout.is_empty());
+    assert!(explicit.stderr.is_empty());
+    assert_eq!(fs::read_to_string(&argv)?, format!("memory-backup\n--output\n{}\n--project-id\n{PROJECT}\n", context.cwd.join("new/memories.jsonl").display()));
+
+    fs::remove_file(marker)?;
+    fs::write(count, "0\n")?;
+    let all = run(&["memory", "backup"]).await;
+    assert_eq!(all.exit, 0);
+    assert_eq!(all.stdout, "No memories to backup.\n");
+    assert!(all.stderr.is_empty());
+    assert_eq!(fs::read_to_string(argv)?, format!("memory-backup\n--output\n{}\n", context.gobby_home.join("backups/memories.jsonl").display()));
+    Ok(())
 }
 
 #[tokio::test]

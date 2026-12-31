@@ -14,7 +14,7 @@ use gobby_core::{
     mcp::{ToolCaller, ToolContext},
     route_family::RouteFamily,
 };
-use gobby_memory::{BackupFixtureError, MemoryFamily};
+use gobby_memory::{BackupFixtureError, MemoryFamily, backup_to_path};
 use gobby_test_support::database::{RunDatabase, new_run_suffix};
 use serde_json::{Value, json};
 
@@ -662,6 +662,39 @@ async fn empty_export_keeps_existing_backup() {
         Ok(0)
     );
     assert_eq!(fs::read(&path).unwrap(), b"previous snapshot\n");
+}
+
+#[tokio::test]
+async fn offline_backup_round_trips_and_refuses_a_foreign_destination() -> anyhow::Result<()> {
+    let source = database(true).await;
+    let source_pool = pool(source.url());
+    let project = PROJECT.parse()?;
+    let output = BackupFile::new();
+    let path = output.path();
+    let foreign = format!("{}\n", json!({"project_id": OTHER_BACKUP_PROJECT}));
+    fs::write(&path, &foreign)?;
+
+    let refusal = backup_to_path(&source_pool, &path, Some(project)).await.unwrap_err();
+    assert_eq!(refusal.to_string(), format!("memory backup file {} may hold another project's memories", path.display()));
+    assert_eq!(fs::read_to_string(&path)?, foreign);
+    fs::remove_file(&path)?;
+
+    assert_eq!(backup_to_path(&source_pool, &path, Some(project)).await?, 1);
+    let encoded = fs::read_to_string(&path)?;
+    let record: Value = serde_json::from_str(&encoded)?;
+    assert_eq!(record["id"], MEMORY);
+    assert_eq!(record["project_id"], PROJECT);
+    assert!(encoded.ends_with('\n'));
+
+    let destination = database(false).await;
+    seed_project(&destination).await;
+    let destination_family = family(&destination).await;
+    assert_eq!(destination_family.restore_file_fixture(&path).await, Ok(1));
+    let (status, restored) = get(&destination_family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(restored["content"], record["content"]);
+    assert_eq!(restored["project_id"], record["project_id"]);
+    Ok(())
 }
 
 async fn assert_trusted_target_round_trip(path: &Path, project: Option<&str>) {

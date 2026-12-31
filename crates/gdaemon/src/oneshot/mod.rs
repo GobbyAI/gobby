@@ -16,6 +16,7 @@ pub mod datastores;
 pub mod handoff_guard;
 pub mod hub_backup;
 pub mod managed_services;
+mod memory_backup;
 pub mod pack;
 pub mod postgres_admin;
 pub mod postgres_backup;
@@ -93,6 +94,9 @@ pub enum Oneshot {
     /// Start, stop, install or report the managed datastore services.
     #[command(hide = true)]
     ManagedServices(managed_services::Options),
+    /// Write a machine-local memory backup.
+    #[command(hide = true)]
+    MemoryBackup(memory_backup::Options),
     /// Back up or restore the hub database.
     #[command(hide = true)]
     PostgresBackup(postgres_backup::Options),
@@ -138,6 +142,7 @@ impl Oneshot {
             Self::TokenLedgerAudit(options) => token_ledger::audit(options),
             Self::PostgresAdmin(options) => postgres_admin::run(options, caller),
             Self::ManagedServices(options) => managed_services::run(options, caller),
+            Self::MemoryBackup(options) => memory_backup::run(options, caller),
             Self::PostgresBackup(options) => postgres_backup::run(options, caller),
             Self::Secrets(options) => secrets::run(options),
             Self::Datastores(options) => datastores::run(options, caller),
