@@ -46,7 +46,7 @@ fn local(root: &Path, home: &Path) -> Result<PathBuf> {
 }
 
 #[test]
-fn empty_migration_matches_the_recorded_python_report() -> Result<()> {
+fn empty_migration_matches_the_recorded_python_report_except_attachment_layout() -> Result<()> {
     let root = tempfile::tempdir()?;
     let root = root.path().canonicalize()?;
     let home = root.join("home");
@@ -62,19 +62,21 @@ fn empty_migration_matches_the_recorded_python_report() -> Result<()> {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        output.stdout,
-        recording["response"]["stdout"]
-            .as_str()
-            .context("recorded stdout")?
-            .as_bytes()
-    );
+    let python_report = recording["response"]["stdout"]
+        .as_str()
+        .context("recorded stdout")?;
+    let python_attachment = "\"_personal/attachments\"";
+    assert_eq!(python_report.matches(python_attachment).count(), 1);
+    // projects.files-migrate.final-layout covers this one entry in the frozen report.
+    let native_report = python_report.replacen(python_attachment, "\"attachments\"", 1);
+    assert_eq!(output.stdout, native_report.as_bytes());
     assert!(output.stderr.is_empty());
     assert!(files.join("USER.md").is_file());
     assert!(files.join("_personal/.gobby/project.json").is_file());
     assert!(files.join("_personal/notes").is_dir());
     assert!(files.join("_personal/reminders").is_dir());
-    assert!(files.join("_personal/attachments").is_dir());
+    assert!(files.join("attachments").is_dir());
+    assert!(!files.join("_personal/attachments").exists());
     let claim = claim_pid_file(&home.join("gobby.pid"), Role::Daemon)?;
     assert!(claim.is_some(), "maintenance claim releases");
     Ok(())
