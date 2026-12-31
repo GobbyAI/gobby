@@ -122,11 +122,13 @@ async fn inventory_request(
             .body(Body::from(serde_json::to_vec(&body)?))?,
         None => builder.method(Method::GET).body(Body::empty())?,
     };
+    if !matches!(caller, Caller::BreakGlass) {
+        request.extensions_mut().insert(VerifiedCredential::Bearer {
+            authorization: HeaderValue::from_static("fixture-only"),
+            bound: HeaderMap::new(),
+        });
+    }
     request.extensions_mut().insert(Admission::Admitted(caller));
-    request.extensions_mut().insert(VerifiedCredential::Bearer {
-        authorization: HeaderValue::from_static("fixture-only"),
-        bound: HeaderMap::new(),
-    });
     let response = match GatewaySurface
         .serve_claim(state, "127.0.0.1:4000".parse()?, request)
         .await
@@ -188,6 +190,16 @@ async fn native_rest_inventory_is_passive_and_filters_before_cold_discovery() ->
     assert!(world.launched());
     assert_eq!(world.tool_ids(local).await?.len(), 1);
     assert!(world.tool_ids(foreign).await?.is_empty());
+    let (status, body) =
+        inventory_request(&state, Caller::BreakGlass, TOOLS, Some(PROJECT), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["tools"]["local-inventory"],
+        json!([{
+            "name": "cached_tool", "brief": "Discovered"
+        }])
+    );
+    assert!(body["tools"].get("foreign-inventory").is_none());
     let (status, body) = inventory_request(
         &state,
         agent(PROJECT),

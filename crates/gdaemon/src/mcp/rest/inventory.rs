@@ -51,13 +51,8 @@ pub(super) async fn serve(
     let Admission::Admitted(caller) = admission::of(&parts) else {
         return Refusal::new(StatusCode::UNAUTHORIZED, None).into_response();
     };
-    let Ok(authority) = EffectAuthority::from_verified(&parts, &pool).await else {
-        return Refusal::new(StatusCode::FORBIDDEN, None).into_response();
-    };
     let wrapper = wrapper_version(&parts).ok().flatten().is_some();
-    let context = match request_context(state, &pool, &parts, caller, &authority, &values, wrapper)
-        .await
-    {
+    let context = match request_context(state, &pool, &parts, caller, &values, wrapper).await {
         Ok(context) => context,
         Err(NoContext::Refused(response) | NoContext::Unavailable(response)) => return *response,
     };
@@ -101,22 +96,37 @@ async fn request_context(
     pool: &Arc<Pool>,
     parts: &Parts,
     caller: &Caller,
-    authority: &EffectAuthority,
     body: &Value,
     wrapper: bool,
 ) -> Result<ContextReply, NoContext> {
-    if let Caller::Agent(claims) = caller {
-        return resolve_agent_context(state, pool, claims, parts, body, wrapper).await;
-    }
-    let mut context = resolve_operator_context(
-        state,
-        &HubCallerSessions::new(pool.clone()),
-        authority.class(),
-        parts,
-        wrapper,
-        None,
-    )
-    .await?;
+    let mut context = if matches!(caller, Caller::BreakGlass) {
+        ContextReply {
+            session_id: None,
+            project_id: registry::template_list::project_header(&parts.headers),
+            dispatch_project_id: None,
+            server_resolution: None,
+        }
+    } else {
+        let authority = EffectAuthority::from_verified(parts, pool)
+            .await
+            .map_err(|_| {
+                NoContext::Refused(Box::new(
+                    Refusal::new(StatusCode::FORBIDDEN, None).into_response(),
+                ))
+            })?;
+        if let Caller::Agent(claims) = caller {
+            return resolve_agent_context(state, pool, claims, parts, body, wrapper).await;
+        }
+        resolve_operator_context(
+            state,
+            &HubCallerSessions::new(pool.clone()),
+            authority.class(),
+            parts,
+            wrapper,
+            None,
+        )
+        .await?
+    };
     context.project_id = Some(settle_operator_project(pool, parts, body, &mut context).await?);
     Ok(context)
 }
