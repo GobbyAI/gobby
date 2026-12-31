@@ -574,6 +574,12 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `metrics.list_limit` | `integer` | `10000` | — | live | public | Maximum items to fetch when counting sessions/tasks for metrics. Set higher for large installs to avoid underreporting. Use 0 for unbounded (uses COUNT queries instead of list). |
 
+### node
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `node.enrollment_max_response_bytes` | `integer` | `65536` | ≥ `1`, ≤ `18446744073709551615` | live | public | Maximum bytes accepted for a node enrollment response |
+
 ### node_checkouts
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |

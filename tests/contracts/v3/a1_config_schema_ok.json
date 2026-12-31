@@ -4439,6 +4439,16 @@
           "default": 10000,
           "description": "Maximum items to fetch when counting sessions/tasks for metrics. Set higher for large installs to avoid underreporting. Use 0 for unbounded (uses COUNT queries instead of list)."
         },
+        "node.enrollment_max_response_bytes": {
+          "type": "integer",
+          "namespace": "node",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": true,
+          "default": 65536,
+          "description": "Maximum bytes accepted for a node enrollment response"
+        },
         "node_checkouts.marker_max_bytes": {
           "type": "integer",
           "namespace": "node_checkouts",
