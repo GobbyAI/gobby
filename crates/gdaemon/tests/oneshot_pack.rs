@@ -15,6 +15,8 @@ use serde_json::json;
 
 use crate::http_replay::text_alias::{alias_response, run_text, with_run_database};
 
+// gobby-client formats this file with edition 2021, which orders its imports differently.
+#[rustfmt::skip]
 #[path = "../../gclient/tests/support/cli_golden.rs"]
 mod cli_golden;
 #[path = "../../gclient/tests/support/pack_goldens.rs"]
