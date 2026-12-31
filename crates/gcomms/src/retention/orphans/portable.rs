@@ -1,12 +1,16 @@
-//! `AttachmentManager.cleanup_old` (`src/gobby/communications/attachments.py`, read as Python
-//! 3.13 runs it) for hosts without the Unix descriptor calls: the storage directory alone,
-//! and any failed read or removal ends the pass. The directory is held open and refused when
-//! it is a link, and files are listed, judged and removed through it. Windows refuses to
-//! remove a read-only file this way, as it refuses `Path.unlink`.
+//! `AttachmentManager.cleanup_old` (`src/gobby/communications/attachments.py`) for hosts
+//! without the Unix descriptor calls: the storage directory alone, and a failed removal ends
+//! the pass. The directory is held open and refused when it is a link, and files are listed,
+//! judged and removed through it. Windows refuses to remove a read-only file this way, as it
+//! refuses `Path.unlink`.
+//!
+//! The oracle is Python 3.14: Gobby requires 3.13 or later and runs 3.14.3 in its main
+//! checkout. `Path.is_file` is false there for an entry that cannot be read, so the pass skips
+//! it; 3.13 can raise and end the pass.
 //!
 //! Named differences: a file that a row still names is kept, a missing or linked directory
 //! is neither created nor swept, and linked entries stay, as on Unix. A file with more than
-//! one hard link stays too.
+//! one hard link stays too, and so does one that another process holds against reading.
 
 use std::io;
 use std::path::Path;
@@ -59,14 +63,12 @@ pub fn sweep_orphan_files(
         if references.contains(&canonical_root.join(&name)) {
             continue;
         }
-        let modified = match folder.open(&name) {
-            Ok(file) => file.metadata()?.modified()?,
-            Err(
-                FilesHomeError::Symlink | FilesHomeError::NotRegular | FilesHomeError::HardLinked,
-            ) => continue,
-            Err(FilesHomeError::Io(error)) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(into_io(error)),
+        // A link, a directory, a file with several hard links or an unreadable entry stays.
+        let Ok(file) = folder.open(&name) else {
+            continue;
         };
+        let modified = file.metadata()?.modified()?;
+        drop(file);
         if modified < cutoff {
             folder.remove(&name).map_err(into_io)?;
             files += 1;
