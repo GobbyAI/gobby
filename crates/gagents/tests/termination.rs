@@ -2938,7 +2938,8 @@ fn a_run_ended_during_the_stop_keeps_that_ending() {
         "present",
         format!(
             "UPDATE agent_runs SET status = 'cancelled', error = NULL,
-                 pending_terminal_action = NULL, completed_at = to_timestamp(42)
+                 pending_terminal_action = NULL, pending_terminal_reason = NULL,
+                 termination_requested_at = NULL, pid = NULL, completed_at = to_timestamp(42)
              WHERE id = '{RUN}'"
         ),
     );
@@ -4255,7 +4256,8 @@ fn an_ending_stored_during_the_stop_is_still_handed_off() {
             "present",
             format!(
                 "UPDATE agent_runs SET status = '{text}', terminal_reason = {reason},
-                     pending_terminal_action = NULL, completed_at = to_timestamp(42)
+                     pending_terminal_action = NULL, pending_terminal_reason = NULL,
+                     termination_requested_at = NULL, pid = NULL, completed_at = to_timestamp(42)
                  WHERE id = '{run_id}'"
             ),
         );
