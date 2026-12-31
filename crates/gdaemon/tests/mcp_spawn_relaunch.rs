@@ -50,13 +50,13 @@ fn recorded(id: &str) -> Result<Value> {
         .clone())
 }
 
-struct Parked {
-    run: Uuid,
-    child: Uuid,
+pub(super) struct Parked {
+    pub(super) run: Uuid,
+    pub(super) child: Uuid,
 }
 
 /// Spawn, end the terminal and park, each through the product's own write.
-async fn park(pool: &Pool, registry: &ToolRegistry, args: Value) -> Result<Parked> {
+pub(super) async fn park(pool: &Pool, registry: &ToolRegistry, args: Value) -> Result<Parked> {
     let answer = call(registry, PARENT, args).await?;
     anyhow::ensure!(answer["success"] == true, "fixture spawn: {answer}");
     let run = read_id(&answer, "run_id");
@@ -79,7 +79,7 @@ async fn park(pool: &Pool, registry: &ToolRegistry, args: Value) -> Result<Parke
     Ok(Parked { run, child })
 }
 
-async fn terminal_of(pool: &Pool, run: Uuid) -> Result<Uuid> {
+pub(super) async fn terminal_of(pool: &Pool, run: Uuid) -> Result<Uuid> {
     let client = pool.get().await?;
     let row = client
         .query_one("SELECT id FROM terminals WHERE agent_run_id = $1", &[&run])
@@ -100,7 +100,7 @@ async fn exit_terminal(pool: &Pool, run: Uuid) -> Result<()> {
     Ok(())
 }
 
-async fn promote_terminal(pool: &Pool, run: Uuid) -> Result<()> {
+pub(super) async fn promote_terminal(pool: &Pool, run: Uuid) -> Result<()> {
     let terminal = terminal_of(pool, run).await?;
     let id = terminal.to_string();
     let key = format!("native:fixture-epoch:{id}");
@@ -192,7 +192,7 @@ fn next_host(pool: &Arc<Pool>, io: FakeIo) -> Result<(Arc<SpawnHost>, Arc<FakeIo
     Ok((test_host(pool, &io)?, io))
 }
 
-fn effects(io: &FakeIo) -> Vec<(&'static str, Uuid)> {
+pub(super) fn effects(io: &FakeIo) -> Vec<(&'static str, Uuid)> {
     io.effects.lock().unwrap().clone()
 }
 
@@ -200,7 +200,7 @@ fn launches(io: &FakeIo) -> usize {
     io.hub.load(Ordering::SeqCst)
 }
 
-fn started(outcome: Outcome) -> Uuid {
+pub(super) fn started(outcome: Outcome) -> Uuid {
     match outcome {
         Ok(Relaunch::Started { run }) => run,
         other => panic!("the run was not relaunched: {other:?}"),
@@ -913,6 +913,39 @@ async fn relaunch_behind(
 
 #[test]
 fn a_grant_that_changes_before_the_successor_is_refused() -> Result<()> {
+    refuses_a_changed_grant(|root| {
+        let moved = root.with_file_name("moved");
+        std::fs::rename(root, &moved)?;
+        std::os::unix::fs::symlink(&moved, root)
+    })
+}
+
+#[test]
+fn a_granted_root_removed_before_the_successor_is_refused() -> Result<()> {
+    refuses_a_changed_grant(|root| std::fs::remove_dir(root))
+}
+
+#[test]
+fn a_relaunch_names_the_granted_roots_again() -> Result<()> {
+    relaunch_fixture(async |pool, registry, _| {
+        let output = tempfile::tempdir()?;
+        let root = output.path().canonicalize()?;
+        let mut args = spawn_arguments();
+        args["write_paths_reason"] = json!("Synthetic fixture output");
+        args["extra_write_paths"] = json!([root]);
+        let original = park(pool, registry, args).await?;
+        let (host, io) = next_host(pool, FakeIo::default())?;
+        started(host.relaunch(original.run).await);
+        let payload = io.payloads.lock().unwrap().last().cloned();
+        let payload = payload.expect("a launch payload");
+        let root = root.to_str().expect("fixture path").to_owned();
+        assert!(payload.sandbox.extra_write_paths.contains(&root));
+        assert_eq!(payload.external_write_roots, Some(vec![root]));
+        Ok(())
+    })
+}
+
+fn refuses_a_changed_grant(change: fn(&std::path::Path) -> std::io::Result<()>) -> Result<()> {
     relaunch_fixture(async |pool, registry, _| {
         let output = tempfile::tempdir()?;
         let root = output.path().canonicalize()?.join("granted");
@@ -922,13 +955,8 @@ fn a_grant_that_changes_before_the_successor_is_refused() -> Result<()> {
         args["extra_write_paths"] = json!([root]);
         let original = park(pool, registry, args).await?;
         let (host, io) = next_host(pool, FakeIo::default())?;
-        let outcome = relaunch_behind(pool, &host, original.run, async |_| {
-            let moved = output.path().join("moved");
-            std::fs::rename(&root, &moved)?;
-            std::os::unix::fs::symlink(&moved, &root)?;
-            Ok(())
-        })
-        .await?;
+        let outcome =
+            relaunch_behind(pool, &host, original.run, async |_| Ok(change(&root)?)).await?;
         match outcome {
             Ok(Relaunch::Refused { run: None, error }) => assert!(
                 error.starts_with("resume_external_write_grant_invalid:"),

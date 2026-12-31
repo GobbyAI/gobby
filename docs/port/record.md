@@ -12097,6 +12097,39 @@ Native related-memory lookup uses the verified session or agent project for conf
 - A failed or declined collection keeps the refusal. The time the collection takes is subtracted from the launch limit. A model that changes between the check and the admission refuses the launch.
 - A provider without an authoritative catalog launches as before, unless another spawn provider serves the model; then the launch is refused, as in Python.
 
+### #26001 A resumed seat follows Python's recorded cases
+
+Replaying Python's recorded spawn cases against `crates/gdaemon/src/agent_spawn` found six places where the native spawn differed. All six now follow Python (gobby#23332, 2026-12-30):
+
+- **Machine:** a resume goes to the machine that owns the seat, whatever `machine` says. An unknown machine is refused with `machine_not_found`, one of another owner with `machine_not_owned`. Native used the caller's machine.
+- **Other definition:** a resume under another agent definition is allowed when that enabled definition holds the capability `accept_resume_retype`. Native read a field that no definition has and always refused.
+- **Task and claim choice:** a resume without `task_id` keeps the open task and the claim choice of the seat's last run. Native kept neither.
+- **Refusal fields:** a refused task answers with `skipped` and `task_id`, a reached project cap with `cap_reached`. On the way to another machine, task, cap and resume refusals also carry `error_code` and `stage`; local ones carry only the error.
+- **Own task still held:** a resumed seat that still holds its task is accepted. Native refused it as claimed by another session.
+- **Stored claim choice:** a launch stores `claim` in its resume metadata, so the next resume can read it. Native never stored it.
+
+The native refusals for a task claimed by another session and for a spawn already in progress keep their own shape.
+
+### #26001 Spawns on another machine against Python's recorded cases
+
+`tests/contracts/agents_launch/cases/remote_spawn.json` compared with `crates/gdaemon/src/agent_spawn` (gobby#23322, 2026-12-30):
+
+- **Now as in Python:** on the way to another machine, the depth limit is refused with `spawn_refused` and an unusable generation endpoint with `invalid_model`, both with `stage` `none`. A launch the node refused names its `run_id`. Local refusals carry only the error.
+- **Difference from Python, depth:** the caller's and the reporting parent's depth are both checked, and both answer with the one code `spawn_refused`.
+- **Difference from Python, partial delivery:** a launch delivered in part answers `spawn_in_doubt` with the error `node_reply_lost` and no stage, the same as a lost reply. Python's error is `node_timeout` with the stage `partial`.
+- **Difference from Python, rows:** the session, run, terminal and lease of a launch are written in one transaction. Python's cases of a terminal row or a lease that fails after the others cannot leave rows behind.
+- **Difference from Python, offline node:** a node without a live channel is refused with `node_offline` before any row exists, so the answer has no `run_id`. Python writes the rows first and settles them.
+- **Condition before Python goes:** the native launch still refuses Droid. That is a temporary gap; the capture of #27325 is the source for the port.
+
+### #26001 Failed starts and external write roots
+
+- **Difference from Python, failed launch:** Python stores and answers the full text of a refused launch and of a failed preparation. Rust stores and answers a refusal without the prompt or secrets, up to 1,024 characters. For a failed preparation it gives only the reason code; the detail, without secrets, is in the daemon log.
+- **Difference from Python, placed answer:** a placed spawn answers after its launch, as in Python. The answer has no code index warning and no `deferred_base_sync`, and `base_commit_sha` is null for a clone.
+- **Difference from Python, pane lost after the launch:** when the reserved pane is gone before the started terminal is bound to it, Rust answers `spawn_in_doubt` with the run ID. The recovery sweep, which runs every five seconds, then ends the run with `error` and stops its terminal. Python answers `placement_error`. No row covers a lost pane; `recovery_stops_a_live_process_when_its_terminal_cannot_be_finalized` covers the same recovery after a lost launch reply.
+- **Failed start:** when the first prompt fails after the workspace pane was bound to the run's terminal, the pane is removed with the exited terminal, as in Python. A pane bound to another terminal stays.
+- **Activation condition of #26041:** native removes such a pane without publishing the change to open workspace clients. Python publishes it. Before native spawn goes live, the removal must be published after the commit at all three places: the failed relaunch (`agent_spawn/relaunch.rs`), the stopped or failed start (`agent_spawn/retirement.rs`) and the settled launch (`agent_spawn/settle.rs`).
+- **External write roots:** the node refuses a requested root that contains a protected folder or lies inside one, as `external_write_grants.py` does. The native hub names the requested roots in `external_write_roots`; the operator's configured paths meet only the policy compiler. Python's hub does not name them, so its spawns keep the previous check of every path until Python goes. Protected are Gobby's own credential and runtime folders, the user's credential folders such as `~/.ssh`, and the credential paths the hub names.
+
 ### #26001 Native launches run on generation endpoints
 
 - `prepare_launch` (`crates/gai/src/llm/endpoint_prepare.rs`) ports `resolve_spawn_generation_endpoint`. The run row stores the resolved model. The resume metadata keeps the selector, so a relaunch selects the endpoint again.
@@ -12114,6 +12147,7 @@ Native related-memory lookup uses the verified session or agent project for conf
 - **Launch under way:** a fresh launch or a relaunch keeps the endpoint address and key it has read, also when the endpoint is changed, disabled or given a new key meanwhile.
 - **Difference from Python, admission:** a launch is refused when its selected model, or the address or key text of its definition, changes while it is admitted.
 - **Activation condition:** native spawn does not go live before Codex reaches the hub's Ollama and LM Studio from another machine, and before `auto` with a loopback address is answered by the machine the agent runs on. Both are built; they still have to land.
+- **Activation condition of #26041:** a daemon without `hub: true` must start its own agents. The native spawn host used to start only on a hub, so a standalone daemon would have refused every launch. It now starts there too, with no connected nodes, and answers a run for another machine with `node_offline`, as Python does.
 
 ### #26001 Names that start with `GOBBY_` belong to Gobby
 

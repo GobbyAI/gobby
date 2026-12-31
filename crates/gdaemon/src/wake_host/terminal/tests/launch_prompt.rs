@@ -36,7 +36,8 @@ use crate::hub_launch::HubLaunchReply;
 use crate::hub_launch::composition::{
     AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt,
 };
-use crate::node_commands::{Sandbox, SandboxBackend, SandboxMode, SpawnPayload};
+use crate::node_commands::{ExitReason, Sandbox, SandboxBackend, SandboxMode, SpawnPayload};
+use crate::nodes::agents::launch::LaunchFailure;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
 const MULTILINE: &str = "first synthetic line\nsecond synthetic line";
@@ -2224,14 +2225,14 @@ impl SpawnIo for RelaunchIo {
         &'a self,
         _: &'a SpawnPayload,
         cwd: &'a str,
-    ) -> BoxFut<'a, Option<LaunchPlan>> {
+    ) -> BoxFut<'a, Result<LaunchPlan, LaunchFailure>> {
         Box::pin(async move {
             if self.lose_reply && !self.launched.lock().unwrap().is_empty() {
-                return None;
+                return Err(LaunchFailure::new(ExitReason::PrepareFailed, ""));
             }
             let mut plan = LaunchPlan::new(Vec::new(), Default::default(), cwd.to_owned());
             plan.prompt_path = Some(self.prompt.clone());
-            Some(plan)
+            Ok(plan)
         })
     }
 
@@ -2327,7 +2328,7 @@ fn relaunch_io(
     rig: &Rig,
     prompt: &std::path::Path,
     lose_reply: bool,
-) -> Result<(Arc<RelaunchIo>, SpawnHost)> {
+) -> Result<(Arc<RelaunchIo>, Arc<SpawnHost>)> {
     let host = &rig.published.as_ref().context("published host")?.host;
     let io = Arc::new(RelaunchIo {
         host: Arc::clone(host),
@@ -2347,7 +2348,7 @@ fn relaunch_io(
         Duration::ZERO,
     )?
     .with_launch_attention(Some(Arc::clone(host)));
-    Ok((io, spawn))
+    Ok((io, Arc::new(spawn)))
 }
 
 /// The daemon stops after the process started and before it recorded that.

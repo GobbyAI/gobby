@@ -106,7 +106,20 @@ impl GatewayHarness {
 
     /// [`GatewayHarness::start`] with each `server:tool` key in `native_tools` compiled Native.
     pub fn start_with_native_tools(options: HarnessOptions, native_tools: &[&str]) -> Self {
-        match Self::try_start_with_native_tools(options, native_tools) {
+        Self::started(Self::launch(options, native_tools, None))
+    }
+
+    /// [`GatewayHarness::start_with_native_tools`] with `programs` ahead of the daemon's PATH.
+    pub fn start_with_programs(
+        options: HarnessOptions,
+        native_tools: &[&str],
+        programs: &Path,
+    ) -> Self {
+        Self::started(Self::launch(options, native_tools, Some(programs)))
+    }
+
+    fn started(harness: Result<Self, FullDaemonError>) -> Self {
+        match harness {
             Ok(harness) => harness,
             Err(error @ (FullDaemonError::Guard(_) | FullDaemonError::Database(_))) => {
                 panic!("GW-2 harness needs the isolated test hub: {error}")
@@ -118,6 +131,14 @@ impl GatewayHarness {
     pub fn try_start_with_native_tools(
         options: HarnessOptions,
         native_tools: &[&str],
+    ) -> Result<Self, FullDaemonError> {
+        Self::launch(options, native_tools, None)
+    }
+
+    fn launch(
+        options: HarnessOptions,
+        native_tools: &[&str],
+        programs: Option<&Path>,
     ) -> Result<Self, FullDaemonError> {
         if let Some(dir) = std::env::var_os(RECORDING_VARIABLE) {
             run_recording_server(Path::new(&dir));
@@ -175,6 +196,9 @@ impl GatewayHarness {
         // and a call made in that gap answers "policy evaluation unavailable".
         if options.backend_script == Some(POLICY_PROBE_BOOTSTRAP) {
             builder = builder.ready_on_file(WORKER_ATTACHED);
+        }
+        if let Some(programs) = programs {
+            builder = builder.path_prefix(programs);
         }
         let daemon = builder.start()?;
         let database_url = database_url.lock().expect("the run database URL").clone();
