@@ -142,7 +142,11 @@ fn an_expired_draft_grace_ends_each_stuck_run_with_its_own_result() -> anyhow::R
         assert!(endings.stops.lock().unwrap().is_empty());
         rig.later(1);
         assert_eq!(pass(&step).await?, Some(2));
-        assert_eq!(held(&fixture, RUN).await?["status"], "error");
+        let failed = ending_state(&fixture, RUN).await?;
+        assert_eq!(failed["status"], "error");
+        assert!(failed["error"].as_str().is_some_and(|error| {
+            error.starts_with("autonomous stuck: No progress events for ")
+        }));
         assert_eq!(held(&fixture, OTHER_RUN).await?["status"], "success");
         assert!(endings.checkpoints.lock().unwrap().is_empty());
         assert!(rig.typed().is_empty());
@@ -156,6 +160,18 @@ async fn make_stagnant(fixture: &Fixture, run_id: &str) -> anyhow::Result<()> {
             "UPDATE agent_runs SET started_at = now() - interval '15 minutes'
              WHERE id = '{run_id}'"
         ))
+        .await
+}
+
+async fn ending_state(fixture: &Fixture, run_id: &str) -> anyhow::Result<serde_json::Value> {
+    fixture
+        .json(
+            "SELECT jsonb_build_object('status', status, 'error', error,
+                  'action', pending_terminal_action, 'reason', pending_terminal_reason,
+                  'requested_at', termination_requested_at)
+             FROM agent_runs WHERE id = $1",
+            run_id,
+        )
         .await
 }
 
@@ -176,7 +192,37 @@ fn stagnant_run_does_not_stop_a_replaced_terminal_attempt() -> anyhow::Result<()
 
         assert!(endings.before_stop.lock().unwrap().is_none());
         assert!(endings.stops.lock().unwrap().is_empty());
-        assert_eq!(held(&fixture, RUN).await?["status"], "running");
+        let state = ending_state(&fixture, RUN).await?;
+        assert_eq!(state["status"], "running");
+        assert_eq!(state["action"], serde_json::Value::Null);
+        assert_eq!(state["reason"], serde_json::Value::Null);
+        assert_eq!(state["requested_at"], serde_json::Value::Null);
+        assert!(rig.typed().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn stagnant_run_keeps_another_writers_termination_intent() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let mut rig = Rig::new(&fixture, ORDINARY).await?;
+        make_stagnant(&fixture, RUN).await?;
+        fixture
+            .sql(&format!(
+                "UPDATE agent_runs SET pending_terminal_action = 'fail',
+                     pending_terminal_reason = 'fixture earlier intent',
+                     termination_requested_at = now() WHERE id = '{RUN}'"
+            ))
+            .await?;
+        let before = ending_state(&fixture, RUN).await?;
+        let endings = install_endings(&mut rig);
+        let step = build(&fixture, rig.extensions.clone(), autonomous_stuck_agents)?;
+
+        assert_eq!(pass(&step).await?, Some(1));
+
+        assert!(!rig.reads().is_empty());
+        assert_eq!(ending_state(&fixture, RUN).await?, before);
+        assert!(endings.stops.lock().unwrap().is_empty());
         assert!(rig.typed().is_empty());
         Ok(())
     })
