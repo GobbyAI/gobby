@@ -208,3 +208,31 @@ fn migration_refuses_a_home_replaced_after_bootstrap_admission() -> Result<()> {
     assert_eq!(fs::read_dir(&files)?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn migration_reads_the_current_bootstrap_after_taking_the_lock() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let root = root.path().canonicalize()?;
+    let home = root.join("home");
+    fs::DirBuilder::new().mode(0o700).create(&home)?;
+    let stale = local(&root, &home)?;
+    let profile = home.join("personal/USER.md");
+    fs::create_dir(home.join("personal"))?;
+    fs::write(&profile, b"legacy profile")?;
+    let migration = OfflineMigration::prepare(&home)?;
+
+    let current = root.join("current-files");
+    fs::DirBuilder::new().mode(0o700).create(&current)?;
+    fs::rename(home.join("bootstrap.yaml"), home.join("old-bootstrap.yaml"))?;
+    let encoded = serde_json::to_string(&current)?;
+    configure(
+        &home,
+        &format!("datastore_mode: local\nfiles_home: {encoded}\n"),
+    )?;
+
+    migration.run()?;
+    assert_eq!(fs::read_dir(&stale)?.count(), 0);
+    assert_eq!(fs::read(current.join("USER.md"))?, b"legacy profile");
+    assert!(!profile.exists());
+    Ok(())
+}
