@@ -22,7 +22,7 @@ use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_sessions::status_sink_from;
 use gobby_terminals::control::ControlError;
 use gobby_terminals::repository::{self, RepositoryError, State};
-use gobby_terminals::write::{Kind, Origin, Outcome, Refusal, Step, WriteRequest};
+use gobby_terminals::write::{Kind, Origin, Outcome, Step, WriteRequest};
 use serde_json::Value;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -243,25 +243,25 @@ struct Settings {
 /// Why one run's pane was not read or typed into. The next pass tries again.
 #[derive(Debug)]
 enum ProbeError {
-    Row(RepositoryError),
+    Row,
     /// The terminal's row names no host terminal.
     Unplaced,
     Host(ControlError),
     /// The host did not answer in time.
     Silent,
-    Write(Refusal),
+    Write,
 }
 
 impl ProbeError {
     /// A fixed text: a database error can name the hub's address.
     fn kind(&self) -> &'static str {
         match self {
-            Self::Row(_) => "row",
+            Self::Row => "row",
             Self::Unplaced => "unplaced",
             Self::Host(ControlError::Host { .. }) => "host_refused",
             Self::Host(_) => "host_unavailable",
             Self::Silent => "host_silent",
-            Self::Write(_) => "write",
+            Self::Write => "write",
         }
     }
 
@@ -270,7 +270,7 @@ impl ProbeError {
         match self {
             Self::Silent => true,
             Self::Host(error) => !matches!(error, ControlError::Host { .. }),
-            Self::Row(_) | Self::Unplaced | Self::Write(_) => false,
+            Self::Row | Self::Unplaced | Self::Write => false,
         }
     }
 }
@@ -535,7 +535,7 @@ impl Prompts {
                 repository::get(tx, run.terminal_id).await
             })
             .await
-            .map_err(ProbeError::Row)?
+            .map_err(|_| ProbeError::Row)?
             .filter(|terminal| matches!(terminal.state, State::Pending | State::Live));
         let Some(terminal) = terminal else {
             return Ok(None);
@@ -590,7 +590,7 @@ impl Prompts {
                     fence: None,
                 })
                 .await
-                .map_err(ProbeError::Write)?;
+                .map_err(|_| ProbeError::Write)?;
             if outcome != Outcome::Delivered {
                 return Ok(false);
             }
