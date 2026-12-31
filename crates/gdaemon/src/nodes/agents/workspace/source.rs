@@ -24,7 +24,8 @@ impl HeldSource {
         marker_limit: NonZeroU32,
     ) -> Result<Self> {
         let requested = fs::canonicalize(requested).context("resolve requested source checkout")?;
-        let root = fs::canonicalize(registered_root).context("resolve registered source checkout")?;
+        let root =
+            fs::canonicalize(registered_root).context("resolve registered source checkout")?;
         let relative = requested
             .strip_prefix(&root)
             .context("source checkout is outside its registration")?;
