@@ -1100,6 +1100,7 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
         },
         |returned| barrier_diagnostic("first root polling its held file lock", returned, None),
     );
+    let first_wait_observed = Instant::now();
     let mut lease = conn.transaction().expect("successor transaction");
     let until = Instant::now() + Duration::from_secs(1);
     loop {
@@ -1230,6 +1231,7 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
     let started_while_locked = indexed_other();
     conn.query_one("SELECT pg_advisory_unlock($1)", &[&keys.first_file])
         .expect("release the file");
+    let first_file_held_since_observation = first_wait_observed.elapsed();
     let outcome = (!early).then(|| {
         rt.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), run)
@@ -1244,7 +1246,9 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
         )
         .expect("check that the worker released its project lock")
         .get(0);
-    wait_for_batch(&hub, &trigger);
+    if !independent {
+        wait_for_batch(&hub, &trigger);
+    }
     assert!(
         !early,
         "the edit step returned with an active batch at {interruption:?}"
@@ -1266,7 +1270,39 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
     );
     if permitted || interruption == EditInterruption::Disabled {
         assert!(outcome.ok, "{outcome:?}");
-        assert_eq!(hub.selected(), ["src/edited.rs"]);
+        let retry_deadline = Instant::now() + Duration::from_secs(10);
+        let retry_pending =
+            independent && hub.selected().is_empty() && trigger.is_ready(retry_deadline);
+        if independent {
+            eprintln!(
+                "first file released {first_file_held_since_observation:?} after observing its worker waiting; retry pending={retry_pending}"
+            );
+        }
+        if retry_pending {
+            // The original worker may yield after its brief file-lock wait.
+            // Let the queued retry run without sending another notification.
+            while !trigger.is_ready(Instant::now()) {
+                assert!(
+                    Instant::now() < retry_deadline,
+                    "busy retry never became ready"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let retry = rt.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    step.run(NativeStop(stopper.subscribe())),
+                )
+                .await
+                .expect("the busy retry must finish after the file unlocks")
+            });
+            assert!(retry.ok, "{retry:?}");
+        }
+        assert_eq!(
+            hub.selected(),
+            ["src/edited.rs"],
+            "first file released {first_file_held_since_observation:?} after observing its worker waiting; retry pending={retry_pending}"
+        );
     } else {
         assert_eq!(snapshot(), before, "edit committed after {interruption:?}");
         if interruption != EditInterruption::Stopped {
