@@ -1,6 +1,7 @@
 //! Repository witness for a destructive effect, independent of the database lease.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
@@ -15,7 +16,12 @@ use crate::git_child::{GitExit, GitOutput, run_git_for_local_removal_with_input}
 const REF_TIMEOUT: Duration = Duration::from_secs(10);
 
 mod receipt;
+mod stale;
 pub use receipt::{Receipt, ReceiptError, ReceiptIntent, Reservation};
+pub use stale::{
+    BranchDeletion, PreparedMissingWorktree, StaleRemovalIntent, StaleWorktreeError,
+    prepare_missing_worktree,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Repository {
@@ -148,10 +154,22 @@ impl Witness {
     }
 
     pub fn names_checkout(&self, path: &Path) -> bool {
+        self.names_observed_checkout(path, || CheckoutIdentity::at_path(path))
+    }
+
+    /// Match the checkout identities against an already-held root directory.
+    pub fn names_held_checkout(&self, path: &Path, root: &File) -> bool {
+        self.names_observed_checkout(path, || CheckoutIdentity::observe(path, root))
+    }
+
+    fn names_observed_checkout(
+        &self,
+        path: &Path,
+        observe: impl FnOnce() -> Result<CheckoutIdentity, Unavailable>,
+    ) -> bool {
         parent_identity(path).is_ok_and(|parent| parent == self.parent)
             && self.checkout.as_ref().is_some_and(|checkout| {
-                CheckoutIdentity::at_path(path)
-                    .is_ok_and(|identity| identity.directory_ids() == checkout.ids)
+                observe().is_ok_and(|identity| identity.directory_ids() == checkout.ids)
             })
     }
 
@@ -181,6 +199,14 @@ impl Witness {
 
     /// Verify ancestry at the exact OIDs used by the branch deletion transaction.
     pub fn verify_recorded_merge(&self, source: &Path, target: &str) -> Result<(), Unavailable> {
+        if self.recorded_merge(source, target)? {
+            Ok(())
+        } else {
+            Err(Unavailable)
+        }
+    }
+
+    fn recorded_merge(&self, source: &Path, target: &str) -> Result<bool, Unavailable> {
         let branch = self.branch.as_ref().ok_or(Unavailable)?;
         let base = self.base.as_ref().ok_or(Unavailable)?;
         if base.name != local_ref(target)? || base.name == branch.name {
@@ -191,10 +217,11 @@ impl Witness {
             &["merge-base", "--is-ancestor", &branch.oid, &base.oid],
             None,
         )?;
-        if proof.status != GitExit::Code(0) {
-            return Err(Unavailable);
+        match proof.status {
+            GitExit::Code(0) => Ok(true),
+            GitExit::Code(1) => Ok(false),
+            _ => Err(Unavailable),
         }
-        Ok(())
     }
 
     /// The normal post-tree effect and the matching stage of recovery use the same
@@ -269,18 +296,12 @@ fn verify_tree_absent(path: &Path, source: &Path, branch: &str) -> Result<(), Un
     if !matches!(path.symlink_metadata(), Err(error) if error.kind() == ErrorKind::NotFound) {
         return Err(Unavailable);
     }
-    let path = path.to_str().ok_or(Unavailable)?;
     let result = git(source, &["worktree", "list", "--porcelain", "-z"], None)?;
     if result.status != GitExit::Code(0) {
         return Err(Unavailable);
     }
     let list = std::str::from_utf8(&result.stdout).map_err(|_| Unavailable)?;
-    let registered = format!("worktree {path}");
-    let checked_out = format!("branch {branch}");
-    if list
-        .split('\0')
-        .any(|field| field == registered || field == checked_out)
-    {
+    if !stale::proves_absence(list, path, branch).map_err(|_| Unavailable)? {
         return Err(Unavailable);
     }
     Ok(())

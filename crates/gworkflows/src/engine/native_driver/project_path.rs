@@ -11,7 +11,7 @@ use gobby_tasks::git::{CHECKOUT_FREE_PROJECT_IDS, lexical_normal};
 use serde_json::Value;
 
 use super::root_cache::RootCache;
-use super::{DeliveryNode, DriverError, DriverStore, PassProject, checkout_git, lock};
+use super::{DriverError, DriverStore, PassProject, checkout_git, lock};
 use crate::event::HookEvent;
 use crate::normalize::pyre::py_strip;
 use crate::seams::{
@@ -19,6 +19,30 @@ use crate::seams::{
     NodeRequest, PathKind,
 };
 use uuid::Uuid;
+
+/// A missing remote reader refuses without a local fallback.
+pub(super) struct DeliveryNode(pub(super) Option<Box<dyn NodeCheckoutBackend + Send>>);
+
+impl NodeCheckoutBackend for DeliveryNode {
+    fn read(&mut self, machine_id: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        self.0
+            .as_mut()
+            .ok_or(NodeReadError::TransportClosed)?
+            .read(machine_id, request)
+    }
+
+    fn delivery_failure(&self) -> Option<CheckoutReadCode> {
+        self.0
+            .as_ref()
+            .and_then(|backend| backend.delivery_failure())
+    }
+
+    fn latch_delivery_failure(&mut self, code: &CheckoutReadCode) {
+        if let Some(backend) = &mut self.0 {
+            backend.latch_delivery_failure(code);
+        }
+    }
+}
 
 pub(super) struct ResolvedPath {
     pub(super) helper: Option<String>,

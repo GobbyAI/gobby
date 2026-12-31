@@ -124,6 +124,10 @@ impl Shared {
         self
     }
 
+    pub(super) fn is_passive(&self) -> bool {
+        self.passive
+    }
+
     /// Mask the child's credentials in a complete diagnostic.
     pub(super) fn redact(&self, text: &str) -> String {
         redact(text, &self.credentials)

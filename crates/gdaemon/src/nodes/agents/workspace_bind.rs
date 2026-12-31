@@ -46,7 +46,7 @@ pub(super) fn refusal_reply(refusal: FolderRefusal) -> (&'static str, &'static s
             "workspace ownership request is stale",
             Stage::None,
         ),
-        FolderRefusal::Unavailable => (
+        FolderRefusal::Unavailable | FolderRefusal::Invalid => (
             "workspace_unavailable",
             "workspace binding unavailable",
             Stage::None,

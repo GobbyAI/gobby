@@ -133,6 +133,7 @@ impl NativeWs {
                 registration.clone(),
                 caller,
                 registry.lifecycle().to_vec(),
+                settings.max_message_size.get(),
             ) else {
                 return;
             };

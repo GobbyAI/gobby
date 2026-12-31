@@ -7,13 +7,15 @@ use axum::http::{Request, StatusCode};
 use gobby_core::admission::{
     Admission, Caller, PeerClaimant, PendingSocketPeer, SocketPeerProbe, VerifiedSocketPeer,
 };
+use gobby_core::family::ConfigEpochPublisher;
 use gobby_core::route_family::RouteFamily;
-use gobby_ingress::family::HooksFamily;
+use gobby_ingress::family::{HOOKS_FAMILY, HooksFamily};
 use tower_service::Service;
 
 use super::*;
 use crate::front_door::hook_execution::lanes::replay_observation::ReplayObservation;
 use crate::front_door::peer_identity::{ProcessTable, SystemTable};
+use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome};
 
 mod matrix;
 
@@ -147,6 +149,9 @@ fn production_hook_corpus_accounts_for_every_recorded_case() -> Result<()> {
 struct RouteReplay {
     served: ServedDoor,
     router: Router,
+    gateway: Arc<dyn PreDispatch>,
+    config_publisher: Arc<ConfigEpochPublisher>,
+    inbox: PathBuf,
     hub: Uuid,
     checkout: PathBuf,
     observation: ReplayObservation,
@@ -197,12 +202,16 @@ impl RouteReplay {
         seed(&pool, hub, &checkout, node).await?;
         matrix::install_rules(&pool, row).await?;
         matrix::prepare_checkout(&checkout, row)?;
+        let mut extensions = Extensions::default();
+        let routes = BTreeMap::from([(HOOKS_FAMILY.to_owned(), RouteBackend::Native)]);
+        let gateway = gateway(&routes, None, &mut extensions).context("native gateway policy")?;
         let (served, _, drain, mut parts) =
-            inbox_registration_fixture(inputs, RouteBackend::Native).await;
+            inbox_registration_with_extensions(inputs, RouteBackend::Native, extensions).await;
         let transcripts = Arc::new(TranscriptHost::new(Arc::clone(&pool), home.clone()));
         parts.extensions.insert_shared(Arc::clone(&transcripts));
         parts.config = config.clone();
-        parts.config_publisher = config_publisher;
+        parts.config_publisher = Arc::clone(&config_publisher);
+        let inbox = home.join("hooks/inbox");
         use crate::front_door::hook_execution::lanes::{LaneHandles, fixture_handles};
         let mut handles = LaneHandles {
             transcripts,
@@ -237,6 +246,9 @@ impl RouteReplay {
         );
         Ok(Self {
             served,
+            gateway,
+            config_publisher,
+            inbox,
             hub,
             checkout,
             observation,
@@ -248,8 +260,17 @@ impl RouteReplay {
     }
 
     async fn deliver(&mut self, row: &Value, machine: Uuid) -> Result<(StatusCode, Value)> {
+        self.deliver_envelope(row, machine, None).await
+    }
+
+    async fn deliver_envelope(
+        &mut self,
+        row: &Value,
+        machine: Uuid,
+        envelope_id: Option<&str>,
+    ) -> Result<(StatusCode, Value)> {
         let peer = (machine == self.hub).then(|| self.peer.clone());
-        self.deliver_with_peer(row, machine, peer).await
+        self.deliver_request(row, machine, peer, envelope_id).await
     }
 
     async fn deliver_with_peer(
@@ -258,6 +279,16 @@ impl RouteReplay {
         machine: Uuid,
         peer: Option<PendingSocketPeer>,
     ) -> Result<(StatusCode, Value)> {
+        self.deliver_request(row, machine, peer, None).await
+    }
+
+    async fn deliver_request(
+        &mut self,
+        row: &Value,
+        machine: Uuid,
+        peer: Option<PendingSocketPeer>,
+        envelope_id: Option<&str>,
+    ) -> Result<(StatusCode, Value)> {
         let source = row["source"].as_str().context("route source")?;
         let hook = row["hook_type"].as_str().context("route hook type")?;
         let payload = expand_payload(
@@ -265,18 +296,22 @@ impl RouteReplay {
             self.checkout.to_str().context("checkout path")?,
             &machine.to_string(),
         );
-        let mut request = Request::post("/api/hooks/execute")
+        let request = Request::post("/api/hooks/execute")
             .header("content-type", "application/json")
             .header("x-gobby-user-id", OWNER.to_string())
             .header("x-gobby-machine-id", machine.to_string())
-            .header("x-gobby-key-id", "synthetic-key")
-            .body(Body::from(
-                json!({
-                    "schema_version": 1, "response_capability": "hook-response.v1",
-                    "source": source, "hook_type": hook, "input_data": payload,
-                })
-                .to_string(),
-            ))?;
+            .header("x-gobby-key-id", "synthetic-key");
+        let request = match envelope_id {
+            Some(id) => request.header("x-gobby-envelope-id", id),
+            None => request,
+        };
+        let mut request = request.body(Body::from(
+            json!({
+                "schema_version": 1, "response_capability": "hook-response.v1",
+                "source": source, "hook_type": hook, "input_data": payload,
+            })
+            .to_string(),
+        ))?;
         request
             .extensions_mut()
             .insert(Admission::Admitted(Caller::ApiKey {
@@ -364,7 +399,7 @@ fn production_hook_corpus_binds_the_native_route() -> Result<()> {
     })
 }
 
-/// Synthetic named-patch control through the native hook door.
+/// A new file credited through the native hook door remains editable by its claimant.
 #[test]
 fn native_door_credits_a_named_codex_patch_to_its_claimed_task() -> Result<()> {
     use gobby_tasks::write::claims::{Claim, ClaimMode, ClaimPath, claim_task};
@@ -372,7 +407,6 @@ fn native_door_credits_a_named_codex_patch_to_its_claimed_task() -> Result<()> {
     const CONVERSATION: &str = "named-patch-control";
     const CALL: &str = "named-patch-call";
     const FILE: &str = "named.txt";
-    const PATCH: &str = "*** Begin Patch\n*** Add File: named.txt\n+named edit\n*** End Patch";
 
     with_hook_database(async |pool| {
         let mut replay = RouteReplay::new(Arc::clone(&pool)).await?;
@@ -399,6 +433,16 @@ fn native_door_credits_a_named_codex_patch_to_its_claimed_task() -> Result<()> {
             "INSERT INTO tasks (id, project_id, title, seq_num) VALUES ($1, $2, 'Named edit', 1)",
             &[&task, &PROJECT],
         ).await?;
+        let guard = json!({
+            "event": "before_tool",
+            "when": "foreign_dirty_edit_conflict",
+            "effects": [{"type": "block", "reason": "{{ foreign_dirty_edit_conflict }}"}],
+        });
+        client.execute(
+            "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags, project_id)
+             VALUES (gen_random_uuid(), 'fixture-named-edit-ownership', 100, $1, true, '[\"default\"]'::jsonb, $2)",
+            &[&guard, &PROJECT],
+        ).await?;
         drop(client);
         let task_id = task.to_string();
         claim_task(
@@ -413,12 +457,15 @@ fn native_door_credits_a_named_codex_patch_to_its_claimed_task() -> Result<()> {
         )
         .await?;
 
+        let file_path = root.join(FILE);
+        let file = file_path.to_str().context("canonical file path")?;
+        let add = format!("*** Begin Patch\n*** Add File: {file}\n+named edit\n*** End Patch");
         let mut row = json!({
             "source": "codex", "hook_type": "PreToolUse",
             "payload": {
                 "session_id": CONVERSATION, "cwd": "<project>", "machine_id": "<machine>",
                 "hook_event_name": "PreToolUse", "tool_name": "apply_patch",
-                "tool_use_id": CALL, "tool_input": PATCH,
+                "tool_use_id": CALL, "tool_input": add,
             },
         });
         let (status, before) = replay.deliver(&row, hub).await?;
@@ -438,7 +485,7 @@ fn native_door_credits_a_named_codex_patch_to_its_claimed_task() -> Result<()> {
         assert_eq!(started["task_tool_bindings"][&call_key]["task_id"], task_id);
         assert!(started["task_edited_files"][&task_id].is_null());
 
-        fs::write(root.join(FILE), "named edit\n")?;
+        fs::write(&file_path, "named edit\n")?;
         row["hook_type"] = json!("PostToolUse");
         row["payload"]["hook_event_name"] = json!("PostToolUse");
         row["payload"]["tool_response"] = json!({"output": "done"});
@@ -455,9 +502,166 @@ fn native_door_credits_a_named_codex_patch_to_its_claimed_task() -> Result<()> {
             .try_get(0)?;
         assert_eq!(finished["task_tool_bindings"][&call_key]["pending"], false);
         assert_eq!(finished["task_edited_files"][&task_id], json!([FILE]));
-        let root = root.to_str().context("canonical checkout path")?;
-        assert!(finished["task_edited_checkout_hashes"][&task_id][root][FILE].is_string());
+        let checkout = root.to_str().context("canonical checkout path")?;
+        let fingerprint =
+            gobby_sessions::fingerprint(&file_path)?.context("new file fingerprint")?;
+        assert_eq!(
+            finished["task_edited_checkout_hashes"][&task_id][checkout][FILE],
+            fingerprint
+        );
+
+        let unowned_path = root.join("unowned.txt");
+        fs::write(&unowned_path, "unowned\n")?;
+        let unowned = unowned_path.to_str().context("unowned file path")?;
+        let mut follow_up = json!({
+            "source": "codex", "hook_type": "PreToolUse",
+            "payload": {
+                "session_id": CONVERSATION, "cwd": "<project>", "machine_id": "<machine>",
+                "hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+                "tool_use_id": "unowned-patch-call",
+                "tool_input": format!("*** Begin Patch\n*** Update File: {unowned}\n@@\n-unowned\n+changed\n*** End Patch"),
+            },
+        });
+        let (status, unowned) = replay.deliver(&follow_up, hub).await?;
+        assert_eq!(status, StatusCode::OK, "unowned patch policy response");
+        assert_eq!(unowned["hookSpecificOutput"]["permissionDecision"], "deny");
+
+        follow_up["payload"]["tool_use_id"] = json!("owned-patch-call");
+        follow_up["payload"]["tool_input"] = json!(format!(
+            "*** Begin Patch\n*** Update File: {file}\n@@\n-named edit\n+changed\n*** End Patch"
+        ));
+        let (status, owned) = replay.deliver(&follow_up, hub).await?;
+        assert_eq!(status, StatusCode::OK, "owned patch policy response");
+        assert_ne!(owned["hookSpecificOutput"]["permissionDecision"], "deny");
         shutdown(Some(replay.served)).await;
         Ok(())
     })
+}
+
+async fn stored_barrier_epoch(pool: &Pool, poll_ms: i32, revision: i64) -> Result<ConfigEpoch> {
+    let key = gobby_core::config::hook_inbox::POLL_KEY;
+    let active = json!({
+        "desired_values": {},
+        "active_values": { (key): poll_ms },
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+        "desired_bindings": {},
+        "active_bindings": {},
+    })
+    .to_string();
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO config_active_state (deployment_token, revision, state)
+         VALUES ($1, $2, $3::text::jsonb) ON CONFLICT (deployment_token) DO UPDATE
+         SET revision = EXCLUDED.revision, state = EXCLUDED.state",
+            &[&DEPLOYMENT, &revision, &active],
+        )
+        .await?;
+    let stored = gobby_runtime::config::active_state(pool, DEPLOYMENT)
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?
+        .context("the stored hook timing epoch")?;
+    assert_eq!(stored.revision, revision);
+    assert_eq!(
+        stored.document.active_values.get(key),
+        Some(&json!(poll_ms))
+    );
+    Ok(ConfigEpoch {
+        revision: stored.revision,
+        active_values: Arc::new(stored.document.active_values),
+    })
+}
+
+#[test]
+fn stored_invalid_barrier_refuses_native_before_tool_and_gateway_until_restart() -> Result<()> {
+    for (poll_ms, available) in [(6000, false), (50, true)] {
+        let row = corpus()?
+            .into_iter()
+            .find(|row| row["id"] == "claude-pre-tool-use")
+            .context("recorded before-tool allow case")?;
+        with_hook_database(async |pool| {
+            let epoch = stored_barrier_epoch(&pool, poll_ms, 1).await?;
+            let mut replay = RouteReplay::for_case(Arc::clone(&pool), &row, epoch).await?;
+            let hub = replay.hub;
+            let session = Uuid::from_u128(303);
+            let external = row["payload"]["session_id"]
+                .as_str()
+                .context("recorded session")?;
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+                 VALUES ($1, $2, $3, 'claude', $4)",
+                    &[&session, &external, &hub, &PROJECT],
+                )
+                .await?;
+
+            let caller = CallContext::new(session.to_string(), Some(PROJECT.to_string()));
+            let call = CanonicalCall {
+                server: "fixture-server".into(),
+                tool: "fixture-tool".into(),
+                arguments: Default::default(),
+            };
+            let envelope_id = "n-1800000000000-timing-fixture";
+            let queued = replay.inbox.join(format!("{envelope_id}.json"));
+            let payload = serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "response_capability": "hook-response.v1",
+                "source": row["source"],
+                "hook_type": row["hook_type"],
+                "input_data": expand_payload(
+                    &row["payload"], replay.checkout.to_str().context("checkout path")?, &hub.to_string(),
+                ),
+            }))?;
+            fs::write(&queued, &payload)?;
+            let hook = replay
+                .deliver_envelope(&row, hub, Some(envelope_id))
+                .await?;
+            let policy = replay.gateway.before(&caller, &call).await;
+            if available {
+                assert!(
+                    hook.0 == StatusCode::OK
+                        && hook.1["continue"] == true
+                        && matches!(policy, Ok(PolicyOutcome::Allow)),
+                    "valid timing must admit both requests: {hook:?}, {policy:?}"
+                );
+            } else {
+                assert!(
+                    hook == (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"detail": "HookManager not initialized"})
+                    ) && matches!(policy, Err(PolicyError::Unavailable)),
+                    "invalid timing must refuse both requests: {hook:?}, {policy:?}"
+                );
+                assert_eq!(fs::read(&queued)?, payload);
+                assert!(
+                    !Ledger::new(replay.inbox.clone())
+                        .is_processed(envelope_id)
+                        .await?
+                );
+                assert!(
+                    replay
+                        .config_publisher
+                        .reload(|| stored_barrier_epoch(&pool, 50, 2))
+                        .await?
+                );
+                assert_eq!(
+                    replay
+                        .deliver_envelope(&row, hub, Some(envelope_id))
+                        .await?,
+                    hook
+                );
+                assert!(matches!(
+                    replay.gateway.before(&caller, &call).await,
+                    Err(PolicyError::Unavailable)
+                ));
+                assert_eq!(fs::read(&queued)?, payload);
+            }
+            shutdown(Some(replay.served)).await;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }

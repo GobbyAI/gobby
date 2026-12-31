@@ -380,7 +380,7 @@ fn hold_run(fixture: &Fixture, tools: &Tools, case: &Case) -> Result<()> {
         .run(tools.pool.transaction(None, async |tx| {
             for log in logs {
                 let message = log["message"].as_str().context("recorded message")?;
-                expansion_runs::append_log(tx, id, message, log["extra"].clone()).await?;
+                expansion_runs::append_log(tx, id, "info", message, log["extra"].clone()).await?;
             }
             anyhow::Ok(expansion_runs::get(tx, id).await?)
         }))?

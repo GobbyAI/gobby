@@ -104,6 +104,14 @@ async fn admitted_add_warms_the_committed_server_and_reports_health() -> Result<
         json!({"name": SERVER, "transport": "http", "url": url, "description": "Fixture"}),
     )
     .await?;
+    let (list_status, listed) = send(
+        &mut router,
+        Caller::BreakGlass,
+        Method::GET,
+        COLLECTION,
+        Value::Null,
+    )
+    .await?;
     let connected = world.backend.status().into_iter().any(|row| row.connected);
     world.backend.shutdown().await;
     server.abort();
@@ -111,8 +119,161 @@ async fn admitted_add_warms_the_committed_server_and_reports_health() -> Result<
     assert_eq!(body["success"], true);
     assert_eq!(body["connected"], true, "add did not report warm health");
     assert_eq!(body["needs_configuration"], false);
+    assert_eq!(list_status, StatusCode::OK);
+    let servers = listed["servers"].as_array().context("MCP registry list")?;
+    let entry = servers
+        .iter()
+        .find(|entry| entry["id"] == body["id"])
+        .context("added server in MCP registry list")?;
+    assert_eq!(entry["state"], "connected");
+    assert_eq!(entry["connected"], true);
+    assert_eq!(listed["connected"], 1);
     assert!(connected, "warm-up did not leave a usable connection");
     tokio::time::timeout(WAIT, peer.list_started.notified()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_add_keeps_warmup_secret_names_in_list_health() -> Result<()> {
+    let world = World::new().await?;
+    let mut router = management_router_with(
+        &world,
+        Extensions::new(),
+        ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(serde_json::Map::from_iter([
+                ("mcp_client_proxy.connect_timeout".into(), json!(45.0)),
+                ("mcp_client_proxy.tool_timeout".into(), json!(35.0)),
+            ])),
+        },
+    )?;
+    let (status, body) = send(
+        &mut router,
+        Caller::BreakGlass,
+        Method::POST,
+        COLLECTION,
+        json!({
+            "name": SERVER,
+            "transport": "http",
+            "url": "http://127.0.0.1:1/rpc",
+            "headers": {"Fixture-Header": "$secret:mux_fixture_absent"}
+        }),
+    )
+    .await?;
+    let (list_status, listed) = send(
+        &mut router,
+        Caller::BreakGlass,
+        Method::GET,
+        COLLECTION,
+        Value::Null,
+    )
+    .await?;
+    world.backend.shutdown().await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["success"], true);
+    assert_eq!(body["connected"], false);
+    assert_eq!(body["needs_configuration"], true);
+    assert_eq!(body["missing_secrets"], json!([]));
+    assert_eq!(
+        body["configure"],
+        json!(["gobby secrets set mux_fixture_absent"])
+    );
+    assert_eq!(list_status, StatusCode::OK);
+    let rows = listed["servers"].as_array().context("MCP registry rows")?;
+    let row = rows
+        .iter()
+        .find(|row| row["id"] == body["id"])
+        .context("added server")?;
+    assert_eq!(row["state"], "needs_configuration");
+    assert_eq!(row["missing_secrets"], json!(["mux_fixture_absent"]));
+    assert_eq!(row["discovery_timeout"], json!(75.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabled_template_add_reports_only_required_missing_parameters() -> Result<()> {
+    template_add_reports_only_required_missing_parameters(false).await
+}
+
+#[tokio::test]
+async fn enabled_template_add_with_missing_required_parameters_does_not_warm() -> Result<()> {
+    template_add_reports_only_required_missing_parameters(true).await
+}
+
+async fn template_add_reports_only_required_missing_parameters(enabled: bool) -> Result<()> {
+    let world = World::new().await?;
+    let mut router = management_router(&world)?;
+    let template = json!({
+        "name": "registry-secret-fixture",
+        "version": 1,
+        "transport": "stdio",
+        "command": "fixture-command",
+        "params": [
+            {"name": "required_token", "secret": true, "required": true, "env": "FIXTURE_REQUIRED"},
+            {"name": "optional_token", "secret": true, "env": "FIXTURE_OPTIONAL"}
+        ]
+    });
+    world
+        .db
+        .get()
+        .await?
+        .execute(
+            "INSERT INTO mcp_server_templates
+         (id, name, project_id, owner, enabled, definition, definition_hash)
+         VALUES (gen_random_uuid(), 'registry-secret-fixture', $1, 'gobby', true, $2, 'fixture')",
+            &[&PROJECT, &template],
+        )
+        .await?;
+    let (status, body) = send(
+        &mut router,
+        Caller::BreakGlass,
+        Method::POST,
+        COLLECTION,
+        json!({"name": SERVER, "template": "registry-secret-fixture", "enabled": enabled,
+            "values": {"required_token": "$secret:mux_fixture_required", "optional_token": "$secret:mux_fixture_optional"}}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["success"], true, "{body}");
+    let (list_status, listed) = send(
+        &mut router,
+        Caller::BreakGlass,
+        Method::GET,
+        COLLECTION,
+        Value::Null,
+    )
+    .await?;
+    let row = world
+        .db
+        .get()
+        .await?
+        .query_one(
+            "SELECT enabled FROM mcp_servers WHERE project_id = $1 AND name = $2",
+            &[&PROJECT, &SERVER],
+        )
+        .await?;
+    world.backend.shutdown().await;
+
+    assert_eq!(body["connected"], false);
+    assert_eq!(body["needs_configuration"], true);
+    assert_eq!(body["missing_secrets"], json!(["mux_fixture_required"]));
+    assert_eq!(row.get::<_, bool>(0), enabled);
+    assert_eq!(list_status, StatusCode::OK);
+    let rows = listed["servers"].as_array().context("MCP registry rows")?;
+    let server = rows
+        .iter()
+        .find(|server| server["id"] == body["id"])
+        .context("added template instance")?;
+    assert_eq!(
+        server["state"],
+        if enabled { "pending" } else { "disabled" }
+    );
+    assert_eq!(server["missing_secrets"], json!([]));
+    assert_eq!(
+        body["configure"],
+        json!(["gobby secrets set mux_fixture_required"])
+    );
     Ok(())
 }
 

@@ -1508,6 +1508,28 @@ async fn watchdog_capacity_retry_uses_the_spawned_writer_and_refuses_changed_inp
         let episode = SpawnedCapacityEpisode::from_observation(&observed)
             .context("build a verified capacity episode")?;
 
+        // The episode is current, but the session starts working after the guard's first
+        // state read: the policy check before the write refuses it.
+        let settled = rig.status(session).await?;
+        self::Pane::arm(
+            &rig.pane.on_foreground,
+            Interrupt::Status(session, "active"),
+        );
+        assert_eq!(
+            rig.host()
+                .submit_capacity(run, session, terminal, &key, &episode)
+                .await,
+            Applied::Refused
+        );
+        assert_eq!(rig.status(session).await?, "active");
+        assert!(rig.pane.writes().is_empty());
+        rig.pane
+            .execute(
+                "UPDATE sessions SET status = $2 WHERE id = $1",
+                &[&session, &settled],
+            )
+            .await;
+
         rig.pane.uncertain_enter.store(uncertain, Ordering::SeqCst);
         let first = recovery
             .check_with_submit(

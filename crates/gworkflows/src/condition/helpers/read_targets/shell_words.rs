@@ -9,6 +9,7 @@ use crate::condition::helpers::read_path_patterns::{
     HostEnvironment, has_extglob, is_read_pattern,
 };
 use crate::normalize::pyre::py_isspace;
+use crate::normalize::words::rtk_git;
 
 /// `_SHELL_UNIT`: one lexical unit. Each `'…'` heredoc quote is its own alternative, which
 /// matches Python's `(?P=quote)` backreference.
@@ -338,6 +339,7 @@ pub(super) fn lenient_tokens(command: &str) -> Vec<String> {
 
 /// `_data_consumer`: one pipeline that is a lone `cat`, `tee` or `git commit`.
 pub(super) fn data_consumer(environment: &HostEnvironment, tokens: &[String]) -> bool {
+    let tokens = rtk_git(tokens).unwrap_or(tokens);
     let expanded = tokens.first().map(|first| environment.expandvars(first));
     let name = expanded.as_deref().map_or("", basename);
     let consumer = matches!(name, "cat" | "tee")

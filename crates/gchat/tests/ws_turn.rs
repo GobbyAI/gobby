@@ -190,6 +190,8 @@ impl Output {
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
     Prepared(String),
+    WakePrepared,
+    WakeStream,
     Dropped(String),
     Ended(TurnIdentity, TurnEnd),
     ConfigurationStored,
@@ -247,10 +249,12 @@ impl TurnHost for FakeHost {
 
     fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
-            self.events
-                .lock()
-                .expect("events")
-                .push(Event::Prepared(request.request_id.clone()));
+            let event = if request.content == recipients::WAKE_PROMPT {
+                Event::WakePrepared
+            } else {
+                Event::Prepared(request.request_id.clone())
+            };
+            self.events.lock().expect("events").push(event);
             if request.content == "startup failure" {
                 return Err("private fixture startup detail".into());
             }
@@ -303,6 +307,10 @@ impl TurnHost for FakeHost {
                 })
                 .await
                 .map_err(|_| TurnStreamError::OutputClosed)?;
+            if request.content == recipients::WAKE_PROMPT {
+                self.events.lock().expect("events").push(Event::WakeStream);
+                self.started.notify_one();
+            }
             if let Some(error) = terminal_events::stream_failure(&request.content) {
                 return Err(error);
             }
