@@ -161,6 +161,99 @@ fn an_unknown_rtk_option_marks_a_mutation_and_never_a_read() {
     }
 }
 
+/// The facts of a call that name a file or a folder, or that describe a read.
+fn authority_facts(data: &Map<String, Value>) -> Vec<&str> {
+    data.keys()
+        .map(String::as_str)
+        .filter(|key| key.starts_with("canonical_"))
+        .filter(|key| {
+            ["_path", "_paths", "_roots", "_cwds"]
+                .iter()
+                .any(|suffix| key.ends_with(suffix))
+                || ["_navigation", "_search_", "_source_", "_code_index_"]
+                    .iter()
+                    .any(|part| key.contains(part))
+        })
+        .collect()
+}
+
+/// The option may take the first `git` as its value, so the second one may be the program.
+#[test]
+fn every_possible_git_start_behind_an_unknown_option_counts() {
+    let folder = repository();
+    for command in [
+        "rtk --unknown git status git push",
+        "rtk --unknown git git push",
+        "rtk --unknown value git log git push",
+    ] {
+        assert_eq!(
+            selection(command, "push"),
+            CommandSelection::Selected,
+            "{command}"
+        );
+        let data = classified(folder.path(), command);
+        for fact in [
+            "canonical_git_mutation",
+            "canonical_repo_mutation",
+            "canonical_repo_mutation_scope_unknown",
+        ] {
+            assert_eq!(data.get(fact), Some(&json!(true)), "{command}: {fact}");
+        }
+    }
+}
+
+#[test]
+fn git_behind_an_unknown_option_names_no_path_and_proves_no_read() {
+    let folder = repository();
+    for arguments in [
+        "add tracked.rs",
+        "restore tracked.rs",
+        "commit -m sample -- tracked.rs",
+        "merge topic",
+        "show HEAD:tracked.rs",
+        "grep fixture tracked.rs",
+        "diff -- tracked.rs",
+        "status git add tracked.rs",
+    ] {
+        let command = format!("rtk --unknown git {arguments}");
+        let data = classified(folder.path(), &command);
+        assert_eq!(authority_facts(&data), Vec::<&str>::new(), "{command}");
+        assert_ne!(
+            data.get("canonical_read_only"),
+            Some(&json!(true)),
+            "{command}"
+        );
+    }
+}
+
+/// The Git call found behind an unknown option selects a rule and never exempts from it.
+#[test]
+fn git_behind_an_unknown_option_never_exempts() {
+    let pattern = compile(r"(?:^|\n)git\s+push\b").expect("fixture pattern compiles");
+    let exemption =
+        compile(r"(?:^|\n)git\s+push\s+--dry-run\b").expect("fixture exemption compiles");
+    let patterns = CommandPatterns {
+        pattern: Some(&pattern),
+        not_pattern: Some(&exemption),
+        mask_quoted: false,
+        resolve_uv_run: true,
+    };
+    for (command, expected) in [
+        ("git push --dry-run", CommandSelection::Exempted),
+        (
+            "rtk --unknown git push --dry-run",
+            CommandSelection::Selected,
+        ),
+        (
+            "rtk --unknown git status git push --dry-run",
+            CommandSelection::Selected,
+        ),
+    ] {
+        let selected = command_patterns_match(command, &patterns).expect("fixture search");
+        assert_eq!(selected, expected, "{command}");
+    }
+}
+
 fn selection(command: &str, subcommand: &str) -> CommandSelection {
     let pattern = compile(&format!(
         r"(?:^|[;&|(`\n])\s*(?:[^\s;&|]*/)?git\s+{subcommand}\b"
