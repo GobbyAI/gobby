@@ -275,10 +275,11 @@ async fn target(
     context: &ToolContext,
     reference: Option<&str>,
 ) -> Result<Result<Target, Value>, ToolError> {
+    let reference = reference.unwrap_or_default();
+    let context = &scope::with_task_project(pool, context.clone(), reference).await?;
     let (project, caller) = writer(context)?;
     let project_id = Uuid::parse_str(project).map_err(raised)?;
     let caller = caller.map(Uuid::parse_str).transpose().map_err(raised)?;
-    let reference = reference.unwrap_or_default();
     let client = pool.get().await.map_err(pool_failure)?;
     let id = match scope::task_id(&client, context, reference, Some(project)).await? {
         Ok(id) => id,

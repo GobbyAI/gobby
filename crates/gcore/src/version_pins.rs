@@ -21,7 +21,7 @@ pub const MANAGED_BIN_VERSION_PINS: &[ManagedBinaryPin] = &[
     },
     ManagedBinaryPin {
         name: "gdaemon",
-        version: "0.4.211",
+        version: "0.4.212",
         published: true,
     },
     ManagedBinaryPin {

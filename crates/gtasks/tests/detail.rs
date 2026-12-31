@@ -869,6 +869,104 @@ fn observed_files_mcp_refuses_a_session_that_is_not_stored_on_this_machine() -> 
     })
 }
 
+/// Python takes the project from the task a UUID names, and this daemon's machine has the checkout.
+#[test]
+fn observed_files_mcp_serves_an_operator_without_a_session_or_project() -> Result<()> {
+    let scratch = Scratch::new();
+    with_database_url(async |client, url| {
+        let registry = observed_files_registry(&client, &url, &scratch.0).await?;
+        let context = ToolContext {
+            machine_id: Some(MACHINE.to_owned()),
+            caller: Some(ToolCaller::ApiKey {
+                user_id: "operator".to_owned(),
+            }),
+            ..ToolContext::default()
+        };
+        let response = registry
+            .call(
+                TASKS_SERVER,
+                "update_observed_files",
+                context,
+                json!({"task_id": ROOT, "require_commits": true}),
+            )
+            .await?;
+        assert_eq!(
+            response,
+            json!({
+                "task_id": ROOT,
+                "commits_processed": 1,
+                "files_observed": 2,
+                "files": ["dir/accent.txt", "notes.txt"]
+            })
+        );
+        Ok(())
+    })
+}
+
+/// A call without a session, in the task's project or a named one, still needs this machine and
+/// a checkout registered on it.
+#[test]
+fn observed_files_mcp_refuses_an_operator_outside_this_machines_checkout() -> Result<()> {
+    let scratch = Scratch::new();
+    with_database_url(async |client, url| {
+        let registry = observed_files_registry(&client, &url, &scratch.0).await?;
+        let call = async |machine: &str, project: Option<&str>| {
+            let context = ToolContext {
+                machine_id: Some(machine.to_owned()),
+                project_id: project.map(str::to_owned),
+                caller: Some(ToolCaller::ApiKey {
+                    user_id: "operator".to_owned(),
+                }),
+                ..ToolContext::default()
+            };
+            registry
+                .call(
+                    TASKS_SERVER,
+                    "update_observed_files",
+                    context,
+                    json!({"task_id": ROOT}),
+                )
+                .await
+        };
+        let before = root_files(&client).await?;
+        for project in [None, Some(PROJECT)] {
+            let answer = call(OTHER_MACHINE, project).await;
+            let Err(ToolError::Failed { message, .. }) = answer else {
+                panic!("{project:?} was not refused: {answer:?}");
+            };
+            assert_eq!(
+                message,
+                format!(
+                    "the call belongs to machine {OTHER_MACHINE}, not current machine {MACHINE}"
+                )
+            );
+        }
+        let moved = client
+            .execute(
+                "UPDATE project_checkouts SET machine_id = $1::text::uuid
+                 WHERE project_id = $2::text::uuid",
+                &[&OTHER_MACHINE, &PROJECT],
+            )
+            .await?;
+        assert_eq!(moved, 1);
+        for project in [None, Some(PROJECT)] {
+            assert_eq!(
+                call(MACHINE, project).await?,
+                json!({
+                    "task_id": ROOT,
+                    "commits_processed": 0,
+                    "files_observed": 0,
+                    "files": [],
+                    "error": "No repository path available for task project"
+                }),
+                "{project:?}"
+            );
+        }
+        assert_eq!(root_files(&client).await?, before);
+        Ok(())
+    })
+}
+
 #[test]
 fn observed_files_mcp_replaces_only_observed_paths_from_linked_commits() -> Result<()> {
     let scratch = Scratch::new();

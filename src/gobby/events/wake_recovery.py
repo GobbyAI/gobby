@@ -161,7 +161,7 @@ class WakeReplayCoordinator:
             elif result.get("delivered") is True:
                 logger.debug("Wake replay dispatched for session %s", session_id)
             elif result.get("decline_reason"):
-                logger.debug(
+                logger.info(
                     "Wake replay declined for session %s: %s",
                     session_id,
                     result["decline_reason"],
