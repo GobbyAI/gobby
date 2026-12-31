@@ -210,18 +210,21 @@ async fn run_posts_trimmed_inputs_and_returns_approval_or_terminal_state() {
 }
 
 #[tokio::test]
-async fn decision_posts_one_encoded_token_and_only_json_shows_a_next_token() {
-    const RAW: &str = "synthetic/once?fixture#1";
-    const ENCODED: &str = "synthetic%2Fonce%3Ffixture%231";
+async fn decision_posts_one_url_safe_token_and_only_json_shows_a_next_token() {
+    const APPROVAL_TOKEN: &str = "synthetic_fixture-Once1";
     let daemon = MockDaemon::start(TOKEN).await;
     let program = OperatorProgram::new();
     let answer = json!({"execution_id": "synthetic-run", "status": "waiting_approval", "token": "synthetic-next-token"});
-    let approve = format!("/api/pipelines/approve/{ENCODED}");
-    let reject = format!("/api/pipelines/reject/{ENCODED}");
+    let approve = format!("/api/pipelines/approve/{APPROVAL_TOKEN}");
+    let reject = format!("/api/pipelines/reject/{APPROVAL_TOKEN}");
     daemon.enqueue("POST", &approve, 200, answer.clone());
     daemon.enqueue("POST", &reject, 202, answer.clone());
     let approved = program
-        .run(daemon.url(), Some(TOKEN), &["pipelines", "approve", RAW])
+        .run(
+            daemon.url(),
+            Some(TOKEN),
+            &["pipelines", "approve", APPROVAL_TOKEN],
+        )
         .await;
     assert_exit(&approved, 0);
     assert_eq!(
@@ -232,7 +235,7 @@ async fn decision_posts_one_encoded_token_and_only_json_shows_a_next_token() {
         .run(
             daemon.url(),
             Some(TOKEN),
-            &["pipelines", "reject", RAW, "--json"],
+            &["pipelines", "reject", APPROVAL_TOKEN, "--json"],
         )
         .await;
     assert_exit(&rejected, 0);
@@ -256,12 +259,19 @@ async fn decision_posts_one_encoded_token_and_only_json_shows_a_next_token() {
 }
 
 #[tokio::test]
-async fn decision_refusal_scrubs_server_token_echoes_and_rejects_dot_segments() {
-    const RAW: &str = "synthetic/deny?fixture";
-    const ENCODED: &str = "synthetic%2Fdeny%3Ffixture";
+async fn decision_refusal_scrubs_server_token_echoes_and_rejects_invalid_segments() {
+    const APPROVAL_TOKEN: &str = "synthetic_fixture-Deny1";
     let daemon = MockDaemon::start(TOKEN).await;
     let program = OperatorProgram::new();
-    for invalid in ["", ".", ".."] {
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "synthetic/invalid",
+        "synthetic%2Finvalid",
+        "synthetic=padding",
+        "synthétic",
+    ] {
         let output = program
             .run(
                 daemon.url(),
@@ -271,18 +281,26 @@ async fn decision_refusal_scrubs_server_token_echoes_and_rejects_dot_segments() 
             .await;
         assert_exit(&output, 1);
         assert!(output.stdout.is_empty());
+        if invalid.len() > 2 {
+            let error = text(&output.stderr);
+            assert!(!error.contains(invalid), "invalid token echoed: {error}");
+        }
     }
     assert!(daemon.requests().is_empty());
 
-    let target = format!("/api/pipelines/reject/{ENCODED}");
+    let target = format!("/api/pipelines/reject/{APPROVAL_TOKEN}");
     daemon.enqueue(
         "POST",
         &target,
         403,
-        json!({"detail": format!("fixture denied {RAW} ({ENCODED})")}),
+        json!({"detail": format!("fixture denied {APPROVAL_TOKEN}")}),
     );
     let output = program
-        .run(daemon.url(), Some(TOKEN), &["pipelines", "reject", RAW])
+        .run(
+            daemon.url(),
+            Some(TOKEN),
+            &["pipelines", "reject", APPROVAL_TOKEN],
+        )
         .await;
     assert_exit(&output, 1);
     assert!(output.stdout.is_empty());
@@ -291,7 +309,7 @@ async fn decision_refusal_scrubs_server_token_echoes_and_rejects_dot_segments() 
         error.contains("Pipeline reject failed in daemon:"),
         "{error}"
     );
-    assert!(!error.contains(RAW) && !error.contains(ENCODED), "{error}");
+    assert!(!error.contains(APPROVAL_TOKEN), "{error}");
     assert_eq!(
         daemon
             .requests()

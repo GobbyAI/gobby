@@ -26,6 +26,9 @@ pub mod operator;
 pub mod operator_dispatch;
 mod option_suggestion;
 pub mod pack;
+#[cfg(test)]
+#[path = "command/pipelines/tests.rs"]
+mod pipeline_submission_tests;
 mod plans;
 pub mod postgres;
 pub mod postgres_admin;
