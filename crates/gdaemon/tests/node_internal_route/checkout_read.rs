@@ -11,6 +11,7 @@ use super::*;
 const ROOT: &str = "/srv/fixture";
 const NESTED_CWD: &str = "/srv/fixture/src";
 const FILE: &str = "/srv/fixture/src/lib.rs";
+const CHECKOUT_WIRE_VERSION: u64 = 6;
 
 fn sender(hub: &ChannelHub) -> AgentEffects {
     AgentEffects::new(
@@ -95,14 +96,14 @@ async fn checkout_exchange(
         frame = command_frame(peer) => frame,
     };
     assert_eq!(frame["type"], "command");
-    assert_eq!(frame["v"], CONTRACT_VERSION);
+    assert_eq!(frame["v"], CHECKOUT_WIRE_VERSION);
     assert_eq!(frame["command"], "checkout.read");
     assert_eq!(
         frame["payload"],
         json!({"cwd": ROOT, "query": expected_query})
     );
     let answer = json!({
-        "type": "reply", "v": CONTRACT_VERSION, "request_id": frame["request_id"],
+        "type": "reply", "v": CHECKOUT_WIRE_VERSION, "request_id": frame["request_id"],
         "ok": true, "result": result,
     });
     peer.send(Message::Text(answer.to_string().into())).await?;
@@ -252,6 +253,26 @@ fn git_result(root: &str) -> Value {
         "files": null,
         "git": {"exit_code": 0, "timed_out": false, "stdout": "", "stderr": "", "truncated": false},
     })
+}
+
+#[tokio::test]
+async fn checkout_read_effect_refuses_a_previous_version_reply() -> Result<()> {
+    channel_database(async |db| {
+        let (hub, mut peer) = live(db).await?;
+        let (read, frame) = pending_git(&hub, db, &mut peer, 2_000).await?;
+        let result = git_result(ROOT);
+        let old = json!({
+            "type": "reply", "v": 5, "request_id": frame["request_id"],
+            "ok": true, "result": result,
+        });
+        peer.send(Message::Text(old.to_string().into())).await?;
+        let failure = timeout(TIMEOUT, read)
+            .await??
+            .expect_err("checkout transport accepted a previous-version reply");
+        assert_eq!(failure.code, "invalid_reply");
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
