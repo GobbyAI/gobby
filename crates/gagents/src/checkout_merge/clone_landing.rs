@@ -21,10 +21,11 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
-    Kind, NO_PROJECT, Principal, checkout_root, failure,
+    Kind, Located, NO_PROJECT, Principal, checkout_root, failure,
     landing::{self, Effects, Stop},
-    local_machine, locate, name_or, route_refusal, storage, succeeded,
+    located, name_or, succeeded,
 };
+use crate::checkout_sync::locate;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -241,23 +242,18 @@ pub(super) async fn merge(
     caller: &Principal,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
-    let Some(reference) = arguments["clone_id"].as_str() else {
-        return Ok(failure("clone_id must be a string"));
-    };
-    let pool = storage(context)?;
-    let fence = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
-    if fence.authority_lost()
-        || (FenceCapture::current().is_some() && FenceCapture::current_for(&pool).is_none())
-    {
-        return Err(changed());
-    }
-    let Some(machine) = local_machine(context) else {
-        return Ok(route_refusal("machine_not_found"));
-    };
-    let row = match locate(&pool, Kind::Clone, project, caller, machine, reference).await? {
-        Ok(row) => row,
+    let Located {
+        pool,
+        local: machine,
+        checkout: row,
+        fence,
+    } = match located(context, project, caller, arguments, Kind::Clone, true).await? {
+        Ok(admitted) => admitted,
         Err(reply) => return Ok(reply),
     };
+    if fence.authority_lost() {
+        return Err(changed());
+    }
     let Some(branch) = row.branch.as_deref() else {
         return Ok(failure(format!(
             "Detached clone '{}' cannot be merged",
