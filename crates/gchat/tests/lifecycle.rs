@@ -142,7 +142,7 @@ async fn managed_chat_dispatches_lifecycle_for_both_providers() {
 #[tokio::test]
 async fn only_before_tool_blocks_on_worker_failure() {
     let session = session("codex");
-    for (event, _, _) in EVENTS {
+    for (event, _) in EVENTS {
         let worker = Worker::default();
         let failures = [
             Err(LifecycleError::Unavailable),
