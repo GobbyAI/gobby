@@ -319,6 +319,7 @@ mod tests {
             (
                 "gobby-tasks",
                 &[
+                    "add_dependency",
                     "add_label",
                     "auto_link_commits",
                     "backup_tasks",
@@ -335,6 +336,7 @@ mod tests {
                     "list_attestations",
                     "record_attestation",
                     "release_task_claim",
+                    "remove_dependency",
                     "remove_label",
                     "reopen_task",
                     "repair_closed_candidate",
