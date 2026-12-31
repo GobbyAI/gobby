@@ -3,8 +3,8 @@ use std::fs;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use super::HeldFolder;
-use crate::files_home::FilesHomeError;
+use super::{HeldEditError, HeldFolder};
+use crate::files_home::{Durability, FilesHomeError};
 
 /// A fresh temp dir by its canonical path (`/var` is a symlink on macOS), and its guard.
 fn scratch() -> (tempfile::TempDir, PathBuf) {
@@ -61,6 +61,97 @@ fn held_directory_identity_follows_the_opened_directory() {
             .same_directory(&hold(&source))
             .expect("compare replacement directory")
     );
+}
+
+#[test]
+fn held_edit_restores_a_different_file_with_matching_bytes() {
+    let (_temp, path) = scratch();
+    let folder = hold(&path);
+    let name = OsStr::new("config");
+    let capture = folder.create_edit_stage(OsStr::new("capture")).expect("private capture");
+    create(&folder, "config", "original");
+    let admitted = folder.open_owned_admitted(name).expect("admit original file");
+    folder.rename_new(name, OsStr::new("old")).expect("move the admitted file");
+    create(&folder, "config", "original");
+    let successor = folder.open_owned_admitted(name).expect("admit the successor");
+
+    let result = folder.edit_owned_file(name, &admitted, (&capture, name), None, |_| Ok(true));
+
+    assert!(matches!(result, Err(HeldEditError::Restored { cause: FilesHomeError::IdentityChanged, .. })));
+    let restored = folder.open_owned_admitted(name).expect("admit the restored file");
+    assert_eq!(restored.identity(), successor.identity());
+    assert!(capture.names().expect("list private capture").is_empty());
+}
+
+#[test]
+fn held_edit_restores_in_place_changes_to_the_admitted_file() {
+    let (_temp, path) = scratch();
+    let folder = hold(&path);
+    let name = OsStr::new("config");
+    let capture = folder.create_edit_stage(OsStr::new("capture")).expect("private capture");
+    create(&folder, "config", "original");
+    let admitted = folder.open_owned_admitted(name).expect("admit original file");
+    fs::write(path.join(name), b"changed").expect("edit existing file in place");
+
+    let result = folder.edit_owned_file(name, &admitted, (&capture, name), None, |mut file| {
+        let mut actual = Vec::new();
+        file.read_to_end(&mut actual)?;
+        Ok(actual == b"original")
+    });
+
+    assert!(matches!(result, Err(HeldEditError::Restored { .. })));
+    assert_eq!(text(&folder, "config").expect("read the restored file"), "changed");
+    assert!(capture.names().expect("list private capture").is_empty());
+}
+
+#[test]
+fn held_edit_keeps_the_capture_when_a_successor_takes_the_name() {
+    let (_temp, path) = scratch();
+    let folder = hold(&path);
+    let name = OsStr::new("config");
+    let stage = folder.create_edit_stage(OsStr::new("edit")).expect("private edit stage");
+    let staged = OsStr::new("staged");
+    create(&folder, "config", "original");
+    create(&stage, "staged", "replacement");
+    let admitted = folder.open_owned_admitted(name).expect("admit original file");
+
+    let result = folder.edit_owned_file(name, &admitted, (&stage, name), Some((&stage, staged)), |mut file| {
+        let mut actual = Vec::new();
+        file.read_to_end(&mut actual)?;
+        create(&folder, "config", "successor");
+        Ok(actual == b"original")
+    });
+
+    assert!(matches!(result, Err(HeldEditError::Parked { .. })));
+    assert_eq!(text(&folder, "config").expect("read the successor"), "successor");
+    assert_eq!(text(&stage, "config").expect("read the captured original"), "original");
+    assert_eq!(text(&stage, "staged").expect("read the staged replacement"), "replacement");
+}
+
+#[test]
+fn held_edit_publishes_the_completed_replacement_and_keeps_original() {
+    let (_temp, path) = scratch();
+    let folder = hold(&path);
+    let name = OsStr::new("config");
+    let stage = folder.create_edit_stage(OsStr::new("edit")).expect("private edit stage");
+    let staged = OsStr::new("staged");
+    create(&folder, "config", "original");
+    let mut replacement = stage.create(staged).expect("reserve the replacement");
+    replacement.write_all(b"replacement").expect("write the replacement");
+    replacement.sync_all().expect("sync the replacement");
+    drop(replacement);
+    let admitted = folder.open_owned_admitted(name).expect("admit original file");
+
+    let result = folder.edit_owned_file(name, &admitted, (&stage, name), Some((&stage, staged)), |mut file| {
+        let mut actual = Vec::new();
+        file.read_to_end(&mut actual)?;
+        Ok(actual == b"original")
+    });
+
+    assert_eq!(result.expect("publish the replacement"), Durability::Complete);
+    assert_eq!(text(&folder, "config").expect("read the replacement"), "replacement");
+    assert_eq!(text(&stage, "config").expect("read the captured original"), "original");
+    assert_eq!(stage.names().expect("list the retained capture"), [name.to_os_string()]);
 }
 
 #[cfg(unix)]

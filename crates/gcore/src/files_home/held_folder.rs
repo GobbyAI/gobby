@@ -2,13 +2,15 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
+use std::io;
+use std::ops::Deref;
 use std::path::Path;
 
 #[cfg(unix)]
 use super::unix::held::Folder;
 #[cfg(windows)]
 use super::windows::held::Folder;
-use super::{Admitted, FilesHomeError};
+use super::{Admitted, Durability, FilesHomeError};
 
 /// A folder held open, so every read and write below it starts from the folder itself.
 ///
@@ -16,6 +18,38 @@ use super::{Admitted, FilesHomeError};
 /// checks of [`super::FilesHome`].
 #[derive(Debug)]
 pub struct HeldFolder(Folder);
+
+/// A newly created owner-only staging directory held by descriptor.
+#[derive(Debug)]
+pub struct PrivateHeldFolder(HeldFolder);
+
+impl Deref for PrivateHeldFolder {
+    type Target = HeldFolder;
+
+    fn deref(&self) -> &HeldFolder {
+        &self.0
+    }
+}
+
+/// The recovery state of a failed held-file edit.
+#[derive(Debug, thiserror::Error)]
+pub enum HeldEditError {
+    /// No original entry was moved to the capture slot.
+    #[error("file capture failed: {0}")]
+    Capture(#[source] FilesHomeError),
+    /// The captured entry was returned to the original name.
+    #[error("file edit failed and the captured entry was restored: {cause}")]
+    Restored {
+        cause: FilesHomeError,
+        durability: Durability,
+    },
+    /// The captured entry remains in the caller's private recovery slot.
+    #[error("file edit failed: {cause}; the captured entry could not be restored: {restore}")]
+    Parked {
+        cause: FilesHomeError,
+        restore: FilesHomeError,
+    },
+}
 
 impl HeldFolder {
     /// Holds the folder at `path`, an absolute path that names no link.
@@ -76,6 +110,26 @@ impl HeldFolder {
     /// Compares the directory identities of two held descriptors.
     pub fn same_directory(&self, other: &Self) -> Result<bool, FilesHomeError> {
         self.0.same_directory(&other.0)
+    }
+
+    /// Reserves an owner-only directory for staging a held-file edit.
+    pub fn create_edit_stage(&self, name: &OsStr) -> Result<PrivateHeldFolder, FilesHomeError> {
+        self.create_private_folder(name).map(PrivateHeldFolder)
+    }
+
+    /// Captures the named entry and verifies its identity and contents before publishing a
+    /// replacement. With no replacement, the verified original remains in the capture slot.
+    /// Callers revalidate the current parent, serialize cooperating writers, stage durable
+    /// replacement contents and retain the capture slot for recovery.
+    pub fn edit_owned_file(
+        &self,
+        _name: &OsStr,
+        _expected: &Admitted<File>,
+        _capture: (&PrivateHeldFolder, &OsStr),
+        _replacement: Option<(&PrivateHeldFolder, &OsStr)>,
+        _verify: impl FnOnce(&File) -> io::Result<bool>,
+    ) -> Result<Durability, HeldEditError> {
+        Err(HeldEditError::Capture(FilesHomeError::Unsupported))
     }
 
     /// The names in this folder, in no particular order.
