@@ -1,6 +1,7 @@
 use super::*;
 use crate::nodes::registry::Registry;
 use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::write_fence::WriteFence;
 use std::sync::Arc;
 
 const PROJECT: &str = "d4000000-0000-4000-8000-000000000001";
@@ -15,7 +16,8 @@ fn nodes() -> anyhow::Result<HubNodes> {
             application_name: "gobby-workspace-merge-test".into(),
             acquire_timeout: Duration::from_secs(1),
         },
-    )?;
+    )?
+    .with_fence(WriteFence::new("workspace-merge-fixture", 1));
     Ok(HubNodes {
         db: Arc::new(db),
         registry: Registry::default(),
@@ -93,14 +95,13 @@ async fn workspace_merge_refuses_before_sending_when_node_is_offline() -> anyhow
 }
 
 #[test]
-fn workspace_merge_refuses_commit_ids_on_an_unmerged_reply() -> anyhow::Result<()> {
-    let reply = serde_json::from_value(serde_json::json!({
-        "outcome": "busy",
-        "merge_sha": MERGE_SHA,
-        "target_head_sha": TARGET_SHA,
-        "conflicted_files": [],
-        "dirty_paths": [],
-    }))?;
+fn workspace_merge_refuses_commit_ids_on_an_unmerged_reply() {
+    let reply = wire::MergeResult {
+        outcome: wire::MergeOutcome::Busy,
+        merge_sha: Some(MERGE_SHA.into()),
+        target_head_sha: Some(TARGET_SHA.into()),
+        conflicted_files: Vec::new(),
+        dirty_paths: Vec::new(),
+    };
     assert!(outcome(reply).is_none());
-    Ok(())
 }
