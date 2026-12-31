@@ -10,6 +10,7 @@ use std::path::Path;
 const LIST: &str = "/api/source-control/worktrees/operator";
 const STALE: &str = "/api/mcp/gobby-worktrees/tools/detect_stale_worktrees";
 const STATS: &str = "/api/mcp/gobby-worktrees/tools/get_worktree_stats";
+const CLEANUP: &str = "/api/mcp/gobby-worktrees/tools/cleanup_stale_worktrees";
 const WORKTREE: &str = "a3110000-0000-4000-8000-000000000003";
 const UNKNOWN: &str = "a3110000-0000-4000-8000-000000000099";
 const REMOTE: &str = "a3110000-0000-4000-8000-000000000098";
@@ -171,6 +172,12 @@ async fn help_and_usage_match_recorded_cli_without_requests() {
             "list_unknown_option",
             "stale_unknown_option",
             "stats_unknown_option",
+            "claim_unknown_option",
+            "cleanup_unknown_option",
+            "create_unknown_option",
+            "delete_unknown_option",
+            "release_unknown_option",
+            "sync_unknown_option",
         ] {
             let case = golden(name);
             let output = operator_dispatch::run(&case.invocation.argv, &context).await;
@@ -178,6 +185,152 @@ async fn help_and_usage_match_recorded_cli_without_requests() {
         }
     }
     assert!(daemon.requests().is_empty());
+}
+
+#[tokio::test]
+async fn cleanup_dry_run_queries_stale_worktrees_without_mutating() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
+    daemon.enqueue(
+        "POST",
+        STALE,
+        200,
+        json!({
+            "success": true, "result": {"stale_worktrees": [], "count": 0, "threshold_hours": 168}
+        }),
+    );
+
+    let case = golden("cleanup_dry_run");
+    let output = operator_dispatch::run(&case.invocation.argv, &context).await;
+    case.assert_output(output.exit, &output.stdout, &output.stderr);
+
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, STALE);
+    assert_eq!(requests[0].body.as_ref(), Some(&json!({"hours": 168})));
+}
+
+#[tokio::test]
+async fn cleanup_yes_sends_the_apply_request() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
+    daemon.enqueue(
+        "POST",
+        CLEANUP,
+        200,
+        json!({"success": true, "result": {"count": 1}}),
+    );
+
+    let case = golden("cleanup_stale");
+    let output = operator_dispatch::run(&case.invocation.argv, &context).await;
+    case.assert_output(output.exit, &output.stdout, &output.stderr);
+
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, CLEANUP);
+    assert_eq!(
+        requests[0].body.as_ref(),
+        Some(&json!({"hours": 168, "dry_run": false}))
+    );
+}
+
+#[tokio::test]
+async fn release_sync_and_delete_use_the_resolved_local_worktree() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
+    let lookup = format!("{LIST}?worktree_id={WORKTREE}");
+    let cases = [
+        (
+            "release_own_machine",
+            "release_worktree",
+            json!({"worktree_id": WORKTREE}),
+        ),
+        (
+            "sync_own_machine",
+            "sync_worktree",
+            json!({"worktree_id": WORKTREE, "source_branch": "synthetic-merge"}),
+        ),
+        (
+            "delete_own_machine",
+            "delete_worktree",
+            json!({"worktree_id": WORKTREE, "force": false}),
+        ),
+    ];
+
+    for (_, tool, _) in &cases {
+        let target = format!("/api/mcp/gobby-worktrees/tools/{tool}");
+        daemon.enqueue("GET", LIST, 200, json!({"worktree": row(home.path())}));
+        daemon.enqueue("POST", &target, 200, json!({"success": true}));
+    }
+    for (name, _, _) in &cases {
+        let case = golden(name);
+        let output = operator_dispatch::run(&case.invocation.argv, &context).await;
+        case.assert_output(
+            output.exit,
+            &output.stdout.replace(WORKTREE, "@uuid:1@"),
+            &output.stderr,
+        );
+    }
+
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 2 * cases.len());
+    for ((_, tool, body), pair) in cases.iter().zip(requests.chunks_exact(2)) {
+        assert_eq!(pair[0].target, lookup);
+        assert_eq!(
+            pair[1].target,
+            format!("/api/mcp/gobby-worktrees/tools/{tool}")
+        );
+        assert_eq!(pair[1].body.as_ref(), Some(body));
+    }
+}
+
+#[tokio::test]
+async fn create_sends_the_explicit_base_and_renders_the_recorded_json() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
+    let target = "/api/mcp/gobby-worktrees/tools/create_worktree";
+    let case = golden("create_local");
+    let fixture = case
+        .response
+        .stdout
+        .replace("@uuid:1@", WORKTREE)
+        .replace("@uuid:2@", PROJECT)
+        .replace("@root:cwd@", "/synthetic/project");
+    let reply: Value = serde_json::from_str(&fixture).expect("recorded create result");
+    daemon.enqueue(
+        "POST",
+        target,
+        200,
+        json!({"success": true, "result": reply}),
+    );
+
+    let output = operator_dispatch::run(&case.invocation.argv, &context).await;
+    let stdout = output
+        .stdout
+        .replace(WORKTREE, "@uuid:1@")
+        .replace(PROJECT, "@uuid:2@")
+        .replace("/synthetic/project", "@root:cwd@");
+    case.assert_output(output.exit, &stdout, &output.stderr);
+
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, target);
+    assert_eq!(
+        requests[0].body.as_ref(),
+        Some(&json!({
+            "branch_name": "synthetic-cli-branch",
+            "base_branch": "main",
+            "project_path": home.path(),
+        }))
+    );
 }
 
 #[tokio::test]
