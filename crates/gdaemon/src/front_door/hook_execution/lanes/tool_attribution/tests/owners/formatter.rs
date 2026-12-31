@@ -289,7 +289,8 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
             "the chain must retain the formatter marker"
         );
         assert_ne!(
-            shell.data["canonical_mixed_formatter_mutation"], true,
+            shell.data.get("canonical_mixed_formatter_mutation"),
+            Some(&json!(true)),
             "read-only neighbors must preserve formatter-only attribution"
         );
     }
