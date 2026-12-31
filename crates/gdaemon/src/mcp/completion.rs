@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use gobby_core::json::{COMPACT, Json, dumps};
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use gobby_core::tool_results::config::resolve;
@@ -219,23 +220,22 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             }
             OffloadDecision::Store(serialized) => {
                 let total = serialized.text.chars().count();
-                let saved = match input.scope.dispatch_project_id() {
-                    Some(project_id) => {
-                        let request = SaveRequest {
-                            project_id,
-                            session_id: input.scope.session_id(),
-                            server_name: server,
-                            tool_name: tool,
-                            content: &serialized.text,
-                            content_kind: serialized.content_kind,
-                            total_chars: total,
-                            chunk_chars: cfg.chunk_chars,
-                        };
-                        save(&self.pool, &request).await
-                    }
-                    None => Err(StoreError::EmptyProject),
+                let request = SaveRequest {
+                    // An operator may name no project; Python then stores under the global one.
+                    project_id: input
+                        .scope
+                        .dispatch_project_id()
+                        .or(input.scope.project_id())
+                        .unwrap_or(GLOBAL_PROJECT_ID),
+                    session_id: input.scope.session_id(),
+                    server_name: server,
+                    tool_name: tool,
+                    content: &serialized.text,
+                    content_kind: serialized.content_kind,
+                    total_chars: total,
+                    chunk_chars: cfg.chunk_chars,
                 };
-                match saved {
+                match save(&self.pool, &request).await {
                     Ok(stored) => {
                         let matches = match bounded_intent(input.intent) {
                             Some(intent) => self

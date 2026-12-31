@@ -41,20 +41,19 @@ fn python_reads(daemon: &GatewayHarness) -> usize {
 }
 
 /// `answer` with an offloaded result replaced by the complete stored one, whose row id differs
-/// between the daemons.
+/// between the daemons, and the project it is stored under. An answer that names no row stays as
+/// it is, so the comparison shows it.
 fn complete(daemon: &GatewayHarness, mut answer: Value) -> Value {
-    if answer["result"]["offloaded"] == true {
-        let id = answer["result"]["result_id"]
-            .as_str()
-            .expect("an offloaded result names its row")
-            .to_owned();
+    let id = answer["result"]["result_id"].as_str().map(str::to_owned);
+    if let Some(id) = id {
         let rows = daemon.query(
-            "SELECT content FROM tool_results WHERE id::text = $1",
+            "SELECT content, project_id::text FROM tool_results WHERE id::text = $1",
             &[&id],
         );
         assert_eq!(rows.len(), 1);
         answer["result"] = serde_json::from_str(&rows[0].get::<_, String>(0))
             .expect("the stored result is complete JSON");
+        answer["stored_under"] = json!(rows[0].get::<_, String>(1));
     }
     answer
 }

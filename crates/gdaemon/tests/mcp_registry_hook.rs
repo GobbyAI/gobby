@@ -989,9 +989,16 @@ async fn the_machine_id_tool_reads_the_served_homes_file() {
         call().await.expect("a machine id"),
         json!({"success": true, "machine_id": MACHINE})
     );
+    const FAILED: &str = "Failed to retrieve or create machine ID: ";
+    std::fs::write(&file, "7".repeat(4097)).expect("an oversized machine id");
+    assert!(execution_error(call().await).starts_with(FAILED));
     std::fs::remove_file(&file).expect("remove the machine id");
+    let made = std::process::Command::new("mkfifo").arg(&file).status();
+    assert!(made.expect("mkfifo").success());
+    assert!(execution_error(call().await).starts_with(FAILED));
+    std::fs::remove_file(&file).expect("remove the pipe");
     std::fs::create_dir(&file).expect("an unreadable machine id");
-    assert!(execution_error(call().await).starts_with("Failed to retrieve or create machine ID: "));
+    assert!(execution_error(call().await).starts_with(FAILED));
 }
 
 fn serve_deps(services: &mut Extensions) -> ServeDeps<'_> {
