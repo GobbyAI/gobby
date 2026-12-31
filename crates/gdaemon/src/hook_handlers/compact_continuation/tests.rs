@@ -797,6 +797,110 @@ fn restart_recovers_dead_dispatch_and_unconfirmed_compact_without_a_draft() -> a
     Ok(())
 }
 
+/// #27667: every worker start resumes again, so one owner must type one attempt once.
+#[test]
+fn repeated_resumes_by_one_owner_submit_an_attempt_once() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_sessions::handoff_dispatch::ClaimSite;
+    use gobby_terminals::family::{RouteLatch, WsRoutes};
+    use tokio::sync::Notify;
+
+    use crate::hook_handoff_delivery::{
+        ContinuationTarget, Owner as DeliveryOwner, StagedDelivery,
+        boundary::BoundaryBinding,
+        command::{CompactComposer, Renewal, Submission},
+    };
+
+    #[derive(Default)]
+    struct Composer {
+        submissions: AtomicUsize,
+        submitted: Notify,
+    }
+
+    impl CompactComposer for Arc<Composer> {
+        fn renew(&self) -> BoxFut<'_, Renewal> {
+            Box::pin(async { Renewal::Renewed })
+        }
+
+        fn has_exact_command<'a>(&'a self, _: &'a str) -> BoxFut<'a, bool> {
+            Box::pin(async { true })
+        }
+
+        fn prepare<'a>(&'a self, _: &'a str) -> BoxFut<'a, bool> {
+            Box::pin(async { false })
+        }
+
+        fn wipe(&self) -> BoxFut<'_, bool> {
+            Box::pin(async { false })
+        }
+
+        fn submit<'a>(&'a self, _: &'a str, _: bool) -> BoxFut<'a, Submission> {
+            Box::pin(async move {
+                self.submissions.fetch_add(1, Ordering::SeqCst);
+                self.submitted.notify_one();
+                Submission::Submitted
+            })
+        }
+    }
+
+    with_fixture(async move |fixture| {
+        seed_compact_attempt(&fixture).await?;
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE sessions SET source = 'claude' WHERE id = $1",
+                &[&SESSION],
+            )
+            .await?;
+        let composer = Arc::new(Composer::default());
+        let latch = RouteLatch::new(RouteBackend::Native, WsRoutes::Registered)?;
+        let owner = DeliveryOwner::bind(&latch).expect("fixture native owner");
+        let continuation = Arc::new(fixture.owner(&Arc::new(Ports::default())));
+        // The first two rounds race for one staged attempt; the third finds it dispatched.
+        for wait in [false, true, false] {
+            owner
+                .resume(
+                    &fixture.pool,
+                    SCOPE.machine_id,
+                    None,
+                    |session_id, attempt_id| {
+                        let composer = composer.clone();
+                        std::future::ready(Some(StagedDelivery {
+                            binding: BoundaryBinding {
+                                session_id,
+                                machine_id: SCOPE.machine_id,
+                                project_id: Some(SCOPE.project_id),
+                                source: "claude".into(),
+                                external_id: SESSION.to_string(),
+                                process: None,
+                            },
+                            attempt_id,
+                            site: ClaimSite::Stop,
+                            composer: async move { Some(composer) },
+                            observe_boundary: std::future::pending(),
+                            agy_observer: None,
+                            codex_readiness: None,
+                            continuation_owner: continuation.clone(),
+                            continuation_target: |_| async { None::<ContinuationTarget> },
+                            transcripts: None,
+                        }))
+                    },
+                )
+                .await?;
+            if wait {
+                tokio::time::timeout(Duration::from_secs(5), composer.submitted.notified()).await?;
+            }
+        }
+        owner.stop().await;
+        assert_eq!(composer.submissions.load(Ordering::SeqCst), 1);
+        Ok(())
+    })
+}
+
 #[derive(Clone, Copy)]
 enum AgyCompactOutcome {
     Boundary,
