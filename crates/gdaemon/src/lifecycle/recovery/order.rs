@@ -471,6 +471,15 @@ impl RecoveryDriver {
                             arm_restart_policy(wake_host.as_deref(), &order, slot).await;
                         }
                         Ran::Native(_) => self.fail(&mut order, slot, WRONG_OUTPUT),
+                        // As in Python, a Dream reconcile that ran and failed degrades memory
+                        // and the start still becomes ready. An unproven owner still blocks.
+                        Ran::Failed(reason)
+                            if slot == RecoverySlot::MemoryDreamReconcile
+                                && self.registration_for(slot).is_some()
+                                && self.proved_startup_skips(slot, session) =>
+                        {
+                            self.fail_slot(order.n, slot, &reason);
+                        }
                         Ran::Failed(reason) => self.fail(&mut order, slot, &reason),
                         Ran::Skipped => self.progress.publish(order.n, slot),
                     }
