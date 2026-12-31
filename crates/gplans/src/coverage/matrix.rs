@@ -50,7 +50,7 @@ pub fn evaluate_coverage_matrix(
         .collect();
     let hashes: BTreeMap<_, _> = items
         .iter()
-        .map(|(key, hash)| (*key, hash.as_str()))
+        .map(|(plan_key, hash)| (*plan_key, (*plan_key, hash.as_str())))
         .collect();
     let mut seen = BTreeSet::new();
     let mut rows = Vec::new();
@@ -58,9 +58,9 @@ pub fn evaluate_coverage_matrix(
         let section = field(row, "section_id");
         let item = field(row, "item_id");
         let node = field(row, "plan_node_hash");
-        let status = match hashes.get_key_value(&(section.as_ref(), item.as_ref())) {
-            Some((&key, &expected)) => {
-                seen.insert(key);
+        let status = match hashes.get(&(section.as_ref(), item.as_ref())) {
+            Some(&(plan_key, expected)) => {
+                seen.insert(plan_key);
                 match row["status"].as_str().unwrap_or_default() {
                     status @ ("covered" | "deferred" | "missing" | "invalid")
                         if node == expected =>
