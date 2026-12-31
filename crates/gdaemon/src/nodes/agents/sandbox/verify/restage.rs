@@ -2,26 +2,11 @@ use std::io::{self, Write};
 
 use super::{
     BUNDLED_RUNNER, CONTENT_MANIFEST_NAME, PROXY_PATCHES, Path, PermissionsExt, SRT_RELEASE,
-    SandboxError, Value, fs, install_root, lockout, read_json, receipt_fields, sha256_hex,
-    string_map, verify_locked, verify_node_health, verify_protected_content,
-    verify_proxy_patch_with, verify_srt_content, with_install_lock,
+    SandboxError, Value, fs, lockout, read_json, receipt_fields, sha256_hex, string_map,
+    verify_node_health, verify_protected_content, verify_proxy_patch_with, verify_srt_content,
 };
 
-pub(crate) fn restage_srt_installation(home: &Path) -> Result<(), SandboxError> {
-    let root = install_root(home);
-    with_install_lock(&root, || match verify_locked(&root) {
-        Ok(_) => Ok(()),
-        Err(original) => {
-            if restage_runner(&root)? {
-                verify_locked(&root).map(|_| ())
-            } else {
-                Err(original)
-            }
-        }
-    })
-}
-
-fn restage_runner(root: &Path) -> Result<bool, SandboxError> {
+pub(super) fn restage_runner(root: &Path) -> Result<bool, SandboxError> {
     let failed = |_| lockout("failed to restage the managed SRT runner");
     if sha256_hex(BUNDLED_RUNNER) != SRT_RELEASE.runner_sha256 {
         return Err(lockout("bundled SRT runner checksum mismatch"));
@@ -66,9 +51,13 @@ fn restage_runner(root: &Path) -> Result<bool, SandboxError> {
     }
 
     manifest_data.insert("runner.mjs".to_owned(), sha256_hex(&old_runner));
-    verify_proxy_patch_with(root, PROXY_PATCHES)?;
-    verify_srt_content(root, &manifest_data)?;
-    verify_protected_content(root, &manifest_data)?;
+    if verify_proxy_patch_with(root, PROXY_PATCHES)
+        .and_then(|()| verify_srt_content(root, &manifest_data))
+        .and_then(|()| verify_protected_content(root, &manifest_data))
+        .is_err()
+    {
+        return Ok(false);
+    }
     verify_node_health()?;
 
     manifest_data.insert(
@@ -113,7 +102,7 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
 
-    use super::super::{build_srt_content_manifest, walk};
+    use super::super::{acquire::install_srt, build_srt_content_manifest, install_root, walk};
     use super::*;
 
     struct Fixture {
@@ -169,7 +158,7 @@ mod tests {
         let proxy = root.join(PROXY_PATCHES[0].0);
         let proxy_inode = fs::metadata(&proxy)?.ino();
         let runner_inode = fs::metadata(&runner)?.ino();
-        restage_srt_installation(fixture.home.path())?;
+        install_srt(fixture.home.path())?;
         assert_eq!(fs::read(&runner)?, BUNDLED_RUNNER);
         assert_ne!(fs::metadata(&runner)?.ino(), runner_inode);
         assert_eq!(fs::metadata(&proxy)?.ino(), proxy_inode);
@@ -177,12 +166,7 @@ mod tests {
 
         fs::set_permissions(&proxy, fs::Permissions::from_mode(0o644))?;
         let runner_inode = fs::metadata(&runner)?.ino();
-        let refusal = restage_srt_installation(fixture.home.path()).unwrap_err();
-        assert!(
-            refusal
-                .to_string()
-                .contains("managed SRT content is writable")
-        );
+        assert!(!restage_runner(root)?);
         assert_eq!(fs::metadata(&runner)?.ino(), runner_inode);
         assert_eq!(fs::metadata(&proxy)?.mode() & 0o777, 0o644);
         Ok(())

@@ -1,8 +1,7 @@
 //! Managed SRT install verification (plan 2.5; Python `verify_srt_installation_locked`).
 //!
-//! The daemon verifies the pinned install that `gobby install` placed and never
-//! installs it. Every check refuses with the Python lockout text, so a drifted
-//! install stops every managed launch rather than running unverified bytes.
+//! Managed launches verify the pinned install under the same lock used by the
+//! local-operator installer. Drift stops launch until the installer repairs it.
 
 use super::runtime::{SRT_VERSION, SandboxError, SrtInstallation};
 use crate::nodes::agents::sandbox::paths;
@@ -23,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) mod acquire;
 pub(super) mod restage;
 
 /// Upper bound on the `node --version` probe. The probe runs under the shared install lock.
@@ -204,6 +204,12 @@ pub(crate) fn read_srt_status(gobby_home: &Path) -> DependencyStatus {
 }
 
 fn verify_locked(root: &Path) -> Result<SrtInstallation, SandboxError> {
+    let (root, runner) = verify_tree(root)?;
+    let node = verify_node_health()?;
+    Ok(SrtInstallation { root, node, runner })
+}
+
+fn verify_tree(root: &Path) -> Result<(PathBuf, PathBuf), SandboxError> {
     let version = SRT_RELEASE.version;
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let runner = root.join("runner.mjs");
@@ -258,12 +264,7 @@ fn verify_locked(root: &Path) -> Result<SrtInstallation, SandboxError> {
     verify_proxy_patch_with(&root, PROXY_PATCHES)?;
     verify_srt_content(&root, &manifest)?;
     verify_protected_content(&root, &manifest)?;
-    let node = verify_node_health()?;
-    Ok(SrtInstallation {
-        root: root.clone(),
-        node,
-        runner: fs::canonicalize(&runner).unwrap_or(runner),
-    })
+    Ok((root, fs::canonicalize(&runner).unwrap_or(runner)))
 }
 
 fn receipt_fields() -> [(&'static str, &'static str); 11] {
