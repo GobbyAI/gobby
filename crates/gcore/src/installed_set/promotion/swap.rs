@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -11,12 +11,13 @@ use super::bundle::NODE_BUNDLE_MEMBERS;
 use super::generations::{GenerationLock, promotion_refusal};
 use super::release::native::probe_native_version;
 use super::release::{
-    ReleaseIdentity, open_regular, recheck_component_release, write_release_identity,
+    ReleaseIdentity, file_digest, open_regular, recheck_component_release, write_release_identity,
 };
 use super::stage::{COMPANION_MEMBERS, StagedCandidate, StagingDirectory, verify_signed_digest};
 use super::stamps::write_stamp;
 use super::trust::trusted_bin_dir;
 use crate::installed_set::{SET_MEMBERS, native_bin_name};
+use crate::pid_file::platform::open_regular_read;
 use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 
 #[cfg(test)]
@@ -44,8 +45,74 @@ pub struct ComponentSwapRequest<'a> {
     pub source_commit: Option<&'a str>,
 }
 
-/// Promote one companion under the generation lock, then settle its source-hash
-/// and version stamps under the same lock. The `gobby` alias is not written here.
+const CLIENT_ALIAS: &str = "gobby";
+const CLIENT_ALIAS_SOURCE: &str = ".gobby-source-sha256";
+/// A hex SHA-256 digest and its line ending, `\r\n` at most.
+const CLIENT_ALIAS_SOURCE_BYTES: u64 = 66;
+
+fn client_alias_source(bin_dir: &Path) -> io::Result<Option<String>> {
+    let stamp_error =
+        |error: io::Error| io::Error::new(error.kind(), format!("{CLIENT_ALIAS_SOURCE}: {error}"));
+    // The naming cutover writes this stamp when it first publishes the alias.
+    let path = bin_dir.join(CLIENT_ALIAS_SOURCE);
+    let file = match open_regular_read(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(stamp_error(error)),
+    };
+    // Judge the opened file, so a replaced path cannot change what is read.
+    require_owner_controlled(&file.metadata()?, false, 0o022).map_err(stamp_error)?;
+    let mut contents = String::new();
+    file.take(CLIENT_ALIAS_SOURCE_BYTES + 1)
+        .read_to_string(&mut contents)
+        .map_err(stamp_error)?;
+    let digest = contents.trim();
+    if contents.len() as u64 > CLIENT_ALIAS_SOURCE_BYTES
+        || digest.len() != 64
+        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{CLIENT_ALIAS_SOURCE}: expected a SHA-256 digest"),
+        ));
+    }
+    Ok(Some(digest.to_owned()))
+}
+
+/// Before the naming cutover only `gclient` is required. Afterward the alias
+/// must have the expected source stamp and match the installed signed executable.
+pub fn client_alias_matches_source(bin_dir: &Path, artifact_sha256: &str) -> bool {
+    // Route invalid installations through the existing promotion path for a diagnostic.
+    check_client_alias_source(bin_dir, artifact_sha256).unwrap_or(false)
+}
+
+fn check_client_alias_source(bin_dir: &Path, artifact_sha256: &str) -> io::Result<bool> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let bin_dir = trusted_bin_dir(bin_dir)?;
+    let _lock = GenerationLock::acquire(&bin_dir)?;
+    let Some(digest) = client_alias_source(&bin_dir)? else {
+        return Ok(true);
+    };
+    if digest != artifact_sha256 {
+        return Ok(false);
+    }
+
+    let alias = bin_dir.join(native_bin_name(CLIENT_ALIAS));
+    let client = bin_dir.join(native_bin_name("gclient"));
+    for path in [&alias, &client] {
+        let metadata = fs::symlink_metadata(path)?;
+        require_owner_controlled(&metadata, false, 0o022)?;
+        #[cfg(unix)]
+        if metadata.mode() & 0o100 == 0 {
+            return Ok(false);
+        }
+    }
+    Ok(file_digest(&alias)? == file_digest(&client)?)
+}
+
+/// Promote one companion and settle its source-hash and version under the generation lock.
 pub fn swap_staged_component(request: ComponentSwapRequest<'_>) -> SwapReport {
     swap_component_with(request, super::release::native::probe_native_version)
 }
@@ -54,7 +121,8 @@ fn swap_component_with(
     request: ComponentSwapRequest<'_>,
     probe_version: impl Fn(&Path) -> Option<String>,
 ) -> SwapReport {
-    swap_component_settled(request, probe_version, || Ok(()))
+    swap_component_locked(request, probe_version, true, || Ok(()))
+        .unwrap_or_else(SwapReport::preparation_failed)
 }
 
 /// Promote one companion like `swap_staged_component`, then run `settle` under the same lock
@@ -65,15 +133,15 @@ pub(super) fn swap_component_settled(
     probe_version: impl Fn(&Path) -> Option<String>,
     settle: impl FnOnce() -> io::Result<()>,
 ) -> SwapReport {
-    match swap_component_locked(request, probe_version, settle) {
-        Ok(report) => report,
-        Err(cause) => SwapReport::preparation_failed(cause),
-    }
+    // Restore settles the alias from its selected generation.
+    swap_component_locked(request, probe_version, false, settle)
+        .unwrap_or_else(SwapReport::preparation_failed)
 }
 
 fn swap_component_locked(
     request: ComponentSwapRequest<'_>,
     probe_version: impl Fn(&Path) -> Option<String>,
+    refresh_client_alias: bool,
     settle: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<SwapReport> {
     let bin_dir = trusted_bin_dir(request.bin_dir)?;
@@ -106,6 +174,8 @@ fn swap_component_locked(
     let receipt = recheck_component_release(name, &source, &bin_dir, receipt, probe_version)
         .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
     check_component_stage(&bin_dir, directory, &source, staged)?;
+    let refresh_alias =
+        refresh_client_alias && name == "gclient" && client_alias_source(&bin_dir)?.is_some();
     let mut progress = PromotionProgress::retain_with_lock(lock, &[name], 1)?;
 
     let mut report = SwapReport::default();
@@ -126,10 +196,11 @@ fn swap_component_locked(
             "{name}: could not write new release receipt: {error}"
         ));
     }
+    let source_stamp = format!("{}\n", staged.artifact_sha256);
     let settled = write_stamp(
         &bin_dir,
         &format!(".{name}-source-sha256"),
-        format!("{}\n", staged.artifact_sha256).as_bytes(),
+        source_stamp.as_bytes(),
     )
     .and_then(|()| {
         write_stamp(
@@ -138,7 +209,16 @@ fn swap_component_locked(
             format!("{}\n", staged.version).as_bytes(),
         )
     })
-    .and_then(|()| settle());
+    .and_then(|()| {
+        if refresh_alias {
+            install_binary_link(&bin_dir, CLIENT_ALIAS, &source, |from, to| {
+                check_component_stage(&bin_dir, directory, from, staged)?;
+                fs::rename(from, to)
+            })?;
+            write_stamp(&bin_dir, CLIENT_ALIAS_SOURCE, source_stamp.as_bytes())?;
+        }
+        settle()
+    });
     if let Err(cause) = settled {
         report.failure = Some(SwapFailure::Settlement {
             unsettled: vec![name],
@@ -609,18 +689,7 @@ fn replace_binary(
         Err(error) => return Err(error),
     }
 
-    // Install a second name of the staged inode, never the stage itself: a probed stage path
-    // must still exist for a deferred exec scan. One fresh inode replaces the installed name.
-    let name = native_bin_name(member);
-    let link = bin_dir.join(format!(".{name}-install-{}", uuid::Uuid::new_v4().simple()));
-    let installed = fs::hard_link(staged, &link).and_then(|()| {
-        rename(&link, &bin_dir.join(&name)).inspect_err(|_| {
-            if let Err(error) = fs::remove_file(&link) {
-                tracing::warn!(error_kind = ?error.kind(), "could not remove install link");
-            }
-        })
-    });
-    if let Err(replace) = installed {
+    if let Err(replace) = install_binary_link(bin_dir, member, staged, rename) {
         if let Some(backup) = backup
             && let Err(restore) = fs::rename(backup.path().join("receipt"), &receipt)
         {
@@ -632,6 +701,23 @@ fn replace_binary(
         return Err(replace);
     }
     Ok(())
+}
+
+fn install_binary_link(
+    bin_dir: &Path,
+    member: &str,
+    staged: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // Keep the probed stage path for a deferred exec scan on macOS.
+    let name = native_bin_name(member);
+    let link = bin_dir.join(format!(".{name}-install-{}", uuid::Uuid::new_v4().simple()));
+    fs::hard_link(staged, &link)?;
+    rename(&link, &bin_dir.join(&name)).inspect_err(|_| {
+        if let Err(error) = fs::remove_file(&link) {
+            tracing::warn!(error_kind = ?error.kind(), "could not remove install link");
+        }
+    })
 }
 
 pub(super) fn require_regular_stage(staged: &Path) -> io::Result<()> {
