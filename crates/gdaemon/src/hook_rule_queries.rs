@@ -7,9 +7,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use gobby_agents::run_store::RunCandidateRead;
-use gobby_agents::runs::RunReadError;
 use gobby_agents::runs::store::HubRuns;
+use gobby_agents::runs::{RunReadError, RunRowRead};
 use gobby_core::deployment::resolve_user_path;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_sessions::model::SessionRow;
@@ -238,7 +237,7 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || local_project_identity(Path::new(&path)))
                 .await
-                .map_err(|_| HelperError::Exception)
+                .map_err(|_| HelperError::Exception)?
         })
     }
 
@@ -255,31 +254,44 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
     }
 }
 
-fn local_project_identity(path: &Path) -> Option<Map<String, Value>> {
+fn local_project_identity(path: &Path) -> Result<Option<Map<String, Value>>, HelperError> {
     const MAX_MARKER_BYTES: usize = 1024 * 1024;
 
     let resolved = resolve_user_path(path);
-    let marker = resolved
+    let Some(marker) = resolved
         .ancestors()
         .map(|dir| dir.join(".gobby/project.json"))
-        .find(|marker| marker.exists())?;
+        .find(|marker| marker.exists())
+    else {
+        return Ok(None);
+    };
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     options.custom_flags(libc::O_NONBLOCK);
-    let file = options.open(marker).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+    let Ok(file) = options.open(marker) else {
+        return Ok(None);
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(None);
     }
     let mut bytes = Vec::new();
-    file.take((MAX_MARKER_BYTES + 1) as u64)
+    if file
+        .take((MAX_MARKER_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > MAX_MARKER_BYTES {
-        return None;
+        .is_err()
+    {
+        return Ok(None);
     }
-    let mut marker: Map<String, Value> = serde_json::from_slice(&bytes).ok()?;
-    Some(
+    // A rejected read must stop project selection before it can use the parent.
+    if bytes.len() > MAX_MARKER_BYTES {
+        return Err(HelperError::Exception);
+    }
+    let contents = std::str::from_utf8(&bytes).map_err(|_| HelperError::Exception)?;
+    let Ok(mut marker) = serde_json::from_str::<Map<String, Value>>(contents) else {
+        return Ok(None);
+    };
+    Ok(Some(
         ["id", "project_id"]
             .into_iter()
             .filter_map(|key| match marker.remove(key) {
@@ -287,7 +299,7 @@ fn local_project_identity(path: &Path) -> Option<Map<String, Value>> {
                 _ => None,
             })
             .collect(),
-    )
+    ))
 }
 
 /// Task helper host for one pass.
