@@ -9,7 +9,7 @@ use gobby_core::child::{
     LookupMode, RunOutcome, RunSpec,
 };
 use gobby_core::dependencies::{ocr_dependency_status, DependencyOptions, DependencyState};
-use gobby_core::files_home::HeldFolder;
+use gobby_core::files_home::held_folder::HeldFolder;
 use gobby_core::version_pins::{OCR_PACKAGE, OCR_VERSION};
 
 use super::{failure, OperatorContext, OperatorOutput};
@@ -111,8 +111,8 @@ fn run_npm<'a>(npm: &OsStr, cwd: &Path, args: impl IntoIterator<Item = &'a str>)
 
 fn defer_self_update() -> Result<()> {
     let home = std::env::home_dir().context("cannot determine the user home directory")?;
-    let home = HeldFolder::hold(&home)?;
-    let directory = home.create_folder(OsStr::new(".opencodereview"))?;
+    let directory_name = OsStr::new(".opencodereview");
+    let directory = HeldFolder::hold(&home)?.create_folder(directory_name)?;
     let stamp = OsStr::new("last-update-check");
     let staged_name = format!(".last-update-check-{}", uuid::Uuid::new_v4());
     let staged = OsStr::new(&staged_name);
@@ -125,9 +125,10 @@ fn defer_self_update() -> Result<()> {
         .set_modified(timestamp);
     let result = file.set_times(times);
     drop(file);
-    let result = result
-        .map_err(Into::into)
-        .and_then(|()| directory.replace_staged_file(&directory, staged, stamp));
+    let result = result.map_err(Into::into).and_then(|()| {
+        let current = HeldFolder::hold(&home)?.folder(directory_name)?;
+        directory.replace_staged_file(&current, staged, stamp)
+    });
     if result.is_err() {
         let _ = directory.remove(staged);
     }
