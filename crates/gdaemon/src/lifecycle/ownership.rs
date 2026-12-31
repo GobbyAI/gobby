@@ -60,10 +60,12 @@ const PENDING_INTERACTION: &[OwnerKey] = &[
 /// Production claims are contributed by the cuts that transfer ownership.
 pub const OWNER_TABLE: &[OwnerRow] = &[
     OwnerRow {
-        keys: &[
-            OwnerKey::Start(StartEntry::McpConnections),
-            OwnerKey::PeriodicStep("mcp-oauth-keepalive"),
-        ],
+        keys: &[OwnerKey::Start(StartEntry::McpConnections)],
+        family: "mcp-operations",
+        cut: crate::mcp::runtime::external_owner,
+    },
+    OwnerRow {
+        keys: &[OwnerKey::PeriodicStep(natives::MCP_OAUTH_KEEPALIVE_STEP)],
         family: "mcp-operations",
         cut: crate::mcp::runtime::external_owner,
     },
