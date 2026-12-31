@@ -914,6 +914,8 @@ async fn mark_had_edits(tx: &Transaction<'_>, session: Uuid, project: Uuid) -> a
 }
 
 async fn committed_after(reads: &dyn FactReads, root: &str, path: &str, event_time: f64) -> bool {
+    #[cfg(test)]
+    pause::at(pause::Point::HistoryRead).await;
     let args = [
         "--literal-pathspecs",
         "log",

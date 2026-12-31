@@ -865,6 +865,42 @@ async fn claimed_edit(fixture: &Fixture) -> Result<HookEvent> {
 }
 
 #[tokio::test]
+async fn git_history_wait_does_not_hold_a_pool_connection() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let hook = claimed_edit(&fixture).await?;
+    let task = TASK.to_string();
+    let mut variables = fixture.variables(SESSION).await?;
+    variables["task_selection_history"] =
+        json!([{"epoch": "1970-01-01T00:01:40.000000", "task_id": task}]);
+    fixture.seed(SESSION, &variables).await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+
+    let (parked, result) = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::pause::while_parked(
+            super::pause::Point::HistoryRead,
+            owner.record_file_mutation(fixture.scope(), &hook, true),
+            async {
+                let pool = fixture.pool.status();
+                assert_eq!(
+                    pool.size - pool.available,
+                    0,
+                    "pool slots held during Git history"
+                );
+                Ok(())
+            },
+        ),
+    )
+    .await
+    .context("the attribution must answer within its delivery envelope")??;
+    assert!(parked, "the new path must be checked against Git history");
+    result?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(stored["task_edited_files"][&task], json!(["ours.rs"]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_claim_locked_past_the_first_wait_keeps_the_structured_edit() -> Result<()> {
     let fixture = Fixture::new().await?;
     let hook = claimed_edit(&fixture).await?;
