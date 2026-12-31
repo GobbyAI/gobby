@@ -19,13 +19,17 @@
 #![cfg(unix)]
 
 use super::*;
+use gobby_core::config::hook_inbox::BarrierTiming;
 use gobby_core::{
     family::{FamilyContext, lifecycle::SpawnKind},
     recovery_step::{NativeRecoveryStep, StepInput, StepOutput},
 };
-use gobby_daemon::hook_inbox_drain::{BARRIER_BUDGET, BARRIER_HARD_LIMIT, BARRIER_POLL};
 use std::{sync::mpsc, time::Instant};
 use tokio::sync::Semaphore;
+
+const BARRIER_BUDGET: Duration = Duration::from_secs(5);
+const BARRIER_HARD_LIMIT: Duration = Duration::from_secs(60);
+const BARRIER_POLL: Duration = Duration::from_millis(50);
 
 /// Longest any row waits on a barrier before failing instead of hanging.
 const GUARD: Duration = Duration::from_secs(30);
@@ -640,9 +644,10 @@ fn stop_reports_a_pass_it_could_not_end() {
 fn recovery_step_runs_the_barrier() {
     let Some(hub) = hub() else { return };
     let runtime = runtime();
-    assert_eq!(BARRIER_BUDGET, Duration::from_secs(5));
-    assert_eq!(BARRIER_HARD_LIMIT, Duration::from_secs(60));
-    assert_eq!(BARRIER_POLL, Duration::from_millis(50));
+    let timing = BarrierTiming::resolve(|_| None).expect("valid barrier defaults");
+    assert_eq!(timing.budget, BARRIER_BUDGET);
+    assert_eq!(timing.hard_limit, BARRIER_HARD_LIMIT);
+    assert_eq!(timing.poll, BARRIER_POLL);
     let inbox = Inbox::new();
     inbox.put(&residue_id("held"), &hook(LOCAL));
     let lock = hold_drain_lock(&inbox);

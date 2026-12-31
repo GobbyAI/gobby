@@ -96,6 +96,32 @@ const BUDGET: Duration = Duration::from_secs(20);
 const JOB_STATUS: &str = "/api/memories/graph/rebuild/status";
 const SCROLL_FIXTURE_KEY: &str = "test-scroll-key";
 const SCROLL_REDIRECT: &str = "/fixture/empty-scroll";
+const LESSON_BACKFILL: &str = "/api/memories/backfill-unscoped-lessons";
+const BACKFILL_SEED: &str = r#"
+    INSERT INTO projects (id, name, deleted_at) VALUES
+        ('84422e6b-44c2-443a-a263-93ad18a93bbd', 'Backfill owner', NULL),
+        ('773304b9-2156-4146-83c2-0479d99b5371', 'Other owner', NULL),
+        ('00000000-0000-4000-8000-0000000000d1', 'Deleted owner', now());
+    INSERT INTO memories (id, project_id, content, memory_type, tags, updated_at)
+    SELECT gen_random_uuid(), '84422e6b-44c2-443a-a263-93ad18a93bbd',
+        'eligible ' || n, 'pattern', '["review-lesson","confirmed","preserve-me"]'::jsonb,
+        '2020-01-01T00:00:00Z'::timestamptz
+    FROM generate_series(1, 51) AS numbered(n);
+    INSERT INTO memories (id, project_id, content, memory_type, tags, is_global, deleted_at, updated_at)
+    SELECT gen_random_uuid(), owner::uuid, content, kind, tags::jsonb, is_global,
+        CASE WHEN hidden THEN now() ELSE NULL END, '2020-01-01T00:00:00Z'::timestamptz
+    FROM (VALUES
+        ('84422e6b-44c2-443a-a263-93ad18a93bbd', 'own global', 'pattern', '["review-lesson","confirmed"]', true, false),
+        ('773304b9-2156-4146-83c2-0479d99b5371', 'foreign local', 'pattern', '["review-lesson","confirmed"]', false, false),
+        ('84422e6b-44c2-443a-a263-93ad18a93bbd', 'path scoped', 'pattern', '["review-lesson","confirmed","path:"]', false, false),
+        ('84422e6b-44c2-443a-a263-93ad18a93bbd', 'already stamped', 'pattern', '["review-lesson","confirmed","scope:unscoped"]', false, false),
+        ('84422e6b-44c2-443a-a263-93ad18a93bbd', 'plan domain', 'pattern', '["review-lesson","confirmed","lesson-domain:plan"]', false, false),
+        ('84422e6b-44c2-443a-a263-93ad18a93bbd', 'unconfirmed', 'pattern', '["review-lesson"]', false, false),
+        ('84422e6b-44c2-443a-a263-93ad18a93bbd', 'not a lesson', 'pattern', '["confirmed"]', false, false),
+        ('84422e6b-44c2-443a-a263-93ad18a93bbd', 'wrong type', 'fact', '["review-lesson","confirmed"]', false, false),
+        ('84422e6b-44c2-443a-a263-93ad18a93bbd', 'hidden lesson', 'pattern', '["review-lesson","confirmed"]', false, true)
+    ) AS cases(owner, content, kind, tags, is_global, hidden);
+"#;
 
 struct NoPublisher;
 
@@ -295,6 +321,121 @@ async fn request_as(
         .await
         .expect("read maintenance response");
     (parts.status, serde_json::from_slice(&bytes).ok())
+}
+
+#[tokio::test]
+async fn backfill_stamps_only_eligible_lessons_and_journals_actual_changes() {
+    let db = database().await;
+    execute(&db, BACKFILL_SEED).await;
+    let (router, context) = fixture(&db, None).await;
+    let before = backfill_state(&context).await;
+    let scoped = format!("{LESSON_BACKFILL}?project_id={PROJECT}");
+
+    let (status, _) = request_as(&router, Method::POST, &scoped, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for (selector, expected) in [
+        ("", StatusCode::UNPROCESSABLE_ENTITY),
+        ("not-a-uuid", StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            "00000000-0000-4000-8000-0000000000d0",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "00000000-0000-4000-8000-0000000000d1",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let path = format!("{LESSON_BACKFILL}?project_id={selector}");
+        assert_eq!(post(&router, &path).await.0, expected, "{selector}");
+    }
+    assert_eq!(backfill_state(&context).await, before);
+
+    execute(
+        &db,
+        "CREATE FUNCTION reject_backfill_ledger() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'fixture ledger refusal'; END;
+         $$;
+         CREATE TRIGGER reject_backfill_ledger BEFORE INSERT ON embedding_projection_changes
+             FOR EACH ROW EXECUTE FUNCTION reject_backfill_ledger();",
+    )
+    .await;
+    let (status, body) = post(&router, &scoped).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        body,
+        Some(json!({"detail": "Review lesson backfill failed"}))
+    );
+    assert_eq!(backfill_state(&context).await, before);
+    execute(
+        &db,
+        "DROP TRIGGER reject_backfill_ledger ON embedding_projection_changes;
+         DROP FUNCTION reject_backfill_ledger();",
+    )
+    .await;
+
+    assert_eq!(
+        post(&router, &scoped).await,
+        (StatusCode::OK, Some(json!({"stamped": 51})))
+    );
+    assert_eq!(
+        post(&router, &scoped).await,
+        (StatusCode::OK, Some(json!({"stamped": 0})))
+    );
+    assert_backfill_state(&context, &before, |name| name.starts_with("eligible ")).await;
+
+    let (first, second) = tokio::join!(
+        post(&router, LESSON_BACKFILL),
+        post(&router, LESSON_BACKFILL)
+    );
+    let mut counts = [first, second].map(|(status, body)| {
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        body.unwrap()["stamped"].as_u64().expect("stamped count")
+    });
+    counts.sort_unstable();
+    assert_eq!(counts, [0, 2]);
+    assert_backfill_state(&context, &before, |name| {
+        name.starts_with("eligible ") || matches!(name, "own global" | "foreign local")
+    })
+    .await;
+}
+
+async fn backfill_state(context: &FamilyContext) -> (Value, Value) {
+    let connection = context.serve_pool().unwrap().get().await.unwrap();
+    let row = connection.query_one(
+        "SELECT (SELECT jsonb_object_agg(content, to_jsonb(m) - 'tags_text') FROM memories m)::text,
+                (SELECT COALESCE(jsonb_agg(jsonb_build_array(source_id, is_tombstone)
+                    ORDER BY source_id), '[]'::jsonb) FROM embedding_projection_changes
+                    WHERE source_kind = 'memory')::text",
+        &[],
+    ).await.unwrap();
+    (
+        serde_json::from_str(row.get(0)).unwrap(),
+        serde_json::from_str(row.get(1)).unwrap(),
+    )
+}
+
+async fn assert_backfill_state(
+    context: &FamilyContext,
+    before: &(Value, Value),
+    stamped: impl Fn(&str) -> bool,
+) {
+    let (mut actual, ledger) = backfill_state(context).await;
+    let mut expected = before.0.clone();
+    let mut entries = Vec::new();
+    for (name, row) in expected.as_object_mut().unwrap() {
+        if stamped(name) {
+            assert_ne!(actual[name]["updated_at"], row["updated_at"], "{name}");
+            actual[name]["updated_at"] = row["updated_at"].clone();
+            row["tags"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("scope:unscoped"));
+            entries.push(json!([row["id"], false]));
+        }
+    }
+    entries.sort_by(|left, right| left[0].as_str().cmp(&right[0].as_str()));
+    assert_eq!(actual, expected);
+    assert_eq!(ledger, json!(entries));
 }
 
 #[tokio::test]

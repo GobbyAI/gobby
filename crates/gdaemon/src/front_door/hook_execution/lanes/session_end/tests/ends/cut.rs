@@ -51,6 +51,7 @@ use crate::startup::progress::StartupProgress;
 use crate::unhealthy_ports;
 
 mod held_run;
+mod monitor_steps;
 mod run_cleanup;
 #[cfg(unix)]
 mod snapshot;
@@ -299,6 +300,7 @@ impl Lifetime {
             Arc::new(SessionAdmission::default()),
             inbox(fixture),
             slot,
+            crate::hook_inbox_drain::BARRIER_BUDGET,
         );
         let dispatch = AdmittedDispatch::new(Arc::clone(pool), home.clone(), Arc::new(replay));
         let drain = HubInboxDrain::new(

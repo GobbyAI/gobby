@@ -88,7 +88,7 @@ mod signed_headers;
 mod skill_reference_tests;
 mod soak;
 mod summary;
-mod text_alias;
+pub(super) mod text_alias;
 #[cfg(test)]
 mod text_alias_tests;
 

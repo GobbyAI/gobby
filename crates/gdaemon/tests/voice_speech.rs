@@ -78,6 +78,7 @@ impl VoiceWsHost for Host {
         Box::pin(async {
             Some(VoiceTarget {
                 conversation_id: CONVERSATION.into(),
+                project_id: "project".into(),
                 session_id: SESSION.into(),
                 attached_session_id: None,
             })
@@ -109,7 +110,7 @@ impl VoiceWsHost for Host {
 
     fn broadcast_to_conversation<'a>(
         &'a self,
-        _conversation_id: &'a str,
+        _target: &'a VoiceTarget,
         _frame: Value,
     ) -> BoxFut<'a, ()> {
         Box::pin(async {})

@@ -640,7 +640,7 @@ async fn mutation_does_not_notify_index_when_locked_admission_is_refused() -> Re
                             "SELECT EXISTS (
                          SELECT 1 FROM pg_locks locks
                          WHERE NOT locks.granted AND locks.locktype = 'advisory'
-                           AND locks.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                           AND pg_backend_pid() = ANY(pg_blocking_pids(locks.pid))
                      )",
                             &[],
                         )
@@ -649,7 +649,6 @@ async fn mutation_does_not_notify_index_when_locked_admission_is_refused() -> Re
                     if waiting {
                         return Ok::<_, gobby_core::postgres_pool::TransactionError>(());
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await??;
@@ -862,6 +861,72 @@ async fn claimed_edit(fixture: &Fixture) -> Result<HookEvent> {
             "canonical_edit_file_paths": ["ours.rs"],
         }),
     ))
+}
+
+async fn history_edit(fixture: &Fixture) -> Result<HookEvent> {
+    let hook = claimed_edit(fixture).await?;
+    let task = TASK.to_string();
+    let mut variables = fixture.variables(SESSION).await?;
+    variables["task_selection_history"] =
+        json!([{"epoch": "1970-01-01T00:01:40.000000", "task_id": task}]);
+    fixture.seed(SESSION, &variables).await?;
+    Ok(hook)
+}
+
+#[tokio::test]
+async fn git_history_wait_does_not_hold_a_pool_connection() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let hook = history_edit(&fixture).await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+
+    let (parked, result) = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::pause::while_parked(
+            super::pause::Point::HistoryRead,
+            owner.record_file_mutation(fixture.scope(), &hook, true),
+            async {
+                let pool = fixture.pool.status();
+                assert_eq!(
+                    pool.size - pool.available,
+                    0,
+                    "pool slots held during Git history"
+                );
+                Ok(())
+            },
+        ),
+    )
+    .await
+    .context("the attribution must answer within its delivery envelope")??;
+    assert!(parked, "the new path must be checked against Git history");
+    result?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(
+        stored["task_edited_files"][TASK.to_string()],
+        json!(["ours.rs"])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_content_during_git_history_is_not_credited() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let hook = history_edit(&fixture).await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let (parked, result) = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::pause::while_parked(
+            super::pause::Point::HistoryRead,
+            owner.record_file_mutation(fixture.scope(), &hook, true),
+            async { Ok(fs::write(fixture.worktree.join("ours.rs"), b"later edit")?) },
+        ),
+    )
+    .await
+    .context("the attribution must answer within its delivery envelope")??;
+    assert!(parked, "the file must change after the unlocked snapshot");
+    result?;
+    let stored = fixture.variables(SESSION).await?;
+    assert!(stored["task_edited_files"][TASK.to_string()].is_null());
+    Ok(())
 }
 
 #[tokio::test]
@@ -1441,21 +1506,23 @@ async fn a_mutation_waiting_for_the_variables_table_holds_no_task_row() -> Resul
 
     let record = owner.record_file_mutation(fixture.scope(), &hook, true);
     let observe = async {
-        let mut waiting = false;
-        while !waiting {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            waiting = table
+        loop {
+            let waiting: bool = table
                 .query_one(
                     "SELECT EXISTS (
                          SELECT 1 FROM pg_locks
                          WHERE locktype = 'relation' AND NOT granted
                            AND relation = 'session_variables'::regclass
                            AND database = (SELECT oid FROM pg_database
-                                           WHERE datname = current_database()))",
+                                           WHERE datname = current_database())
+                           AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
                     &[],
                 )
                 .await?
                 .get(0);
+            if waiting {
+                break;
+            }
         }
         let free = table
             .query_opt(

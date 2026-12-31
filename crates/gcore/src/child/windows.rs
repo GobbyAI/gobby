@@ -45,7 +45,7 @@ use windows_sys::Win32::System::Threading::{
 use crate::windows_security::OwnerOnlySecurity;
 
 use super::ProviderEnvironment;
-use super::run::{ChildError, SpawnFailure, StopLadder};
+use super::run::{ChildError, SpawnFailure};
 use super::watchdog::{
     FailClass, FrameError, LaunchReply, STOP_PIPE_BUFFER_BYTES, StdioMode, StopRequest,
     WATCHDOG_REFUSED, decode_request, read_frame, stop_frame_ready, write_reply,

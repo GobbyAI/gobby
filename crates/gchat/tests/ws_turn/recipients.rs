@@ -1,7 +1,12 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gobby_chat::caller_turn::{CallerTurn, CallerTurnEnd};
 use gobby_chat::ws_heartbeat::LiveConversation;
+use gobby_chat::ws_turn::wake::WebChatWakeAdmission;
+use gobby_core::postgres_pool::{FenceCapture, Pool, PoolSettings};
+use gobby_core::write_fence::WriteFence;
+use gobby_test_support::hub_guard::database_url_for_tests;
 
 use super::*;
 
@@ -9,6 +14,17 @@ const WAIT: Duration = Duration::from_secs(2);
 const SHARED: &str = "shared";
 const OTHER: &str = "another conversation";
 pub(super) const STAGED_STREAM: &str = "rebind during stream";
+pub(super) const WAKE_PROMPT: &str = "[Gobby] Check messages";
+
+fn queue_fixture_wake(runtime: &ChatRuntime, target: TurnIdentity) -> bool {
+    runtime.queue_web_chat_wake_with_admission(
+        target,
+        WebChatWakeAdmission {
+            fence: None,
+            still_pending: Arc::new(|| Box::pin(async { true })),
+        },
+    )
+}
 
 pub(super) async fn staged_stream(
     host: &FakeHost,
@@ -247,4 +263,195 @@ async fn in_process_turn_keeps_even_a_bound_socket_out_of_its_output() {
     assert_eq!(stream.len(), 2);
     assert!(stream[1].1);
     assert!(socket_frames.take().is_empty());
+}
+
+#[tokio::test]
+async fn web_chat_wake_waits_for_the_user_turn_and_keeps_its_output_hidden() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    register(&runtime, SHARED, SESSION);
+    let (socket, socket_frames) = peer(1, PROJECT, Some(SESSION));
+    bind(&runtime, &socket, SHARED).await;
+    dispatch(&runtime, &socket, turn("user-turn", STAGED_STREAM)).await;
+    tokio::time::timeout(WAIT, host.started.notified())
+        .await
+        .expect("user stream started");
+
+    let expected = target(SHARED, SESSION);
+    assert!(queue_fixture_wake(&runtime, expected.clone()));
+    assert!(queue_fixture_wake(&runtime, expected));
+    assert_eq!(
+        *host.events.lock().expect("events"),
+        [Event::Prepared("user-turn".into())]
+    );
+
+    host.resume_recipients.notify_one();
+    socket_frames.wait_for_done().await;
+    tokio::time::timeout(WAIT, host.started.notified())
+        .await
+        .expect("hidden wake streamed");
+
+    let frames = socket_frames.take();
+    assert_eq!(
+        stream_content(&frames),
+        [
+            ("before rebind", false),
+            ("after rebind", false),
+            ("", true)
+        ]
+    );
+    assert_eq!(
+        *host.events.lock().expect("events"),
+        [
+            Event::Prepared("user-turn".into()),
+            Event::WakePrepared,
+            Event::WakeStream,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn queued_web_chat_wake_rechecks_the_mailbox_before_preparing() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    register(&runtime, SHARED, SESSION);
+    let (socket, socket_frames) = peer(1, PROJECT, Some(SESSION));
+    bind(&runtime, &socket, SHARED).await;
+    dispatch(&runtime, &socket, turn("user-turn", STAGED_STREAM)).await;
+    tokio::time::timeout(WAIT, host.started.notified())
+        .await
+        .expect("user stream started");
+
+    let pending = Arc::new(AtomicBool::new(true));
+    let checked = Arc::new(Notify::new());
+    let still_pending = Arc::new({
+        let pending = pending.clone();
+        let checked = checked.clone();
+        move || -> BoxFut<'static, bool> {
+            let pending = pending.clone();
+            let checked = checked.clone();
+            Box::pin(async move {
+                let pending = pending.load(Ordering::SeqCst);
+                checked.notify_one();
+                pending
+            })
+        }
+    });
+    assert!(runtime.queue_web_chat_wake_with_admission(
+        target(SHARED, SESSION),
+        WebChatWakeAdmission {
+            fence: None,
+            still_pending,
+        },
+    ));
+
+    pending.store(false, Ordering::SeqCst);
+    host.resume_recipients.notify_one();
+    socket_frames.wait_for_done().await;
+    tokio::time::timeout(WAIT, checked.notified())
+        .await
+        .expect("mailbox checked after the user turn");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), host.started.notified())
+            .await
+            .is_err(),
+        "a drained wake must not start a hidden turn"
+    );
+    assert_eq!(
+        *host.events.lock().expect("events"),
+        [Event::Prepared("user-turn".into())]
+    );
+}
+
+#[tokio::test]
+async fn hidden_web_chat_wake_keeps_the_admission_of_a_recording_in_progress() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    register(&runtime, SHARED, SESSION);
+    let (socket, socket_frames) = peer(1, PROJECT, Some(SESSION));
+    bind(&runtime, &socket, SHARED).await;
+    let recording = runtime
+        .capture_voice_admission(&socket, Some(SHARED))
+        .expect("recording admitted");
+
+    assert!(queue_fixture_wake(&runtime, target(SHARED, SESSION)));
+    tokio::time::timeout(WAIT, host.started.notified())
+        .await
+        .expect("hidden wake streamed");
+
+    socket_frames.take();
+    assert!(
+        runtime
+            .submit_voice_transcript(
+                &socket,
+                &recording,
+                json!({ "request_id": "voice-turn", "content": "recorded speech" }),
+            )
+            .await
+            .expect("submitted transcript"),
+        "a hidden wake must not cancel the recording"
+    );
+    socket_frames.wait_for_done().await;
+    assert!(
+        host.events
+            .lock()
+            .expect("events")
+            .contains(&Event::Prepared("voice-turn".into()))
+    );
+}
+
+#[tokio::test]
+async fn queued_web_chat_wake_keeps_its_fence_across_the_mailbox_check() -> anyhow::Result<()> {
+    let pool = Arc::new(
+        Pool::build(
+            &database_url_for_tests()?,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-chat-wake-test".into(),
+                acquire_timeout: WAIT,
+            },
+        )?
+        .with_fence(WriteFence::new("chat-wake-test", 1)),
+    );
+    let fence = pool.capture_fence();
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    register(&runtime, SHARED, SESSION);
+    let (checked, observed) = tokio::sync::oneshot::channel();
+    let checked = Mutex::new(Some(checked));
+    let still_pending = Arc::new({
+        let original = fence.clone();
+        move || -> BoxFut<'static, bool> {
+            let checked = checked.lock().expect("check receipt").take();
+            let pool = pool.clone();
+            let original = original.clone();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                let inherited = FenceCapture::current_for(&pool)
+                    .is_some_and(|capture| capture.same_authority(&original));
+                pool.rebind_fence(WriteFence::new("chat-wake-test", 2));
+                if let Some(checked) = checked {
+                    let _ = checked.send(inherited);
+                }
+                true
+            })
+        }
+    });
+    assert!(runtime.queue_web_chat_wake_with_admission(
+        target(SHARED, SESSION),
+        WebChatWakeAdmission {
+            fence: Some(fence),
+            still_pending,
+        },
+    ));
+
+    assert!(tokio::time::timeout(WAIT, observed).await??);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), host.started.notified())
+            .await
+            .is_err(),
+        "a replacement fence must prevent the queued provider preparation"
+    );
+    assert!(host.events.lock().expect("events").is_empty());
+    Ok(())
 }

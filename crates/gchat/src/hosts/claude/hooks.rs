@@ -217,11 +217,12 @@ impl Chat {
             let launch = self.launch.lock().await;
             build_compaction_context(
                 launch
+                    .plan
                     .session_ref
                     .as_deref()
                     .unwrap_or(&self.target.session_id),
                 Some(&self.target.project_id),
-                launch.cwd.to_str(),
+                launch.plan.cwd.to_str(),
                 Some("claude"),
             )
         }];

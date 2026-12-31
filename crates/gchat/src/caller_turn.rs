@@ -106,7 +106,7 @@ impl ChatRuntime {
             live_config: self.live_configuration(&id),
             injected_context: None,
         };
-        let finished = self
+        let (_, finished) = self
             .admit_preparation(
                 &host,
                 request,
@@ -302,6 +302,7 @@ impl ChatRuntime {
         }
         let mut state = self.state();
         state.conversations.remove(conversation_id);
+        self.release_web_voice(&mut state, conversation_id);
         state.retirement_events.remove(conversation_id);
         let unsaved_plan = state.unsettled_modes.remove(conversation_id);
         if unsaved_plan {

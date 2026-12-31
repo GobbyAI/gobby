@@ -3,7 +3,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use chrono::Utc;
-use gobby_core::mcp::ToolContext;
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_plans::completed_sections::LandingRoots;
 use gobby_plans::document::decode_plan;
@@ -11,15 +10,16 @@ use gobby_plans::guarded_files::PlanFolder;
 use gobby_plans::plan_validation::{
     PlanCompletionOutcome, PlanValidationOptions, validate_plan_through_completion,
 };
-use gobby_plans::review::store::{self, Capture, ReviewEvidence};
+use gobby_plans::review::store::{self, Capture, CaptureBinding, ReviewEvidence};
 use gobby_plans::review::{
-    EvidenceError, build_section_manifest, parse_checkpoints, validate_round_result,
+    EvidenceError, SectionHash, build_section_manifest, parse_checkpoints, validate_round_result,
     verify_checkpoint,
 };
 use gobby_plans::symbol_targets::{ContextValue, HubSymbolIndex, ProjectContext};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::ReviewRequest;
 use super::access::{Caller, LIVE, ReviewFile, block, invalid_path, require_project};
 
 fn no_binding() -> EvidenceError {
@@ -59,51 +59,110 @@ fn terminal_lease(record: &ReviewEvidence) -> bool {
 
 pub(super) async fn prepare(
     pool: &Arc<Pool>,
-    tx: &Transaction<'_>,
-    context: &ToolContext,
-    caller: &Caller,
+    request: &ReviewRequest<'_>,
     args: &Value,
-    guard: &mut Option<Arc<PlanFolder>>,
 ) -> Result<Value, EvidenceError> {
-    require_project(tx, context, caller, args).await?;
-    if !args["task_id"].is_null() || !args["stage"].is_null() {
-        return Err(EvidenceError::refusal(
+    let (caller, binding, round_number, file) = pool
+        .read_snapshot(async |tx| {
+            let caller = Caller::admit(tx, request).await?;
+            require_project(tx, request.context, &caller, args).await?;
+            let binding = capture_binding(&caller, args)?;
+            let round_number = args["round_number"]
+                .as_i64()
+                .and_then(|value| i32::try_from(value).ok())
+                .filter(|value| *value > 0)
+                .ok_or_else(|| {
+                    EvidenceError::refusal(
+                        "invalid_round_number",
+                        "round_number must be a positive integer",
+                    )
+                })?;
+            let path = args["plan_path"].as_str().ok_or_else(invalid_path)?;
+            let file = ReviewFile::open(tx, request.context, &caller, Path::new(path)).await?;
+            Ok::<_, EvidenceError>((caller, binding, round_number, file))
+        })
+        .await?;
+    let guard = Arc::clone(&file.folder);
+    let capture = validate_capture(Arc::clone(pool), &caller, file).await?;
+    let answer = pool
+        .fenced_transaction(None, async |tx| {
+            publish_capture(tx, request, &caller, binding, round_number, capture).await
+        })
+        .await;
+    drop(guard);
+    answer
+}
+
+fn capture_binding<'a>(
+    caller: &Caller,
+    args: &'a Value,
+) -> Result<CaptureBinding<'a>, EvidenceError> {
+    let invalid = || {
+        EvidenceError::refusal(
             "invalid_attempt_binding",
-            "native review preparation requires an admitted reviewer session",
-        ));
+            "review preparation requires a session or a task and stage",
+        )
+    };
+    match (&args["task_id"], &args["stage"], &args["session_id"]) {
+        (Value::Null, Value::Null, Value::Null) => Ok(CaptureBinding::Session(caller.session)),
+        (Value::Null, Value::Null, session) => {
+            if session.as_str().and_then(|id| Uuid::parse_str(id).ok()) != Some(caller.session) {
+                return Err(reviewer_required());
+            }
+            Ok(CaptureBinding::Session(caller.session))
+        }
+        (Value::String(task_id), Value::String(stage), Value::Null) if !stage.is_empty() => {
+            let task_id = Uuid::parse_str(task_id).map_err(|_| invalid())?;
+            Ok(CaptureBinding::Stage { task_id, stage })
+        }
+        _ => Err(invalid()),
     }
-    if !args["session_id"].is_null()
-        && args["session_id"]
-            .as_str()
-            .and_then(|id| Uuid::parse_str(id).ok())
-            != Some(caller.session)
-    {
-        return Err(reviewer_required());
+}
+
+fn same_binding(record: &ReviewEvidence, binding: CaptureBinding<'_>) -> bool {
+    match binding {
+        CaptureBinding::Session(session) => record.session_id == Some(session),
+        CaptureBinding::Stage { task_id, stage } => {
+            record.session_id.is_none()
+                && record.task_id == Some(task_id)
+                && record.stage.as_deref() == Some(stage)
+        }
     }
-    let round_number = args["round_number"]
-        .as_i64()
-        .and_then(|value| i32::try_from(value).ok())
-        .filter(|value| *value > 0)
-        .ok_or_else(|| {
-            EvidenceError::refusal(
-                "invalid_round_number",
-                "round_number must be a positive integer",
-            )
-        })?;
-    let path = args["plan_path"].as_str().ok_or_else(invalid_path)?;
-    let file = ReviewFile::open(tx, context, caller, Path::new(path)).await?;
+}
+
+async fn publish_capture(
+    tx: &Transaction<'_>,
+    request: &ReviewRequest<'_>,
+    caller: &Caller,
+    binding: CaptureBinding<'_>,
+    round_number: i32,
+    capture: CheckedCapture,
+) -> Result<Value, EvidenceError> {
+    let CheckedCapture { file, validation } = capture;
     let stored = PlanFolder::stored_path(&file.relative);
     let relative = stored.to_str().ok_or_else(invalid_path)?;
     let absolute = file.absolute();
     let source = absolute.to_str().ok_or_else(invalid_path)?;
-    *guard = Some(Arc::clone(&file.folder));
     store::lock_plan(tx, caller.project, relative).await?;
     let mut attempts = store::attempts(tx, caller.project, relative).await?;
+    Caller::admit_for_publication(tx, request).await?;
+    if let CaptureBinding::Stage { task_id, .. } = binding
+        && tx
+            .query_opt("SELECT id FROM tasks WHERE id = $1 FOR SHARE", &[&task_id])
+            .await?
+            .is_none()
+    {
+        return Err(EvidenceError::refusal(
+            "invalid_attempt_binding",
+            "stage-bound task does not exist",
+        ));
+    }
+    let file = file.verify().await?;
     reconcile_checkpoints(tx, &file.bytes, &mut attempts).await?;
     let pending = attempts
         .iter()
         .filter(|record| {
-            owner(record, caller)
+            matches!(binding, CaptureBinding::Session(session) if record.session_id == Some(session))
                 && record.finalized_at.is_some()
                 && record.lesson_mint_status.as_deref() == Some("pending")
         })
@@ -123,7 +182,7 @@ pub(super) async fn prepare(
         .answer());
     }
     let matches = |record: &ReviewEvidence| {
-        owner(record, caller)
+        same_binding(record, binding)
             && record.round_number == round_number
             && record
                 .source_plan_path
@@ -154,21 +213,18 @@ pub(super) async fn prepare(
     {
         return Ok(record.prepared_answer());
     }
-    let file = validate_capture(Arc::clone(pool), caller, file)
-        .await?
-        .verify()
-        .await?;
-    let sections = build_section_manifest(&file.bytes)?;
-    let decoded = decode_plan(&file.bytes)
-        .map_err(|_| EvidenceError::refusal("invalid_plan_encoding", "plan must be valid UTF-8"))?;
+    let ValidatedCapture {
+        plan_hash,
+        sections,
+    } = validation?;
     let record = store::insert(
         tx,
         Capture {
             project_id: caller.project,
-            session_id: caller.session,
+            binding,
             plan_path: relative,
             source_plan_path: source,
-            plan_hash: &decoded.source_hash,
+            plan_hash: &plan_hash,
             sections: &sections,
             snapshot: &file.bytes,
             round_number,
@@ -217,64 +273,88 @@ async fn reconcile_checkpoints(
     Ok(())
 }
 
+struct CheckedCapture {
+    file: ReviewFile,
+    validation: Result<ValidatedCapture, EvidenceError>,
+}
+
+struct ValidatedCapture {
+    plan_hash: String,
+    sections: Vec<SectionHash>,
+}
+
 async fn validate_capture(
     pool: Arc<Pool>,
     caller: &Caller,
     file: ReviewFile,
-) -> Result<ReviewFile, EvidenceError> {
+) -> Result<CheckedCapture, EvidenceError> {
     let machine = caller.machine;
     let project = caller.project;
     let runtime = tokio::runtime::Handle::current();
     block(move || {
-        let refusal = || {
-            EvidenceError::refusal(
-                "plan_validation_failed",
-                "Plan must pass deterministic validation before review evidence is created",
-            )
-        };
-        let path = file.absolute();
-        let root = file.folder.checkout_root();
-        let roots = file
-            .folder
-            .checkout_identity()
-            .and_then(|identity| LandingRoots::verify(root, identity));
-        let result = runtime.block_on(validate_plan_through_completion(
-            &pool,
-            project,
-            &path,
-            &file.bytes,
-            None,
-            roots,
-        ));
-        let PlanCompletionOutcome::Ready(ready) = result else {
-            return Err(refusal());
-        };
-        let project_id = project.to_string();
-        let context = ProjectContext {
-            id: ContextValue::Text(project_id.clone()),
-            project_path: ContextValue::Text(root.to_string_lossy().into_owned()),
-            ..ProjectContext::default()
-        };
-        let index = HubSymbolIndex::from_pool(pool, runtime, machine);
-        let validation = ready.validate(
-            Some(&context),
-            Some(&index),
-            &PlanValidationOptions {
-                expected_project_id: Some(&project_id),
-                require_symbol_validation: ready.structure.has_manifest_entries,
-                consumer_coverage_blocking: false,
-            },
-        );
-        if !validation.valid() {
-            return Err(refusal());
-        }
-        Ok(file)
+        let validation = (|| {
+            let refusal = || {
+                EvidenceError::refusal(
+                    "plan_validation_failed",
+                    "Plan must pass deterministic validation before review evidence is created",
+                )
+            };
+            let path = file.absolute();
+            let root = file.folder.checkout_root();
+            let roots = file
+                .folder
+                .checkout_identity()
+                .and_then(|identity| LandingRoots::verify(root, identity));
+            let result = runtime.block_on(validate_plan_through_completion(
+                &pool,
+                project,
+                &path,
+                &file.bytes,
+                None,
+                roots,
+            ));
+            let PlanCompletionOutcome::Ready(ready) = result else {
+                return Err(refusal());
+            };
+            let project_id = project.to_string();
+            let context = ProjectContext {
+                id: ContextValue::Text(project_id.clone()),
+                project_path: ContextValue::Text(root.to_string_lossy().into_owned()),
+                ..ProjectContext::default()
+            };
+            let index = HubSymbolIndex::from_pool(pool, runtime, machine);
+            let result = ready.validate(
+                Some(&context),
+                Some(&index),
+                &PlanValidationOptions {
+                    expected_project_id: Some(&project_id),
+                    require_symbol_validation: ready.structure.has_manifest_entries,
+                    consumer_coverage_blocking: false,
+                },
+            );
+            if !result.valid() {
+                return Err(refusal());
+            }
+            let sections = build_section_manifest(&file.bytes)?;
+            let plan_hash = decode_plan(&file.bytes)
+                .map_err(|_| {
+                    EvidenceError::refusal("invalid_plan_encoding", "plan must be valid UTF-8")
+                })?
+                .source_hash;
+            Ok(ValidatedCapture {
+                plan_hash,
+                sections,
+            })
+        })();
+        // Replays do not require the bytes to pass a later run of validation.
+        Ok(CheckedCapture { file, validation })
     })
     .await
 }
 
 pub(super) async fn bind(
     tx: &Transaction<'_>,
+    request: &ReviewRequest<'_>,
     caller: &Caller,
     record: ReviewEvidence,
     file: Option<ReviewFile>,
@@ -292,6 +372,7 @@ pub(super) async fn bind(
         return Err(replay());
     }
     if record.bound() {
+        Caller::admit_for_publication(tx, request).await?;
         if record.writer_session_id == Some(writer)
             && record.coordinator_session_id == Some(coordinator)
         {
@@ -312,9 +393,14 @@ pub(super) async fn bind(
             "legacy evidence requires an absolute plan_path",
         ));
     }
-    let seats = BTreeSet::from([caller.session, writer, coordinator]);
-    let ids = seats.iter().copied().collect::<Vec<_>>();
-    if seats.len() != 3 || live_sessions(tx, caller.project, &ids).await? != seats {
+    let ids = [caller.session, writer, coordinator];
+    let seats = BTreeSet::from(ids);
+    if seats.len() != 3 {
+        return Err(invalid_seats());
+    }
+    let live = live_sessions(tx, caller.project, &ids).await?;
+    Caller::admit_for_publication(tx, request).await?;
+    if live != seats {
         return Err(invalid_seats());
     }
     let file = file.ok_or_else(invalid_path)?;
@@ -353,6 +439,7 @@ async fn live_sessions(
     project: Uuid,
     ids: &[Uuid],
 ) -> Result<BTreeSet<Uuid>, EvidenceError> {
+    // Lock the caller with the participants in one order before checking machine ownership.
     let rows = tx
         .query(
             "SELECT id, status FROM sessions WHERE project_id = $1 AND id = ANY($2)
@@ -371,6 +458,7 @@ async fn live_sessions(
 
 pub(super) async fn expire(
     tx: &Transaction<'_>,
+    request: &ReviewRequest<'_>,
     caller: &Caller,
     record: ReviewEvidence,
     spawn_failed: bool,
@@ -381,24 +469,34 @@ pub(super) async fn expire(
             "finalized evidence cannot be expired",
         ));
     }
+    let seats = match (
+        record.session_id,
+        record.writer_session_id,
+        record.coordinator_session_id,
+    ) {
+        (Some(reviewer), Some(writer), Some(coordinator)) => Some([reviewer, writer, coordinator]),
+        _ => None,
+    };
+    let live = match seats {
+        Some([reviewer, writer, coordinator]) if record.expired_at.is_none() => {
+            let ids = [caller.session, reviewer, writer, coordinator];
+            live_sessions(tx, caller.project, &ids).await?
+        }
+        _ => BTreeSet::new(),
+    };
+    Caller::admit_for_publication(tx, request).await?;
     let record = if record.expired_at.is_some() {
         record
     } else {
-        if let (Some(reviewer), Some(writer), Some(coordinator)) = (
-            record.session_id,
-            record.writer_session_id,
-            record.coordinator_session_id,
-        ) {
-            let seats = [reviewer, writer, coordinator];
-            let live = live_sessions(tx, caller.project, &seats).await?;
-            if live.len() == seats.len() {
+        if let Some(seats) = seats {
+            if seats.iter().all(|seat| live.contains(seat)) {
                 return Err(EvidenceError::retry(
                     "attempt_still_live",
                     "all static review seats are live",
                     Value::Null,
                 ));
             }
-            if !seats.contains(&caller.session) && !live.is_empty() {
+            if !seats.contains(&caller.session) && seats.iter().any(|seat| live.contains(seat)) {
                 return Err(EvidenceError::refusal(
                     "unauthorized_seat",
                     "bound seat required",

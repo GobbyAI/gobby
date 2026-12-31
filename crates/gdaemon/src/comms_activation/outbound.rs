@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::Utc;
 use gobby_comms::adapter::{AdapterError, OutboundAttachment, OutboundMessage};
+use gobby_comms::attachment_send::positive_setting;
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction, python_isoformat};
 use gobby_comms::outbound::{
     OutboundFile, OutboundResult, agent_metadata, effective_metadata, finish_outbound,
@@ -28,6 +29,33 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::telegram;
+
+#[cfg(test)]
+mod tests;
+
+/// The active byte limit for native outbound attachments on this platform.
+pub fn outbound_attachment_limit(epoch: &ConfigEpoch, platform: &str) -> Option<u64> {
+    let key = match platform {
+        "telegram" => "communications.outbound_attachment_limits.telegram",
+        "slack" => "communications.outbound_attachment_limits.slack",
+        "discord" => "communications.outbound_attachment_limits.discord",
+        "email" => "communications.outbound_attachment_limits.email",
+        "sms" => "communications.outbound_attachment_limits.sms",
+        "teams" => "communications.outbound_attachment_limits.teams",
+        _ => "communications.outbound_attachment_limits.default",
+    };
+    positive_setting(epoch, key)
+}
+
+fn check_attachment_size(epoch: &ConfigEpoch, platform: &str, size: u64) -> Result<(), Unsent> {
+    let limit = outbound_attachment_limit(epoch, platform).ok_or(Unsent::Unavailable)?;
+    if size > limit {
+        return Err(Unsent::Invalid(format!(
+            "File size {size} exceeds {platform} limit of {limit} bytes"
+        )));
+    }
+    Ok(())
+}
 
 /// The answer to a text send whose pending row could not be stored. Nothing was sent.
 pub const NOT_RECORDED: &str = "The message could not be recorded, so it was not sent";
@@ -258,7 +286,7 @@ impl NativeSend {
         session: Option<&str>,
         content: &str,
         metadata: Map<String, Value>,
-        attachment: bool,
+        attachment_size: Option<u64>,
     ) -> Result<Outgoing, Unsent> {
         let parts = &self.0;
         let unread = |error: StoreError| {
@@ -283,6 +311,9 @@ impl NativeSend {
                 id
             }
         };
+        if let Some(size) = attachment_size {
+            check_attachment_size(&parts.config.borrow(), &channel.channel_type, size)?;
+        }
         let mut facts = telegram::session_facts(parts, channel, session)
             .await
             .map_err(unread)?;
@@ -293,7 +324,11 @@ impl NativeSend {
                 .map_err(unread)?;
             tracked = self.tracked_thread(channel.id, session);
         }
-        let metadata = effective_metadata(channel, &facts, agent_metadata(metadata, attachment));
+        let metadata = effective_metadata(
+            channel,
+            &facts,
+            agent_metadata(metadata, attachment_size.is_some()),
+        );
         Ok(Outgoing::text(
             content,
             session,
@@ -311,15 +346,22 @@ impl NativeSend {
         metadata: Map<String, Value>,
         file: NewFile,
     ) -> Result<(CommsMessage, OutboundFile), Unsent> {
+        let size_bytes = file.bytes.len();
         let mut outgoing = self
-            .prepare(&channel.config, session, caption, metadata, true)
+            .prepare(
+                &channel.config,
+                session,
+                caption,
+                metadata,
+                Some(size_bytes as u64),
+            )
             .await?;
         let stored = OutboundFile {
             id: Uuid::new_v4(),
             machine_id: self.0.machine_id,
             filename: file.filename,
             content_type: file.content_type,
-            size_bytes: file.bytes.len(),
+            size_bytes,
         };
         outgoing.content_type = "attachment".to_owned();
         outgoing.file = Some((stored.clone(), file.bytes));
@@ -619,7 +661,7 @@ impl CommsSend for NativeSend {
                         session_id.as_deref(),
                         content,
                         metadata.clone().unwrap_or_default(),
-                        false,
+                        None,
                     )
                     .await
                     .and_then(|mut outgoing| {

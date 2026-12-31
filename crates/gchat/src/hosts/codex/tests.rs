@@ -70,6 +70,12 @@ fn host_with_executable(
     Host {
         process: super::ProcessConfig {
             executable,
+            supervisor: Some(gobby_core::acp::SupervisorCommand {
+                executable: std::env::var_os("GOBBY_TEST_ACP_SUPERVISOR")
+                    .expect("nextest gcore-child-fixtures provides the ACP supervisor")
+                    .into(),
+                dispatch_arg: "--acp-supervisor".into(),
+            }),
             sandbox_prepare,
             parent_env,
         },

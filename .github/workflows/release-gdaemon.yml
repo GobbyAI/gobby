@@ -165,36 +165,104 @@ jobs:
           name: gdaemon-${{ matrix.target }}
           path: gdaemon-${{ matrix.target }}.zip
 
-  publish:
-    needs: test
+  prepare-bundles:
+    needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      manifest-sha256: ${{ steps.prepare.outputs.manifest-sha256 }}
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain for workspace metadata
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
           toolchain: stable
 
-      - name: Publish gobby-daemon to crates.io
-        run: cargo publish -p gobby-daemon
+      - name: Download daemon archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: gdaemon-*
+          merge-multiple: true
+
+      - name: Verify member release archives
+        id: prepare
+        shell: bash
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          "$GITHUB_WORKSPACE/scripts/release/node_bundle.sh" prepare --tag "$tag"
+          digest=$(sha256sum < node-inputs/node-release.json)
+          printf 'manifest-sha256=%s\n' "${digest%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified node inputs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: node-bundle-inputs
+          path: node-inputs/
+          if-no-files-found: error
+
+  probe-bundles:
+    needs: prepare-bundles
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      contract: ${{ steps.probe.outputs.contract }}
+
+    steps:
+      - name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Download a copy of verified node inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: node-bundle-inputs
+          path: node-inputs
+
+      - name: Probe bundled schema identities and release contract
+        id: probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          contract=$("$GITHUB_WORKSPACE/scripts/release/node_bundle.sh" probe --tag "$tag")
+          [[ $contract =~ ^(0|[1-9][0-9]*)$ ]]
+          printf 'contract=%s\n' "$contract" >> "$GITHUB_OUTPUT"
 
   release:
-    needs: [build, publish]
+    needs: [prepare-bundles, probe-bundles]
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
 
     steps:
-      - name: Download all artifacts
+      - name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Download daemon archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
+          pattern: gdaemon-*
           merge-multiple: true
+
+      - name: Download verified node inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: node-bundle-inputs
+          path: node-inputs
 
       - name: Generate SHA-256 checksums
         shell: bash
@@ -204,6 +272,29 @@ jobs:
           for asset in gdaemon-*.tar.gz gdaemon-*.zip; do
             sha256sum "$asset" > "$asset.sha256"
           done
+
+      - name: Sign manifests and package node bundles
+        shell: bash
+        env:
+          GOBBY_RELEASE_SIGNING_KEY: ${{ secrets.GOBBY_RELEASE_SIGNING_KEY }}
+          NODE_BUNDLE_MANIFEST_SHA256: ${{ needs.prepare-bundles.outputs.manifest-sha256 }}
+          NODE_BUNDLE_CONTRACT: ${{ needs.probe-bundles.outputs.contract }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          "$GITHUB_WORKSPACE/scripts/release/node_bundle.sh" seal --tag "$tag"
+
+      - name: Sign checksums
+        shell: bash
+        env:
+          GOBBY_RELEASE_SIGNING_KEY: ${{ secrets.GOBBY_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          printf '%s\n' "${GITHUB_REF#refs/tags/}" > release-tag
+          "$GITHUB_WORKSPACE/scripts/release/sign_release.sh" sums release-tag \
+            gdaemon-*.tar.gz gdaemon-*.zip gdaemon-*.tar.gz.sha256 gdaemon-*.zip.sha256 \
+            gobby-node-*.tar.gz node-release.json node-release.json.sig
 
       - name: Create GitHub Release
         env:
@@ -217,4 +308,5 @@ jobs:
             echo "::error::No gdaemon release assets found." >&2
             exit 1
           fi
+          assets+=(gobby-node-*.tar.gz node-release.json node-release.json.sig release-tag SHA256SUMS SHA256SUMS.sig)
           gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag --latest=false

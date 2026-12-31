@@ -51,6 +51,7 @@ impl ShellWriteLedger for NoLedger {
         &self,
         _: &Transaction<'_>,
         _: ShellCheckout<'_>,
+        _: Option<&BTreeSet<String>>,
     ) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
         Ok(BTreeMap::new())
     }

@@ -32,11 +32,25 @@ pub struct GenerationLock {
 }
 
 impl GenerationLock {
+    pub(in crate::installed_set::promotion) fn try_member_lock(
+        bin_dir: &Path,
+        member: &str,
+    ) -> io::Result<FileLock> {
+        let lock = open_lock(bin_dir, &format!("{member}.lock"))?;
+        if !try_exclusive_lock(&lock)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("{member} binary promotion lock is busy"),
+            ));
+        }
+        Ok(FileLock::from_locked(lock))
+    }
+
     /// Take the same lock as the Python generation store, with its bounded wait.
     pub fn acquire(bin_dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(bin_dir)?;
         let bin_dir = bin_dir.canonicalize()?;
-        let lock = open_lock(&bin_dir)?;
+        let lock = open_lock(&bin_dir, "generations.lock")?;
         let start = Instant::now();
         loop {
             if try_exclusive_lock(&lock)? {
@@ -652,7 +666,7 @@ fn create_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-fn open_lock(bin_dir: &Path) -> io::Result<File> {
+fn open_lock(bin_dir: &Path, filename: &str) -> io::Result<File> {
     let directory = bin_dir.join(".locks");
     create_directory(&directory)?;
     #[cfg(unix)]
@@ -667,7 +681,7 @@ fn open_lock(bin_dir: &Path) -> io::Result<File> {
             OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         File::from(openat(
             &directory,
-            "generations.lock",
+            filename,
             flags,
             Mode::from_raw_mode(0o644),
         )?)
@@ -676,7 +690,7 @@ fn open_lock(bin_dir: &Path) -> io::Result<File> {
     let lock = {
         let mut options = OpenOptions::new();
         no_follow(options.read(true).write(true).create(true).truncate(false));
-        options.open(directory.join("generations.lock"))?
+        options.open(directory.join(filename))?
     };
     let metadata = lock.metadata()?;
     if !metadata.is_file() || is_link(&metadata) {

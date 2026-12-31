@@ -1,10 +1,11 @@
 //! One Claude process: the checks before it starts, its private prompt file and its options.
 use std::fs::{self, DirBuilder, OpenOptions};
+use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use gobby_core::acp::claude::{
-    ClaudeCallbacks, ClaudeClient, ClaudeControlCallback, ClaudeLaunchOptions,
+    ClaudeCallbacks, ClaudeClient, ClaudeControlCallback, ClaudeInitialization, ClaudeLaunchOptions,
 };
 use gobby_core::acp::{ClientError, SandboxOptions, SandboxRequest, SessionId};
 use serde_json::{Map, Value, json};
@@ -43,6 +44,20 @@ pub(super) enum StartError {
 }
 
 impl StartError {
+    pub(super) fn initialize(error: ClientError, resuming: bool) -> Self {
+        let stream = failure(&error);
+        if resuming
+            && matches!(
+                error,
+                ClientError::UnexpectedEof(_) | ClientError::Protocol { .. } | ClientError::Io(_)
+            )
+        {
+            Self::ResumeUnconfirmed(stream)
+        } else {
+            Self::Failed(stream)
+        }
+    }
+
     pub(super) fn into_stream(self) -> TurnStreamError {
         match self {
             Self::Failed(error) | Self::ResumeUnconfirmed(error) => error,
@@ -51,13 +66,16 @@ impl StartError {
 }
 
 impl Process {
-    /// A failed or cancelled start leaves neither a process nor a prompt file.
-    pub async fn start(
+    /// Prepare a launch whose spawn can be joined by the chat after cancellation.
+    pub async fn prepare(
         inputs: ClaudeProcess,
         chat: &super::Chat,
         launch: &ProviderLaunch,
         control: ClaudeControlCallback,
-    ) -> Result<Self, StartError> {
+    ) -> Result<
+        impl Future<Output = Result<(Self, ClaudeInitialization), StartError>> + Send + use<>,
+        StartError,
+    > {
         let internal = || StartError::Failed(TurnStreamError::Internal);
         let mut sandboxed_by_settings = false;
         let settings = match &inputs.settings {
@@ -156,37 +174,28 @@ impl Process {
             settings,
             hooks: Some(Value::Object(hooks)),
             resume: launch.provider_resume_id.clone().map(SessionId),
-            continue_conversation: launch.provider_resume_id.is_some(),
             include_partial_messages: true,
             ..ClaudeLaunchOptions::default()
         };
         let callbacks = ClaudeCallbacks {
             control: Some(control),
         };
-        let resuming = options.resume.is_some();
-        let client = ClaudeClient::connect(options, callbacks)
-            .await
-            .map_err(|error| {
-                let stream = failure(&error);
-                if resuming
-                    && matches!(
-                        error,
-                        ClientError::UnexpectedEof(_)
-                            | ClientError::Protocol { .. }
-                            | ClientError::Io(_)
-                    )
-                {
-                    StartError::ResumeUnconfirmed(stream)
-                } else {
-                    StartError::Failed(stream)
-                }
-            })?;
-        Ok(Self {
-            client: RwLock::new(client),
-            mode: Mutex::new(Some(permission_mode(launch.permission_mode))),
-            current_branch: inputs.current_branch,
-            worktree_path: inputs.worktree_path,
-            _prompt: prompt,
+        let mode = permission_mode(launch.permission_mode);
+        Ok(async move {
+            let (client, initialize) =
+                ClaudeClient::spawn_supervised(options, callbacks, &inputs.supervisor)
+                    .await
+                    .map_err(|error| StartError::Failed(failure(&error)))?;
+            Ok((
+                Self {
+                    client: RwLock::new(client),
+                    mode: Mutex::new(Some(mode)),
+                    current_branch: inputs.current_branch,
+                    worktree_path: inputs.worktree_path,
+                    _prompt: prompt,
+                },
+                initialize,
+            ))
         })
     }
 }

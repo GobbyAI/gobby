@@ -15,12 +15,15 @@ pub mod machines_api;
 pub(crate) mod mid_spawn;
 pub mod prompt_delivery_failure;
 pub mod registry;
+pub mod release_frames;
+pub mod release_target;
 pub mod remote_reconcile;
 pub mod remote_reconcile_effects;
 pub(crate) mod remote_reconcile_job;
 pub mod remote_release;
 pub mod report_inbox;
 pub mod reported_panes;
+pub mod run_cancel;
 #[cfg(any(unix, windows))]
 pub mod skills;
 mod source_control;

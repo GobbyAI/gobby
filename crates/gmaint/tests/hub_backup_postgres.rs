@@ -682,6 +682,39 @@ async fn a_failed_client_fails_the_capture() {
 }
 
 #[tokio::test]
+async fn capture_failures_redact_database_urls() {
+    let database = run_database().await.expect("isolated capture database");
+    let database_url = database.url();
+    let failure = "cat diagnostic >&2; exit 3";
+    let mut unredacted = Vec::new();
+    for (dump, globals, action, clients) in [
+        (failure, PRINT_GLOBALS, "Docker pg_dump failed:", 1),
+        (PRINT_DUMP, failure, "Docker pg_dumpall ", 2),
+    ] {
+        let machine = Machine::new(dump, globals, LIST, "");
+        fs::write(
+            machine.path("diagnostic"),
+            format!("could not read {database_url}: permission denied\n"),
+        )
+        .expect("fake Docker diagnostic");
+        let refusal = machine
+            .capture(database_url)
+            .await
+            .expect_err("capture client must fail");
+        assert_eq!(machine.calls().len(), clients, "{action}");
+        assert!(refusal.starts_with(action), "{action}");
+        assert!(refusal.ends_with(": permission denied"), "{action}");
+        if refusal.contains(database_url) || !refusal.contains("<redacted database url>") {
+            unredacted.push(action);
+        }
+    }
+    assert!(
+        unredacted.is_empty(),
+        "database URL visible for {unredacted:?}"
+    );
+}
+
+#[tokio::test]
 async fn an_untrusted_globals_script_is_refused() {
     let Some(database) = run_database().await else {
         return;
