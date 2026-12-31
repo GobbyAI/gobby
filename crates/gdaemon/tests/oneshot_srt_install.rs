@@ -149,6 +149,17 @@ printf 'v21.0.0\n'
     }
 
     #[test]
+    fn refuses_writable_ancestor_lookup_root_before_node_invocation() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        setup_node(home.path(), 0o700)?;
+        setup_linked_npm(home.path())?;
+        let lookup_root = home.path().join("node_modules");
+        fs::create_dir(&lookup_root)?;
+        fs::set_permissions(lookup_root, fs::Permissions::from_mode(0o722))?;
+        assert_unprobed_refusal(home.path(), "managed SRT npm distribution is not trusted")
+    }
+
+    #[test]
     fn admits_trusted_linked_npm_and_probes_node_with_scrubbed_environment() -> Result<()> {
         let home = tempfile::tempdir()?;
         setup_node(home.path(), 0o700)?;
