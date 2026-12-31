@@ -550,7 +550,7 @@ fn review_prepare_validates_with_one_database_connection() -> Result<()> {
         hub.harness.database_url(),
         PoolSettings {
             max_size: 2,
-            application_name: "gobby-review-prepare-single-connection".into(),
+            application_name: "gobby-gdaemon-review-prepare-single-connection".into(),
             acquire_timeout: Duration::from_secs(5),
         },
     )?
