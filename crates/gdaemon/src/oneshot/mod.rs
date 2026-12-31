@@ -13,6 +13,7 @@
 mod auth_credentials;
 pub mod content_sync;
 pub mod datastores;
+mod files_migrate;
 pub mod handoff_guard;
 pub mod hub_backup;
 pub mod managed_services;
@@ -96,6 +97,9 @@ pub enum Oneshot {
     /// Back up or restore the hub database.
     #[command(hide = true)]
     PostgresBackup(postgres_backup::Options),
+    /// Move leftover hub files into the provisioned files home.
+    #[command(hide = true)]
+    FilesMigrate,
     /// Inspect or modify the offline secret store.
     #[command(hide = true)]
     Secrets(secrets::Options),
@@ -139,6 +143,7 @@ impl Oneshot {
             Self::PostgresAdmin(options) => postgres_admin::run(options, caller),
             Self::ManagedServices(options) => managed_services::run(options, caller),
             Self::PostgresBackup(options) => postgres_backup::run(options, caller),
+            Self::FilesMigrate => files_migrate::run(caller),
             Self::Secrets(options) => secrets::run(options),
             Self::Datastores(options) => datastores::run(options, caller),
             Self::ProviderHookSettings => provider_hook_settings::run(caller),

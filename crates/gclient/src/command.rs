@@ -9,6 +9,7 @@ pub mod cutover;
 pub mod daemon_probe;
 pub mod datastores;
 mod feedback;
+mod files;
 pub mod gdaemon_exec;
 pub mod health;
 mod help;
