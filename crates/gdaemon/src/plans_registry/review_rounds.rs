@@ -111,9 +111,13 @@ async fn dispatch(
         max_plan_bytes,
     };
     let mut guard = None;
-    let answer = if verb.read_only() {
+    let answer = if matches!(verb, Verb::Coverage) {
+        read_coverage(&pool, &request, args).await
+    } else if verb.read_only() {
         pool.read_snapshot(async |tx| read(tx, verb, &request, &args).await)
             .await
+    } else if matches!(verb, Verb::Prepare) {
+        lifecycle::prepare(&pool, &request, &args).await
     } else if matches!(verb, Verb::ApplyReviewManifest) {
         mutations::apply_review_manifest(&pool, &request, &args).await
     } else {
@@ -142,9 +146,6 @@ async fn write(
 ) -> Result<Value, EvidenceError> {
     let context = request.context;
     let caller = Caller::admit(tx, request).await?;
-    if matches!(verb, Verb::Prepare) {
-        return lifecycle::prepare(pool, tx, context, &caller, args, guard).await;
-    }
     if matches!(verb, Verb::ApplyHandoffManifest) {
         return mutations::apply_handoff(pool, tx, request, &caller, args, guard).await;
     }
@@ -166,12 +167,18 @@ async fn write(
     store::lock_plan(tx, caller.project, &record.plan_path).await?;
     let record = store::evidence(tx, caller.project, id, true).await?;
     match verb {
-        Verb::Bind => lifecycle::bind(tx, &caller, record, file, args).await,
+        Verb::Bind => lifecycle::bind(tx, request, &caller, record, file, args).await,
         Verb::Finalize => {
+            Caller::admit_for_publication(tx, request).await?;
             lifecycle::finalize(tx, &caller, record, file, &args["round_result"]).await
         }
-        Verb::Expire => lifecycle::expire(tx, &caller, record, args["spawn_failed"] == true).await,
-        Verb::Mint => lifecycle::mint(tx, &caller, record, args).await,
+        Verb::Expire => {
+            lifecycle::expire(tx, request, &caller, record, args["spawn_failed"] == true).await
+        }
+        Verb::Mint => {
+            Caller::admit_for_publication(tx, request).await?;
+            lifecycle::mint(tx, &caller, record, args).await
+        }
         Verb::ApplyRepairs | Verb::AppendChangelog => {
             mutations::write_review(pool, tx, request, &record, verb, args, guard).await
         }
@@ -209,12 +216,6 @@ async fn read(
             })
             .await
         }
-        Verb::Coverage => {
-            let (folder, _) =
-                ReviewFile::evidence_location(tx, context, &caller, &record, None).await?;
-            let submission = args.clone();
-            block(move || coverage(&record, &folder, &submission)).await
-        }
         Verb::DeriveReviewManifest => {
             let routing = args["routing_decisions"].clone();
             block(move || Ok(mutations::derive_review(&record, &routing))).await
@@ -225,6 +226,23 @@ async fn read(
             "invalid review read",
         )),
     }
+}
+
+async fn read_coverage(
+    pool: &Pool,
+    request: &ReviewRequest<'_>,
+    submission: Value,
+) -> Result<Value, EvidenceError> {
+    let (record, folder): (ReviewEvidence, Arc<PlanFolder>) = pool
+        .read_snapshot(async |tx| {
+            let caller = Caller::admit(tx, request).await?;
+            let record = store::evidence(tx, caller.project, row_id(&submission)?, false).await?;
+            let (folder, _) =
+                ReviewFile::evidence_location(tx, request.context, &caller, &record, None).await?;
+            Ok::<_, EvidenceError>((record, folder))
+        })
+        .await?;
+    block(move || coverage(&record, &folder, &submission)).await
 }
 
 fn snapshot(record: ReviewEvidence, prior: Option<ReviewEvidence>) -> Result<Value, EvidenceError> {
