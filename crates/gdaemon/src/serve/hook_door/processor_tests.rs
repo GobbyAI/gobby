@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::DateTime;
@@ -39,6 +40,8 @@ use crate::mcp::registry_hook::{ServeDeps, production_registry};
 use crate::periodic::Registry;
 use crate::startup::progress::StartupProgress;
 use crate::terminal_tools::tests::{CALLER, with_bound_terminal};
+
+mod handoff_slot_tests;
 
 static HOOKS: HooksFamily<FrontDoorState> = HooksFamily::new(|state| state.context.as_ref());
 const SESSION: Uuid = Uuid::from_u128(1);

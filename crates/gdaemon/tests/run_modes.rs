@@ -51,7 +51,7 @@ fn node_prepare_takes_only_the_claim() {
     assert_eq!(
         error.to_string(),
         format!(
-            "node bootstrap {} has no api_key; run `gobby auth login` to enroll",
+            "node bootstrap {} has no api_key; run `gobby node enroll` to enroll",
             path.display()
         )
     );

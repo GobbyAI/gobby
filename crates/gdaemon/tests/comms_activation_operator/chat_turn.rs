@@ -28,8 +28,9 @@ use gobby_core::family::websocket::{
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::comms_activation::OperatorIoInputs;
 use gobby_daemon::comms_activation::chat_sessions::{
-    ChatSessionBackend, ChatSessionParts, NOT_RESET,
+    ChatSessionBackend, ChatSessionParts, NOT_RESET, TelegramReplySpeech, TelegramReplySpeechError,
 };
 use gobby_daemon::comms_activation::chat_transport::GROUP_ERROR;
 use serde_json::{Map, Value, json};
@@ -38,7 +39,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, timeout};
 use uuid::Uuid;
 
-use super::approvals::chatting_with;
+use super::approvals::chatting_with_inputs;
 use super::chat_replies::{Comms, PROVIDER_FAILURES, Place, context};
 use super::native_actions::{Loss, Native, eventually};
 use super::questions::{PERSONAL, approval, message_of, session_after, stored_session};
@@ -797,13 +798,26 @@ async fn composed(name: &str) -> Result<(Native, Arc<Host>, ChannelConfig)> {
 async fn composed_with_runtime(
     name: &str,
 ) -> Result<(Native, Arc<Host>, ChannelConfig, Arc<ChatRuntime>)> {
+    composed_with_speech(name, None).await
+}
+
+async fn composed_with_speech(
+    name: &str,
+    speech: Option<Arc<dyn TelegramReplySpeech>>,
+) -> Result<(Native, Arc<Host>, ChannelConfig, Arc<ChatRuntime>)> {
     let host = Arc::new(Host::default());
     let runtime = Arc::new(
         ChatRuntime::with_config_host(host.clone())
             .with_turn_host(host.clone())
             .with_decision_host(host.clone()),
     );
-    let native = chatting_with(runtime.clone()).await?;
+    let tts_enabled = speech.is_some();
+    let inputs = OperatorIoInputs {
+        chat_backend: Some(runtime.clone()),
+        telegram_reply_speech: speech,
+        ..Default::default()
+    };
+    let native = chatting_with_inputs(inputs, []).await?;
     let _ = host.pool.set(native.rig.pool.clone());
     let mut channel = telegram_channel(name, native.project);
     let group = json!({"allow_from": ["4200", "4999"], "require_mention": true});
@@ -812,7 +826,7 @@ async fn composed_with_runtime(
         ("groups".into(), json!({GROUP.to_string(): group})),
         (
             "responder".into(),
-            json!({"enabled": true, "agent": "helper", "ack_reaction": "👀"}),
+            json!({"enabled": true, "agent": "helper", "ack_reaction": "👀", "tts_enabled": tts_enabled}),
         ),
     ]);
     native.rig.seed_channel(&channel).await?;
@@ -974,6 +988,75 @@ async fn an_ordinary_message_is_answered_in_its_chat() -> Result<()> {
         .get(0);
     assert_eq!(stored, ran[0].session);
     drop(client);
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[derive(Default)]
+struct ReplySpeech(Mutex<Vec<String>>);
+
+impl TelegramReplySpeech for ReplySpeech {
+    fn synthesize_ogg<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> BoxFut<'a, Result<Option<Vec<u8>>, TelegramReplySpeechError>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(text.to_owned());
+            if text.ends_with("hello") {
+                Ok(Some(b"OggS fixture voice note".to_vec()))
+            } else {
+                Err(TelegramReplySpeechError)
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn composed_telegram_chat_sends_a_voice_note_and_falls_back_to_one_text() -> Result<()> {
+    let speech = Arc::new(ReplySpeech::default());
+    let (native, host, channel, _) =
+        composed_with_speech("chat-voice", Some(speech.clone())).await?;
+    stored_session(&native, &channel, 901).await?;
+    drained(&native).await?;
+    let voice = native.loopback.calls("sendVoice");
+    assert_eq!(voice.len(), 1);
+    let form = voice[0].as_str().context("sendVoice multipart body")?;
+    assert!(form.contains(&format!("name=\"chat_id\"\r\n\r\n{MEMBER}\r\n")));
+    assert!(!form.contains("name=\"message_thread_id\""));
+    assert!(native.sends().is_empty());
+
+    session_after(&native, &channel, &message_of(MEMBER, 902, "again")).await?;
+    drained(&native).await?;
+    assert_eq!(native.loopback.calls("sendVoice").len(), 1);
+    let ran = host.ran();
+    assert_eq!(ran.len(), 2);
+    assert!(ran[1].content.ends_with("\n\nagain"));
+    let fallback = format!("answer: {}", ran[1].content);
+    let sends = native.sends();
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0]["chat_id"], json!(MEMBER.to_string()));
+    assert_eq!(native.sent(&fallback), 1, "{sends:?}");
+    assert_eq!(
+        *speech.0.lock().unwrap(),
+        ["answer: hello".to_owned(), fallback]
+    );
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn composed_telegram_voice_replies_in_the_admitted_topic() -> Result<()> {
+    let (native, _, channel, _) =
+        composed_with_speech("chat-voice-topic", Some(Arc::new(ReplySpeech::default()))).await?;
+    session_after(&native, &channel, &in_topic(901, "@fixture_bot hello")).await?;
+    drained(&native).await?;
+
+    let voice = native.loopback.calls("sendVoice");
+    assert_eq!(voice.len(), 1);
+    let form = voice[0].as_str().context("sendVoice multipart body")?;
+    assert!(form.contains(&format!("name=\"chat_id\"\r\n\r\n{GROUP}\r\n")));
+    assert!(form.contains(&format!("name=\"message_thread_id\"\r\n\r\n{TOPIC}\r\n")));
+    assert!(native.sends().is_empty());
     native.rig.activation.runtime().stop().await;
     Ok(())
 }

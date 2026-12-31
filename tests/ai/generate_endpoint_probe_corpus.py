@@ -1068,12 +1068,13 @@ def _tls_cases() -> Iterator[Case]:
             # OpenSSL's directory lookup (crypto/x509/by_dir.c): each directory of the
             # colon-separated list in turn, files named by the subject hash only, and for each
             # directory the indexes .0, .1, ... up to the first missing or unloadable file.
+            # Whether an unloadable .0 hides a CA at .1 depends on the OpenSSL version, so
+            # crates/gruntime/tests/endpoint_probe.rs covers that directory (bad_first) alone.
             directories: tuple[tuple[str, str, bool], ...] = (
                 ("tls_ca_in_ssl_cert_dir_under_wrong_hash", "misnamed", False),
                 ("tls_ca_in_second_ssl_cert_dir", "empty:certs", True),
                 ("tls_ca_beside_malformed_hash_file", "mixed", True),
                 ("tls_ca_at_second_index_only", "second_index", False),
-                ("tls_ca_after_malformed_first_index", "bad_first", False),
             )
             for name, directory, trusted in directories:
                 yield _chat(

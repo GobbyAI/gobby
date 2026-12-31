@@ -11,6 +11,12 @@ struct Verb {
 
 const VERBS: &[Verb] = &[
     Verb {
+        name: "node",
+        usage: "node <install|enroll> [options]",
+        summary: "Set up a Gobby node",
+        detail: "Run node install --help or node enroll --help for setup options.",
+    },
+    Verb {
         name: "list",
         usage: "list [--workspace REF]",
         summary: "List tabs and panes",

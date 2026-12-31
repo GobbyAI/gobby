@@ -4,19 +4,17 @@ use gobby_core::{
     config::{EmbeddingConfig, QdrantConfig},
     embedding_generation::{
         CapturedEmbeddingConfig, EmbeddingGenerationError, EmbeddingGenerationSnapshot,
-        EmbeddingGenerationState, ServingGeneration, SwitchJournal, SwitchPhase, serving_binding,
+        EmbeddingGenerationState, ServingGeneration, SwitchPhase, serving_binding,
     },
     project_fence::{ProjectFenceError, ProjectWriteFence},
 };
 
 use super::{
-    Arc, ConfigEpoch, EXTERNAL_TOOL, FsPath, MODEL, Pool, REVISION, Rows, Scenario,
+    Arc, ConfigEpoch, EXTERNAL_TOOL, FsPath, MODEL, Pool, REVISION, Rows, STAGED_TOOLS, Scenario,
     TOOL_COLLECTION, TcpListener, Uuid, Value, VectorFixture, config_channel, json, point_id,
-    vector_app, with_hub,
+    store_switch_journal, switch_journal, vector_app, with_hub, write_config,
 };
 use crate::serve::embedding_generation::tool_writer::write_cached_tool;
-
-const STAGED_TOOLS: &str = "tool_embeddings@writer-fixture";
 
 struct WriterFixture {
     rows: Rows,
@@ -29,7 +27,7 @@ struct WriterFixture {
 }
 
 impl WriterFixture {
-    async fn start(pool: Arc<Pool>, instance: Uuid, journal: Option<SwitchJournal>) -> Self {
+    async fn start(pool: Arc<Pool>, instance: Uuid) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let vector_url = format!("http://{}", listener.local_addr().unwrap());
         let config = EmbeddingConfig {
@@ -39,15 +37,12 @@ impl WriterFixture {
             query_prefix: None,
             timeout_seconds: 10,
         };
-        let mut values = json!({
+        let values = json!({
             "ai.embeddings.api_base": config.api_base,
             "ai.embeddings.model": MODEL,
             "ai.embeddings.dim": 3,
             "databases.qdrant.url": vector_url,
         });
-        if let Some(journal) = journal {
-            values["ai.embeddings.switch_run"] = json!(journal);
-        }
         let (rows, watermark) = Rows::seed(&pool, &values).await;
         let snapshot = EmbeddingGenerationSnapshot::read(&pool).await.unwrap();
         let binding = serving_binding(
@@ -109,6 +104,21 @@ impl WriterFixture {
             self.rows.tool,
         )
         .await
+    }
+
+    async fn describe(&self, description: &str) {
+        let changed = self
+            .pool
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE tools SET description = $1 WHERE id = $2",
+                &[&description, &self.rows.tool],
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed, 1);
     }
 
     fn point(&self, collection: &str) -> Option<Value> {
@@ -210,7 +220,7 @@ fn normalize_point(mut point: Value) -> Value {
 #[test]
 fn dormant_writer_matches_python_tool_point() {
     with_hub(async |pool, instance| {
-        let fixture = WriterFixture::start(pool, instance, None).await;
+        let fixture = WriterFixture::start(pool, instance).await;
         let reference = normalize_point(python_point(&fixture.rows));
         let result = fixture.write().await;
         let stored = fixture.point(TOOL_COLLECTION).unwrap_or_else(|| {
@@ -224,25 +234,9 @@ fn dormant_writer_matches_python_tool_point() {
 #[test]
 fn dormant_writer_dual_writes_armed_switch() {
     with_hub(async |pool, instance| {
-        let journal = SwitchJournal {
-            run_id: Uuid::new_v4().to_string(),
-            catalog_key: "fixture-next-catalog".into(),
-            target_dim: 3,
-            target_model: MODEL.into(),
-            target_query_prefix: None,
-            target_api_base: None,
-            provider: "fixture".into(),
-            phase: SwitchPhase::Building,
-            started_at: "2026-01-01T00:00:00Z".into(),
-            updated_at: "2026-01-01T00:00:00Z".into(),
-            old_catalog_id: None,
-            old_dim: Some(3),
-            old_physical_names: Default::default(),
-            physical_names: [(TOOL_COLLECTION.into(), STAGED_TOOLS.into())].into(),
-            caught_up_watermark: 0,
-            error: None,
-        };
-        let fixture = WriterFixture::start(pool, instance, Some(journal)).await;
+        let fixture = WriterFixture::start(pool, instance).await;
+        let journal = switch_journal(SwitchPhase::Building, MODEL, 3);
+        store_switch_journal(&fixture.pool, Some(&journal)).await;
         let result = fixture.write().await;
         let primary = fixture.point(TOOL_COLLECTION);
         let staged = fixture.point(STAGED_TOOLS);
@@ -259,12 +253,81 @@ fn dormant_writer_dual_writes_armed_switch() {
 }
 
 #[test]
+fn dormant_writer_keeps_serving_current_during_a_switch_to_another_model() {
+    with_hub(async |pool, instance| {
+        let fixture = WriterFixture::start(pool, instance).await;
+        let mut journal = switch_journal(SwitchPhase::Staging, "fixture-next-model", 8);
+        for phase in [
+            SwitchPhase::Staging,
+            SwitchPhase::Building,
+            SwitchPhase::Flipping,
+            SwitchPhase::Aborted,
+        ] {
+            journal.phase = phase;
+            store_switch_journal(&fixture.pool, Some(&journal)).await;
+            let description = format!("Changed while the switch is {phase:?}");
+            fixture.describe(&description).await;
+            let before = fixture.point(TOOL_COLLECTION);
+
+            let result = fixture.write().await;
+
+            let serving = fixture.point(TOOL_COLLECTION);
+            if phase == SwitchPhase::Flipping {
+                let refusal = result.expect_err("a flipping switch must refuse the writer");
+                assert!(
+                    refusal
+                        .to_string()
+                        .contains("different embedding configuration"),
+                    "{refusal:?}"
+                );
+                assert!(before.is_some(), "the serving point must exist by then");
+                assert_eq!(serving, before);
+            } else {
+                result.unwrap_or_else(|error| panic!("{phase:?}: {error:?}"));
+                let serving = serving.expect("the serving collection has the tool");
+                assert_eq!(serving["payload"]["description"], json!(description));
+            }
+            assert_eq!(
+                fixture.point(STAGED_TOOLS),
+                None,
+                "{phase:?}: the staged collection takes no vector of the serving model"
+            );
+        }
+    });
+}
+
+#[test]
+fn dormant_writer_refuses_a_binding_whose_model_changed() {
+    with_hub(async |pool, instance| {
+        let fixture = WriterFixture::start(pool, instance).await;
+        write_config(
+            &fixture.pool,
+            "ai.embeddings.model",
+            json!("fixture-next-model"),
+        )
+        .await;
+        let refusal = fixture
+            .write()
+            .await
+            .expect_err("another configured model must refuse the writer");
+        assert!(
+            matches!(
+                refusal.downcast_ref::<EmbeddingGenerationError>(),
+                Some(EmbeddingGenerationError::StaleRetarget)
+            ),
+            "{refusal:?}"
+        );
+        assert!(fixture.vectors.points.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
 fn dormant_writer_refuses_fenced_project() {
     with_hub(async |pool, instance| {
         // The exclusive holder and the writer's owned task need independent
         // fence sessions plus the pool's reserved ordinary connection.
         pool.grow_at_startup(3).expect("two fence admission slots");
-        let fixture = WriterFixture::start(pool, instance, None).await;
+        let fixture = WriterFixture::start(pool, instance).await;
         let result = fixture
             .fence
             .exclusive(
@@ -290,7 +353,7 @@ fn dormant_writer_refuses_fenced_project() {
 #[test]
 fn dormant_writer_preserves_existing_point_when_embedding_fails() {
     with_hub(async |pool, instance| {
-        let fixture = WriterFixture::start(pool, instance, None).await;
+        let fixture = WriterFixture::start(pool, instance).await;
         fixture
             .write()
             .await

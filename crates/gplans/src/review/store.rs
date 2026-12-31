@@ -258,9 +258,15 @@ pub async fn previous_finalized(
     .transpose()
 }
 
+#[derive(Clone, Copy)]
+pub enum CaptureBinding<'a> {
+    Session(Uuid),
+    Stage { task_id: Uuid, stage: &'a str },
+}
+
 pub struct Capture<'a> {
     pub project_id: Uuid,
-    pub session_id: Uuid,
+    pub binding: CaptureBinding<'a>,
     pub plan_path: &'a str,
     pub source_plan_path: &'a str,
     pub plan_hash: &'a str,
@@ -274,6 +280,10 @@ pub async fn insert(
     capture: Capture<'_>,
 ) -> Result<ReviewEvidence, EvidenceError> {
     let id = Uuid::new_v4();
+    let (session, task, stage) = match capture.binding {
+        CaptureBinding::Session(session) => (Some(session), None, None),
+        CaptureBinding::Stage { task_id, stage } => (None, Some(task_id), Some(stage)),
+    };
     let sections = serde_json::to_value(capture.sections).map_err(|_| {
         EvidenceError::refusal(
             "invalid_evidence_row",
@@ -284,8 +294,8 @@ pub async fn insert(
         .query_one(
             "INSERT INTO plan_review_evidence
          (evidence_id, project_id, plan_path, source_plan_path, plan_hash, section_manifest,
-          snapshot, round_number, session_id, lease_expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW() + interval '2 hours')
+          snapshot, round_number, session_id, task_id, stage, lease_expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW() + interval '2 hours')
          RETURNING *",
             &[
                 &id,
@@ -296,7 +306,9 @@ pub async fn insert(
                 &sections,
                 &capture.snapshot,
                 &capture.round_number,
-                &capture.session_id,
+                &session,
+                &task,
+                &stage,
             ],
         )
         .await?;

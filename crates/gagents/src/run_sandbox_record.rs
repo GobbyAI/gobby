@@ -14,7 +14,7 @@
 
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Take},
+    io::{BufRead, BufReader, Read, Take},
     path::{Component, Path, PathBuf},
 };
 
@@ -30,9 +30,9 @@ const READ_BUFFER_BYTES: usize = 64 * 1024;
 /// Log bytes one listing reads in total, so a poll's cost stays bounded however large its runs'
 /// logs grow; Python bounds a single event tail at 16 MiB, and this allows four such reads.
 pub(crate) const LISTING_READ_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_EVENT_TAIL_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_EXPOSED_VIOLATIONS: usize = 100;
-const MAX_EXPOSED_COMMAND_CHARS: usize = 2048;
+
+mod detail_events;
+pub(crate) use detail_events::recent_events;
 
 /// The summary for one run: `raw` is its stored `resume_metadata_json -> 'sandbox'`, and
 /// `active` says its status is queued, pending or running. A log read spends `budget`; a count
@@ -139,67 +139,12 @@ pub(crate) fn sandbox_detail_record(
     }
     if include_events {
         let events = match violation_log {
-            Some((_, log)) => recent_violations(log.get()).unwrap_or_default(),
-            None => stored_violations(raw),
+            Some((_, log)) => detail_events::read_events(log.get()).unwrap_or_default(),
+            None => detail_events::stored_events(raw.get("recent_violations")),
         };
         record.insert("violations".into(), Value::Array(events));
     }
     Value::Object(record)
-}
-
-fn recent_violations(mut file: &File) -> io::Result<Vec<Value>> {
-    let length = file.metadata()?.len();
-    let start = length.saturating_sub(MAX_EVENT_TAIL_BYTES);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.take(length - start).read_to_end(&mut bytes)?;
-    let tail = if start == 0 {
-        bytes.as_slice()
-    } else if let Some(first_newline) = bytes.iter().position(|byte| *byte == b'\n') {
-        // The first line at the tail boundary may have started before it.
-        &bytes[first_newline + 1..]
-    } else {
-        return Ok(Vec::new());
-    };
-    let mut events: Vec<_> = tail
-        .rsplit(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_str(&String::from_utf8_lossy(line)).ok())
-        .take(MAX_EXPOSED_VIOLATIONS)
-        .map(bounded_command)
-        .collect();
-    events.reverse();
-    Ok(events)
-}
-
-fn stored_violations(raw: &Map<String, Value>) -> Vec<Value> {
-    let Some(events) = raw.get("recent_violations").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let start = events.len().saturating_sub(MAX_EXPOSED_VIOLATIONS);
-    events[start..]
-        .iter()
-        .cloned()
-        .map(bounded_command)
-        .collect()
-}
-
-fn bounded_command(mut event: Value) -> Value {
-    let Some(fields) = event.as_object_mut() else {
-        return event;
-    };
-    let Some(command) = fields.get("command").and_then(Value::as_str) else {
-        return event;
-    };
-    let mut characters = command.char_indices();
-    let Some((end, _)) = characters.nth(MAX_EXPOSED_COMMAND_CHARS) else {
-        return event;
-    };
-    let length = MAX_EXPOSED_COMMAND_CHARS + 1 + characters.count();
-    let prefix = command[..end].to_owned();
-    fields.insert("command".into(), Value::String(prefix));
-    fields.insert("command_length".into(), Value::from(length));
-    fields.insert("command_truncated".into(), Value::Bool(true));
-    event
 }
 
 /// Python's `bool()` of a decoded JSON value.

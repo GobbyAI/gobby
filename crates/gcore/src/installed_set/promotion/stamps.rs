@@ -219,7 +219,7 @@ fn installed_at() -> String {
     stamp
 }
 
-fn write_schema_stamp(bin_dir: &Path, identity: &Identity) -> io::Result<()> {
+pub(super) fn write_schema_stamp(bin_dir: &Path, identity: &Identity) -> io::Result<()> {
     write_json_stamp(bin_dir, IDENTITY_STAMP_NAME, &json!(identity), CANONICAL)
 }
 

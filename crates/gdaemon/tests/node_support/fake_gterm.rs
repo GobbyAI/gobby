@@ -193,6 +193,7 @@ impl FakeGterm {
                                 let mut reader = BufReader::new(reader);
                                 let mut authenticated = false;
                                 let mut subscribed = false;
+                                let mut reservations = BTreeMap::new();
                                 let mut line = String::new();
                                 loop {
                                     line.clear();
@@ -238,7 +239,7 @@ impl FakeGterm {
                                             subscribed = true;
                                             subscription.notify_one();
                                         }
-                                        script.lock().expect("fixture inventory").reply(&request, pid)
+                                        script.lock().expect("fixture inventory").reply(&request, pid, &mut reservations)
                                     };
                                     if method == "list" && pause_list.swap(false, Ordering::SeqCst) {
                                         list_snapshot.notify_one();
@@ -520,19 +521,62 @@ struct HostScript {
 }
 
 impl HostScript {
-    fn reply(&mut self, request: &Value, pid: u32) -> Value {
+    fn reply(
+        &mut self,
+        request: &Value,
+        pid: u32,
+        reservations: &mut BTreeMap<String, (String, String)>,
+    ) -> Value {
         match request["method"].as_str().unwrap_or("") {
             "ping" => json!({"ok":true,"host_epoch":EPOCH,"version":"fixture","host_pid":pid,
                 "generation":self.generation}),
             "list" => json!({"ok":true,"epoch":EPOCH,"seq":self.seq,"terminals":self.inventory}),
             "subscribe_events" => json!({"ok":true,"epoch":EPOCH,"seq":self.seq,"gap":false}),
+            "reserve_observer" => {
+                let (Some(terminal_id), Some(key)) = (
+                    nonempty(&request["terminal_id"]),
+                    nonempty(&request["reserve_key"]),
+                ) else {
+                    return json!({"ok":false,"error":"invalid_request"});
+                };
+                let id = reservations
+                    .iter()
+                    .find(|(_, (terminal, reserve_key))| {
+                        terminal == terminal_id && reserve_key == key
+                    })
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_else(|| {
+                        let id = format!("fixture-{}", uuid::Uuid::new_v4());
+                        reservations.insert(id.clone(), (terminal_id.into(), key.into()));
+                        id
+                    });
+                json!({"ok":true,"reservation_id":id,"reserve_key":key,"reserve_generation":1})
+            }
+            "release_observer" => {
+                let id = request["reservation_id"].as_str().unwrap_or_default();
+                if let Some((_, key)) = reservations.get(id)
+                    && request["reserve_key"].as_str() != Some(key.as_str())
+                {
+                    return json!({"ok":false,"error":"invalid_reservation"});
+                }
+                reservations.remove(id);
+                json!({"ok":true,"released":true})
+            }
             "spawn" => {
-                let terminal_id = request["terminal_id"].as_str().unwrap_or("invalid");
+                let id = request["reservation_id"].as_str().unwrap_or_default();
+                let Some((terminal_id, key)) = reservations.get(id) else {
+                    return json!({"ok":false,"error":"invalid_reservation"});
+                };
+                if request["terminal_id"].as_str() != Some(terminal_id.as_str())
+                    || request["reserve_key"].as_str() != Some(key.as_str())
+                {
+                    return json!({"ok":false,"error":"invalid_reservation"});
+                }
+                let (terminal_id, _) = reservations.remove(id).expect("matched reservation");
                 let prepared = json!({"terminal_id":terminal_id,
                     "host_terminal_id":format!("host-{terminal_id}"), "spawn_key":request["spawn_key"],
-                    "pgid":pid, "start_time":1.0});
-                self.pending
-                    .insert(terminal_id.to_owned(), prepared.clone());
+                    "pgid":pid, "start_time":1.0,"reservation_id":id,"reserve_generation":1});
+                self.pending.insert(terminal_id, prepared.clone());
                 self.seq += 1;
                 let mut reply = prepared;
                 reply["ok"] = json!(true);
@@ -582,6 +626,10 @@ impl HostScript {
         self.seq += 1;
         json!({"ok":true,"epoch":EPOCH,"seq":self.seq})
     }
+}
+
+fn nonempty(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.is_empty())
 }
 
 async fn send(writer: &mut tokio::net::unix::OwnedWriteHalf, reply: &Value) -> Result<()> {

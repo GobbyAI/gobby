@@ -1,7 +1,8 @@
 //! Registers the native hook door's shared inbox drain with recovery.
 
-use super::{HookRecoveryPool, HubInboxDrain, ReplayDispatch, classification::BarrierClassifier};
+use super::{HubInboxDrain, ReplayDispatch, classification::BarrierClassifier};
 use crate::hook_receipt_ack::ReceiptAck;
+use crate::native_pools::ActiveLeasePool;
 use gobby_core::family::FamilyContext;
 use gobby_core::recovery_step::{RecoveryRefused, RecoveryRegistry, RecoverySlot, StepTiming};
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 impl HubInboxDrain {
     pub(crate) fn register_classification(
         registry: &RecoveryRegistry,
-        pool: Arc<HookRecoveryPool>,
+        pool: Arc<ActiveLeasePool>,
     ) -> Result<(), RecoveryRefused> {
         registry.register(
             "hooks",

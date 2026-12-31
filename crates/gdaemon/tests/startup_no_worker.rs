@@ -43,6 +43,13 @@ use uuid::Uuid;
 #[path = "startup_no_worker/memory_coordination.rs"]
 mod memory_coordination;
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "memory-recovery-fixture"
+))]
+#[path = "startup_no_worker/composer_owners.rs"]
+mod composer_owners;
+
 #[path = "startup_no_worker/active_config.rs"]
 mod active_config;
 

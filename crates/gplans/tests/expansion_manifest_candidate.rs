@@ -145,7 +145,7 @@ fn malformed_test_reference_refuses_manifest_preparation() {
     );
     assert!(
         prepare_contract_manifest(Path::new("task-1-synthetic.md"), plan.as_bytes(), None)
-            .is_err_and(|error| error.contains("must use path::test_symbol"))
+            .is_err_and(|error| error.message.contains("must use path::test_symbol"))
     );
 }
 
@@ -154,7 +154,9 @@ fn a_manifest_marker_with_no_entries_refuses_instead_of_falling_back() {
     let plan = format!("{PLAN}\n## M1 Task Manifest\n`kind: manifest`\n\n```yaml\n[]\n```\n");
     assert!(
         prepare_contract_manifest(Path::new("task-1-synthetic.md"), plan.as_bytes(), None)
-            .is_err_and(|error| error.contains("manifest YAML must be a non-empty list"))
+            .is_err_and(|error| error
+                .message
+                .contains("manifest YAML must be a non-empty list"))
     );
 }
 

@@ -314,6 +314,14 @@ pub(crate) fn projection(
     row: &tokio_postgres::Row,
     now: DateTime<Utc>,
 ) -> Result<Value, TransactionError> {
+    projection_with_timestamp_format(row, now, true)
+}
+
+pub(crate) fn projection_with_timestamp_format(
+    row: &tokio_postgres::Row,
+    now: DateTime<Utc>,
+    use_z: bool,
+) -> Result<Value, TransactionError> {
     let Value::Object(mut listed) = row.try_get::<_, Value>(1)? else {
         return Ok(Value::Null);
     };
@@ -339,19 +347,19 @@ pub(crate) fn projection(
     listed.insert("timeout_seconds".into(), json!(timeout));
     for (index, key) in TIMESTAMPS {
         let time: Option<DateTime<Utc>> = row.try_get(index)?;
-        listed.insert(key.into(), json!(time.map(|time| timestamp(&time))));
+        listed.insert(key.into(), json!(time.map(|time| timestamp(&time, use_z))));
     }
     Ok(Value::Object(listed))
 }
 
-/// The UTC form Python's response renders: `Z`, with microseconds only when nonzero.
-fn timestamp(time: &DateTime<Utc>) -> String {
+/// Format a UTC timestamp with microseconds only when nonzero.
+fn timestamp(time: &DateTime<Utc>, use_z: bool) -> String {
     let precision = if time.timestamp_subsec_nanos() == 0 {
         SecondsFormat::Secs
     } else {
         SecondsFormat::Micros
     };
-    time.to_rfc3339_opts(precision, true)
+    time.to_rfc3339_opts(precision, use_z)
 }
 
 pub(crate) fn respond((status, body): (StatusCode, Value)) -> Response<Body> {

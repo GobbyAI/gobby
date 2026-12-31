@@ -92,14 +92,16 @@ fn sql_prefix_prefilter_requires_convertible_globs() {
     let paths = vec!["src/foo_bar".to_string(), "src/foo_bar/**".to_string()];
     assert_eq!(
         sql_like_prefixes(&paths).expect("path prefixes"),
-        vec!["src/foo\\_bar%", "src/foo\\_bar/%"]
+        vec!["src/foo\\_bar", "src/foo\\_bar/%"]
     );
 
-    let globs = vec!["*.rs".to_string(), "src/*.rs".to_string()];
-    assert_eq!(
-        sql_like_prefixes(&globs).expect("glob prefixes"),
-        vec!["src/%"]
-    );
+    let globs = vec!["**/*.rs".to_string(), "src/*.rs".to_string()];
+    assert_eq!(sql_like_prefixes(&globs), None);
+
+    let basename_globs = vec!["app.rs".to_string(), "src/*.rs".to_string()];
+    let filters = GrepFilters::new(&[], &basename_globs).expect("compile globs");
+    assert!(filters.matches("tests/app.rs"));
+    assert_eq!(filters.glob_sql_prefixes, None);
 
     assert_eq!(sql_like_prefixes(&[]), None);
     assert_eq!(sql_like_prefixes(&["*.rs".to_string()]), None);

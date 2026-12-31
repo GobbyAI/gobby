@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::Mutex;
@@ -386,6 +386,53 @@ async fn a_linked_worktree_is_answered_from_its_own_index() -> Result<()> {
         [" M tracked.txt|", "tracked.txt|", "tracked.txt|", "changed"]
     );
     assert_eq!(fixture.take_runs()?, "");
+    Ok(())
+}
+
+#[tokio::test]
+async fn linked_worktree_status_honors_common_excludes() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let linked = fixture.base.join("linked");
+    let path = linked.to_string_lossy();
+    git(
+        &fixture.root,
+        &["worktree", "add", "--quiet", "--detach", &path],
+    )?;
+    fs::create_dir_all(fixture.root.join(".git/info"))?;
+    fs::write(fixture.root.join(".git/info/exclude"), b"/target\n")?;
+    symlink(&fixture.base, linked.join("target"))?;
+    fs::write(linked.join("unowned.txt"), b"untracked\n")?;
+    fixture.root = linked;
+
+    let untracked = fixture.ask(Status, &["."]).await?;
+    git(&fixture.root, &["add", "-f", "--", "target"])?;
+    let staged = fixture.ask(Status, &["."]).await?;
+    assert_eq!(
+        [untracked, staged],
+        ["?? unowned.txt|", "A  target|?? unowned.txt|"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkout_status_refuses_symlinked_exclude_metadata() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let outside = fixture.base.join("outside");
+    fs::create_dir(&outside)?;
+    fs::write(outside.join("exclude"), b"/unowned.txt\n")?;
+    fs::write(fixture.root.join("unowned.txt"), b"untracked\n")?;
+    let info = fixture.root.join(".git/info");
+    fs::remove_file(info.join("exclude"))?;
+    symlink(outside.join("exclude"), info.join("exclude"))?;
+    let linked_file = fixture.ask(Status, &["."]).await;
+
+    fs::rename(&info, fixture.base.join("original-info"))?;
+    symlink(outside, info)?;
+    let linked_directory = fixture.ask(Status, &["."]).await;
+    assert!(
+        linked_file.is_err() && linked_directory.is_err(),
+        "unsafe excludes yielded status: {linked_file:?}, {linked_directory:?}"
+    );
     Ok(())
 }
 
