@@ -140,7 +140,12 @@ async fn preview(
         &pool,
         &ctx,
         parent.as_ref(),
-        argument(&args, "project_path"),
+        // Python strips the path first, so one of only whitespace names no path.
+        argument(&args, "project_path")
+            .map(|path| {
+                path.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+            })
+            .filter(|path| !path.is_empty()),
     )
     .await
     .map_err(read_error)?;

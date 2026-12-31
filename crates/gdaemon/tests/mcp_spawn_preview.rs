@@ -177,7 +177,7 @@ fn spawn_preview_native_calls_replay_corpus_without_writes() {
 }
 
 /// An explicit path without project metadata leaves the project to the parent session. The
-/// caller's own project serves only a call that names no path.
+/// caller's own project serves only a call that names no path, or one of only whitespace.
 #[test]
 fn spawn_preview_never_takes_the_callers_project_for_an_explicit_path() {
     let database = crate::fixture_database::ready_database().expect("isolated test hub required");
@@ -206,6 +206,7 @@ fn spawn_preview_never_takes_the_callers_project_for_an_explicit_path() {
                 (None, Some(bare), no_project),
                 (Some(OTHER_SESSION), Some(bare), no_git(OTHER_PROJECT)),
                 (None, None, no_git(PROJECT)),
+                (None, Some(" \t\u{1f}\n"), no_git(PROJECT)),
             ] {
                 let mut arguments = json!({
                     "agent": "synthetic-ag1-model",
@@ -236,8 +237,8 @@ fn spawn_preview_never_takes_the_callers_project_for_an_explicit_path() {
                 assert_eq!(
                     found,
                     [(json!(expected.0), json!(expected.1))],
-                    "parent {parent:?}, path given: {}",
-                    path.is_some()
+                    "parent {parent:?}, blank path: {:?}",
+                    path.map(|path| path.trim().is_empty())
                 );
             }
         });
