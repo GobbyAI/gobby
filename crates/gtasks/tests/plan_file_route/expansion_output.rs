@@ -197,6 +197,37 @@ fn rewiring_refuses_out_of_checkout_declarations_without_replacing_files() -> Re
     })
 }
 
+#[test]
+fn rewiring_an_ambiguous_legacy_run_requires_compiling_again() -> Result<()> {
+    database(async |client, pool| {
+        let primary = Temp::new()?;
+        let worktree = Temp::new()?;
+        let registry = expansion_registry(pool)?;
+        seed_caller(&client).await?;
+        let (name, recording, sql) = WIRED;
+        let project = seed_case(&client, name, sql).await?;
+        register_wire_checkout(&client, project, &primary.0).await?;
+        let path = worktree.0.to_str().context("fixture worktree path")?;
+        client
+            .execute(
+                "INSERT INTO worktrees (id, project_id, machine_id, worktree_path)
+                 SELECT gen_random_uuid(), $1::text::uuid, machine_id, $2
+                 FROM sessions WHERE id = $3::text::uuid",
+                &[&project, &path, &CALLER],
+            )
+            .await?;
+        let before = output_rows(&client).await?;
+        let args = parsed(recording)["invocation"]["arguments"].clone();
+        let error = registry
+            .call(OPS, WIRE, session_context(CALLER, project), args)
+            .await
+            .expect_err("legacy run has no selected checkout");
+        assert!(error.to_string().contains("compile again"), "{error}");
+        assert_eq!(output_rows(&client).await?, before);
+        Ok(())
+    })
+}
+
 /// `_affected_files.py:346-349,356-365`: a run that cannot be wired, and tasks that are skipped.
 #[test]
 fn wiring_reports_an_unusable_run_and_skipped_tasks() -> Result<()> {

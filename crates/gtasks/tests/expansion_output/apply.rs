@@ -1,7 +1,6 @@
 //! A first expansion of a task. T = `expansion/test_tasks_expansion_apply.py`.
 use super::*;
 
-#[cfg(unix)]
 #[test]
 fn apply_refuses_declarations_outside_the_registered_checkout() -> Result<()> {
     database(async |fx| {
@@ -10,9 +9,14 @@ fn apply_refuses_declarations_outside_the_registered_checkout() -> Result<()> {
         std::fs::create_dir(&sibling)?;
         let marker = sibling.join("fixture.txt");
         std::fs::write(&marker, b"synthetic sibling checkout")?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&sibling, fx.checkout.0.join("repo").join("linked"))?;
 
-        for path in ["../sibling/fixture.txt", "linked/fixture.txt"] {
+        for path in [
+            "../sibling/fixture.txt",
+            #[cfg(unix)]
+            "linked/fixture.txt",
+        ] {
             let mut leaf = plain_leaf("leaf-1", "phase-1", "Leaf 1");
             leaf["affected_files"] = json!(["src/valid.rs", path]);
             let run = fx.run(parent, &spec(&[leaf], &[])).await?;
