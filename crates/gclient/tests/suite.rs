@@ -35,6 +35,9 @@ mod config_verb;
 #[path = "embeddings_verbs.rs"]
 mod embeddings_verbs;
 
+#[path = "hooks_run_operator.rs"]
+mod hooks_run_operator;
+
 #[path = "feedback_verbs.rs"]
 mod feedback_verbs;
 
