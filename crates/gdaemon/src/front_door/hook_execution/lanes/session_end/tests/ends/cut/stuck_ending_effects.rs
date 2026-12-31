@@ -383,6 +383,11 @@ fn provider_stall_checkpoints_a_checkout_with_no_attribution() -> anyhow::Result
 }
 
 #[test]
+fn provider_stall_does_not_checkpoint_a_run_without_a_task() -> anyhow::Result<()> {
+    checkout_attribution(CheckoutAttribution::NoRunTask)
+}
+
+#[test]
 fn provider_stall_checkpoints_a_checkout_still_attributed_to_an_earlier_session()
 -> anyhow::Result<()> {
     checkout_attribution(CheckoutAttribution::EarlierSession)
@@ -395,6 +400,40 @@ enum CheckoutAttribution {
     OtherTask,
     Unassigned,
     EarlierSession,
+    NoRunTask,
+}
+
+#[test]
+fn provider_stall_checkpoints_the_childs_registered_checkout() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let mut rig = Rig::new(&fixture, PROVIDER_ERROR).await?;
+        install_provider_rule(&fixture).await?;
+        let checkout = tempfile::tempdir()?;
+        register_checkout(&fixture, checkout.path()).await?;
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE agent_runs SET task_id = $2, worktree_id = NULL, clone_id = NULL WHERE id = $1",
+                &[&uuid(RUN), &uuid(TASK)],
+            )
+            .await?;
+
+        let endings = install_endings(&mut rig);
+        let step = build(&fixture, rig.extensions.clone(), provider_stalls)?;
+        assert_eq!(pass(&step).await?, Some(0));
+        rig.later(30);
+        assert_eq!(pass(&step).await?, Some(1));
+        assert_eq!(
+            *endings.checkpoints.lock().unwrap(),
+            [(uuid(RUN), checkout.path().canonicalize()?)],
+        );
+        assert_eq!(*endings.stops.lock().unwrap(), [uuid(PANE)]);
+        assert_eq!(*endings.checkpoint_counts_at_stop.lock().unwrap(), [1]);
+        assert_eq!(held(&fixture, RUN).await?["status"], "error");
+        Ok(())
+    })
 }
 
 fn checkout_attribution(attribution: CheckoutAttribution) -> anyhow::Result<()> {
@@ -440,7 +479,9 @@ fn checkout_attribution(attribution: CheckoutAttribution) -> anyhow::Result<()> 
                     Some(uuid(SESSION)),
                 )
             }
-            CheckoutAttribution::Unassigned => (uuid(HUB), uuid(PROJECT), None, None),
+            CheckoutAttribution::Unassigned | CheckoutAttribution::NoRunTask => {
+                (uuid(HUB), uuid(PROJECT), None, None)
+            }
             CheckoutAttribution::EarlierSession => {
                 client
                     .execute(
@@ -457,10 +498,11 @@ fn checkout_attribution(attribution: CheckoutAttribution) -> anyhow::Result<()> 
              VALUES ($1, $2, $3, $4, $5, $6)",
             &[&worktree, &project, &machine, &task, &session, &path],
         ).await?;
+        let run_task = (!matches!(attribution, CheckoutAttribution::NoRunTask)).then(|| uuid(TASK));
         client
             .execute(
                 "UPDATE agent_runs SET task_id = $2, worktree_id = $3 WHERE id = $1",
-                &[&uuid(RUN), &uuid(TASK), &worktree],
+                &[&uuid(RUN), &run_task, &worktree],
             )
             .await?;
         drop(client);
@@ -471,7 +513,9 @@ fn checkout_attribution(attribution: CheckoutAttribution) -> anyhow::Result<()> 
         rig.later(30);
         assert_eq!(pass(&step).await?, Some(1));
         let expected = match attribution {
-            CheckoutAttribution::OtherMachine | CheckoutAttribution::OtherProject => Vec::new(),
+            CheckoutAttribution::OtherMachine
+            | CheckoutAttribution::OtherProject
+            | CheckoutAttribution::NoRunTask => Vec::new(),
             _ => vec![(uuid(RUN), checkout.path().canonicalize()?)],
         };
         assert_eq!(*endings.checkpoints.lock().unwrap(), expected);
