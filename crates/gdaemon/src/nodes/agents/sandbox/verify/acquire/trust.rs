@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, ensure};
+use gobby_core::held_directory;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 const MAX_SYMLINKS: usize = 40;
@@ -18,6 +19,26 @@ pub(super) fn find_absolute_tool(search: &OsStr, name: &str) -> Option<PathBuf> 
         .find(|candidate| {
             !matches!(fs::symlink_metadata(candidate), Err(err) if err.kind() == io::ErrorKind::NotFound)
         })
+}
+
+/// Create the install directory below a trusted path and hold it, writing nothing if refused.
+pub(super) fn admit_install_parent(parent: &Path) -> Result<File> {
+    let existing = parent
+        .ancestors()
+        .find(|path| {
+            !matches!(fs::symlink_metadata(path), Err(err) if err.kind() == io::ErrorKind::NotFound)
+        })
+        .context("managed SRT install root is invalid")?;
+    resolve_trusted(existing).context("managed SRT install directory is not trusted")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .context("create managed SRT install directory")?;
+    let held =
+        held_directory::open(parent).context("managed SRT install directory is not trusted")?;
+    resolve_trusted(parent).context("managed SRT install directory is not trusted")?;
+    Ok(held)
 }
 
 pub(super) fn admit_node(candidate: &Path) -> Result<PathBuf> {

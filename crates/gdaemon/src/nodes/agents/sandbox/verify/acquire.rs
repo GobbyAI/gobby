@@ -8,11 +8,12 @@ use gobby_core::child::{
     CancelSignal, Capture, ChildSpec, Cleanup, EnvPolicy, LeaderExit, ProviderEnvironment,
     RunOutcome, RunSpec, run, run_blocking,
 };
+use gobby_core::held_directory;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -31,18 +32,24 @@ const LOCKFILE: &[u8] = include_bytes!(concat!(
 const TARBALL: &str = "sandbox-runtime.tgz";
 const MAX_TARBALL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TARBALL_REQUESTS: usize = 8;
+const INSTALL_DIRECTORY_CHANGED: &str = "managed SRT install directory changed";
+
+/// An npm process may still be using the staging tree, so nothing may delete it.
+#[derive(Debug, thiserror::Error)]
+#[error("npm process cleanup could not be confirmed")]
+struct NpmCleanupUnconfirmed;
 
 pub(crate) fn install_srt(home: &Path) -> Result<(), SandboxError> {
     let root = install_root(home);
     let parent = root
         .parent()
         .ok_or_else(|| lockout("managed SRT install root is invalid"))?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(parent)
-        .map_err(|error| lockout(format!("create managed SRT install directory: {error}")))?;
+    let held =
+        trust::admit_install_parent(parent).map_err(|error| lockout(format!("{error:#}")))?;
     with_install_lock(&root, || {
+        if !held_directory::still_names(parent, &held) {
+            return Err(lockout(INSTALL_DIRECTORY_CHANGED));
+        }
         let search = std::env::var_os("PATH").unwrap_or_default();
         install_locked(&root, &search).map_err(|error| lockout(format!("{error:#}")))
     })
@@ -50,6 +57,17 @@ pub(crate) fn install_srt(home: &Path) -> Result<(), SandboxError> {
 
 fn install_locked(root: &Path, search: &OsStr) -> Result<()> {
     let previous = root.with_file_name(format!(".{}.previous", SRT_RELEASE.version));
+    let interrupted = matches!(
+        fs::symlink_metadata(root),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    );
+    if interrupted
+        && fs::symlink_metadata(&previous).is_ok_and(|metadata| metadata.is_dir())
+        && verify_tree(&previous).is_ok()
+    {
+        restore_previous(&previous, root)
+            .context("restore the managed SRT installation after an interrupted promotion")?;
+    }
     let node = trust::find_absolute_tool(search, "node")
         .context("Node.js is required to install Gobby's managed SRT runtime")?;
     let node = trust::admit_node(&node)?;
@@ -117,14 +135,32 @@ fn stage_and_promote(
     let parent = root
         .parent()
         .context("managed SRT install root is invalid")?;
+    let held = held_directory::open(parent).context("open the managed SRT install directory")?;
+    let require_same_parent = || -> Result<()> {
+        ensure!(
+            held_directory::still_names(parent, &held),
+            INSTALL_DIRECTORY_CHANGED
+        );
+        Ok(())
+    };
     let staging = tempfile::Builder::new()
         .prefix(&format!(".{}-", SRT_RELEASE.version))
         .tempdir_in(parent)?
         .keep();
     let result = stage_package_inputs(&staging)
         .and_then(|()| acquire(&staging))
+        .and_then(|()| require_same_parent())
         .and_then(|()| finish_staging(&staging, node))
+        .and_then(|()| require_same_parent())
         .and_then(|()| promote(&staging, root, previous));
+    if let Err(error) = &result
+        && error.is::<NpmCleanupUnconfirmed>()
+    {
+        return result
+            .with_context(|| format!("kept managed SRT staging at {}", staging.display()));
+    }
+    // After a swap the staging path belongs to another directory, so leave it alone.
+    require_same_parent()?;
     let cleanup = remove_tree(&staging).context("clean managed SRT staging directory");
     result.and(cleanup)
 }
@@ -241,10 +277,11 @@ async fn acquire_package(staging: &Path, node: &Path, npm: &Path) -> Result<()> 
     fs::write(staging.join(TARBALL), download_tarball().await?)?;
     let home = tempfile::Builder::new()
         .prefix(".npm-")
-        .tempdir_in(staging)?;
+        .tempdir_in(staging)?
+        .keep();
     let environment = ProviderEnvironment::from([
-        ("HOME".into(), home.path().as_os_str().to_owned()),
-        ("TMPDIR".into(), home.path().as_os_str().to_owned()),
+        ("HOME".into(), home.as_os_str().to_owned()),
+        ("TMPDIR".into(), home.as_os_str().to_owned()),
     ]);
     let child = ChildSpec::new(node, staging)
         .args([
@@ -279,10 +316,19 @@ async fn acquire_package(staging: &Path, node: &Path, npm: &Path) -> Result<()> 
     )
     .await;
     require_npm_success(outcome)?;
-    home.close().context("clean managed SRT npm home")
+    fs::remove_dir_all(home).context("clean managed SRT npm home")
 }
 
 fn require_npm_success(outcome: RunOutcome) -> Result<()> {
+    if let RunOutcome::Exited { cleanup, .. }
+    | RunOutcome::Signaled { cleanup, .. }
+    | RunOutcome::TimedOut { cleanup, .. }
+    | RunOutcome::Cancelled { cleanup, .. }
+    | RunOutcome::StageUnmet { cleanup, .. } = &outcome
+        && *cleanup != Cleanup::Confirmed
+    {
+        return Err(NpmCleanupUnconfirmed.into());
+    }
     match outcome {
         RunOutcome::Exited {
             code: 0,
