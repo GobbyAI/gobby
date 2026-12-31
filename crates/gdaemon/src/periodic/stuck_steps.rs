@@ -20,6 +20,7 @@ use gobby_core::family::ConfigEpoch;
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
+use gobby_core::telemetry::Telemetry;
 use gobby_sessions::tail_cursor::read_watchdog;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead};
@@ -269,6 +270,24 @@ impl Monitor {
             }
 
             handled += 1;
+            let (layer, reason) = match &stuck {
+                Stuck::TaskLoop(found) => (
+                    "task_loop",
+                    format!(
+                        "Task selected {} times without completion",
+                        found.selection_count
+                    ),
+                ),
+                Stuck::ToolLoop(found) => (
+                    "tool_loop",
+                    format!("Tool call repeated {} times", found.call_count),
+                ),
+                Stuck::Stagnation { seconds } => (
+                    "progress_stagnation",
+                    format!("No progress events for {seconds:.0} seconds"),
+                ),
+            };
+            tracing::warn!(run_id = %run.id, session_id = %session, layer, %reason, "Autonomous session stuck");
             state.remembered.fingerprints.insert(run.id, fingerprint);
             if let Stuck::Stagnation { seconds } = stuck {
                 if let Some(terminal) = self.bound_terminal(&run).await? {
@@ -278,6 +297,13 @@ impl Monitor {
             } else if self.stuck_enter(&run).await? == EnterResult::Retry {
                 state.remembered.fingerprints.remove(&run.id);
             }
+        }
+        if handled > 0 {
+            Telemetry::global().inc_counter(
+                "agent_lifecycle_autonomous_stuck_detected_total",
+                &[],
+                handled,
+            );
         }
         Ok(handled)
     }
@@ -340,6 +366,12 @@ impl Monitor {
         let Some(reason) = verdict.reason else {
             return Ok(false);
         };
+        tracing::warn!(
+            run_id = %candidate.id,
+            %reason,
+            consecutive_hits = verdict.consecutive_hits,
+            "Provider stall confirmed"
+        );
         let binding = self.binding(candidate, &terminal);
         self.checkpoint(candidate.id, &binding).await;
         let error = format!(
