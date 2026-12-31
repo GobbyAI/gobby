@@ -73,11 +73,10 @@ fn native_install_rechecks_unpublished_companions_even_at_the_version_floor() {
         .filter(|name| !gobby_core::version_pins::is_published(name))
         .collect();
     assert_eq!(helpers, unpublished);
-    assert!(
-        plan.helpers
-            .iter()
-            .all(|helper| helper.acquisition == Acquisition::Workspace)
-    );
+    assert!(plan
+        .helpers
+        .iter()
+        .all(|helper| helper.acquisition == Acquisition::Workspace));
 }
 
 #[test]
