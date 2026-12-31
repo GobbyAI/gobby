@@ -59,7 +59,8 @@ async fn accepted_run_timeout_reports_progress_after_one_post() {
             }
             let mut payload = vec![0; length];
             stream.read_exact(&mut payload).await.expect("request body");
-            seen.send((request, payload)).expect("record accepted request");
+            seen.send((request, payload))
+                .expect("record accepted request");
             // Keep the connection open without sending a response.
             pending_replies.push(stream);
         }
@@ -71,12 +72,10 @@ async fn accepted_run_timeout_reports_progress_after_one_post() {
     )
     .await;
     daemon.abort();
-    assert!(
-        daemon
-            .await
-            .expect_err("mock waits for another request")
-            .is_cancelled()
-    );
+    assert!(daemon
+        .await
+        .expect_err("mock waits for another request")
+        .is_cancelled());
     let result = result.expect("submission honors the injected deadline");
     let (request, payload) = requests.try_recv().expect("daemon accepted one request");
     assert_eq!(request, "POST /api/pipelines/run HTTP/1.1\r\n");
