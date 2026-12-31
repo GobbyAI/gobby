@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::events::PipelineEventHost;
 use super::webhooks::PreparedWebhook;
-use crate::websocket::broker::{BroadcastBroker, ConnectionId};
+use crate::websocket::broker::{Batch, BroadcastBroker, ConnectionId};
 use crate::websocket::subscriptions::EntryMode;
 
 const EXECUTION_ID: Uuid = Uuid::from_u128(0x00000000000040008000000000000001);
@@ -27,24 +27,52 @@ fn corpus() -> Value {
     .expect("valid Python corpus")
 }
 
-#[tokio::test]
-async fn pipeline_events_match_the_recorded_frames_in_subscription_order() {
-    let broker = BroadcastBroker::default();
-    let (sender, mut receive) = tokio::sync::mpsc::unbounded_channel::<Message>();
+fn subscribe_to_pipeline_events(
+    broker: &BroadcastBroker,
+    id: ConnectionId,
+) -> (
+    crate::websocket::broker::Registration,
+    tokio::sync::mpsc::UnboundedReceiver<Message>,
+) {
+    let (sender, receive) = tokio::sync::mpsc::unbounded_channel::<Message>();
     let sink = futures_util::sink::unfold(sender, |sender, message| async move {
         sender.send(message).map_err(|_| SubscriberGone)?;
         Ok::<_, SubscriberGone>(sender)
     });
     let registration = broker
-        .register(
-            ConnectionId::new(1),
-            EntryMode::Browser,
-            false,
-            Box::pin(sink),
-            || {},
-        )
+        .register(id, EntryMode::Browser, false, Box::pin(sink), || {})
         .expect("register pipeline event receiver");
     broker.add_subscriptions(registration.id(), vec!["pipeline_event".into()]);
+    (registration, receive)
+}
+
+#[tokio::test]
+async fn pipeline_events_require_verified_recipient_authority() {
+    let broker = BroadcastBroker::default();
+    let (registration, mut receive) = subscribe_to_pipeline_events(&broker, ConnectionId::new(1));
+    let host = PipelineEventHost::new(broker.clone());
+    let _ = host
+        .emit("pipeline_started", EXECUTION_ID, serde_json::Map::new())
+        .await;
+
+    // A direct reply follows all prior queued frames for this connection.
+    // It proves the receiver is alive and distinguishes silence from queue failure.
+    let marker = "fixture barrier";
+    broker.reply(
+        &registration,
+        Batch::text(marker.into()).expect("small fixture marker"),
+    );
+    let received = tokio::time::timeout(Duration::from_secs(1), receive.recv())
+        .await
+        .expect("direct reply arrives")
+        .expect("receiver stays open");
+    assert_eq!(received, Message::Text(marker.into()));
+}
+
+#[tokio::test]
+async fn pipeline_events_match_the_recorded_frames_in_subscription_order() {
+    let broker = BroadcastBroker::default();
+    let (_registration, mut receive) = subscribe_to_pipeline_events(&broker, ConnectionId::new(1));
     let host = PipelineEventHost::new(broker);
     let frames = corpus();
     let frames = frames["events"].as_array().expect("recorded event frames");
