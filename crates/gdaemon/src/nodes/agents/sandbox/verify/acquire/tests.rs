@@ -225,11 +225,41 @@ fn publication_stays_in_the_held_directory_after_its_name_is_taken() -> Result<(
     let held = held_directory::open(&parent)?;
     fs::rename(&parent, &moved)?;
     fs::create_dir_all(&staging)?;
+    let foreign = parent.join(".previous");
+    fs::create_dir(&foreign)?;
+    fs::write(foreign.join("sentinel"), b"foreign\n")?;
 
-    promote(&held, &staging, &root, &parent.join(".previous"))?;
+    promote(&held, &staging, &root, &foreign)?;
 
     assert!(moved.join("install").is_dir());
     assert!(!root.exists(), "published into the replacement directory");
+    assert!(
+        foreign.join("sentinel").is_file(),
+        "removed .previous from the replacement directory"
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_publication_restores_the_held_backup_after_its_name_is_taken() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let parent = home.0.path().join("srt");
+    let moved = home.0.path().join("moved");
+    let root = parent.join("install");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("runner.mjs"), b"// earlier runner\n")?;
+    let held = held_directory::open(&parent)?;
+    fs::rename(&parent, &moved)?;
+    fs::create_dir_all(&root)?;
+
+    let staging = parent.join("missing");
+    let result = promote(&held, &staging, &root, &parent.join(".previous"));
+
+    assert!(result.is_err());
+    assert!(
+        moved.join("install/runner.mjs").is_file(),
+        "the replacement directory suppressed the rollback"
+    );
     Ok(())
 }
 
