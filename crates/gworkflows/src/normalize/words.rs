@@ -358,6 +358,45 @@ fn path_effect(
     }
 }
 
+/// The words of an `rtk` call behind the options rtk documents before its subcommand.
+fn rtk_subcommand(words: &[String]) -> Option<&[String]> {
+    let (program, rest) = words.split_first()?;
+    if program.rsplit('/').next() != Some("rtk") {
+        return None;
+    }
+    let options = rest
+        .iter()
+        .take_while(|word| {
+            matches!(word.as_str(), "--verbose" | "--skip-env")
+                || word
+                    .strip_prefix('-')
+                    .is_some_and(|flags| !flags.is_empty() && flags.chars().all(|flag| flag == 'v'))
+        })
+        .count();
+    Some(&rest[options..])
+}
+
+/// The Git argv that `rtk [known options] git ...` runs.
+pub(crate) fn rtk_git(words: &[String]) -> Option<&[String]> {
+    rtk_subcommand(words).filter(|rest| rest.first().is_some_and(|word| word == "git"))
+}
+
+/// Every Git argv that an `rtk` call may run: the one of [`rtk_git`], or behind an option rtk does
+/// not document one for each later `git` word, because such an option may take a value. Use this
+/// only to restrict a call.
+pub(crate) fn possible_rtk_git(words: &[String]) -> Vec<&[String]> {
+    let rest = rtk_subcommand(words).unwrap_or_default();
+    let starts = if rest.first().is_some_and(|word| word.starts_with('-')) {
+        rest.len()
+    } else {
+        rest.len().min(1)
+    };
+    (0..starts)
+        .filter(|&start| rest[start] == "git")
+        .map(|start| &rest[start..])
+        .collect()
+}
+
 pub(crate) fn unwrap(words: &[String], options: UnwrapOptions) -> Unwrapped {
     let mut words: VecDeque<_> = words.iter().cloned().collect();
     let mut result = Unwrapped::default();
@@ -410,6 +449,13 @@ pub(crate) fn unwrap(words: &[String], options: UnwrapOptions) -> Unwrapped {
                     .join(" "),
             ];
             return result;
+        }
+        if name == "rtk" {
+            let Some(git) = rtk_git(words.make_contiguous()).map(<[String]>::to_vec) else {
+                break;
+            };
+            words = git.into();
+            continue;
         }
         let Some(values) = wrapper_values(name) else {
             break;

@@ -17,7 +17,7 @@ use crate::normalize::compound::SpannedToken;
 use crate::normalize::cwd::{SHELL_WRAPPER_DEPTH, ShellDirectoryState};
 use crate::normalize::env::{UNRESOLVED_DIRECTORY, UNRESOLVED_WRAPPER, strip_shell_wrappers};
 use crate::normalize::execution::shell_execution;
-use crate::normalize::git::git_environment_parts;
+use crate::normalize::git::{git_command_is_read_only, git_environment_parts};
 use crate::normalize::metadata::{dedupe, strings, without_code_index_navigation};
 use crate::normalize::operands::rg_preprocessor;
 use crate::normalize::path_scope::READ_OPERAND_PATHS;
@@ -34,7 +34,7 @@ use crate::normalize::shell::{
     kept_after_redirections, quoted_tilde_word,
 };
 use crate::normalize::shell_execution::{ShellProgram, path_execution};
-use crate::normalize::words::{UnwrapOptions, WrapperEffect, unwrap};
+use crate::normalize::words::{UnwrapOptions, WrapperEffect, possible_rtk_git, unwrap};
 use crate::seams::{CheckoutReadError, NodeCheckoutBackend};
 
 /// The keyword arguments of `_classify_shell_segment`.
@@ -506,6 +506,26 @@ impl<B: NodeCheckoutBackend> Shell<'_, '_, B> {
         let Some(first) = parts.first() else {
             return Ok(ShellSegmentMetadata::new(SegmentKind::Execute));
         };
+        // Known options are gone by now, so this is Git behind an unknown rtk option. Which `git`
+        // word starts the call is unproven, so the result restricts and names no file or folder.
+        let possible_git = possible_rtk_git(parts);
+        if !possible_git.is_empty() {
+            let mutates = !possible_git.into_iter().all(git_command_is_read_only);
+            let mut metadata = if mutates {
+                flagged(
+                    SegmentKind::Write,
+                    &[
+                        (SCOPE_UNKNOWN, Value::Bool(true)),
+                        ("canonical_git_mutation", Value::Bool(true)),
+                    ],
+                )
+            } else {
+                ShellSegmentMetadata::new(SegmentKind::Execute)
+            };
+            metadata.repo_mutation = mutates;
+            metadata.read_only = Some(false);
+            return Ok(metadata);
+        }
         let runner = unwrap_execution_command(
             parts,
             or_text(cwd, || run.base_cwd.map(path_text)).as_deref(),
