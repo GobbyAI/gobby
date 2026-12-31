@@ -32,6 +32,9 @@ mod node_pane_refusal;
 #[path = "config_verb.rs"]
 mod config_verb;
 
+#[path = "webhook_verbs.rs"]
+mod webhook_verbs;
+
 #[path = "feedback_verbs.rs"]
 mod feedback_verbs;
 
