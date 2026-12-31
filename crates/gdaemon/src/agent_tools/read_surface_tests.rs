@@ -113,7 +113,10 @@ impl Fixture {
                 &[&stored, &CAPTURE.to_string(), &CAPTURED],
             )?;
             client.batch_execute(&format!(
-                "UPDATE agent_runs SET terminal_id = '{TERMINAL}' WHERE id = '{RUNNING}';
+                "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id, agent_run_id)
+                   VALUES ('{TERMINAL}', 'native', 'gobby', 'pending', 'local-fixture', '{MACHINE}',
+                           '{PROJECT}', '{RUNNING}');
+                 UPDATE agent_runs SET terminal_id = '{TERMINAL}' WHERE id = '{RUNNING}';
                  UPDATE agent_runs SET terminal_reason = 'user_cancelled', completed_at = '{NOW}'
                      WHERE id = '{COMPLETED}';"
             ))?;
@@ -136,12 +139,13 @@ impl Fixture {
                      INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, last_activity)
                        VALUES ('{REMOTE_CHILD}', 'remote-child', '{REMOTE_MACHINE}', 'claude', '{PROJECT}', 'active', '{NOW}');
                      INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider, status,
-                                             prompt, terminal_id, started_at, created_at, updated_at)
+                                             prompt, started_at, created_at, updated_at)
                        VALUES ('{REMOTE_RUN}', '{REMOTE_MACHINE}', '{PARENT}', '{REMOTE_CHILD}', 'claude', 'running',
-                               'Fixture prompt.', '{REMOTE_TERMINAL}', '{NOW}', '{NOW}', '{NOW}');
+                               'Fixture prompt.', '{NOW}', '{NOW}', '{NOW}');
                      INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id, agent_run_id)
                        VALUES ('{REMOTE_TERMINAL}', 'native', 'gobby', 'pending', 'remote-fixture', '{REMOTE_MACHINE}',
-                               '{PROJECT}', '{REMOTE_RUN}');"
+                               '{PROJECT}', '{REMOTE_RUN}');
+                     UPDATE agent_runs SET terminal_id = '{REMOTE_TERMINAL}' WHERE id = '{REMOTE_RUN}';"
                 ))?;
                 let store = ReportedPaneStore::default();
                 store.record_tail(
