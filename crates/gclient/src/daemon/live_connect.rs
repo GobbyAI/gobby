@@ -3,6 +3,28 @@
 use super::*;
 
 impl LiveDaemon {
+    pub(crate) async fn pane_wake_policy(
+        &self,
+        terminal_id: &str,
+    ) -> Result<Option<bool>, DaemonError> {
+        self.inner.rest.pane_wake_policy(terminal_id).await
+    }
+
+    pub(crate) async fn set_pane_wake_policy(
+        &self,
+        terminal_id: &str,
+        no_wakes: bool,
+    ) -> Result<bool, DaemonError> {
+        self.inner
+            .rest
+            .set_pane_wake_policy(terminal_id, no_wakes)
+            .await
+    }
+
+    pub(crate) async fn reset_pane_wakes(&self) -> Result<u64, DaemonError> {
+        self.inner.rest.reset_pane_wakes().await
+    }
+
     pub async fn config_version(&self) -> Result<Option<String>, DaemonError> {
         self.inner.rest.config_version().await
     }

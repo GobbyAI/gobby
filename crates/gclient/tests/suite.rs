@@ -114,6 +114,9 @@ mod lease_control;
 #[path = "lease_verb.rs"]
 mod lease_verb;
 
+#[path = "wakes_verb.rs"]
+mod wakes_verb;
+
 #[path = "logging.rs"]
 mod logging;
 

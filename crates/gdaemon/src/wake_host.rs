@@ -33,6 +33,7 @@ pub(crate) mod replay;
 mod response;
 pub(crate) mod settle;
 mod state;
+pub(crate) use state::LIVE_SPAWNED_TERMINAL;
 mod subscription;
 mod terminal;
 mod web_chat;

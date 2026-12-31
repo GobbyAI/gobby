@@ -12286,6 +12286,15 @@ Native memory reads over REST still depend on Python for verified Session caller
 - The test does not cover a pane that Python started. That is proven once in the isolated activation run.
 - Panes on another node come with the store activation of #26033. Until then no node pane is typed into, and its wake stays queued.
 
+### #27593 Pane wake policy
+
+Josh, December 29 at 8:23 PM Central, Telegram `d2f6974e`:
+
+> Q9 if we do any number of panes, we need a global reset to turn wakes back on, and that should be available through the ui or through the cli
+
+- The gclient pane menu stores the setting on the daemon. A muted pane keeps ordinary wakes queued for the next tool call. A proven running native spawn or a confirmed compact continuation can still receive terminal input through the existing guard.
+- The gclient Edit menu and `gclient wakes reset` clear the settings on the operator's machine. Schema step 523 stays dormant until the coordinator's cutover. Existing panes default to allowing wakes.
+
 ### Guarded repository context for native model expansion (#27584)
 
 - Josh approved three differences from Python on Dec 29 at 7:25 PM Central, relayed by the coordinator in `2f671a76`. Native expansion omits files Git does not track, files whose names match the sensitive-name rules above, and files over the per-file or aggregate byte limit. The limits are `gobby-tasks.expansion.repository_context_file_max_bytes` and `gobby-tasks.expansion.repository_context_total_max_bytes`. Omitted candidates appear as counts with fixed reasons. The prompt and logs do not name those candidates or carry their contents. Task-authored title and description are rendered as supplied.

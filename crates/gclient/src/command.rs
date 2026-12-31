@@ -48,6 +48,7 @@ mod tokens;
 mod ui;
 mod variables;
 mod verbs;
+pub(crate) mod wakes;
 mod worktrees;
 
 use gobby_core::bootstrap::{read_files_home_view, DatastoreMode};

@@ -727,6 +727,7 @@ impl AttentionHost for SdkSeat {
                 status: "idle".into(),
                 route: WakeRoute::Sdk,
                 spawned_run_id: None,
+                pane_no_wakes: false,
                 unread: true,
                 debounced: false,
                 handoff_pending: false,
