@@ -1,6 +1,6 @@
 //! Scope and completeness for standalone coverage's read-only input.
 
-use super::{Context, Fixture, Hub, Result, SERVER, ToolCaller, Uuid, json};
+use super::{Context, Fixture, Hub, Result, SEED_MACHINE_ID, SERVER, ToolCaller, Uuid, json};
 
 const SNAPSHOT: &str = "get_coverage_snapshot";
 
