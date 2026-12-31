@@ -12377,3 +12377,8 @@ Follow-up: #27597.
 Native worktree creation, including the worktree hook, and local clone creation use the D63 metadata guard. The admitted source project ID and the copy come from one bounded read of committed bytes. The source guard is released before the destination write.
 
 The guard refuses a symlinked source `.gobby` or `project.json`, an unsafe lock sidecar, and pending or unsafe recovery. Python reads the source file directly (`src/gobby/utils/project_context.py:448–456`), follows readable links, and treats a dangling `project.json` link as absent. Native worktree and clone creation use their existing rollback paths when the guard refuses.
+
+### #27659 Memory projection during embedding
+
+- Python holds the per-memory lock and project writer admission during embedding. Native reconciliation and repair check project admission, release it, and compute the embedding without holding a pool connection. A purge already in progress can still refuse embedding.
+- Before writing the vector, native reacquires admission and checks the memory snapshot and serving generation under the write protections. A purge or superseded result leaves the durable repair flag set. Josh approved the ordering difference in Q39 on December 30, 2026.
