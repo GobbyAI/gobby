@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use gobby_agents::CHECKOUTS;
 use gobby_agents::attention_family::MountedAttention;
+use gobby_agents::{AGENTS, CHECKOUTS};
 use gobby_ai::{AI, AI_EMBEDDING_SWITCH, PROVIDERS};
 use gobby_chat::CHAT;
 use gobby_codeindex::CodeIndexFamily;
@@ -73,6 +73,7 @@ static TASKS: gobby_tasks::family::TasksFamily =
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
+    &AGENTS,
     &AI,
     &AI_EMBEDDING_SWITCH,
     &ATTENTION,

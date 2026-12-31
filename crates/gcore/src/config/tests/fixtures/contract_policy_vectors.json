@@ -113,6 +113,22 @@
       "removed": false
     },
     {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "agent_sandbox.startup_reap_artifact_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "agent_sandbox.startup_reap_entry_limit",
+      "public": "plain",
+      "removed": false
+    },
+    {
       "activation": "live",
       "export": "plain",
       "identityField": null,
@@ -2028,6 +2044,22 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "gobby-tasks.expansion.repository_context_file_max_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "gobby-tasks.expansion.repository_context_total_max_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "gobby-tasks.expansion.system_prompt_path",
       "public": "plain",
       "removed": false
@@ -2220,6 +2252,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.codex_thread_action_timeout_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.codex_window_code_lifetime_seconds",
       "public": "plain",
       "removed": false
@@ -2372,6 +2412,38 @@
       "activation": "restart_required",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.quarantine_interval_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.quarantine_retention_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.quarantine_scan_limit",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.quarantine_sidecar_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.terminal_probe_max_threads",
       "public": "plain",
       "removed": false
@@ -2389,6 +2461,22 @@
       "export": "plain",
       "identityField": null,
       "key": "http_body_drain_timeout_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hub_backup.volume_restart_health_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hub_backup.volume_stop_grace_seconds",
       "public": "plain",
       "removed": false
     },

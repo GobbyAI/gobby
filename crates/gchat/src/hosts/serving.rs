@@ -8,6 +8,7 @@ use tokio::time::{Instant, timeout_at};
 
 use super::{Registry, Session, TurnIdentity, UNAVAILABLE};
 
+// Pause between attempts. The configured shutdown deadline limits the total wait.
 const STOP_PROBE_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Default)]

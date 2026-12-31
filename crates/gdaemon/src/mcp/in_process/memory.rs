@@ -201,6 +201,15 @@ async fn call(
         "search_knowledge_graph" => {
             return memory.dispatch_mem2_read(tool, context, arguments).await;
         }
+        "densify_knowledge_graph_cooccurrence"
+        | "rebuild_crossrefs"
+        | "rebuild_knowledge_graph"
+        | "recluster_knowledge_graph_entities"
+        | "reindex_embeddings" => {
+            return memory
+                .dispatch_mem2_maintenance(tool, context, arguments)
+                .await;
+        }
         // These take the whole verified context, not only the caller's project.
         "get_memory"
         | "review_task_memories"

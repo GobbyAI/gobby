@@ -1165,10 +1165,15 @@ fn tree_of_a_zombie_is_not_gone() {
     server.tree.kill().expect("the group is signalled");
     assert!(wait_until(|| !table::is_alive(leader)), "npm runs on");
 
+    // The `sleep` that npm waits for is in the group too, and can end after npm. The signal is
+    // refused once only npm's zombie is left.
     #[cfg(target_os = "macos")]
-    assert_eq!(
-        server.tree.kill().map_err(|error| error.kind()),
-        Err(io::ErrorKind::PermissionDenied)
+    assert!(
+        wait_until(|| server
+            .tree
+            .kill()
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)),
+        "the group of a zombie still takes a signal"
     );
     assert!(!server.tree.is_gone(), "gone, though npm is not reaped");
 

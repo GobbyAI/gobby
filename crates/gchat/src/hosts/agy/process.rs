@@ -11,6 +11,7 @@ use gobby_core::child::{
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, OwnedMutexGuard, watch};
+use tokio::time::Instant;
 
 use super::super::connect_task::{ConnectCancel, ConnectTask};
 use super::super::state::STOP_LIMIT;
@@ -140,16 +141,20 @@ impl Process {
         }
     }
 
-    async fn stop(&mut self) -> Result<(), TurnStreamError> {
+    async fn stop(&mut self, deadline: Option<Instant>) -> Result<(), TurnStreamError> {
         #[cfg(test)]
         if std::mem::take(&mut self.fail_stop_once) {
             return Err(TurnStreamError::Connection);
         }
-        if self.stdin.take().is_some() {
+        if self.stdin.take().is_some() && deadline.is_none() {
             // An idle stream-json child can leave normally after stdin closes.
             let _ = tokio::time::timeout(Duration::from_millis(250), self.child.wait()).await;
         }
-        tokio::time::timeout(STOP_LIMIT, self.child.stop_checked(stop_ladder()))
+        let ladder = deadline.map_or_else(stop_ladder, |deadline| {
+            StopLadder::immediate_force(deadline.saturating_duration_since(Instant::now()))
+        });
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + STOP_LIMIT);
+        tokio::time::timeout_at(deadline, self.child.stop_checked(ladder))
             .await
             .map_err(connection)?
             .map_err(connection)
@@ -163,6 +168,7 @@ fn connection<E>(_error: E) -> TurnStreamError {
 pub(super) struct Slot {
     process: Arc<Mutex<Option<Process>>>,
     cancel: watch::Sender<bool>,
+    serving_stop: ConnectCancel,
     launch_cancel: ConnectCancel,
     launch: Mutex<ConnectTask<Option<Process>>>,
 }
@@ -178,6 +184,7 @@ impl Slot {
         Self {
             process: Arc::new(Mutex::new(None)),
             cancel: watch::Sender::new(false),
+            serving_stop: ConnectCancel::new(),
             launch_cancel,
             launch: Mutex::new(launch),
         }
@@ -219,17 +226,21 @@ impl Slot {
             Active {
                 process: Some(process),
                 cancel: self.cancel.clone(),
+                serving_stop: self.serving_stop.clone(),
             },
             cancel,
         ))
     }
 
-    pub(super) async fn stop(&self) -> Result<(), TurnStreamError> {
+    pub(super) async fn stop(&self, deadline: Option<Instant>) -> Result<(), TurnStreamError> {
+        if deadline.is_some() {
+            self.serving_stop.cancel();
+        }
         self.launch_cancel.cancel();
         self.cancel.send_replace(true);
         let mut process = self.process.lock().await;
         self.join_launch(&mut process).await?;
-        stop_process(&mut process).await
+        stop_process(&mut process, deadline).await
     }
 
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -246,6 +257,7 @@ impl Slot {
 pub(super) struct Active {
     process: Option<OwnedMutexGuard<Option<Process>>>,
     cancel: watch::Sender<bool>,
+    serving_stop: ConnectCancel,
 }
 
 impl Active {
@@ -265,16 +277,24 @@ impl Drop for Active {
     fn drop(&mut self) {
         if let Some(mut guard) = self.process.take() {
             self.cancel.send_replace(true);
+            let serving_stop = self.serving_stop.clone();
             tokio::spawn(async move {
-                let _ = stop_process(&mut guard).await;
+                tokio::select! {
+                    biased;
+                    () = serving_stop.cancelled() => {}
+                    _ = stop_process(&mut guard, None) => {}
+                }
             });
         }
     }
 }
 
-async fn stop_process(process: &mut Option<Process>) -> Result<(), TurnStreamError> {
+async fn stop_process(
+    process: &mut Option<Process>,
+    deadline: Option<Instant>,
+) -> Result<(), TurnStreamError> {
     if let Some(child) = process.as_mut() {
-        child.stop().await?;
+        child.stop(deadline).await?;
         // Keep ownership and sandbox cleanup armed on any unconfirmed stop.
         *process = None;
     }

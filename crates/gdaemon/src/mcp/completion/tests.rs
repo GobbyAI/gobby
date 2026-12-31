@@ -166,6 +166,104 @@ async fn a_completion_before_the_reply_marks_the_call() {
     );
 }
 
+#[derive(Default)]
+struct RecordingNativeArm(AtomicUsize);
+
+impl NativeAfter for RecordingNativeArm {
+    fn authorize<'a>(
+        &'a self,
+        _context: &'a CallContext,
+        _scope: &'a AuthorizedScope,
+        _deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<AfterOrigin>, NativeAfterFailure>> {
+        Box::pin(async {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let scope = scope();
+            Ok(Some(AfterOrigin {
+                machine: scope.machine,
+                project: scope.project,
+                session: scope.session,
+                created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+                agent_run_id: None,
+                agent_matches: false,
+            }))
+        })
+    }
+
+    fn evaluate<'a>(
+        &'a self,
+        _origin: AfterOrigin,
+        _input: &'a CompletionInput<'_>,
+        _deadline: Instant,
+    ) -> BoxFut<'a, Result<NativeAfterOutcome, NativeAfterFailure>> {
+        unreachable!("the fixture only arms the native call")
+    }
+}
+
+#[tokio::test]
+async fn native_mcp_arms_only_the_call_whose_arguments_were_approved() {
+    // This records only Gobby's MCP admission. No provider or tool handler runs.
+    let approved = call();
+    let authority = EffectAuthority::daemon_owned(
+        DaemonOwnedAuthority::from_caller(&Caller::daemon_owned(None, None, None))
+            .expect("a daemon-owned caller has authority"),
+    );
+    let context =
+        CallContext::new(SESSION, Some(PROJECT.to_owned())).with_authority(authority.clone());
+    context
+        .authorize_native_rewrite(
+            &approved,
+            AuthorizedScope::new(
+                authority,
+                Some(SESSION.into()),
+                Some(PROJECT.into()),
+                Some(PROJECT.into()),
+            ),
+        )
+        .expect("authorize the fixture call");
+    let finish = Finish {
+        served: Served::Mcp,
+        context: &context,
+        caller: &approved,
+        fin: &approved,
+        dispatched_pair: DispatchedPair {
+            session_id: Some(SESSION),
+            project_id: Some(PROJECT),
+        },
+        enforce: true,
+        offload: false,
+        cli_internal: false,
+        intent: None,
+        form: ResultForm::Plain,
+    };
+
+    let driver = Arc::new(RecordingNativeArm::default());
+    assert!(
+        ArmedNativeAfter::arm_with(Some(driver.clone()), &finish)
+            .await
+            .expect("the approved call is admitted")
+            .is_some()
+    );
+    assert_eq!(driver.0.load(Ordering::Relaxed), 1);
+
+    let mut changed = approved.clone();
+    changed.arguments.insert("label".into(), json!("different"));
+    let altered = Finish {
+        fin: &changed,
+        ..finish
+    };
+    let error = ArmedNativeAfter::arm_with(Some(driver.clone()), &altered)
+        .await
+        .err()
+        .expect("the altered call is refused before arming");
+    assert_eq!(error["error_code"], DISPATCH_SCOPE_MISMATCH);
+    assert_eq!(
+        error["error"],
+        "the call did not run; dispatch scope mismatch"
+    );
+    assert_eq!(driver.0.load(Ordering::Relaxed), 1);
+}
+
 /// r-budget (P4): the reply is prepared at the budget's deadline, before the after phase
 /// answers; its late completion is never recorded, so the provider after-tool and a later
 /// identical one complete the step.

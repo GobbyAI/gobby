@@ -207,6 +207,7 @@ fn menus_list_items_per_target_and_state() {
             "Arrange ▸",
             "Copy mode",
             "Send right-clicks to pane",
+            "No wakes",
             "Close",
         ],
         "one tab leaves Move to tab ▸ out"
@@ -222,7 +223,7 @@ fn menus_list_items_per_target_and_state() {
         "the pane's Arrange targets its own tab and remembers the pane"
     );
     assert_eq!(menu.items[7].action, MenuAction::TogglePassthrough(other));
-    assert_eq!(menu.items[8].action, MenuAction::Act(Action::ClosePane));
+    assert_eq!(menu.items[9].action, MenuAction::Act(Action::ClosePane));
     assert_eq!(
         (menu.kind, menu.anchor, menu.selected),
         (ContextMenuKind::Pane(other), (10, 5), 0)
@@ -258,6 +259,7 @@ fn menus_list_items_per_target_and_state() {
             "Respond",
             "Copy mode",
             "Use gclient menu",
+            "No wakes",
             "Close",
         ]
     );
@@ -423,6 +425,7 @@ fn menu_bar_menus_regroup_items_per_title() {
             "Rename terminal",
             "Clear pane name",
             "Send right-clicks to pane",
+            "Turn wakes back on for all panes",
         ]
     );
     assert_eq!(edit.items[0].action, MenuAction::Act(Action::CopyMode));
@@ -442,6 +445,7 @@ fn menu_bar_menus_regroup_items_per_title() {
             "Rename tab",
             "Rename terminal",
             "Use gclient menu",
+            "Turn wakes back on for all panes",
         ]
     );
 
@@ -567,9 +571,10 @@ fn menu_bar_menus_regroup_items_per_title() {
         ]
     );
 
-    // With no pane focused, Edit leaves out its pane items.
+    // The global reset is available even when no pane is focused.
     let edit = menu(&ws, &Chrome::dark(), MenuBarMenu::Edit);
-    assert!(edit.items.is_empty(), "{:?}", labels(&edit));
+    assert_eq!(labels(&edit), ["Turn wakes back on for all panes"]);
+    assert_eq!(actions(&edit), [MenuAction::ResetPaneWakes]);
 }
 
 #[test]

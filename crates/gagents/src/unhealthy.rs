@@ -731,7 +731,8 @@ async fn last_lines(terminal: &dyn RunTerminal, bound: &TerminalIncarnation) -> 
     lines[lines.len().saturating_sub(SNAPSHOT_LINES)..].join("\n")
 }
 
-const fn failure_kind(failure: &StopFailure) -> &'static str {
+/// The kind of a failed stop, which a log may show where the failure itself may not.
+pub const fn failure_kind(failure: &StopFailure) -> &'static str {
     match failure {
         StopFailure::NotFound => "the run is gone",
         StopFailure::NotActive { .. } => "the run already ended",

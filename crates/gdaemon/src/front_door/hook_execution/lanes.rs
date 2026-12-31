@@ -838,8 +838,11 @@ mod terminal_repair_tests {
     struct Untouched;
 
     impl AutomaticTerminalRepair for Untouched {
-        fn repair<'a>(&'a self, _: &'a SessionRow) -> BoxFut<'a, Result<(), DomainError>> {
-            Box::pin(async { Ok(()) })
+        fn repair<'a>(
+            &'a self,
+            _: &'a SessionRow,
+        ) -> BoxFut<'a, Result<Option<String>, DomainError>> {
+            Box::pin(async { Ok(None) })
         }
     }
 

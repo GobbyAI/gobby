@@ -244,6 +244,30 @@
       "visibility": "public"
     },
     {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 16777216,
+      "description": "Total bytes copied from sandbox diagnostics during node startup cleanup.",
+      "key": "agent_sandbox.startup_reap_artifact_bytes",
+      "machineExport": true,
+      "namespace": "agent_sandbox",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 25000,
+      "description": "Maximum entries in each scan and tree-walk phase of node sandbox startup cleanup.",
+      "key": "agent_sandbox.startup_reap_entry_limit",
+      "machineExport": true,
+      "namespace": "agent_sandbox",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
       "activation": "live",
       "daemonKey": true,
       "default": null,
@@ -3639,6 +3663,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 5000,
+      "description": "Maximum duration in milliseconds for one Codex thread wake or stop action.",
+      "key": "hooks.codex_thread_action_timeout_ms",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 10.0,
       "description": "Seconds a printed Codex window code may link its thread to a pane after it was made. Python does not read it.",
       "key": "hooks.codex_window_code_lifetime_seconds",
@@ -3867,6 +3903,54 @@
     {
       "activation": "restart_required",
       "daemonKey": true,
+      "default": 3600,
+      "description": "Seconds between node-local hook quarantine retention passes.",
+      "key": "hooks.quarantine_interval_seconds",
+      "machineExport": true,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 86400,
+      "description": "Age in seconds before node-local quarantined hook files can be pruned.",
+      "key": "hooks.quarantine_retention_seconds",
+      "machineExport": true,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 100000,
+      "description": "Maximum entries examined per node-local hook quarantine retention pass.",
+      "key": "hooks.quarantine_scan_limit",
+      "machineExport": true,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 65536,
+      "description": "Maximum sidecar bytes read for each node-local hook quarantine record.",
+      "key": "hooks.quarantine_sidecar_bytes",
+      "machineExport": true,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
       "default": 4,
       "description": "Threads that all pane proofs of native hooks may hold together. While each of them hangs, a further proof starts none and the stored pane stays as it is. A change needs a daemon restart. Python does not read it.",
       "key": "hooks.terminal_probe_max_threads",
@@ -3896,6 +3980,30 @@
       "key": "http_body_drain_timeout_ms",
       "machineExport": false,
       "namespace": "http_body_drain_timeout_ms",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 120,
+      "description": "Seconds a managed service may take to become healthy after backup restart.",
+      "key": "hub_backup.volume_restart_health_seconds",
+      "machineExport": false,
+      "namespace": "hub_backup",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 45,
+      "description": "Seconds Docker allows a managed service to stop before cold volume capture.",
+      "key": "hub_backup.volume_stop_grace_seconds",
+      "machineExport": false,
+      "namespace": "hub_backup",
       "secrecy": "none",
       "type": "integer",
       "visibility": "public"

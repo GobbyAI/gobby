@@ -270,6 +270,9 @@ impl OperatorClient {
         terminals: bool,
         restart: bool,
     ) -> Result<OperatorReply, CommandError> {
+        if let Some(listener) = &self.local_listener {
+            listener.verify().await?;
+        }
         let mut query = vec![
             ("force", if force { "true" } else { "false" }),
             ("terminals", if terminals { "true" } else { "false" }),

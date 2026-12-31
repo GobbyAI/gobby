@@ -59,6 +59,9 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(ROOT, "log.jsonl")
 
 if sys.argv[1:] in (["-v"], ["--version"]):
+    if os.path.exists(os.path.join(ROOT, "record-version-probe")):
+        with open(os.path.join(ROOT, "version-probe"), "w") as probe:
+            probe.write(sys.argv[1])
     print("2.1.0 (Claude Code)")
     sys.exit(0)
 
@@ -400,6 +403,12 @@ impl ClaudePort for Fake {
             };
             Ok(ClaudeProcess {
                 cli_path: self.root.join("claude"),
+                supervisor: gobby_core::acp::SupervisorCommand {
+                    executable: std::env::var_os("GOBBY_TEST_ACP_SUPERVISOR")
+                        .expect("nextest gcore-child-fixtures provides the ACP supervisor")
+                        .into(),
+                    dispatch_arg: "--acp-supervisor".into(),
+                },
                 model,
                 sandbox_prepare,
                 parent_env: [("PATH".into(), path)].into(),
@@ -1150,7 +1159,9 @@ async fn a_stopped_turn_without_a_result_reconnects_with_resume() {
     let starts = rig.logged("start");
     assert_eq!(starts.len(), 2);
     assert_eq!(argument(&starts[0], "--resume"), None);
-    assert_eq!(argument(&starts[1], "--resume"), Some("old"));
+    let resumed = starts[1]["argv"].as_array().unwrap();
+    assert!(resumed.iter().any(|arg| arg == "--resume=old"));
+    assert!(!resumed.iter().any(|arg| arg == "--continue"));
 }
 
 #[tokio::test]
@@ -1299,6 +1310,50 @@ async fn a_model_on_another_endpoint_reconnects_with_resume() {
 }
 
 #[tokio::test]
+async fn relaunch_keeps_interrupt_and_model_switch_local_until_initialized() {
+    let rig = Rig::new(TURNS);
+    let cli = rig.root.0.join("claude");
+    let script = fs::read_to_string(&cli).unwrap();
+    let handshake = "reply(initialize)\n";
+    assert_eq!(script.matches(handshake).count(), 1);
+    fs::write(
+        &cli,
+        script.replace(
+            handshake,
+            &format!("if START == 2:\n    until('go')\n{handshake}"),
+        ),
+    )
+    .unwrap();
+
+    let target = target();
+    rig.turn("first").await;
+    rig.host.switch_model(&target, "elsewhere").await.unwrap();
+    let (second, controls) = tokio::join!(rig.turn("second"), async {
+        let starting = eventually(|| rig.logged("start").len() == 2).await;
+        let cutoff = Duration::from_millis(250);
+        let interrupted = tokio::time::timeout(cutoff, rig.host.interrupt(&target)).await;
+        let switched = tokio::time::timeout(cutoff, rig.host.switch_model(&target, "next")).await;
+        rig.touch("go");
+        (starting, interrupted, switched)
+    });
+    rig.turn("third").await;
+    let starts = rig.logged("start");
+    rig.host.stop(&target).await.unwrap();
+
+    let (starting, interrupted, switched) = controls;
+    assert!(starting);
+    assert_eq!(interrupted.unwrap(), Ok(()));
+    assert_eq!(switched.unwrap(), Ok(()));
+    assert_eq!(second["done"], true);
+    assert_eq!(rig.results(), [None, None, None]);
+    let models: Vec<_> = starts
+        .iter()
+        .map(|entry| argument(entry, "--model"))
+        .collect();
+    assert_eq!(models, [Some("old"), Some("elsewhere"), Some("next")]);
+}
+
+#[tokio::test]
 async fn clearing_the_chat_ends_the_process() {
     let rig = Rig::new(TURNS);
     rig.turn("first").await;
@@ -1421,6 +1476,82 @@ async fn a_stop_after_a_dropped_start_returns_when_its_process_is_gone() {
     assert!(rig.host.stop(&target()).await.is_ok());
     assert!(!first_runs(&rig));
     assert!(rig.host.chat(&target()).is_none());
+}
+
+#[tokio::test]
+async fn serving_stop_reaps_claude_while_initialization_is_hung() {
+    let rig = cut_start().await;
+    assert!(first_runs(&rig), "fixture owns a live Claude child");
+    let target = target();
+    let cutoff = tokio::time::Instant::now() + Duration::from_secs(2);
+    let stopped = tokio::time::timeout_at(cutoff, rig.host.stop_serving(&target, cutoff)).await;
+    let child_gone = !first_runs(&rig);
+
+    rig.touch("go");
+    tokio::time::timeout(Duration::from_secs(12), rig.host.stop(&target))
+        .await
+        .expect("released fixture cleanup returns")
+        .expect("released fixture cleanup confirms exit");
+    assert!(!first_runs(&rig), "fixture cleanup reaps the child");
+
+    stopped
+        .expect("serving stop finishes before the Claude cutoff")
+        .expect("serving stop confirms Claude exit");
+    assert!(child_gone, "Claude child survived serving stop");
+    assert!(rig.host.chat(&target).is_none());
+}
+
+const DESCENDANT_CLI_BODY: &str = r#"
+import subprocess
+
+helper = subprocess.Popen(
+    [sys.executable, "-I", "-c", """
+import os, sys, time
+deadline = time.monotonic() + 20
+while time.monotonic() < deadline and not os.path.exists(sys.argv[1]):
+    time.sleep(0.05)
+""", os.path.join(ROOT, "release-descendant")],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+with open(os.path.join(ROOT, "descendant-pid"), "w") as pid:
+    pid.write(str(helper.pid))
+while True:
+    turn()
+"#;
+
+#[tokio::test]
+async fn serving_stop_reaps_claude_descendants_without_starting_a_version_probe() {
+    let rig = Rig::new(DESCENDANT_CLI_BODY);
+    rig.touch("record-version-probe");
+    assert_eq!(rig.turn("descendant").await["done"], true);
+    let pid: u32 = fs::read_to_string(rig.root.0.join("descendant-pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let alive = || gobby_core::process_identity::table::is_alive(pid);
+    assert!(alive(), "fixture owns a live Claude descendant");
+
+    let target = target();
+    let cutoff = tokio::time::Instant::now() + Duration::from_secs(2);
+    let stopped = tokio::time::timeout_at(cutoff, rig.host.stop_serving(&target, cutoff)).await;
+    let descendant_survived = alive();
+    let version_probe = rig.root.0.join("version-probe").exists();
+
+    rig.touch("release-descendant");
+    tokio::time::timeout(Duration::from_secs(12), rig.host.stop(&target))
+        .await
+        .expect("fixture cleanup returns")
+        .expect("fixture cleanup confirms Claude exit");
+    assert!(eventually(|| !alive()).await, "fixture descendant exited");
+
+    stopped
+        .expect("serving stop finishes before the Claude cutoff")
+        .expect("serving stop confirms Claude exit");
+    assert_eq!(
+        (descendant_survived, version_probe),
+        (false, false),
+        "Claude (descendant survived, version probe launched)"
+    );
 }
 
 // History
