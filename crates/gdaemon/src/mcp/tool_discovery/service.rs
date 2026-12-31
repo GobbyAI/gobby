@@ -7,7 +7,9 @@ use axum::http::request::Parts;
 use gobby_core::admission::{Admission, Caller};
 use gobby_core::ai::embeddings::embed_one;
 use gobby_core::config::{QdrantConfig, mcp_discovery};
-use gobby_core::embedding_generation::{EmbeddingServingSlot, ProjectionSourceKind};
+use gobby_core::embedding_generation::{
+    EmbeddingGenerationSnapshot, EmbeddingServingSlot, ProjectionSourceKind,
+};
 use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::loopback::dial_localhost_as_loopback;
 use gobby_core::project::{find_project_root, read_project_id};
@@ -350,12 +352,15 @@ async fn semantic(
     let Some(slot) = context.extension::<EmbeddingServingSlot>() else {
         return Vec::new();
     };
-    let Some(serving) = slot
-        .current()
-        .filter(|serving| serving.binding.revision == epoch.revision)
-    else {
+    let Some((serving, pool)) = slot.current().zip(context.serve_pool()) else {
         return Vec::new();
     };
+    if !EmbeddingGenerationSnapshot::read(&pool)
+        .await
+        .is_ok_and(|snapshot| snapshot.verify_serving(&serving.binding).is_ok())
+    {
+        return Vec::new();
+    }
     let Some(qdrant) = qdrant_config(context, epoch).await else {
         return Vec::new();
     };

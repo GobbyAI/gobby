@@ -13,8 +13,16 @@ use gobby_core::checkout_admission::{self, removal::legacy_worktree_removed};
 #[cfg(unix)]
 use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
 use gobby_core::git_child::{GitExit, run_git};
-use std::{fs, path::Path, process::Stdio, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::process::Command;
+
+#[cfg(unix)]
+pub mod custody;
 
 /// Resolves the workspace record a spawn asks for. `None` means `none` mode,
 /// which runs in `source_root` with no record.
@@ -58,6 +66,8 @@ pub fn plan_workspace(
         created: false,
         #[cfg(unix)]
         removal_witness: None,
+        #[cfg(unix)]
+        stale_removal: None,
     }))
 }
 
@@ -156,7 +166,11 @@ pub(crate) async fn remove_with_check(
     record: &WorkspaceRecord,
     check: impl Fn() -> bool + Send + 'static,
 ) -> Result<()> {
-    if !record.created {
+    #[cfg(unix)]
+    let stale_intent = record.stale_removal.is_some();
+    #[cfg(not(unix))]
+    let stale_intent = false;
+    if !record.created && !stale_intent {
         return Ok(());
     }
     // Held for the whole removal, so a deletion of the same tree in Python reads it as busy and
@@ -183,8 +197,8 @@ pub async fn retry_removals(agents: &NodeAgents) -> Result<()> {
         .collect();
     let mut removed = Vec::new();
     for (run_id, record) in pending {
-        match remove(&record).await {
-            Ok(()) => removed.push(run_id),
+        match remove_with_check(&record, pending_authority(agents, &run_id, &record)).await {
+            Ok(()) => removed.push((run_id, record)),
             Err(error) => {
                 tracing::warn!(
                     target: "gobby.nodes.agents",
@@ -193,14 +207,88 @@ pub async fn retry_removals(agents: &NodeAgents) -> Result<()> {
             }
         }
     }
-    if removed.is_empty() {
-        return Ok(());
+    retire_completed_removals(agents, removed).await
+}
+
+/// Resume a command only when it names an existing, durably admitted stale removal.
+#[cfg(unix)]
+pub(super) async fn resume_stale_removal(
+    agents: &std::sync::Arc<NodeAgents>,
+    payload: &crate::node_commands::RemovePayload,
+) -> Option<Result<()>> {
+    let project = uuid::Uuid::parse_str(&payload.project_id).ok()?;
+    let path = Path::new(&payload.path);
+    if !path.is_absolute() {
+        return None;
     }
+    let parent = path.parent()?.to_path_buf();
+    let home = agents.home.clone();
+    let root = root_dir(payload.mode);
+    let owned =
+        tokio::task::spawn_blocking(move || match (parent.canonicalize(), home.canonicalize()) {
+            (Ok(parent), Ok(home)) => parent == home.join(root).join(project.to_string()),
+            _ => false,
+        })
+        .await
+        .ok()?;
+    if !owned {
+        return None;
+    }
+
+    let (id, record) = {
+        let state = agents.state.lock().await;
+        let mut matches = state.removals.iter().filter(|(_, record)| {
+            record.stale_removal.is_some()
+                && record.mode == payload.mode
+                && record.path == path
+                && record.source_root == Path::new(&payload.source_root)
+                && record.branch_name == payload.branch_name
+        });
+        let (id, record) = matches.next()?;
+        if matches.next().is_some() {
+            return Some(Err(anyhow::anyhow!("ambiguous pending worktree removal")));
+        }
+        (id.clone(), record.clone())
+    };
+    if let Err(error) = remove_with_check(&record, pending_authority(agents, &id, &record)).await {
+        return Some(Err(error));
+    }
+    Some(retire_completed_removals(agents, [(id, record)]).await)
+}
+
+fn pending_authority(
+    agents: &NodeAgents,
+    id: &str,
+    record: &WorkspaceRecord,
+) -> impl Fn() -> bool + Send + 'static {
+    let state = std::sync::Arc::clone(&agents.state);
+    let id = id.to_owned();
+    let record = record.clone();
+    move || {
+        state
+            .try_lock()
+            .is_ok_and(|state| state.removals.get(&id) == Some(&record))
+    }
+}
+
+async fn retire_completed_removals(
+    agents: &NodeAgents,
+    completed: impl IntoIterator<Item = (String, WorkspaceRecord)>,
+) -> Result<()> {
     let mut state = agents.state.lock().await;
-    for run_id in &removed {
-        state.removals.remove(run_id);
+    let mut matching = completed
+        .into_iter()
+        .filter_map(|(id, record)| (state.removals.get(&id) == Some(&record)).then_some(id));
+    let Some(first) = matching.next() else {
+        return Ok(());
+    };
+    let mut next = state.clone();
+    for id in std::iter::once(first).chain(matching) {
+        next.removals.remove(&id);
     }
-    state.commit(&agents.home, &agents.changed)
+    next.commit(&agents.home, &agents.changed)?;
+    *state = next;
+    Ok(())
 }
 
 fn existing_record(
@@ -209,13 +297,42 @@ fn existing_record(
     workspace: &SpawnWorkspace,
     home: &Path,
 ) -> Result<WorkspaceRecord> {
+    let Some(given) = workspace.path.as_deref() else {
+        ensure_component("project id", project_id)?;
+        anyhow::bail!("an existing workspace needs its path");
+    };
+    let (mode, path) = owned_workspace_path(project_id, Path::new(given), home)?;
+    Ok(WorkspaceRecord {
+        mode,
+        path,
+        branch_name: workspace
+            .branch_name
+            .clone()
+            .context("an existing workspace needs its branch name")?,
+        base_branch: None,
+        source_root: source_root.to_owned(),
+        reused: true,
+        created: false,
+        #[cfg(unix)]
+        removal_witness: None,
+        #[cfg(unix)]
+        stale_removal: None,
+    })
+}
+
+/// Resolve an existing directory directly beneath one of this project's managed workspace roots.
+pub(super) fn owned_workspace_path(
+    project_id: &str,
+    given: &Path,
+    home: &Path,
+) -> Result<(WorkspaceMode, PathBuf)> {
     ensure_component("project id", project_id)?;
-    let given = workspace
-        .path
-        .as_deref()
-        .context("an existing workspace needs its path")?;
-    let path = fs::canonicalize(given)
-        .with_context(|| format!("existing workspace {given} is missing or unreadable"))?;
+    let path = fs::canonicalize(given).with_context(|| {
+        format!(
+            "existing workspace {} is missing or unreadable",
+            given.display()
+        )
+    })?;
     ensure!(
         path.is_dir(),
         "existing workspace {} is not a directory",
@@ -232,20 +349,7 @@ fn existing_record(
                 path.display()
             )
         })?;
-    Ok(WorkspaceRecord {
-        mode,
-        path,
-        branch_name: workspace
-            .branch_name
-            .clone()
-            .context("an existing workspace needs its branch name")?,
-        base_branch: None,
-        source_root: source_root.to_owned(),
-        reused: true,
-        created: false,
-        #[cfg(unix)]
-        removal_witness: None,
-    })
+    Ok((mode, path))
 }
 
 #[cfg(unix)]
@@ -355,6 +459,22 @@ async fn remove_owned(
     let record = record.clone();
     tokio::task::spawn_blocking(move || {
         use gobby_core::git_child::run_git_for_local_removal;
+
+        if let Some(intent) = &record.stale_removal {
+            ensure!(
+                record.mode == WorkspaceMode::Worktree,
+                "stale removal requires a worktree"
+            );
+            let witness = record
+                .removal_witness
+                .as_ref()
+                .context("checkout removal proof is missing")?;
+            return intent
+                .finish(witness, &record.path, &record.source_root, check)
+                .map_err(|error| {
+                    anyhow::anyhow!("stale worktree removal could not finish: {error:?}")
+                });
+        }
 
         let present = match record.path.symlink_metadata() {
             Ok(_) => true,

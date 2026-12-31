@@ -64,6 +64,7 @@ impl VoiceWsHost for Replay {
     ) -> BoxFut<'a, Option<VoiceTarget>> {
         Box::pin(async move {
             Some(VoiceTarget {
+                project_id: "project".into(),
                 conversation_id: conversation_id?.into(),
                 session_id: "voice-fixture-session".into(),
                 attached_session_id: (self.id == "audio_attached")
@@ -129,7 +130,7 @@ impl VoiceWsHost for Replay {
 
     fn broadcast_to_conversation<'a>(
         &'a self,
-        _conversation_id: &'a str,
+        _target: &'a VoiceTarget,
         frame: Value,
     ) -> BoxFut<'a, ()> {
         Box::pin(async move {

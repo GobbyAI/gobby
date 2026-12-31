@@ -15,6 +15,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
 
+mod thread_action_tests;
+
 const WAIT: Duration = Duration::from_secs(5);
 const SECRET: &str = "synthetic-attach-secret";
 

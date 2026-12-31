@@ -4,8 +4,8 @@ use futures_util::poll;
 use gobby_core::{
     config::EmbeddingConfig,
     embedding_generation::{
-        CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
-        serving_binding,
+        CapturedEmbeddingConfig, CompletedSwitchRecord, EmbeddingGenerationSnapshot,
+        EmbeddingGenerationState, SwitchPhase, serving_binding,
     },
     project::GLOBAL_PROJECT_ID,
     project_fence::ProjectWriteFence,
@@ -13,11 +13,11 @@ use gobby_core::{
 use tokio::sync::Semaphore;
 
 use super::{
-    Arc, AtomicUsize, BTreeMap, ConfigEpoch, EXTERNAL_TOOL, EmbeddingServingSlot,
-    FAMILY_STOP_BUDGET, IntoResponse, Json, MODEL, Mutex, Next, Notify, Ordering, Path, Pool,
-    REVISION, Request, Response, Router, Rows, State, StatusCode, TOOL_COLLECTION, TcpListener,
-    Uuid, Value, config_channel, from_fn_with_state, get, json, point_id, post, put, qdrant_ok,
-    with_hub,
+    Arc, AtomicUsize, BTreeMap, ConfigEpoch, ConfigEpochPublisher, EXTERNAL_TOOL,
+    EmbeddingServingSlot, FAMILY_STOP_BUDGET, IntoResponse, Json, MODEL, Mutex, Next, Notify,
+    Ordering, Path, Pool, REVISION, Request, Response, Router, Rows, State, StatusCode,
+    TOOL_COLLECTION, TcpListener, Uuid, Value, config_channel, from_fn_with_state, get, json,
+    point_id, post, put, qdrant_ok, store_switch_journal, switch_journal, with_hub, write_config,
 };
 use crate::serve::embedding_generation::tool_fill::{
     FillError, FillStats, SearchState, ServerStats, ToolEmbeddingFill,
@@ -176,6 +176,7 @@ async fn retrieve_points(
 struct FillFixture {
     rows: Rows,
     pool: Arc<Pool>,
+    config: Arc<ConfigEpochPublisher>,
     slot: Arc<EmbeddingServingSlot>,
     services: Arc<Services>,
     fill: Arc<ToolEmbeddingFill>,
@@ -184,6 +185,10 @@ struct FillFixture {
 
 impl FillFixture {
     async fn start(pool: Arc<Pool>, instance: Uuid) -> Self {
+        Self::start_with(pool, instance, false).await
+    }
+
+    async fn start_with(pool: Arc<Pool>, instance: Uuid, completed_switch: bool) -> Self {
         // Enough fence sessions that the pool cannot hide parallel writes.
         pool.grow_at_startup(8).unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -198,13 +203,42 @@ impl FillFixture {
             query_prefix: None,
             timeout_seconds: 10,
         };
-        let values = json!({
+        let run = format!("3-{}", Uuid::new_v4().simple());
+        let mut values = json!({
             "ai.embeddings.api_base": config.api_base,
             "ai.embeddings.model": MODEL,
             "ai.embeddings.dim": 3,
             "databases.qdrant.url": url,
         });
+        if completed_switch {
+            values["ai.embeddings.query_prefix"] = Value::Null;
+            values["ai.embeddings.catalog_key"] = json!(run);
+        }
         let (rows, watermark) = Rows::seed(&pool, &values).await;
+        if completed_switch {
+            let record = CompletedSwitchRecord {
+                run_id: run.clone(),
+                committed_revision: REVISION,
+                physical_names: [(TOOL_COLLECTION.into(), TOOL_COLLECTION.into())].into(),
+                old_physical_names: Default::default(),
+                caught_up_watermark: watermark,
+                catalog_key: run,
+                target_dim: 3,
+                target_model: MODEL.into(),
+                target_query_prefix: None,
+                target_api_base: Some(config.api_base.clone()),
+            };
+            pool.get()
+                .await
+                .unwrap()
+                .execute(
+                    "INSERT INTO config_store (key, value, revision)
+                     VALUES ('ai.embeddings.completed_switch', $1, $2)",
+                    &[&json!(record).to_string(), &REVISION],
+                )
+                .await
+                .unwrap();
+        }
         let snapshot = EmbeddingGenerationSnapshot::read(&pool).await.unwrap();
         let binding = serving_binding(
             &snapshot,
@@ -234,17 +268,31 @@ impl FillFixture {
         let fill = Arc::new(ToolEmbeddingFill::new(
             Arc::clone(&pool),
             Arc::clone(&slot),
-            publisher,
+            Arc::clone(&publisher),
             None,
         ));
         Self {
             rows,
             pool,
+            config: publisher,
             slot,
             services,
             fill,
             server,
         }
+    }
+
+    /// Publish the epoch a config write left behind.
+    async fn publish(&self, revision: i64) {
+        self.config
+            .reload(|| async {
+                Ok::<_, std::convert::Infallible>(ConfigEpoch {
+                    revision,
+                    active_values: self.config.current().active_values,
+                })
+            })
+            .await
+            .unwrap();
     }
 
     async fn execute(
@@ -490,39 +538,50 @@ fn staged_switch_to_another_model_ends_the_fill_until_it_is_gone() {
     with_hub(async |pool, instance| {
         let fixture = FillFixture::start(pool, instance).await;
         let project = fixture.rows.project;
-        let journal = json!({
-            "run_id": Uuid::new_v4(),
-            "catalog_key": "fixture-next-catalog",
-            "target_dim": 3,
-            "target_model": "fixture-next-model",
-            "target_query_prefix": null,
-            "target_api_base": null,
-            "provider": "fixture",
-            "phase": "building",
-            "started_at": "2026-01-01T00:00:00Z",
-            "updated_at": "2026-01-01T00:00:00Z",
-            "physical_names": {TOOL_COLLECTION: "tool_embeddings@fill-fixture"},
-        });
-        fixture
-            .execute(
-                "INSERT INTO config_store (key, value, revision)
-                 VALUES ('ai.embeddings.switch_run', $1, $2)",
-                &[&journal.to_string(), &REVISION],
-            )
-            .await;
+        let journal = switch_journal(SwitchPhase::Flipping, "fixture-next-model", 3);
+        let revision = store_switch_journal(&fixture.pool, Some(&journal)).await;
+        fixture.publish(revision).await;
         assert_eq!(fixture.fill.fill(project).await, Err(FillError::Switching));
         assert_eq!(fixture.services.embedding_calls(), 0);
 
-        fixture
-            .execute(
-                "DELETE FROM config_store WHERE key = 'ai.embeddings.switch_run'",
-                &[],
-            )
-            .await;
+        let revision = store_switch_journal(&fixture.pool, None).await;
+        fixture.publish(revision).await;
         assert_eq!(
             fixture.fill.fill(project).await,
             Ok(embedded(&[(EXTERNAL_SERVER, 1)]))
         );
+    });
+}
+
+#[test]
+fn fill_goes_on_after_a_completed_switch_and_an_unrelated_config_write() {
+    with_hub(async |pool, instance| {
+        let fixture = FillFixture::start_with(pool, instance, true).await;
+        let revision = write_config(&fixture.pool, "logging.level", json!("debug")).await;
+        fixture.publish(revision).await;
+        assert_eq!(
+            fixture.fill.fill(fixture.rows.project).await,
+            Ok(embedded(&[(EXTERNAL_SERVER, 1)]))
+        );
+    });
+}
+
+#[test]
+fn fill_refuses_a_binding_whose_model_changed() {
+    with_hub(async |pool, instance| {
+        let fixture = FillFixture::start(pool, instance).await;
+        let revision = write_config(
+            &fixture.pool,
+            "ai.embeddings.model",
+            json!("fixture-next-model"),
+        )
+        .await;
+        fixture.publish(revision).await;
+        assert_eq!(
+            fixture.fill.fill(fixture.rows.project).await,
+            Err(FillError::Unavailable)
+        );
+        assert_eq!(fixture.services.embedding_calls(), 0);
     });
 }
 

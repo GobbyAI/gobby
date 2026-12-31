@@ -94,7 +94,7 @@ impl NodeServices {
     ) -> Result<Option<(Arc<Self>, PidFileClaim)>> {
         bootstrap.api_key.as_ref().with_context(|| {
             format!(
-                "node bootstrap {} has no api_key; run `gobby auth login` to enroll",
+                "node bootstrap {} has no api_key; run `gobby node enroll` to enroll",
                 path.display()
             )
         })?;
@@ -106,7 +106,7 @@ impl NodeServices {
             let cert = bootstrap.hub_cert.as_ref().with_context(|| {
                 format!(
                     "node bootstrap {} has no hub_cert for an https hub; \
-                     run `gobby auth login` again",
+                     run `gobby node enroll` again",
                     path.display()
                 )
             })?;

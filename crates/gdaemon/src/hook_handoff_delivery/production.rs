@@ -3,8 +3,10 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use gobby_agents::messaging::mailbox::{Mailbox, Message, WakeDispatcher, WakeOutcome};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
-use gobby_core::family::ConfigEpoch;
+use gobby_core::family::lifecycle::HookError;
+use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::postgres_pool::Pool;
+use gobby_core::recovery_step::{NativeRecoveryStep, StepInput, StepOutput};
 use gobby_core::route_family::BoxFut;
 use gobby_core::tool_outcomes::hook_event_tool_outcome;
 use gobby_sessions::compact_continuation::SameTerminal;
@@ -61,6 +63,28 @@ pub(crate) struct ProductionHandoff {
     continuation: Arc<ContinuationOwner>,
     transcripts: Arc<TranscriptHost>,
     config: watch::Receiver<ConfigEpoch>,
+}
+
+/// The dead handoff slot. It runs on every worker start; the daemon's one `Owner` keeps its
+/// own live attempts, so a respawn resumes only what no live owner holds.
+impl NativeRecoveryStep for ProductionHandoff {
+    fn run<'a>(
+        &'a self,
+        _: &'a FamilyContext,
+        input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        Box::pin(async move {
+            if input.barrier_complete == Some(true) {
+                self.resume().await.map_err(|error| HookError::Ordinary {
+                    message: format!(
+                        "Native handoff recovery could not start: {}",
+                        error.class().as_str()
+                    ),
+                })?;
+            }
+            Ok(StepOutput::Done)
+        })
+    }
 }
 
 impl ProductionHandoff {
@@ -144,7 +168,7 @@ impl ProductionHandoff {
             .ok()?
     }
 
-    pub(crate) async fn resume(&self) -> Result<(), DomainError> {
+    async fn resume(&self) -> Result<(), DomainError> {
         let transcripts = self.transcripts().await;
         self.owner
             .resume(

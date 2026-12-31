@@ -152,7 +152,7 @@ impl HostControl {
     }
 }
 
-fn deadline_error() -> ControlError {
+pub(super) fn deadline_error() -> ControlError {
     std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         "node host control deadline exceeded",

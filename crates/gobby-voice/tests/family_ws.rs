@@ -97,6 +97,7 @@ impl VoiceWsHost for Host {
             (connection.id == WsConnectionId::new(1)
                 && matches!(conversation_id, None | Some("conversation")))
             .then(|| VoiceTarget {
+                project_id: "project".into(),
                 conversation_id: "conversation".into(),
                 session_id: "session".into(),
                 attached_session_id: None,
@@ -137,7 +138,7 @@ impl VoiceWsHost for Host {
 
     fn broadcast_to_conversation<'a>(
         &'a self,
-        _conversation_id: &'a str,
+        _target: &'a VoiceTarget,
         _frame: Value,
     ) -> BoxFut<'a, ()> {
         self.events.lock().unwrap().push("broadcast");

@@ -44,6 +44,11 @@ pub struct EmbeddingConfig {
 pub struct IndexingConfig {
     pub respect_gitignore: bool,
     pub extra_excludes: Vec<String>,
+    pub grep_statement_timeout_ms: i32,
+}
+
+impl IndexingConfig {
+    pub(super) const DEFAULT_GREP_STATEMENT_TIMEOUT_MS: i32 = 10_000;
 }
 
 impl Default for IndexingConfig {
@@ -51,6 +56,7 @@ impl Default for IndexingConfig {
         Self {
             respect_gitignore: true,
             extra_excludes: Vec::new(),
+            grep_statement_timeout_ms: Self::DEFAULT_GREP_STATEMENT_TIMEOUT_MS,
         }
     }
 }

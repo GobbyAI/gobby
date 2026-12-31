@@ -251,6 +251,46 @@ async fn capacity_deduplicates_acknowledged_error_and_user_input_cannot_reset() 
 }
 
 #[tokio::test]
+async fn spawned_capacity_exhaustion_with_a_draft_or_unknown_composer_requests_only_finish() {
+    let transcript = Transcript::new();
+    let first = transcript.snapshot(&capacity_turn()).await;
+    let next = transcript
+        .snapshot(&followed_by_capacity_with(item("message", "user")))
+        .await;
+    let initially = ProviderObservation {
+        pane_capacity: true,
+        ..observation(&transcript.path, &first)
+    };
+
+    for state in [ComposerState::Draft, ComposerState::Unknown] {
+        let composer = ComposerActivity {
+            state,
+            blocked_reason: None,
+            open_turn_fingerprint: None,
+        };
+        let mut effects = Effects::default();
+        assert_eq!(
+            effects.attempt(initially, Applied::Acknowledged).await,
+            Some(Action::RepromptCapacity)
+        );
+        let exhausted = ProviderObservation {
+            snapshot: Some(&next),
+            composer: Some(&composer),
+            ..initially
+        };
+        assert_eq!(
+            effects.attempt(exhausted, Applied::Acknowledged).await,
+            Some(Action::FailCapacity),
+            "exhaustion can finish without writing to the composer"
+        );
+        assert_eq!(
+            effects.actions,
+            [Action::RepromptCapacity, Action::FailCapacity]
+        );
+    }
+}
+
+#[tokio::test]
 async fn capacity_model_output_resets_success_budget() {
     let transcript = Transcript::new();
     let first = transcript.snapshot(&capacity_turn()).await;
@@ -508,6 +548,40 @@ async fn quota_uses_a_fresh_completed_error_from_this_attempt() {
         effects.attempt(verified, Applied::Acknowledged).await,
         Some(Action::FailQuota),
         "verified quota must fail a current run without an idle delay"
+    );
+}
+
+#[tokio::test]
+async fn quota_rejects_future_evidence_and_expires_after_900_seconds() {
+    let transcript = Transcript::new();
+    let quota = transcript.snapshot(&codex_quota_turn()).await;
+    let observed = observation(&transcript.path, &quota);
+
+    for now in [
+        timestamp() - TimeDelta::milliseconds(1),
+        timestamp() + TimeDelta::seconds(900) + TimeDelta::milliseconds(1),
+    ] {
+        let mut effects = Effects::default();
+        let observation = ProviderObservation { now, ..observed };
+        assert_eq!(
+            effects.attempt(observation, Applied::Acknowledged).await,
+            None
+        );
+        assert!(
+            effects.actions.is_empty(),
+            "refused quota must have no effect"
+        );
+    }
+
+    let mut effects = Effects::default();
+    let at_limit = ProviderObservation {
+        now: timestamp() + TimeDelta::seconds(900),
+        ..observed
+    };
+    assert_eq!(
+        effects.attempt(at_limit, Applied::Acknowledged).await,
+        Some(Action::FailQuota),
+        "quota at the freshness limit is still actionable"
     );
 }
 
