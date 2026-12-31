@@ -13,6 +13,7 @@ use tokio::time::Instant;
 use super::{
     CARRIED_BOOLEANS, CONFIG_CAP, Carried, HeldCheckoutGit, Metadata, open_regular, refused,
 };
+use crate::deployment::resolve_links_observing;
 use crate::git_checkout::{REF_TIMEOUT, clean_git};
 use crate::git_child::run_git_in_held_directory_capped;
 
@@ -20,8 +21,8 @@ type OriginPolicy<'a> = &'a (dyn Fn(&Path) -> bool + Sync);
 
 impl HeldCheckoutGit {
     /// Write supported settings into a new config file in the caller's private Git view.
-    /// The fetch origin policy must cover both reported and resolved paths against the caller's
-    /// actual writable paths and denies.
+    /// The fetch origin policy checks reported paths, symlinks and resolved paths against the
+    /// caller's actual writable paths and denies.
     pub async fn write_effective_config(
         &self,
         destination: &Path,
@@ -273,7 +274,18 @@ async fn effective_fetch_config(
     while let Some(origin) = fields.next() {
         let setting = fields.next()?;
         let reported_path = root_path.join(origin.strip_prefix("file:")?);
-        if !protected(&reported_path) || !protected(&reported_path.canonicalize().ok()?) {
+        if !protected(&reported_path) {
+            return None;
+        }
+        let mut links_protected = true;
+        let resolved = resolve_links_observing(&reported_path, |link| {
+            links_protected &= protected(link);
+        })
+        .ok()?;
+        if !links_protected
+            || !protected(&resolved)
+            || resolved != reported_path.canonicalize().ok()?
+        {
             return None;
         }
         let (key, value) = setting
