@@ -59,8 +59,8 @@ async fn held_checkpoint_stages_locally_and_preserves_the_real_checkout() -> Res
     let checkpoint = stage_held_checkpoint(&mut view, TASK, RUN)
         .await?
         .expect("dirty checkout yields a privately staged checkpoint");
-    assert_eq!(checkpoint.parent_sha, head);
-    assert_ne!(checkpoint.commit_sha, checkpoint.parent_sha);
+    assert_eq!(checkpoint.parent.as_str(), head);
+    assert_ne!(checkpoint.commit, checkpoint.parent);
     assert_eq!(checkpoint.files_changed, 2);
     assert_eq!(checkpoint.message, MESSAGE);
     assert_eq!(view.status().await?, b"M  tracked\0?? untracked\0");
@@ -68,9 +68,20 @@ async fn held_checkpoint_stages_locally_and_preserves_the_real_checkout() -> Res
     assert_eq!(git(&cwd, &["show", ":tracked"]), "staged\n");
     assert_eq!(git(&cwd, &["rev-parse", "HEAD"]).trim_end(), head);
     assert_eq!(git(&cwd, &["for-each-ref", "refs/gobby/ckpt"]), "");
-    let args = ["cat-file", "-e", &checkpoint.commit_sha].map(OsString::from);
+    let args = ["cat-file", "-e", checkpoint.commit.as_str()].map(OsString::from);
     let object = run_git(&cwd, &args, None, Duration::from_secs(30))?;
     assert_ne!(object.status, GitExit::Code(0));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn held_checkpoint_counts_renames_and_multiline_paths_once() -> Result<()> {
+    assert_eq!(
+        count_status_entries(b"R  new\0old\0?? line\nbreak\0")?,
+        2
+    );
+    assert!(count_status_entries(b"R  new\0").is_err());
     Ok(())
 }
 
