@@ -121,17 +121,35 @@ fn a_rules_external_call_in_an_operators_pass_runs_on_the_gateways_backend() {
             }],
         }),
     );
-    let mut body = call_body(TASKS, GET_TASK, TASK_REF);
-    body["session_id"] = json!(agent.session_id);
-    body["project_id"] = json!(SEED_PROJECT_ID);
+    // An API key names a session only through the MCP endpoint's call tool.
+    let headers = [
+        (
+            "authorization",
+            format!("Bearer {}", harness.operator_key()),
+        ),
+        ("accept", "application/json, text/event-stream".to_owned()),
+        ("content-type", "application/json".to_owned()),
+        ("mcp-protocol-version", "2025-06-18".to_owned()),
+        ("mcp-session-id", harness.mcp_session()),
+        ("x-gobby-project-id", SEED_PROJECT_ID.to_owned()),
+    ];
+    let request = json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "call_tool", "arguments": {
+            "server_name": TASKS, "tool_name": GET_TASK, "session_id": agent.session_id,
+            "project_id": SEED_PROJECT_ID, "arguments": {"task_id": TASK_REF},
+        }},
+    });
     let handled = harness.recorded_calls().len();
     let before = mark(&harness);
-    assert_read(&post(
-        &harness,
-        CALL_PATH,
-        &operator_headers(&harness),
-        &body,
-    ));
+    let (status, _, answer) = harness
+        .mcp_exchange("POST", &headers, Some(&request), Duration::from_secs(30))
+        .expect("the operator's call is answered");
+    assert_eq!(status, 200, "{answer}");
+    assert!(
+        answer.contains(TASK),
+        "the call read the project's task: {answer}"
+    );
     assert_eq!(
         harness.recorded_calls()[handled..],
         [json!({"payload": payload})],
