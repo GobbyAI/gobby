@@ -456,7 +456,11 @@ async fn a_failed_runs_claim_is_released_only_while_its_session_is_its_own() -> 
     let cases = [
         ("own task", String::new(), Some(OWN)),
         ("no own task", set_run("task_id = NULL"), Some(FIRST)),
-        ("own task closed", own("closed_at = now()"), Some(FIRST)),
+        (
+            "own task closed",
+            own("closed_at = now(), closed_reason = 'done'"),
+            Some(FIRST),
+        ),
         (
             "own task claimed by another session",
             own(&format!("claimed_by_session_id = '{PARENT}'")),
