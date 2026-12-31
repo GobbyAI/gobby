@@ -152,6 +152,27 @@ async def _replace_target(server_name: str, project_id: Any) -> None:
         raise RuntimeError("the replacement kept the decided id")
 
 
+def _record_worker_connections(home: Path) -> None:
+    from uvicorn import Config
+
+    load = Config.load
+
+    @functools.wraps(load)
+    def load_recording_protocol(config: Config) -> None:
+        load(config)
+        protocol = config.http_protocol_class
+        connection_made = protocol.connection_made
+
+        @functools.wraps(connection_made)
+        def record_connection(self: Any, transport: asyncio.BaseTransport) -> None:
+            _append(home, {"event": "worker_connection"}, BACKEND_LOG)
+            connection_made(self, transport)
+
+        patch.object(protocol, "connection_made", record_connection).start()
+
+    patch.object(Config, "load", load_recording_protocol).start()
+
+
 def _record_backend(home: Path) -> None:
     """Record incoming MCP, Memory and WebSocket bridge traffic and internal tool calls."""
     from fastapi import FastAPI
@@ -159,6 +180,9 @@ def _record_backend(home: Path) -> None:
     from gobby.mcp_proxy.tools.internal import InternalToolRegistry
     from gobby.runner_init import orchestration
     from gobby.servers.websocket.native_bridge import BRIDGE_PATH
+
+    if (home / "gw2-count-connections").exists():
+        _record_worker_connections(home)
 
     original_app = FastAPI.__call__
 

@@ -383,6 +383,8 @@ fn wait_for_connected(harness: &GatewayHarness, prefix: &str, connected: bool) {
 
 #[path = "mcp_gw2_native/managed_gmcp.rs"]
 mod managed_gmcp;
+#[path = "mcp_gw2_native/native_cold_evaluation.rs"]
+mod native_cold_evaluation;
 #[path = "mcp_gw2_native_deadline.rs"]
 mod native_deadline;
 #[path = "mcp_gw2_native_external_cut.rs"]
