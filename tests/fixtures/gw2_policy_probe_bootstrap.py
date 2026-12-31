@@ -153,11 +153,12 @@ async def _replace_target(server_name: str, project_id: Any) -> None:
 
 
 def _record_backend(home: Path) -> None:
-    """Record incoming MCP and Memory requests and the internal tools the backend runs."""
+    """Record incoming MCP, Memory and WebSocket bridge traffic and internal tool calls."""
     from fastapi import FastAPI
 
     from gobby.mcp_proxy.tools.internal import InternalToolRegistry
     from gobby.runner_init import orchestration
+    from gobby.servers.websocket.native_bridge import BRIDGE_PATH
 
     original_app = FastAPI.__call__
 
@@ -169,6 +170,8 @@ def _record_backend(home: Path) -> None:
                 {"event": "request", "method": scope["method"], "path": scope["path"]},
                 BACKEND_LOG,
             )
+        elif scope["type"] == "websocket" and scope["path"] == BRIDGE_PATH:
+            _append(home, {"event": "websocket_bridge"}, BACKEND_LOG)
         await original_app(self, scope, receive, send)
 
     patch.object(FastAPI, "__call__", recorded_app).start()

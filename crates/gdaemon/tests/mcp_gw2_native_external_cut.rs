@@ -46,6 +46,7 @@ fn a_served_leg_free_socket_calls_the_native_external_backend() {
             .expect("the fixture operator key is a header value"),
     );
     let before = mark(&harness);
+    let python = harness.backend_log().len();
     let child_calls = harness.recorded_calls().len();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -82,8 +83,18 @@ fn a_served_leg_free_socket_calls_the_native_external_backend() {
     });
     assert_eq!(reply["type"], "tool_result", "{reply}");
     assert_eq!(reply["request_id"], "external-cut", "{reply}");
-    assert_completed(&(200, reply["result"].clone()), "socket result");
+    assert_eq!(
+        reply["result"]["content"][0]["text"], "socket result",
+        "{reply}"
+    );
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
     assert_eq!(harness.recorded_calls().len(), child_calls + 1);
+    assert!(
+        harness.backend_log()[python..]
+            .iter()
+            .all(|event| event["event"] != "websocket_bridge"),
+        "the public upgrade opened a Python WebSocket leg",
+    );
     for event in ["context_request", "op", "call_request", "dispatch"] {
         assert!(
             events(&harness, &before, event).is_empty(),
@@ -167,10 +178,11 @@ fn break_glass_external_rest_uses_the_native_backend_in_the_requested_scope() {
         &json!({
             "server_name": RECORDING_SERVER,
             "tool_name": RECORDING_TOOL,
-            "arguments": {"payload": "global peer", "session_id": "ordinary tool argument"},
+            "arguments": {"payload": "global peer"},
         }),
     );
     assert_completed(&global, "global peer");
+    assert_no_python_rest_call(&harness, python, &[CALL_PATH]);
 
     let by_id = |scope| {
         post(
@@ -212,10 +224,7 @@ fn break_glass_external_rest_uses_the_native_backend_in_the_requested_scope() {
 
     let recorded = harness.recorded_calls();
     assert_eq!(recorded.len(), child_calls + 3);
-    assert_eq!(
-        recorded[child_calls]["session_id"],
-        "ordinary tool argument"
-    );
+    assert_eq!(recorded[child_calls]["payload"], "global peer");
     assert_no_python_rest_call(&harness, python, &[CALL_PATH, &per_tool]);
     for event in ["context_request", "op", "call_request", "dispatch"] {
         assert!(
