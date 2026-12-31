@@ -17,7 +17,10 @@ use gobby_core::installed_set::{self, OUTPUT_LIMIT, exit_code, native_bin_name};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::admin_lifecycle::ports::{PortUnavailable, StartProofPort};
+use crate::front_door::registry::{FAMILIES, activation_plan};
 use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
+use crate::pipeline_host::recovery;
+use crate::serve::pipeline_runtime_owner;
 
 mod candidate;
 mod config;
@@ -214,6 +217,11 @@ fn prepare_oneshot(
         .is_some_and(|bootstrap| bootstrap.mode == RunMode::Node)
     {
         return Err(NODE_REFUSAL.to_owned());
+    }
+    if let Some(bootstrap) = &bootstrap {
+        let activation = activation_plan(FAMILIES, &bootstrap.front_door.routes);
+        pipeline_runtime_owner(&activation, recovery::CUT_ACTIVE)
+            .map_err(|failure| failure.family.to_owned())?;
     }
     let binary = prepare_local(bin_dir, checkout, candidate_binary, expected_identity)?;
 

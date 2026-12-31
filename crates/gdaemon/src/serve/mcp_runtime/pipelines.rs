@@ -131,21 +131,15 @@ fn settings(config: watch::Receiver<ConfigEpoch>) -> ConfigSource {
     Arc::new(move || {
         let epoch = config.borrow();
         let mut settings = PipelineConfig::default();
-        if let Some(values) = epoch.active_values.get("pipelines") {
-            if let Some(depth) = values
-                .get("nesting_depth_limit")
-                .and_then(serde_json::Value::as_u64)
-                .filter(|depth| (1..=100).contains(depth))
-            {
-                settings.nesting_depth_limit = depth as u32;
-            }
-            if let Some(prompt) = values
-                .get("prompt_step")
-                .filter(|prompt| prompt.is_object())
-            {
-                settings.prompt_step = prompt.clone();
-            }
+        if let Some(depth) = epoch
+            .active_values
+            .get("pipelines.nesting_depth_limit")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|depth| (1..=100).contains(depth))
+        {
+            settings.nesting_depth_limit = depth as u32;
         }
+        settings.prompt_step = serde_json::Value::Object(epoch.section("pipelines.prompt_step"));
         settings
     })
 }

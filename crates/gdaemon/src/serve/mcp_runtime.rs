@@ -41,14 +41,7 @@ async fn install_mcp_runtime_with_pipeline_cut(
     pipeline_cut: impl FnOnce(&FamilyContext) -> bool,
 ) -> Result<ContextParts, StartFailure> {
     let ctx = serving_context(&parts);
-    let native_pipelines = activation
-        .iter()
-        .any(|entry| entry.family.name() == PIPELINES && entry.backend == RouteBackend::Native);
-    if native_pipelines != pipeline_cut(&ctx) {
-        return Err(pipeline_start_failure(
-            "pipeline runtime owner mismatch between the family route and recovery cut",
-        ));
-    }
+    let native_pipelines = pipeline_runtime_owner(activation, pipeline_cut(&ctx))?;
     gobby_workflows::registry::bind_export_home(&ctx);
     mcp::registry_hook::fill_native_tools(&ctx);
     if activation.iter().any(|entry| {
@@ -94,6 +87,21 @@ async fn install_mcp_runtime_with_pipeline_cut(
         ));
     }
     Ok(parts)
+}
+
+pub(crate) fn pipeline_runtime_owner(
+    activation: &[ActivationEntry<FrontDoorState>],
+    recovery_cut: bool,
+) -> Result<bool, StartFailure> {
+    let native = activation
+        .iter()
+        .any(|entry| entry.family.name() == PIPELINES && entry.backend == RouteBackend::Native);
+    if native != recovery_cut {
+        return Err(pipeline_start_failure(
+            "pipeline runtime owner mismatch between the family route and recovery cut",
+        ));
+    }
+    Ok(native)
 }
 
 fn serving_context(parts: &ContextParts) -> FamilyContext {

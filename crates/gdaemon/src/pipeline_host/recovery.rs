@@ -18,9 +18,11 @@ use uuid::Uuid;
 use crate::periodic::natives::recover_closed_pipeline_children;
 
 pub(crate) const FAMILY: &str = "pipelines";
+/// Move this cut with the pipeline family's compiled route default.
+pub(crate) const CUT_ACTIVE: bool = false;
 
 pub(crate) fn cut_active(_context: &FamilyContext) -> bool {
-    false
+    CUT_ACTIVE
 }
 
 pub(super) fn register(
