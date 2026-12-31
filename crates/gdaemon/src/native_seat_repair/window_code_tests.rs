@@ -1148,3 +1148,6 @@ fn daemon_log_records_both_outcomes_of_a_code() -> anyhow::Result<()> {
         Ok(())
     })
 }
+
+#[path = "../session_liveness/codex_shared/joined_tests.rs"]
+mod joined_liveness;
