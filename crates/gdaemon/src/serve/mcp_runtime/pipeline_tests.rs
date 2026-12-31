@@ -12,6 +12,7 @@ use crate::front_door::registry::{FAMILIES, activation_plan};
 use crate::pipeline_host::{PipelineRuntime, recovery::FAMILY};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "pipeline_tests/mounted.rs"]
 mod mounted;
 
 fn parts(home: &Path, registry: RecoveryRegistry) -> ContextParts {

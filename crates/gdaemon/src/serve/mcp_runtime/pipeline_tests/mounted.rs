@@ -45,6 +45,7 @@ use crate::startup::StartForm;
 use crate::websocket::broker::{Batch, BroadcastBroker, ConnectionId};
 use crate::websocket::subscriptions::EntryMode;
 
+#[path = "mounted/terminal.rs"]
 mod terminal;
 
 const DEPLOYMENT: &str = "pipeline-mount-fixture";
@@ -237,7 +238,7 @@ fn mounted_pipeline_registers_recovery_with_the_pre_admission_cutoff() -> Result
                     .get_execution(fresh)
                     .await?
                     .context("fresh execution")?;
-                assert_eq!(previous.status, ExecutionStatus::Failed);
+                assert_eq!(previous.status, ExecutionStatus::Interrupted);
                 assert_eq!(fresh.status, ExecutionStatus::Running);
                 Ok(())
             }
