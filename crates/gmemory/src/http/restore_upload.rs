@@ -77,18 +77,15 @@ async fn restore(State(state): State<StoreState>, mut request: Request) -> Reply
     })
     .await
     .map_err(|_| internal_error())??;
-    let restored = prepared
-        .apply(store.shared_pool())
-        .await
-        .map_err(|failure| {
-            if failure.rejected() {
-                error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "Memory backup has invalid records or references a project that does not exist",
-                )
-            } else {
-                internal_error()
-            }
-        })?;
+    let restored = prepared.apply_live(state).await.map_err(|failure| {
+        if failure.rejected() {
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Memory backup has invalid records or references a project that does not exist",
+            )
+        } else {
+            internal_error()
+        }
+    })?;
     Ok(Json(json!({"restored": restored})))
 }

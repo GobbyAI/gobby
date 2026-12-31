@@ -22,7 +22,7 @@ use super::super::{
 };
 
 const RESTORE_UPLOAD: &str = "/api/memories/backup/restore";
-const RESTORE_UNKNOWN: &str = "Memory restore outcome is unknown. Use `gobby memory list` for the affected projects to inspect the hub before retrying.";
+const RESTORE_UNKNOWN: &str = "Memory restore outcome is unknown. Do not retry. Inspect the hub with `gobby memory list --project <project>` for each affected project.";
 
 const RESTORE: Click<'static> = Click {
     command: "memory restore",
@@ -189,6 +189,7 @@ fn restore_refusal(reply: &OperatorReply) -> OperatorOutput {
             match reply.body.as_ref().and_then(|body| body["detail"].as_str()) {
                 Some(detail @ ("Memory backup is not valid UTF-8"
                 | "Memory backup has invalid records or references a project that does not exist")) => detail,
+                Some(detail) if safe_record_detail(detail) => detail,
                 _ => "Hub rejected invalid memory backup records",
             }
         }
@@ -201,6 +202,30 @@ fn restore_refusal(reply: &OperatorReply) -> OperatorOutput {
         }
     };
     failure(message)
+}
+
+fn safe_record_detail(detail: &str) -> bool {
+    let Some((line, reason)) = detail
+        .strip_prefix("invalid memory backup record on line ")
+        .and_then(|detail| detail.split_once(": "))
+    else {
+        return false;
+    };
+    line.parse::<usize>().is_ok_and(|line| line > 0)
+        && matches!(
+            reason,
+            "invalid JSON"
+                | "record must be a memory object"
+                | "invalid UUID"
+                | "duplicate memory ID"
+                | "content must be non-empty"
+                | "invalid memory type"
+                | "tags must be a list of strings"
+                | "source must be user or agent"
+                | "is_global must be a boolean"
+                | "invalid optional text"
+                | "invalid timestamp"
+        )
 }
 
 fn default_backup_path(context: &OperatorContext) -> Result<PathBuf, OperatorOutput> {

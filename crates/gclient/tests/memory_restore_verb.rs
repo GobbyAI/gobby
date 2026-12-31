@@ -143,6 +143,43 @@ async fn node_restore_uploads_file_bytes_to_the_pinned_hub() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn node_restore_only_prints_safe_validation_details() {
+    use tokio::io::AsyncWriteExt;
+
+    const SAFE: &str = "invalid memory backup record on line 2: duplicate memory ID";
+    const UNSAFE: &str = "invalid memory backup record on line 2: private memory text";
+    for (detail, expected) in [
+        (SAFE, SAFE),
+        (UNSAFE, "Hub rejected invalid memory backup records"),
+    ] {
+        let program = OperatorProgram::new();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let key = node_restore_fixture(&program, &origin);
+        let tls = pinned_test_hub(&program);
+        let body = serde_json::json!({"detail": detail}).to_string();
+        let response = format!(
+            "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let hub = tokio::spawn(async move {
+            read_node_upload(&listener, tls, &key)
+                .await
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let output = run_node_restore(&program).await;
+        hub.await.unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(text(&output.stderr), format!("Error: {expected}\n"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn node_restore_reports_unknown_outcome_after_the_hub_loses_the_reply() {
     let program = OperatorProgram::new();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))

@@ -51,6 +51,15 @@ impl PreparedMemoryRestore {
             .map_err(MemoryRestoreError)?;
         Ok(count)
     }
+
+    pub(crate) async fn apply_live(
+        self,
+        state: Arc<OnceLock<MemoryStore>>,
+    ) -> std::result::Result<usize, MemoryRestoreError> {
+        restore_live(state, RestoreInput::Prepared(self), None)
+            .await
+            .map_err(MemoryRestoreError)
+    }
 }
 
 pub(crate) async fn restore(state: Arc<OnceLock<MemoryStore>>, path: &Path) -> Result<usize> {
@@ -62,10 +71,22 @@ pub(crate) async fn restore_with_scope(
     path: &Path,
     scope: Option<RestoreScope>,
 ) -> Result<usize> {
-    let path = path.to_owned();
+    restore_live(state, RestoreInput::File(path.to_owned()), scope).await
+}
+
+enum RestoreInput {
+    File(PathBuf),
+    Prepared(PreparedMemoryRestore),
+}
+
+async fn restore_live(
+    state: Arc<OnceLock<MemoryStore>>,
+    input: RestoreInput,
+    scope: Option<RestoreScope>,
+) -> Result<usize> {
     // A dropped caller must not abandon reconciliation after the SQL commit.
     tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(async move {
-        let result = restore_owned(state, path, scope).await;
+        let result = restore_owned(state, input, scope).await;
         if result.is_err() {
             tracing::warn!("Memory backup restore failed");
         }
@@ -76,13 +97,16 @@ pub(crate) async fn restore_with_scope(
 
 async fn restore_owned(
     state: Arc<OnceLock<MemoryStore>>,
-    path: PathBuf,
+    input: RestoreInput,
     scope: Option<RestoreScope>,
 ) -> Result<usize> {
     let store = state
         .get()
         .ok_or(StoreError::Projection("restore store unavailable"))?;
-    let records = tokio::task::spawn_blocking(move || load(&path)).await??;
+    let records = match input {
+        RestoreInput::File(path) => tokio::task::spawn_blocking(move || load(&path)).await??,
+        RestoreInput::Prepared(prepared) => prepared.0,
+    };
     let (count, winners) = store.restore_records_with_outcomes(&records, scope).await?;
 
     // Each projector can hold a memory lock session and a second pool connection.
