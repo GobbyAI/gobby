@@ -12391,6 +12391,18 @@ Follow-up: #27597.
 - **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
 - The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.
 
+### #26048 Embeddings switch HTTP responses
+
+- The native client renders 3xx response bodies like Python, without following redirects. HTTP errors start at status 400. The native client limits error bodies to 16 KiB, reports overflow separately from empty detail, and redacts the sent operator credential before rendering error details.
+
+### #26048 Local operator listener proof
+
+- Every verb using the default native operator client checks who owns the local daemon listener before sending credentials, including when a wildcard address resolves to loopback. If the check fails on a listening port, the client reports `Cannot verify the local Gobby daemon listener` and refuses the request. Python sends the request without this check.
+
+### #26048 Remote operator transport
+
+- The default native operator client requires HTTPS for a remote daemon. It refuses plain HTTP before looking up the operator key. Local HTTP still requires listener ownership proof. This is an intentional difference from Python.
+
 ### #27607 Checkout metadata copies
 
 Native worktree creation, including the worktree hook, and local clone creation use the D63 metadata guard. The admitted source project ID and the copy come from one bounded read of committed bytes. The source guard is released before the destination write.
