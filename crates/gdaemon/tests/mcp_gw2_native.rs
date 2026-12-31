@@ -381,6 +381,8 @@ fn wait_for_connected(harness: &GatewayHarness, prefix: &str, connected: bool) {
     .unwrap_or_else(|| panic!("no add answered connected={connected} after {added} adds"));
 }
 
+#[path = "mcp_gw2_native/native_cold_evaluation.rs"]
+mod native_cold_evaluation;
 #[path = "mcp_gw2_native_deadline.rs"]
 mod native_deadline;
 #[path = "mcp_gw2_native_external_cut.rs"]
