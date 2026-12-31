@@ -737,7 +737,14 @@ const NAVIGATION_REQUIRES_INDEX: &str = "navigation_requires_index";
 
 impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
     fn variable(&self, name: &str) -> Option<Value> {
-        let json = named(self.input, self.facts, self.variables, self.source, self.event, name)?;
+        let json = named(
+            self.input,
+            self.facts,
+            self.variables,
+            self.source,
+            self.event,
+            name,
+        )?;
         Value::from_json(&json).ok()
     }
 

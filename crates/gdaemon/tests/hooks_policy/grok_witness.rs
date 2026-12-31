@@ -117,8 +117,12 @@ fn grok_witness_rewrite_depends_on_rule_selection() -> Result<()> {
             .source("grok")
             .header(&session.id.to_string())
             .envelope(&format!("fixture-grok-witness-{name}"));
-        let outcome = run(&port, &delivery)?.map_err(|_| anyhow!("Grok fixture delivery failed"))?;
-        assert!(outcome.evaluated, "the {name} fixture runs the native rule pass");
+        let outcome =
+            run(&port, &delivery)?.map_err(|_| anyhow!("Grok fixture delivery failed"))?;
+        assert!(
+            outcome.evaluated,
+            "the {name} fixture runs the native rule pass"
+        );
         let reply = Value::Object(outcome.response);
         assert_eq!(
             reply

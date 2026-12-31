@@ -156,12 +156,21 @@ fn rule_event_projection_reads_prepared_fields_without_raw_authority_fallback() 
         workflow_id: None,
         metadata: Map::new(),
         lifecycle: HookLifecycle::from_wire(&[
-            ("turn_disposition".into(), PythonJson::Str("completed".into())),
+            (
+                "turn_disposition".into(),
+                PythonJson::Str("completed".into()),
+            ),
             ("wait_kind".into(), PythonJson::Str("input".into())),
             ("wait_token".into(), PythonJson::Str("fixture-wait".into())),
             ("wait_resolution".into(), PythonJson::Str("resumed".into())),
-            ("provider_turn_key".into(), PythonJson::Str("fixture-turn".into())),
-            ("request_id".into(), PythonJson::Str("fixture-request".into())),
+            (
+                "provider_turn_key".into(),
+                PythonJson::Str("fixture-turn".into()),
+            ),
+            (
+                "request_id".into(),
+                PythonJson::Str("fixture-request".into()),
+            ),
             ("protocol_cursor".into(), PythonJson::Int("9".into())),
         ])
         .expect("fixture lifecycle is valid"),
