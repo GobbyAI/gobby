@@ -12,7 +12,8 @@ use gobby_maintenance::services::{FalkorInstallConfig, Services};
 use tempfile::TempDir;
 
 const PASSWORD: &str = "synthetic-falkor-marker";
-const BOOTSTRAP: &str = "database_url: postgresql://example:fixture@127.0.0.1:1/example\n";
+const BOOTSTRAP: &str =
+    "database_url: postgresql://example:synthetic-postgres-marker@127.0.0.1:1/example\n";
 
 struct Fixture {
     _root: TempDir,
