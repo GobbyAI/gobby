@@ -45,6 +45,10 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
 const FAMILY: &str = "source_control";
+
+#[path = "src_admission/merge_operator.rs"]
+mod merge_operator;
+
 const STATUS: &str = "/api/source-control/status";
 const BRANCHES: &str = "/api/source-control/branches";
 const COMMITS: &str = "/api/source-control/branches/topic/fixture/commits";
@@ -314,7 +318,7 @@ async fn five_routes_match_python_admission_matrix() -> Result<()> {
     assert!(family.prefixes().is_empty());
     assert_eq!(family.default_backend(), RouteBackend::Proxy);
     let claims = family.route_claims();
-    assert_eq!(claims.len(), 5);
+    assert_eq!(claims.len(), ROUTES.len() + 5);
     let scope = family
         .browser_scope()
         .ok_or_else(|| anyhow!("missing SRC browser scope"))?;
