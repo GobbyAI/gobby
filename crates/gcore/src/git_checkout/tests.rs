@@ -1,5 +1,6 @@
-use super::{AheadBehind, Checkout, Unavailable};
-use std::fs;
+use super::{AheadBehind, Checkout, Unavailable, snapshot::HeldCheckoutGit};
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -95,6 +96,56 @@ async fn open(root: &Path) -> Checkout {
     Checkout::open(root)
         .await
         .unwrap_or_else(|_| panic!("{} should open as a verified checkout", root.display()))
+}
+
+#[test]
+fn held_git_reads_the_standalone_index() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let expected = fs::read(fixture.source.join(".git/index"))?;
+    assert_held_git_index(&fixture.source, &expected)
+}
+
+#[test]
+fn held_git_reads_the_linked_worktrees_own_index() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.worktree.join("linked-only.txt"), "linked\n")?;
+    git(&fixture.worktree, &["add", "linked-only.txt"])?;
+    let source_index = fs::read(fixture.source.join(".git/index"))?;
+    let linked_index = fs::read(fixture.worktree_metadata().join("index"))?;
+    assert_ne!(source_index, linked_index);
+    assert_held_git_index(&fixture.worktree, &linked_index)
+}
+
+fn assert_held_git_index(root: &Path, expected: &[u8]) -> anyhow::Result<()> {
+    let checkout = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let mut index = checkout.open_index()?.expect("existing checkout index");
+    let mut actual = Vec::new();
+    index.read_to_end(&mut actual)?;
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
+fn held_git_reports_a_missing_index() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    fs::remove_file(fixture.worktree_metadata().join("index"))?;
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    assert!(checkout.open_index()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn held_git_refuses_replaced_metadata_before_opening_index() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let checkout = HeldCheckoutGit::open(&fixture.source, File::open(&fixture.source)?)?;
+    fs::rename(
+        fixture.source.join(".git"),
+        fixture.home.join("previous-git"),
+    )?;
+    git(&fixture.source, &["init", "--quiet"])?;
+
+    assert!(checkout.open_index().is_err());
+    Ok(())
 }
 
 #[tokio::test]

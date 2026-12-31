@@ -29,6 +29,20 @@ const REF_COUNT_CAP: usize = 100_000;
 const REF_DEPTH_CAP: usize = 32;
 const GITLINK: u32 = 0o160000;
 
+#[cfg(test)]
+pub(super) struct HeldCheckoutGit;
+
+#[cfg(test)]
+impl HeldCheckoutGit {
+    pub(super) fn open(_root_path: &Path, _root: File) -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    pub(super) fn open_index(&self) -> io::Result<Option<File>> {
+        Ok(None)
+    }
+}
+
 fn refused() -> io::Error {
     io::Error::from(ErrorKind::InvalidData)
 }
