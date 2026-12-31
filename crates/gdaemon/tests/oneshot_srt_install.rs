@@ -77,8 +77,7 @@ mod toolchain {
     // The unsupported version stops every row before npm or a download can start.
     const NODE_PROBE: &str = r#"#!/bin/sh
 [ "$#" -eq 1 ] && [ "$1" = --version ] || exit 64
-: > "${0%/*}/node-probed"
-[ -z "${NODE_OPTIONS+x}${NODE_PATH+x}${npm_config_userconfig+x}" ] || exit 65
+printf '%s %s' "${NODE_OPTIONS-}" "${npm_config_userconfig-}" > "${0%/*}/node-probed"
 printf 'v21.0.0\n'
 "#;
     const NODE: &str = "Cellar/node/21.0.0/bin/node";
@@ -218,7 +217,7 @@ printf 'v21.0.0\n'
     }
 
     #[test]
-    fn private_toolchain_is_probed_without_warnings_in_a_scrubbed_environment() -> Result<()> {
+    fn private_toolchain_gives_no_warning_and_node_gets_the_operators_environment() -> Result<()> {
         let home = fixture_home()?;
         setup_toolchain(home.path())?;
 
@@ -226,11 +225,14 @@ printf 'v21.0.0\n'
             home.path(),
             install_command(home.path())
                 .env("NODE_OPTIONS", "--no-warnings")
-                .env("NODE_PATH", home.path().join("unused-node-modules"))
-                .env("npm_config_userconfig", home.path().join("unused-npmrc")),
+                .env("npm_config_userconfig", "/unused/npmrc"),
         )?;
 
         assert!(!warns_about(&stderr, home.path()), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(home.path().join(NODE_PROBED))?,
+            "--no-warnings /unused/npmrc"
+        );
         Ok(())
     }
 
