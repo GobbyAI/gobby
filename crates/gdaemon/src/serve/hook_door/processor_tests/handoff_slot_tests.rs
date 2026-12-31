@@ -422,7 +422,10 @@ fn a_failed_resume_fails_only_its_slot() -> Result<()> {
             .pool
             .get()
             .await?
-            .batch_execute("ALTER TABLE session_variables RENAME TO unreadable_variables")
+            .batch_execute(
+                "RESET ROLE; ALTER TABLE session_variables RENAME TO unreadable_variables;
+                 SET ROLE gobby_daemon_runtime",
+            )
             .await?;
         assert_eq!(round(&driver, 1).await?, [SLOT]);
         composed.finish().await
