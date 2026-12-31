@@ -274,6 +274,12 @@ EDITS: list[tuple[str, str, str, int]] = [
     (VERSIONS_PY, '_bump(workspace, "gcode", ', '_bump(workspace, "gobby-code", ', 1),
     (
         VERSIONS_PY,
+        '_gobby_metadata(workspace, "gcode", ',
+        '_gobby_metadata(workspace, "gobby-code", ',
+        3,
+    ),
+    (
+        VERSIONS_PY,
         '_declare_embedded(workspace, "gcore", ',
         '_declare_embedded(workspace, "gobby-core", ',
         1,
