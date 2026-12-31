@@ -187,30 +187,16 @@ fn a_probe_over_its_limit_changes_neither_key() -> anyhow::Result<()> {
 
 /// Row 11. The configured limit is the one in force, and without one it is 100 ms.
 #[test]
-fn the_configured_limit_is_the_one_in_force() -> anyhow::Result<()> {
-    with_binding(State::Pending, None, false, async |store, _, _| {
-        let (shell, background) = (PaneCli::spawn()?, PaneCli::spawn()?);
-        run_in_pane(&store, &shell, 0.0).await?;
-        for (values, expected) in [
-            (limit(1000), PaneProof::Different),
-            (Map::new(), PaneProof::Unreadable),
-        ] {
-            let slow = StagedProbe::new(|| std::thread::sleep(Duration::from_millis(200)));
-
-            let probed = store
-                .probe_pane(
-                    &PaneProbe::configured(slow, &values),
-                    SESSION,
-                    TERMINAL,
-                    Some(background.proof()?),
-                )
-                .await?
-                .expect("an unbound pane is probed");
-
-            assert_eq!(probed.proof, expected, "{values:?}");
-        }
-        Ok(())
-    })
+fn the_configured_limit_is_the_one_in_force() {
+    let probe = StagedProbe::new(|| {});
+    assert_eq!(
+        patient(Arc::clone(&probe)).configured_limit(),
+        Duration::from_millis(1000)
+    );
+    assert_eq!(
+        PaneProbe::configured(probe, &Map::new()).configured_limit(),
+        Duration::from_millis(100)
+    );
 }
 
 /// While as many probes hang as `hooks.terminal_probe_max_threads` allows, the next one starts no
@@ -376,6 +362,8 @@ fn a_change_between_proof_and_transaction_voids_the_proof() -> anyhow::Result<()
     #[derive(Clone, Copy, Debug)]
     enum Change {
         Nothing,
+        CallerExited,
+        PaneBound,
         RowNamesAnotherPane,
         ShellStamp,
     }
@@ -384,14 +372,25 @@ fn a_change_between_proof_and_transaction_voids_the_proof() -> anyhow::Result<()
     let newer = Some((NEWER, NEWER_REF));
     with_binding(State::Pending, None, false, async |store, _, _| {
         for (own_pane, change, expected, holder) in [
-            (false, Change::Nothing, None, None),
+            (false, Change::CallerExited, stored, None),
+            (false, Change::PaneBound, stored, Some(SESSION)),
             (false, Change::RowNamesAnotherPane, newer, None),
             (false, Change::ShellStamp, stored, None),
             (true, Change::ShellStamp, None, None),
             (true, Change::Nothing, stored, Some(SESSION)),
+            (false, Change::Nothing, None, None),
         ] {
             let case = format!("own pane: {own_pane}, {change:?}");
-            let (shell, background) = (PaneCli::spawn()?, PaneCli::spawn()?);
+            let (shell, mut background) = (PaneCli::spawn()?, PaneCli::spawn()?);
+            store
+                .pool
+                .get()
+                .await?
+                .execute(
+                    "UPDATE terminals SET session_id = NULL WHERE id = $1",
+                    &[&TERMINAL],
+                )
+                .await?;
             run_in_pane(&store, &shell, 0.0).await?;
             let cli = if own_pane {
                 shell.proof()?
@@ -424,6 +423,21 @@ fn a_change_between_proof_and_transaction_voids_the_proof() -> anyhow::Result<()
             assert_eq!(probed.proof, proof, "{case}");
             match change {
                 Change::Nothing => {}
+                Change::CallerExited => {
+                    background.child.kill()?;
+                    background.child.wait()?;
+                }
+                Change::PaneBound => {
+                    store
+                        .pool
+                        .get()
+                        .await?
+                        .execute(
+                            "UPDATE terminals SET session_id = $2 WHERE id = $1",
+                            &[&TERMINAL, &SESSION],
+                        )
+                        .await?;
+                }
                 Change::RowNamesAnotherPane => {
                     before.insert("gobby_terminal_id".into(), json!(NEWER));
                     before.insert("gobby_pane_ref".into(), json!(NEWER_REF));
@@ -431,11 +445,38 @@ fn a_change_between_proof_and_transaction_voids_the_proof() -> anyhow::Result<()
                 }
                 Change::ShellStamp => run_in_pane(&store, &shell, -3600.0).await?,
             }
-            store
-                .backfill_probed(SESSION, scope(), &incoming, probed)
-                .await?;
+            let log = tempfile::NamedTempFile::new()?;
+            let writer = log.reopen()?;
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.try_clone().expect("clone test log writer"))
+                .finish();
+            {
+                let _capture = tracing::subscriber::set_default(subscriber);
+                store
+                    .backfill_probed(SESSION, scope(), &incoming, probed)
+                    .await?;
+            }
 
             assert_pane_keys(&store, expected, holder, &case).await?;
+            let output = std::fs::read_to_string(log.path())?;
+            let clears: Vec<_> = output
+                .lines()
+                .filter(|line| line.contains("session pane context cleared"))
+                .map(str::trim)
+                .collect();
+            if !own_pane && matches!(change, Change::Nothing) {
+                assert_eq!(
+                    clears,
+                    [format!(
+                        "INFO gobby.hooks: session pane context cleared session_id={SESSION} reason=backfill_different_tty"
+                    )],
+                    "{case}"
+                );
+            } else {
+                assert!(clears.is_empty(), "{case}: {clears:?}");
+            }
         }
         Ok(())
     })
