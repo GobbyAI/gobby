@@ -107,6 +107,8 @@ impl Drop for Waiting<'_> {
 struct Holder {
     generation: u64,
     abandon_at: Instant,
+    operation: &'static str,
+    acquired_at: Instant,
 }
 
 /// A session's admission, held until it is dropped: by a hook's worker until its adapter run
@@ -144,13 +146,29 @@ impl AdmissionRelease for AdmissionHandle {
     }
 }
 
+/// A timed-out admission and the holder observed when that cutoff was handled.
 #[derive(Debug)]
-pub(super) struct AdmissionCutoff;
+pub struct AdmissionCutoff {
+    holder: Option<(&'static str, u128)>,
+}
 
-#[cfg(test)]
 impl AdmissionCutoff {
-    pub(super) fn holder_operation_and_age(&self) -> Option<(&'static str, u128)> {
-        None
+    fn capture(sessions: &Sessions, session: &str, deadline: Instant) -> Self {
+        let holder = sessions
+            .by_id
+            .get(session)
+            .and_then(|entry| entry.holder.as_ref())
+            .filter(|holder| holder.acquired_at < deadline)
+            .map(|holder| {
+                let held_ms = deadline.duration_since(holder.acquired_at).as_millis();
+                (holder.operation, held_ms)
+            });
+        Self { holder }
+    }
+
+    /// The holder's static operation name and milliseconds held at the deadline.
+    pub fn holder_operation_and_age(&self) -> Option<(&'static str, u128)> {
+        self.holder
     }
 }
 
@@ -173,12 +191,13 @@ impl SessionAdmission {
             .ok()
     }
 
-    pub(super) async fn acquire_for(
+    /// Acquires a slot for a static operation or returns the cutoff report.
+    pub async fn acquire_for(
         self: &Arc<Self>,
         session: &str,
         timeout: Duration,
         deadline: Instant,
-        _operation: &'static str,
+        operation: &'static str,
     ) -> Result<SessionSlot, AdmissionCutoff> {
         let key =
             uuid::Uuid::parse_str(session).map_or_else(|_| session.to_owned(), |id| id.to_string());
@@ -194,7 +213,7 @@ impl SessionAdmission {
                 let generation = sessions.next_generation;
                 let now = Instant::now();
                 if now >= deadline {
-                    return Err(AdmissionCutoff);
+                    return Err(AdmissionCutoff::capture(&sessions, session, deadline));
                 }
                 let entry = sessions.by_id.entry(session.to_owned()).or_default();
                 if let Some(holder) = &entry.holder
@@ -218,6 +237,8 @@ impl SessionAdmission {
                     entry.holder = Some(Holder {
                         generation,
                         abandon_at: now + timeout * ABANDON_TIMEOUTS,
+                        operation,
+                        acquired_at: now,
                     });
                     sessions.next_generation += 1;
                     return Ok(SessionSlot {
@@ -239,7 +260,8 @@ impl SessionAdmission {
                 .await
                 .is_err()
             {
-                return Err(AdmissionCutoff);
+                let sessions = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                return Err(AdmissionCutoff::capture(&sessions, session, deadline));
             }
         }
     }

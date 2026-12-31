@@ -52,7 +52,7 @@ use crate::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome,
     AdmittedDelivery, PendingHold, UnboundAdapterExecution,
 };
-use crate::adapters::capabilities::is_tool_decision;
+use crate::adapters::capabilities::{is_tool_decision, logged_event_type};
 use crate::envelope::{Envelope, EnvelopeError};
 use crate::hook_responses as answer;
 
@@ -62,7 +62,7 @@ mod live_answer;
 mod replay;
 
 use admission::AdmissionHandle;
-pub use admission::{SessionAdmission, SessionSlot};
+pub use admission::{AdmissionCutoff, SessionAdmission, SessionSlot};
 use claim::{Taken, claim_detached};
 use live_answer::processed;
 pub use replay::{REPLAYED_HOLD_REASON, Replay, ReplayOutcome};
@@ -234,20 +234,32 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     });
     let slot = match &session {
         None => None,
-        Some(session) => match door.admission.acquire(session, timeout, queued_until).await {
-            Some(slot) => Some(slot),
-            None if decides => {
+        Some(session) => match door
+            .admission
+            .acquire_for(
+                session,
+                timeout,
+                queued_until,
+                logged_event_type(&source, &hook_type),
+            )
+            .await
+        {
+            Ok(slot) => Some(slot),
+            Err(cutoff) if decides => {
                 if reserve.is_some_and(|reserve| reserve >= timeout) {
                     tracing::warn!(target: LOG, %session, %hook_type, "refusing every tool: hooks.blocking_call_reserve must be below hooks.adapter_timeout");
                 } else {
-                    tracing::warn!(target: LOG, %session, %hook_type, "refusing a tool still queued behind its session's previous hook");
+                    let (holder_operation, holder_held_ms) =
+                        cutoff.holder_operation_and_age().unzip();
+                    tracing::warn!(target: LOG, %session, %hook_type, holder_operation, holder_held_ms, "refusing a tool still queued behind its session's previous hook");
                 }
                 pending.release().await;
                 return answer::manager_unavailable();
             }
-            None => {
+            Err(cutoff) => {
                 pending.release().await;
-                tracing::warn!(target: LOG, stage = "session_admission", "retrying hook after adapter timeout");
+                let (holder_operation, holder_held_ms) = cutoff.holder_operation_and_age().unzip();
+                tracing::warn!(target: LOG, stage = "session_admission", holder_operation, holder_held_ms, "retrying hook after adapter timeout");
                 return answer::retry("adapter_timeout");
             }
         },

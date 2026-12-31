@@ -96,9 +96,14 @@ impl PreDispatch for GatewayPolicy {
             // Held for this pass only, behind the session's in-flight hook.
             let _slot = self
                 .admission
-                .acquire(&ctx.session_id, PREFLIGHT_TIMEOUT, deadline)
+                .acquire_for(
+                    &ctx.session_id,
+                    PREFLIGHT_TIMEOUT,
+                    deadline,
+                    "native_mcp_policy",
+                )
                 .await
-                .ok_or(PolicyError::Unavailable)?;
+                .map_err(|_| PolicyError::Unavailable)?;
             self.decide(ctx, call, session_id, project).await
         })
     }

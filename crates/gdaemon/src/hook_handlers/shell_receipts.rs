@@ -722,6 +722,9 @@ async fn dirty_digests_until(
         return Ok(None);
     };
     let timeout = shell_status_timeout(cutoff, Instant::now());
+    if timeout.is_zero() {
+        return Err(TransactionError::DeadlinePassed.into());
+    }
     let Ok((held, paths)) = checkout.dirty_paths(timeout).await else {
         return Ok(None);
     };
@@ -746,8 +749,11 @@ async fn dirty_digests_until(
 }
 
 #[cfg(unix)]
-fn shell_status_timeout(_cutoff: Option<Instant>, _now: Instant) -> Duration {
-    Duration::from_secs(30)
+fn shell_status_timeout(cutoff: Option<Instant>, now: Instant) -> Duration {
+    let limit = Duration::from_secs(10);
+    cutoff.map_or(limit, |deadline| {
+        deadline.saturating_duration_since(now).min(limit)
+    })
 }
 
 #[cfg(not(unix))]
