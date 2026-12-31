@@ -194,6 +194,28 @@ const RULE_WORKFLOW_TOOLS: [&str; 13] = [
 ];
 const SESSION_VARIABLE_TOOLS: [&str; 2] = ["get_variable", "set_variable"];
 
+const AGENT_TOOLS: [&str; 19] = [
+    "apply_persona",
+    "apply_agent_definition",
+    "send_attachment",
+    "get_attachment",
+    "get_agent_result",
+    "get_agent_capture",
+    "get_agent_live_output",
+    "get_running_agent",
+    "list_agent_runs",
+    "list_running_agents",
+    "running_agent_stats",
+    "send_message",
+    "get_inter_session_message",
+    "get_inter_session_messages",
+    "can_spawn_agent",
+    "evaluate_spawn",
+    "wait_for_agent",
+    "wait_for_output",
+    "spawn_agent",
+];
+
 const METRICS_TOOLS: [&str; 15] = [
     "get_tool_metrics",
     "get_provider_capacity",
@@ -321,20 +343,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     ));
     expected.push((
         "gobby-agents".to_owned(),
-        vec![
-            "apply_persona".to_owned(),
-            "apply_agent_definition".to_owned(),
-            "send_attachment".to_owned(),
-            "get_attachment".to_owned(),
-            "send_message".to_owned(),
-            "get_inter_session_message".to_owned(),
-            "get_inter_session_messages".to_owned(),
-            "can_spawn_agent".to_owned(),
-            "evaluate_spawn".to_owned(),
-            "wait_for_agent".to_owned(),
-            "wait_for_output".to_owned(),
-            "spawn_agent".to_owned(),
-        ],
+        AGENT_TOOLS.map(str::to_owned).to_vec(),
     ));
     expected.push((
         "gobby-communications".to_owned(),
@@ -389,6 +398,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "regenerate_coverage_manifest",
             "delete_plan",
             "validate_plan",
+            "list_plan_review_evidence",
             "prepare_plan_review_round",
             "get_plan_review_snapshot",
             "bind_static_review_seats",
@@ -771,24 +781,19 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
             "Agent spawning - start, monitor, and manage subagents"
         ))
     );
-    assert!(registry.tools("gobby-agents").map(|tool| tool.name()).eq([
-        "apply_persona",
-        "apply_agent_definition",
-        "send_attachment",
-        "get_attachment",
-        "send_message",
-        "get_inter_session_message",
-        "get_inter_session_messages",
-        "can_spawn_agent",
-        "evaluate_spawn",
-        "wait_for_agent",
-        "wait_for_output",
-        "spawn_agent",
-    ]));
+    let names = registry.tools("gobby-agents").map(|tool| tool.name());
+    assert!(names.eq(AGENT_TOOLS));
     let backends = BackendTable::compiled_default(&registry);
     for (name, read_only) in [
         ("send_attachment", false),
         ("get_attachment", true),
+        ("get_agent_result", true),
+        ("get_agent_capture", true),
+        ("get_agent_live_output", true),
+        ("get_running_agent", true),
+        ("list_agent_runs", true),
+        ("list_running_agents", true),
+        ("running_agent_stats", true),
         ("send_message", false),
         ("get_inter_session_message", true),
         ("get_inter_session_messages", true),
