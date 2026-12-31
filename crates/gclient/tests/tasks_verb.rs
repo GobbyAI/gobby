@@ -637,20 +637,29 @@ async fn replay_task_relation(
     calls: &[(&str, Value, Value)],
     substitutions: &[(&str, &str)],
 ) -> usize {
+    let cwd = project_dir();
+    replay_task_relation_in(name, calls, substitutions, cwd.path()).await
+}
+
+async fn replay_task_relation_in(
+    name: &str,
+    calls: &[(&str, Value, Value)],
+    substitutions: &[(&str, &str)],
+    cwd: &std::path::Path,
+) -> usize {
     let golden = CliGolden::load(name).expect("recorded Tasks CLI case");
     let daemon = MockDaemon::start("operator").await;
     for (tool, _, response) in calls {
         daemon.enqueue("POST", tool, 200, response.clone());
     }
     let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
-    let cwd = project_dir();
     let (group, arguments) = golden
         .invocation
         .argv
         .split_first()
         .expect("group and args");
     assert_eq!(group, "tasks");
-    let output = tasks::run(arguments, cwd.path(), &client).await;
+    let output = tasks::run(arguments, cwd, &client).await;
     let replace = |mut text: String| {
         for &(value, token) in substitutions {
             text = text.replace(value, token);
@@ -976,7 +985,7 @@ async fn task_commit_list_replays_missing_reference() {
     assert_eq!(requests, 1);
 }
 
-const COMMIT_LINK: &str = "/api/mcp/gobby-tasks/tools/link_commit";
+const COMMIT_LINK: &str = "/api/operator/tasks/commit/link";
 const COMMIT_AUTO: &str = "/api/operator/tasks/commit/auto";
 const COMMIT_UNLINK: &str = "/api/operator/tasks/commit/unlink";
 const RECORDED_COMMIT: &str = "26ef6873dd35f86efbc5cd66a5849f88ba4f2d73";
@@ -1055,6 +1064,68 @@ async fn task_commit_unlink_replays_missing_reason_without_request() {
         replay_task_relation("cli_v2_tasks_commit_unlink_missing_reason", &[], &[]).await,
         0
     );
+}
+
+#[tokio::test]
+async fn task_commit_auto_replays_from_a_linked_worktree_subdirectory() {
+    let fixture = tempfile::tempdir().expect("isolated worktree fixture");
+    let root = fixture.path().canonicalize().expect("fixture root");
+    let checkout = root.join("linked");
+    let main = root.join("main");
+    std::fs::create_dir(&main).expect("main checkout directory");
+    for arguments in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+            "--allow-empty",
+        ],
+        vec![
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            checkout.to_str().expect("UTF-8 checkout"),
+            "HEAD",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .current_dir(&main)
+            .args(arguments)
+            .output()
+            .expect("run fixture Git");
+        assert!(output.status.success(), "{output:?}");
+    }
+    let marker = checkout.join(".gobby");
+    std::fs::create_dir(&marker).expect("linked-worktree marker directory");
+    std::fs::write(
+        marker.join("project.json"),
+        json!({"id": PROJECT}).to_string(),
+    )
+    .expect("linked-worktree project marker");
+    let nested = checkout.join("nested");
+    std::fs::create_dir(&nested).expect("linked-worktree subdirectory");
+    let requests = replay_task_relation_in(
+        "cli_v2_tasks_commit_auto_no_mentions",
+        &[(
+            COMMIT_AUTO,
+            json!({"project_path": checkout}),
+            json!({"linked_tasks": {}, "total_linked": 0, "skipped": 0, "skipped_refs": {}}),
+        )],
+        &[],
+        &nested,
+    )
+    .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
