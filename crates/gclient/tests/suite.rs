@@ -65,6 +65,10 @@ mod v1b_install;
 #[path = "v1b_install_ocr.rs"]
 mod v1b_install_ocr;
 
+#[cfg(unix)]
+#[path = "v1b_install_srt.rs"]
+mod v1b_install_srt;
+
 #[path = "v1b_sync.rs"]
 mod v1b_sync;
 
