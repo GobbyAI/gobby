@@ -117,7 +117,7 @@ fn bash_with_a_background_output_path_attempts_the_job_tree_checkout() -> anyhow
                 Duration::from_secs(30),
             );
             assert_unavailable(cutoff.scope(tools.receipt_job_tree(&event, &session)).await);
-            assert_checkout_refusal(&records, "hook cutoff expired", 2, true);
+            assert_checkout_refusal(&records, "receipt_job_tree", "hook cutoff expired", 2, true);
             anyhow::Ok(())
         })
         .await
@@ -143,7 +143,7 @@ fn a_scoped_hook_cutoff_is_distinct_from_a_full_pool() -> anyhow::Result<()> {
                     .await,
             );
             assert_eq!(
-                assert_checkout_refusal(&records, "hook cutoff expired", 0, false),
+                assert_checkout_refusal(&records, "finish_git_operation_call", "hook cutoff expired", 0, false),
                 0,
                 "an expired cutoff never starts a checkout"
             );
@@ -158,7 +158,7 @@ fn a_scoped_hook_cutoff_is_distinct_from_a_full_pool() -> anyhow::Result<()> {
                     .scope(tools.finish_git_operation_call(&session, "unrelated"))
                     .await,
             );
-            let wait = assert_checkout_refusal(&records, "hook cutoff expired", 2, true);
+            let wait = assert_checkout_refusal(&records, "finish_git_operation_call", "hook cutoff expired", 2, true);
             assert!((100..5_000).contains(&wait), "cutoff wait was {wait} ms");
 
             let live = pool.capture_fence().with_cutoff(
@@ -169,7 +169,7 @@ fn a_scoped_hook_cutoff_is_distinct_from_a_full_pool() -> anyhow::Result<()> {
                 live.scope(tools.finish_git_operation_call(&session, "unrelated"))
                     .await,
             );
-            let wait = assert_checkout_refusal(&records, "pool timeout", 2, true);
+            let wait = assert_checkout_refusal(&records, "finish_git_operation_call", "pool timeout", 2, true);
             assert!(
                 (5_000..15_000).contains(&wait),
                 "expected the 5 s pool budget to end the wait before the 30 s hook cutoff, waited {wait} ms"
@@ -186,7 +186,13 @@ fn a_scoped_hook_cutoff_is_distinct_from_a_full_pool() -> anyhow::Result<()> {
     })
 }
 
-fn assert_checkout_refusal(records: &Records, class: &str, in_use: u64, attempted: bool) -> u64 {
+fn assert_checkout_refusal(
+    records: &Records,
+    operation: &str,
+    class: &str,
+    in_use: u64,
+    attempted: bool,
+) -> u64 {
     let logs = records.take();
     assert_eq!(logs.len(), 1, "one warning per refusal: {logs:?}");
     let fields = &logs[0];
@@ -198,11 +204,19 @@ fn assert_checkout_refusal(records: &Records, class: &str, in_use: u64, attempte
         fields.contains(&format!("error_class={class}")),
         "{fields:?}"
     );
-    assert_eq!(fields.len(), 8, "unexpected fields in refusal: {fields:?}");
+    assert_eq!(
+        fields.len(),
+        9,
+        "unexpected fields outside HTTP delivery: {fields:?}"
+    );
     assert!(
         fields
             .iter()
             .any(|field| field == "owner=\"tool_hook_admission\""),
+        "{fields:?}"
+    );
+    assert!(
+        fields.contains(&format!("operation={operation:?}")),
         "{fields:?}"
     );
     assert!(
@@ -409,7 +423,13 @@ fn a_failed_tool_owner_logs_its_session_and_error_class_alone() -> anyhow::Resul
 
             let held = [pool.get().await?, pool.get().await?];
             assert_unavailable(tools.release_worktree_edit_calls(&event, &session).await);
-            assert_checkout_refusal(&records, "pool timeout", 2, true);
+            assert_checkout_refusal(
+                &records,
+                "release_worktree_edit_calls",
+                "pool timeout",
+                2,
+                true,
+            );
             drop(held);
 
             pool.get()
