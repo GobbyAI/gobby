@@ -219,3 +219,43 @@ async fn audit_projects_text_and_json_from_the_filtered_rows() {
     assert_eq!(rendered, entries);
     assert!(output.stderr.is_empty());
 }
+
+#[tokio::test]
+async fn audit_renders_empty_results_and_reports_daemon_refusals() {
+    let daemon = MockDaemon::start(TOKEN).await;
+    let program = OperatorProgram::new();
+    let zero = format!("{AUDIT}?limit=0");
+    for _ in 0..2 {
+        daemon.enqueue("GET", &zero, 200, serde_json::json!({"entries": []}));
+    }
+    let output = program
+        .run(daemon.url(), Some(TOKEN), &["rules", "audit", "-n", "0"])
+        .await;
+    assert_exit(&output, 0);
+    assert_eq!(text(&output.stdout), "No audit entries found.\n");
+    assert!(output.stderr.is_empty());
+    let output = program
+        .run(
+            daemon.url(),
+            Some(TOKEN),
+            &["rules", "audit", "-n", "0", "--json"],
+        )
+        .await;
+    assert_exit(&output, 0);
+    assert_eq!(text(&output.stdout), "[]\n");
+    assert!(output.stderr.is_empty());
+
+    let unsupported = format!("{AUDIT}?limit=50");
+    daemon.enqueue(
+        "GET",
+        &unsupported,
+        404,
+        serde_json::json!({"detail": "not supported"}),
+    );
+    let output = program
+        .run(daemon.url(), Some(TOKEN), &["rules", "audit", "--json"])
+        .await;
+    assert_exit(&output, 1);
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
+}

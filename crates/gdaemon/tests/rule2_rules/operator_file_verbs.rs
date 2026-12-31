@@ -257,9 +257,7 @@ async fn audit_filters_the_session_before_ordering_and_limiting_rows() -> Result
     Ok(())
 }
 
-#[tokio::test]
-async fn canonical_import_marks_project_rows_and_preserves_pinned_enabled_state() -> Result<()> {
-    let fixture = Fixture::open().await?;
+async fn registered_import_checkout(fixture: &Fixture) -> Result<(Uuid, std::path::PathBuf)> {
     let client = fixture.pool.get().await?;
     let owner = Uuid::from_u128(0x2a400000000040008000000000000001);
     let machine = Uuid::from_u128(0x2a400000000040008000000000000002);
@@ -287,6 +285,14 @@ async fn canonical_import_marks_project_rows_and_preserves_pinned_enabled_state(
         )
         .await?;
     drop(client);
+
+    Ok((machine, root))
+}
+
+#[tokio::test]
+async fn canonical_import_marks_project_rows_and_preserves_pinned_enabled_state() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let (machine, root) = registered_import_checkout(&fixture).await?;
 
     let path = root.join(".gobby/workflows/rules/fixture.yaml");
     assert!(!path.exists(), "the daemon must use uploaded bytes");
@@ -343,5 +349,140 @@ async fn canonical_import_marks_project_rows_and_preserves_pinned_enabled_state(
             .context("rule tags")?
             .contains(&json!("project-workflow-import"))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn canonical_preflight_refuses_collisions_and_ad_hoc_adopts_global_rows() -> Result<()> {
+    const COLLISION: &str = "synthetic-collision-probe";
+    const ADOPT: &str = "synthetic-global-adoption-probe";
+    let fixture = Fixture::open().await?;
+    let (machine, root) = registered_import_checkout(&fixture).await?;
+    let body = definition("synthetic-import-scope");
+    seed(&fixture, COLLISION, None, true, "gobby", &body).await?;
+    seed(&fixture, ADOPT, None, true, "user", &body).await?;
+    seed(&fixture, IMPORTED, Some(CLAIM), true, "user", &body).await?;
+    let yaml = concat!(
+        "rules:\n",
+        "  synthetic-operator-import:\n",
+        "    description: refresh existing\n",
+        "    event: task_close\n",
+        "    effects: [{type: block, reason: synthetic}]\n",
+        "  synthetic-global-adoption-probe:\n",
+        "    description: adopted scoped row\n",
+        "    event: task_close\n",
+        "    effects: [{type: block, reason: synthetic}]\n",
+        "  synthetic-collision-probe:\n",
+        "    event: task_close\n",
+        "    effects: [{type: block, reason: synthetic}]\n",
+    );
+    let canonical = json!({
+        "path": root.join(".gobby/workflows/rules/fixture.yaml"),
+        "project_id": CLAIM,
+        "machine_id": machine,
+        "yaml": yaml,
+    });
+    let refused = fixture.send(Method::POST, IMPORT, &canonical, None).await?;
+    assert!((400..500).contains(&refused.status), "{}", refused.body);
+    assert!(refused.body.to_string().contains("override: true"));
+    let client = fixture.pool.get().await?;
+    let untouched = client
+        .query_one(
+            "SELECT description, tags FROM rule_definitions WHERE name = $1 AND project_id = $2",
+            &[&IMPORTED, &CLAIM],
+        )
+        .await?;
+    assert!(untouched.get::<_, Option<String>>("description").is_none());
+    assert_eq!(untouched.get::<_, Value>("tags"), json!(["user"]));
+    let global = client
+        .query_one(
+            "SELECT id, project_id FROM rule_definitions WHERE name = $1",
+            &[&ADOPT],
+        )
+        .await?;
+    assert!(global.get::<_, Option<Uuid>>("project_id").is_none());
+    let existing_id: Uuid = global.get("id");
+    drop(client);
+
+    let mut ad_hoc = canonical;
+    ad_hoc["path"] = json!(root.join("fixture.yaml"));
+    let imported = fixture.send(Method::POST, IMPORT, &ad_hoc, None).await?;
+    status(
+        &imported,
+        200,
+        "ad hoc import skips the collision and updates both valid rows",
+    );
+    assert_eq!(imported.body["synced"], 0);
+    assert_eq!(imported.body["updated"], 2);
+    let client = fixture.pool.get().await?;
+    let adopted = client
+        .query_one(
+            "SELECT id, project_id, description, tags FROM rule_definitions WHERE name = $1",
+            &[&ADOPT],
+        )
+        .await?;
+    assert_eq!(adopted.get::<_, Uuid>("id"), existing_id);
+    assert_eq!(adopted.get::<_, Uuid>("project_id"), CLAIM);
+    assert_eq!(
+        adopted.get::<_, String>("description"),
+        "adopted scoped row"
+    );
+    assert_eq!(adopted.get::<_, Value>("tags"), json!(["user"]));
+    let skipped = client
+        .query_one(
+            "SELECT project_id FROM rule_definitions WHERE name = $1",
+            &[&COLLISION],
+        )
+        .await?;
+    assert!(skipped.get::<_, Option<Uuid>>("project_id").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn export_group_selects_rows_in_priority_then_name_order() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let group = "fixture-export-group";
+    for (name, row_group, priority) in [
+        ("fixture-alpha", group, 20_i32),
+        ("fixture-beta", group, 10),
+        ("fixture-gamma", group, 10),
+        ("fixture-excluded", "fixture-other-group", 1),
+    ] {
+        seed(
+            &fixture,
+            name,
+            None,
+            true,
+            row_group,
+            &definition(row_group),
+        )
+        .await?;
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE rule_definitions SET priority = $2 WHERE name = $1",
+                &[&name, &priority],
+            )
+            .await?;
+    }
+    let reply = fixture
+        .send(
+            Method::GET,
+            &format!("{EXPORT}&group={group}"),
+            &Value::Null,
+            None,
+        )
+        .await?;
+    status(&reply, 200, "selected export group");
+    assert_eq!(reply.body["view"], "export");
+    let names: Vec<_> = reply.body["rules"]
+        .as_array()
+        .context("export rules")?
+        .iter()
+        .map(|row| row["name"].as_str().context("rule name"))
+        .collect::<Result<_>>()?;
+    assert_eq!(names, ["fixture-beta", "fixture-gamma", "fixture-alpha"]);
     Ok(())
 }
