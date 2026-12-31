@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 
 use super::lifecycle::truthy;
 use super::observers::{Read, normalize_task_edited_path, shell_command, task_edited_files};
+use crate::normalize::words::{possible_rtk_git, rtk_git};
 use crate::normalize::{is_shell_tool, tool_input_error};
 
 pub(super) mod reads;
@@ -156,6 +157,13 @@ fn merge_branch_name(command: &Value) -> Option<String> {
         .as_str()
         .filter(|command| !command.trim().is_empty())?;
     let segments = shell_command_segments(command);
+    // Git behind an unknown rtk option may be a second operation, so nothing is proven.
+    if segments.iter().any(|segment| {
+        let words = after_prefix_words(segment);
+        rtk_git(words).is_none() && possible_rtk_git(words).is_some()
+    }) {
+        return None;
+    }
     let mut review_gated = segments
         .iter()
         .filter_map(|segment| git_subcommand(segment))
@@ -198,7 +206,7 @@ const MERGE_VALUE_OPTIONS: &[&str] = &[
     "--into-name",
 ];
 
-fn git_subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
+fn after_prefix_words(tokens: &[String]) -> &[String] {
     let prefix_count = tokens
         .iter()
         .take_while(|token| {
@@ -206,7 +214,12 @@ fn git_subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
                 || matches!(token.as_str(), "sudo" | "command" | "do" | "then" | "else")
         })
         .count();
-    let (program, mut args) = tokens[prefix_count..].split_first()?;
+    &tokens[prefix_count..]
+}
+
+fn git_subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
+    let words = after_prefix_words(tokens);
+    let (program, mut args) = rtk_git(words).unwrap_or(words).split_first()?;
     if program.rsplit('/').next() != Some("git") {
         return None;
     }

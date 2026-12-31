@@ -155,6 +155,7 @@ fn an_unknown_rtk_option_marks_a_mutation_and_never_a_read() {
     for option in ["--unknown", "--unknown value"] {
         let merge = classified(folder.path(), &format!("rtk {option} git merge topic"));
         assert_eq!(merge.get("canonical_git_mutation"), Some(&json!(true)));
+        assert_eq!(merge.get("canonical_git_operation_roots"), None);
         let status = classified(folder.path(), &format!("rtk {option} git status --short"));
         assert_eq!(status.get("canonical_read_only"), Some(&json!(false)));
     }

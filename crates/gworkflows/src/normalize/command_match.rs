@@ -36,7 +36,7 @@ use super::launch::{
     shell_stdin,
 };
 use super::shell::{ShellDialect, ShellParseError, ShellScan};
-use super::words::{UnwrapOptions, shlex_join, unwrap};
+use super::words::{UnwrapOptions, possible_rtk_git, shlex_join, unwrap};
 use crate::matching::patterns::{CompiledPattern, PatternRuntimeError};
 
 /// The scanner as this module and [`subjects`] call it (`command_matching.scan_shell_command`),
@@ -293,6 +293,9 @@ pub(crate) fn wrapper_scripts(stages: &[Vec<String>], resolve_uv_run: bool) -> V
             continue;
         };
         let name = shell_command_name(first);
+        if let Some(git) = possible_rtk_git(&unwrapped) {
+            scripts.push(shlex_join(git));
+        }
         if name == "find" {
             find_scripts(&unwrapped, &mut scripts);
             continue;

@@ -34,7 +34,7 @@ use crate::normalize::shell::{
     kept_after_redirections, quoted_tilde_word,
 };
 use crate::normalize::shell_execution::{ShellProgram, path_execution};
-use crate::normalize::words::{UnwrapOptions, WrapperEffect, unwrap};
+use crate::normalize::words::{UnwrapOptions, WrapperEffect, possible_rtk_git, unwrap};
 use crate::seams::{CheckoutReadError, NodeCheckoutBackend};
 
 /// The keyword arguments of `_classify_shell_segment`.
@@ -506,6 +506,19 @@ impl<B: NodeCheckoutBackend> Shell<'_, '_, B> {
         let Some(first) = parts.first() else {
             return Ok(ShellSegmentMetadata::new(SegmentKind::Execute));
         };
+        // Known options are gone by now, so this is Git behind an unknown rtk option. It counts
+        // as that Git call but gets no ownership of the files a merge leaves in conflict.
+        if let Some(git) = possible_rtk_git(parts) {
+            let run = Run {
+                raw_parts: None,
+                ..run
+            };
+            let mut metadata = self.without_redirection(git, cwd, run)?;
+            if let Some(extra) = &mut metadata.extra {
+                extra.remove("canonical_git_operation_roots");
+            }
+            return Ok(metadata);
+        }
         let runner = unwrap_execution_command(
             parts,
             or_text(cwd, || run.base_cwd.map(path_text)).as_deref(),

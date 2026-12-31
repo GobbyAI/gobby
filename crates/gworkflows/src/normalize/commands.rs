@@ -27,7 +27,7 @@ use super::segments::{Confidence, SegmentKind, ShellSegmentMetadata};
 use super::shell::{
     contains_unexpanded_shell_reference, looks_file_like, looks_path_target, shell_positional_args,
 };
-use super::words::{EnvironmentChange, UnwrapOptions, unwrap};
+use super::words::{EnvironmentChange, UnwrapOptions, possible_rtk_git, unwrap};
 use crate::seams::{CheckoutReadError, CheckoutReads, NodeCheckoutBackend};
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -270,6 +270,9 @@ pub(crate) fn execution_context_is_read_only(parts: &[String]) -> bool {
             .is_some_and(|first| first.contains('='))
         {
             return false; // env also accepts names outside the shell assignment grammar.
+        }
+        if possible_rtk_git(&unwrapped.words).is_some() {
+            return false; // `unwrap` resolved every known form; this option is unknown.
         }
         let execution = unwrap_execution_command(&unwrapped.words, None);
         let Some(next) = execution.parts.filter(|_| execution.read_only) else {
