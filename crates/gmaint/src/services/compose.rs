@@ -1,13 +1,14 @@
 //! The deployed compose manifest, compose's command line and the health of its containers.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::time::Duration;
 
 use gobby_core::child::{CancelSignal, ChildError, ProviderEnvironment};
+use gobby_core::files_home::{FilesHomeError, held_folder::HeldFolder};
 use serde_yaml::Value;
 
 use super::docker_guard::{Docker, DockerError, Invocation};
@@ -43,14 +44,21 @@ pub fn reconcile(template: &Path, manifest: &Path) -> Result<Reconciliation, Str
 }
 
 pub(super) fn reconcile_private(
-    directory: &gobby_core::files_home::held_folder::HeldFolder,
-    template: &std::ffi::OsStr,
-    manifest: &std::ffi::OsStr,
+    directory: &HeldFolder,
+    template: &OsStr,
+    manifest: &OsStr,
 ) -> Result<Reconciliation, String> {
-    use gobby_core::files_home::FilesHomeError;
-    use std::io::Read as _;
+    let template =
+        read_private(directory, template)?.ok_or("the managed Compose template is missing")?;
+    reconcile_text(template, read_private(directory, manifest)?, |current| {
+        directory
+            .replace_file(manifest, current.as_bytes())
+            .map_err(|error| error.to_string())
+    })
+}
 
-    let read = |name| match directory.open(name) {
+fn read_private(directory: &HeldFolder, name: &OsStr) -> Result<Option<String>, String> {
+    match directory.open(name) {
         Ok(mut file) => {
             let mut text = String::new();
             file.read_to_string(&mut text)
@@ -59,13 +67,16 @@ pub(super) fn reconcile_private(
         }
         Err(FilesHomeError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.to_string()),
-    };
-    let template = read(template)?.ok_or("the managed Compose template is missing")?;
-    reconcile_text(template, read(manifest)?, |current| {
-        directory
-            .replace_file(manifest, current.as_bytes())
-            .map_err(|error| error.to_string())
-    })
+    }
+}
+
+pub(super) fn write_restart_policy(directory: &HeldFolder, enabled: bool) -> Result<(), String> {
+    let template = read_private(directory, OsStr::new(TEMPLATE))?
+        .ok_or("the managed Compose template is missing")?;
+    let manifest = restart_policy(template, Profile::ALL.len(), enabled)?;
+    directory
+        .replace_file(OsStr::new("docker-compose.yml"), manifest.as_bytes())
+        .map_err(|error| error.to_string())
 }
 
 fn reconcile_text(
@@ -134,13 +145,21 @@ fn keep_disabled_restart(template: String, deployed: Option<&str>) -> Result<Str
     if !disabled {
         return Ok(template);
     }
-    if template.matches(DEFAULT_RESTART).count() != names.len() {
+    restart_policy(template, names.len(), false)
+}
+
+fn restart_policy(template: String, expected: usize, enabled: bool) -> Result<String, String> {
+    if template.matches(DEFAULT_RESTART).count() != expected {
         return Err(
             "Managed service Compose template must define one default restart policy per service"
                 .into(),
         );
     }
-    Ok(template.replace(DEFAULT_RESTART, "restart: \"no\""))
+    if enabled {
+        Ok(template)
+    } else {
+        Ok(template.replace(DEFAULT_RESTART, "restart: \"no\""))
+    }
 }
 
 fn changed_services(previous: &str, current: &str) -> BTreeSet<String> {
