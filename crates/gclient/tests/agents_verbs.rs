@@ -18,6 +18,10 @@ const EXACT_RUN: &str = "a3110000-0000-4000-8000-000000000002";
 const MISSING_RUN: &str = "a3110000-0000-4000-8000-000000000099";
 const SESSION_LOOKUP: &str = "/api/mcp/gobby-sessions/tools/get_session";
 const SPAWN: &str = "/api/mcp/gobby-agents/tools/spawn_agent";
+const STOP: &str = "/api/mcp/gobby-agents/tools/stop_agent";
+const KILL: &str = "/api/mcp/gobby-agents/tools/kill_agent";
+const CLEANUP: &str = "/api/agents/cleanup";
+const CLEANUP_PREVIEW: &str = "/api/agents/operator/cleanup-preview";
 const RUN_MASKS: [(&str, &str); 4] = [
     ("@uuid:1@", "a3110000-0000-4000-8000-000000000004"),
     ("@uuid:2@", "a3110000-0000-4000-8000-000000000001"),
@@ -544,6 +548,158 @@ async fn check_reports_definition_evaluation_without_previewing_or_spawning() {
         requests[1].target,
         format!("{CHECK}?name=synthetic-unknown")
     );
+}
+
+#[tokio::test]
+async fn stop_checks_run_status_and_relays_the_resolved_run_once() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    fake_bootstrap(home.path());
+    let context = context(home.path(), &daemon);
+    let args = ["agents", "stop", "a311", "--yes"].map(str::to_owned);
+    for (status, exit, stdout, stderr) in [
+        (
+            "success",
+            1,
+            String::new(),
+            "Error: Cannot stop agent in status: success\n",
+        ),
+        (
+            "pending",
+            0,
+            format!("Stopped agent run: {EXACT_RUN}\n"),
+            "",
+        ),
+    ] {
+        daemon.enqueue(
+            "GET",
+            RUN_DETAIL,
+            200,
+            json!({"run": {"id": EXACT_RUN, "status": status}}),
+        );
+        if status == "pending" {
+            daemon.enqueue("POST", STOP, 200, json!({"success": true}));
+        }
+        let output = operator_dispatch::run(&args, &context).await;
+        assert_eq!(output.exit, exit);
+        assert_eq!(output.stdout, stdout);
+        assert_eq!(output.stderr, stderr);
+    }
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 3);
+    for lookup in &requests[..2] {
+        assert_eq!(lookup.method, "GET");
+        assert_eq!(lookup.target, format!("{RUN_DETAIL}?run_ref=a311"));
+    }
+    assert_eq!(requests[2].method, "POST");
+    assert_eq!(requests[2].target, STOP);
+    assert_eq!(requests[2].body, Some(json!({"run_id": EXACT_RUN})));
+}
+
+#[tokio::test]
+async fn kill_relays_signal_and_workflow_flags_independently_without_retrying() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    fake_bootstrap(home.path());
+    let context = context(home.path(), &daemon);
+    let cases = [
+        (
+            "--force",
+            true,
+            false,
+            0,
+            "Fixture process terminated\n  (process was already terminated)\n",
+            "",
+            json!({"success": true, "message": "Fixture process terminated", "already_dead": true}),
+        ),
+        (
+            "--stop",
+            false,
+            true,
+            1,
+            "",
+            "Error: Failed: Fixture ownership refusal\n",
+            json!({"success": false, "error": "Fixture ownership refusal"}),
+        ),
+    ];
+    for (flag, force, stop, exit, stdout, stderr, reply) in cases {
+        let before = daemon.requests().len();
+        daemon.enqueue(
+            "GET",
+            RUN_DETAIL,
+            200,
+            json!({"run": {"id": EXACT_RUN, "status": "running"}}),
+        );
+        daemon.enqueue("POST", KILL, 200, reply);
+        let args = ["agents", "kill", "a311", flag, "--yes"].map(str::to_owned);
+        let output = operator_dispatch::run(&args, &context).await;
+        assert_eq!(output.exit, exit);
+        assert_eq!(output.stdout, stdout);
+        assert_eq!(output.stderr, stderr);
+        let requests = daemon.requests();
+        let [lookup, mutation] = &requests[before..] else {
+            panic!("expected one run lookup and one mutation");
+        };
+        assert_eq!(lookup.method, "GET");
+        assert_eq!(lookup.target, format!("{RUN_DETAIL}?run_ref=a311"));
+        assert_eq!(mutation.method, "POST");
+        assert_eq!(mutation.target, KILL);
+        assert_eq!(
+            mutation.body,
+            Some(json!({"run_id": EXACT_RUN, "force": force, "stop": stop}))
+        );
+    }
+}
+
+#[tokio::test]
+async fn cleanup_preview_reads_without_mutating_and_cleanup_posts_once() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    fake_bootstrap(home.path());
+    let context = context(home.path(), &daemon);
+    let timestamp = "2026-12-30 09:00:00+00:00";
+    daemon.enqueue(
+        "GET",
+        CLEANUP_PREVIEW,
+        200,
+        json!({
+            "running_count": 6,
+            "pending_count": 1,
+            "running": (0..5).map(|i| json!({"id": format!("fixture-running-{i}"), "started_at": timestamp})).collect::<Vec<_>>(),
+            "pending": [{"id": "fixture-pending", "created_at": timestamp}],
+        }),
+    );
+    let args = ["agents", "cleanup", "-d", "-t", "-1"].map(str::to_owned);
+    let output = operator_dispatch::run(&args, &context).await;
+    let running = (0..5)
+        .map(|i| format!("  fixture-running-{i}: started {timestamp}\n"))
+        .collect::<String>();
+    assert_eq!(output.exit, 0);
+    assert_eq!(
+        output.stdout,
+        format!("Stale running runs (>-1m): 6\n{running}Stale pending runs (>60m): 1\n  fixture-pending: created {timestamp}\n")
+    );
+    assert!(output.stderr.is_empty());
+    let request = daemon.requests();
+    assert_eq!(request.len(), 1);
+    assert_eq!(request[0].method, "GET");
+    assert_eq!(
+        request[0].target,
+        format!("{CLEANUP_PREVIEW}?timeout_minutes=-1")
+    );
+    assert!(request[0].body.is_none());
+
+    daemon.enqueue("POST", CLEANUP, 200, json!({"run_ids": [EXACT_RUN]}));
+    let args = ["agents", "cleanup", "--timeout", "17"].map(str::to_owned);
+    let output = operator_dispatch::run(&args, &context).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(output.stdout, "Cleaned up 1 stale agent runs.\n");
+    assert!(output.stderr.is_empty());
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].target, CLEANUP);
+    assert_eq!(requests[1].body, Some(json!({"timeout_minutes": 17})));
 }
 
 #[tokio::test]

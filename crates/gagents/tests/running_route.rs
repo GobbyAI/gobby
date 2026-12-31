@@ -474,6 +474,7 @@ const OPERATOR_RUN_DETAIL: &str = "/api/agents/operator/run-detail";
 const OPERATOR_RUN_STATS: &str = "/api/agents/operator/run-stats";
 const OPERATOR_STEPS: &str = "/api/agents/operator/steps";
 const OPERATOR_CHECK: &str = "/api/agents/operator/check";
+const OPERATOR_CLEANUP_PREVIEW: &str = "/api/agents/operator/cleanup-preview";
 
 #[test]
 fn the_cli_projection_has_an_exact_get_claim() {
@@ -952,5 +953,96 @@ async fn cli_check_reads_definitions_in_scope_without_launching_them() -> TestRe
     assert_eq!(body["valid"], false, "{body}");
     assert_eq!(body["step_trace"], json!([]));
     assert_eq!(body["items"][0]["level"], "error");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_cleanup_preview_counts_all_machines_without_writes() -> TestResult {
+    let fixture = Fixture::open(6).await?;
+    let db = fixture.pool.get().await?;
+    let older_pending = Uuid::from_u128(2_000);
+    db.execute(
+        "UPDATE agent_runs SET started_at = now() - interval '1 minute' WHERE id = $1",
+        &[&FIRST],
+    )
+    .await?;
+    db.execute(
+        "UPDATE agent_runs SET created_at = now() - interval '30 minutes' WHERE id = $1",
+        &[&TIED],
+    )
+    .await?;
+    db.execute(
+        "UPDATE agent_runs SET machine_id = $2 WHERE id = $1",
+        &[&LATE, &MACHINE_B],
+    )
+    .await?;
+    db.execute(
+        "UPDATE agent_runs SET status = 'running' WHERE id = $1",
+        &[&UNSTARTED],
+    )
+    .await?;
+    db.execute(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt, status, created_at)
+         VALUES ($1, $2, $3, 'fixture', 'fixture prompt', 'pending', now() - interval '2 hours')",
+        &[&older_pending, &MACHINE_B, &PARENT],
+    )
+    .await?;
+    let read_rows = "SELECT jsonb_agg(to_jsonb(agent_runs) ORDER BY id) FROM agent_runs";
+    let before: Value = db.query_one(read_rows, &[]).await?.get(0);
+    for caller in [
+        inspection_api_key(),
+        Admission::Admitted(Caller::BreakGlass),
+    ] {
+        let path = format!("{OPERATOR_CLEANUP_PREVIEW}?timeout_minutes=17");
+        let (status, body) = fixture.get_as(&path, caller).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["running_count"], 7, "{body}");
+        assert_eq!(body["pending_count"], 1, "{body}");
+        let running = body["running"].as_array().expect("running samples");
+        assert_eq!(running.len(), 5);
+        assert_eq!(running[0]["id"], LATE.to_string());
+        assert_eq!(running[0]["started_at"], "2026-01-01 12:03:00+00:00");
+        let pending = body["pending"].as_array().expect("pending samples");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["id"], older_pending.to_string());
+        assert!(pending[0]["created_at"].as_str().is_some());
+    }
+    let path = format!("{OPERATOR_CLEANUP_PREVIEW}?timeout_minutes=-1");
+    let (status, body) = fixture.get(&path).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["running_count"], 8, "{body}");
+    assert_eq!(body["pending_count"], 1, "{body}");
+    let after: Value = db.query_one(read_rows, &[]).await?.get(0);
+    assert_eq!(after, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_cleanup_preview_refuses_before_parsing_timeout() -> TestResult {
+    let fixture = Fixture::open(0).await?;
+    let path = format!("{OPERATOR_CLEANUP_PREVIEW}?timeout_minutes=invalid");
+    let agent = Caller::Agent(AgentClaims {
+        kind: "agent_run".into(),
+        session_id: PARENT.to_string(),
+        project_id: PROJECT.to_string(),
+        machine_id: MACHINE_A.to_string(),
+        agent_run_id: Some(FIRST.to_string()),
+        managed_execution_id: None,
+        iat: 0,
+        exp: 0,
+    });
+    let browser = Caller::Browser {
+        user_id: OWNER.to_string(),
+    };
+    for (caller, expected, code) in [
+        (agent, StatusCode::UNAUTHORIZED, "route_not_permitted"),
+        (browser, StatusCode::FORBIDDEN, "operator_required"),
+    ] {
+        let (status, body) = fixture.get_as(&path, Admission::Admitted(caller)).await?;
+        assert_eq!(status, expected, "{body}");
+        assert_eq!(body["code"], code);
+        assert!(body.get("running").is_none());
+        assert!(body.get("pending").is_none());
+    }
     Ok(())
 }
