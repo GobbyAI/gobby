@@ -278,6 +278,7 @@ EDITS: list[tuple[str, str, str, int]] = [
         '_gobby_metadata(workspace, "gobby-code", ',
         3,
     ),
+    (VERSIONS_PY, 'match="gcode: embedded"', 'match="gobby-code: embedded"', 1),
     (
         VERSIONS_PY,
         '_declare_embedded(workspace, "gcore", ',
