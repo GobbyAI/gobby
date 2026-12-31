@@ -260,7 +260,7 @@ fn provider_stall_confirmations_continue_after_a_failed_termination() -> anyhow:
     })
 }
 
-/// P4: checkout ownership is checked before the fake checkpoint can see any path.
+/// P4: each run checkpoints the checkout named by its own durable link.
 #[test]
 fn provider_stall_checkpoints_the_owned_checkout_before_stopping() -> anyhow::Result<()> {
     run(async |fixture| {
@@ -271,9 +271,9 @@ fn provider_stall_checkpoints_the_owned_checkout_before_stopping() -> anyhow::Re
         let first = tempfile::tempdir()?;
         let second = tempfile::tempdir()?;
         let owned = Uuid::new_v4();
-        let foreign = Uuid::new_v4();
+        let reassigned = Uuid::new_v4();
         let client = fixture.pool.get().await?;
-        for (checkout, path) in [(owned, first.path()), (foreign, second.path())] {
+        for (checkout, path) in [(owned, first.path()), (reassigned, second.path())] {
             let path = path.to_str().expect("UTF-8 fixture checkout");
             client.execute(
                 "INSERT INTO worktrees (id, project_id, machine_id, task_id, agent_session_id, worktree_path)
@@ -281,7 +281,7 @@ fn provider_stall_checkpoints_the_owned_checkout_before_stopping() -> anyhow::Re
                 &[&checkout, &uuid(PROJECT), &uuid(HUB), &uuid(TASK), &uuid(SESSION), &path],
             ).await?;
         }
-        for (run, checkout) in [(RUN, owned), (OTHER_RUN, foreign)] {
+        for (run, checkout) in [(RUN, owned), (OTHER_RUN, reassigned)] {
             client
                 .execute(
                     "UPDATE agent_runs SET task_id = $2, worktree_id = $3 WHERE id = $1",
@@ -297,13 +297,16 @@ fn provider_stall_checkpoints_the_owned_checkout_before_stopping() -> anyhow::Re
         assert_eq!(pass(&step).await?, Some(2));
         assert_eq!(
             *endings.checkpoints.lock().unwrap(),
-            [(uuid(RUN), first.path().canonicalize()?)]
+            [
+                (uuid(RUN), first.path().canonicalize()?),
+                (uuid(OTHER_RUN), second.path().canonicalize()?),
+            ]
         );
         assert_eq!(
             *endings.stops.lock().unwrap(),
             [uuid(PANE), uuid(OTHER_PANE)]
         );
-        assert_eq!(*endings.checkpoint_counts_at_stop.lock().unwrap(), [1, 1]);
+        assert_eq!(*endings.checkpoint_counts_at_stop.lock().unwrap(), [1, 2]);
         Ok(())
     })
 }
@@ -361,26 +364,40 @@ fn bound_clone_checkpoint(fail: bool) -> anyhow::Result<()> {
 
 #[test]
 fn provider_stall_skips_a_checkout_of_another_machine() -> anyhow::Result<()> {
-    foreign_checkout(ForeignCheckout::Machine)
+    checkout_attribution(CheckoutAttribution::OtherMachine)
 }
 
 #[test]
 fn provider_stall_skips_a_checkout_of_another_project() -> anyhow::Result<()> {
-    foreign_checkout(ForeignCheckout::Project)
+    checkout_attribution(CheckoutAttribution::OtherProject)
 }
 
 #[test]
-fn provider_stall_skips_a_checkout_of_another_task() -> anyhow::Result<()> {
-    foreign_checkout(ForeignCheckout::Task)
+fn provider_stall_checkpoints_a_checkout_linked_to_another_task() -> anyhow::Result<()> {
+    checkout_attribution(CheckoutAttribution::OtherTask)
 }
 
-enum ForeignCheckout {
-    Machine,
-    Project,
-    Task,
+#[test]
+fn provider_stall_checkpoints_a_checkout_with_no_attribution() -> anyhow::Result<()> {
+    checkout_attribution(CheckoutAttribution::Unassigned)
 }
 
-fn foreign_checkout(mismatch: ForeignCheckout) -> anyhow::Result<()> {
+#[test]
+fn provider_stall_checkpoints_a_checkout_still_attributed_to_an_earlier_session()
+-> anyhow::Result<()> {
+    checkout_attribution(CheckoutAttribution::EarlierSession)
+}
+
+#[derive(Clone, Copy)]
+enum CheckoutAttribution {
+    OtherMachine,
+    OtherProject,
+    OtherTask,
+    Unassigned,
+    EarlierSession,
+}
+
+fn checkout_attribution(attribution: CheckoutAttribution) -> anyhow::Result<()> {
     run(async move |fixture| {
         let mut rig = Rig::new(&fixture, PROVIDER_ERROR).await?;
         install_provider_rule(&fixture).await?;
@@ -388,8 +405,8 @@ fn foreign_checkout(mismatch: ForeignCheckout) -> anyhow::Result<()> {
         let worktree = Uuid::new_v4();
         let elsewhere = Uuid::new_v4();
         let client = fixture.pool.get().await?;
-        let (machine, project, task, session) = match mismatch {
-            ForeignCheckout::Machine => {
+        let (machine, project, task, session) = match attribution {
+            CheckoutAttribution::OtherMachine => {
                 client
                     .execute(
                         "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
@@ -397,18 +414,18 @@ fn foreign_checkout(mismatch: ForeignCheckout) -> anyhow::Result<()> {
                     )
                     .await?;
                 // A local session cannot own a checkout on another machine under the foreign key.
-                (elsewhere, uuid(PROJECT), uuid(TASK), None)
+                (elsewhere, uuid(PROJECT), Some(uuid(TASK)), None)
             }
-            ForeignCheckout::Project => {
+            CheckoutAttribution::OtherProject => {
                 client
                     .execute(
                         "INSERT INTO projects (id, name) VALUES ($1, 'foreign-checkout')",
                         &[&elsewhere],
                     )
                     .await?;
-                (uuid(HUB), elsewhere, uuid(TASK), Some(uuid(SESSION)))
+                (uuid(HUB), elsewhere, Some(uuid(TASK)), Some(uuid(SESSION)))
             }
-            ForeignCheckout::Task => {
+            CheckoutAttribution::OtherTask => {
                 client
                     .execute(
                         "INSERT INTO tasks (id, project_id, title, seq_num, labels)
@@ -416,7 +433,22 @@ fn foreign_checkout(mismatch: ForeignCheckout) -> anyhow::Result<()> {
                         &[&elsewhere, &uuid(PROJECT)],
                     )
                     .await?;
-                (uuid(HUB), uuid(PROJECT), elsewhere, Some(uuid(SESSION)))
+                (
+                    uuid(HUB),
+                    uuid(PROJECT),
+                    Some(elsewhere),
+                    Some(uuid(SESSION)),
+                )
+            }
+            CheckoutAttribution::Unassigned => (uuid(HUB), uuid(PROJECT), None, None),
+            CheckoutAttribution::EarlierSession => {
+                client
+                    .execute(
+                        "UPDATE sessions SET status = 'expired' WHERE id = $1",
+                        &[&uuid(OTHER)],
+                    )
+                    .await?;
+                (uuid(HUB), uuid(PROJECT), None, Some(uuid(OTHER)))
             }
         };
         let path = checkout.path().to_str().expect("UTF-8 fixture checkout");
@@ -438,9 +470,16 @@ fn foreign_checkout(mismatch: ForeignCheckout) -> anyhow::Result<()> {
         assert_eq!(pass(&step).await?, Some(0));
         rig.later(30);
         assert_eq!(pass(&step).await?, Some(1));
-        assert!(endings.checkpoints.lock().unwrap().is_empty());
+        let expected = match attribution {
+            CheckoutAttribution::OtherMachine | CheckoutAttribution::OtherProject => Vec::new(),
+            _ => vec![(uuid(RUN), checkout.path().canonicalize()?)],
+        };
+        assert_eq!(*endings.checkpoints.lock().unwrap(), expected);
         assert_eq!(*endings.stops.lock().unwrap(), [uuid(PANE)]);
-        assert_eq!(*endings.checkpoint_counts_at_stop.lock().unwrap(), [0]);
+        assert_eq!(
+            *endings.checkpoint_counts_at_stop.lock().unwrap(),
+            [expected.len()]
+        );
         assert_eq!(held(&fixture, RUN).await?["status"], "error");
         Ok(())
     })
