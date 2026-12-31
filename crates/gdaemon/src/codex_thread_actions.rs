@@ -38,8 +38,14 @@ pub(crate) enum Reconciliation {
     Indeterminate,
 }
 
+enum QueueScan {
+    Exact(String),
+    MissingOnSinglePage,
+    MissingAcrossPages,
+}
+
 /// Settle the exact record before considering another add. An invalid or lost add reply
-/// calls for the same evidence: an exhaustive queue read and a full recent history read.
+/// calls for the same evidence: a queue scan and a full recent history read.
 pub(crate) async fn reconcile_wake(
     port: &mut impl CheckedWakeRecovery,
     message_id: &str,
@@ -51,9 +57,12 @@ pub(crate) async fn reconcile_wake(
         return Reconciliation::Indeterminate;
     };
     match (queued, delivered) {
-        (None, true) => Reconciliation::Delivered,
-        (None, false) => Reconciliation::Absent,
-        (Some(submission_id), delivered) => match port.remove(&submission_id).await {
+        (QueueScan::MissingOnSinglePage | QueueScan::MissingAcrossPages, true) => {
+            Reconciliation::Delivered
+        }
+        (QueueScan::MissingOnSinglePage, false) => Reconciliation::Absent,
+        (QueueScan::MissingAcrossPages, false) => Reconciliation::Indeterminate,
+        (QueueScan::Exact(submission_id), delivered) => match port.remove(&submission_id).await {
             Ok(true) if delivered => Reconciliation::Delivered,
             Ok(true) => Reconciliation::Removed,
             Ok(false)
@@ -69,7 +78,7 @@ pub(crate) async fn reconcile_wake(
 async fn find_queued_wake(
     port: &mut impl CheckedWakeRecovery,
     message_id: &str,
-) -> Result<Option<String>, CodexThreadActionError> {
+) -> Result<QueueScan, CodexThreadActionError> {
     let mut found = None;
     let mut cursor = None;
     let mut seen = HashSet::new();
@@ -85,7 +94,12 @@ async fn find_queued_wake(
             found = Some(submission.id);
         }
         let Some(next) = page.next_cursor else {
-            return Ok(found);
+            return Ok(match found {
+                Some(id) => QueueScan::Exact(id),
+                None if cursor.is_none() => QueueScan::MissingOnSinglePage,
+                // Codex's offset cursor can skip an entry that moves onto an earlier page.
+                None => QueueScan::MissingAcrossPages,
+            });
         };
         if !seen.insert(next.clone()) {
             return Err(CodexThreadActionError::InvalidReply);

@@ -123,6 +123,20 @@ async fn only_the_exact_client_id_in_full_history_proves_delivery() {
 }
 
 #[tokio::test]
+async fn absence_across_offset_pages_does_not_clear_the_record() {
+    let other = queued("other-submission", "other-message", WAKE_PROMPT);
+    witness(
+        vec![
+            Step::Queue(None, Ok(page(&[other], Some("next-page")))),
+            Step::Queue(Some("next-page"), Ok(page(&[], None))),
+            Step::Turns(Ok(vec![turn("another-message")])),
+        ],
+        Reconciliation::Indeterminate,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn false_delete_without_the_recorded_turn_keeps_the_record() {
     let recorded = queued(SUBMISSION, MESSAGE, WAKE_PROMPT);
     witness(
