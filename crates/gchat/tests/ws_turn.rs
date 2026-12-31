@@ -201,6 +201,7 @@ enum Event {
 struct FakeHost {
     events: Mutex<Vec<Event>>,
     started: Notify,
+    pause_wake_preparation: bool,
     resume_configuration: Notify,
     resume_recipients: Notify,
 }
@@ -255,6 +256,10 @@ impl TurnHost for FakeHost {
                 Event::Prepared(request.request_id.clone())
             };
             self.events.lock().expect("events").push(event);
+            if self.pause_wake_preparation && request.content == recipients::WAKE_PROMPT {
+                self.started.notify_one();
+                self.resume_recipients.notified().await;
+            }
             if request.content == "startup failure" {
                 return Err("private fixture startup detail".into());
             }
@@ -276,6 +281,17 @@ impl TurnHost for FakeHost {
                 plan_auto_switch: provider == "claude",
                 available_commands: (provider == "grok").then(Vec::new),
             })
+        })
+    }
+
+    fn prepare_with_host_status<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+    ) -> BoxFut<'a, Result<(TurnSession, bool), String>> {
+        Box::pin(async move {
+            let session = self.prepare(request).await?;
+            let started = self.pause_wake_preparation && request.content == recipients::WAKE_PROMPT;
+            Ok((session, started))
         })
     }
 
@@ -349,6 +365,9 @@ impl TurnHost for FakeHost {
                 .lock()
                 .expect("events")
                 .push(Event::Ended(target.clone(), reason));
+            if self.pause_wake_preparation {
+                self.started.notify_one();
+            }
             Ok(())
         })
     }
