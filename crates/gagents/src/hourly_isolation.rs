@@ -102,19 +102,10 @@ pub async fn run(
     let mut count = 0;
     match step {
         Step::ExpiredWorktrees => {
-            count = expire(ctx, &pool, machine, &stopped).await?;
+            count = expire(ctx, &pool, machine, Kind::Worktree, &stopped).await?;
         }
         Step::ExpiredClones => {
-            let rows = candidates(
-                &pool,
-                machine,
-                Kind::Clone,
-                Selection::LocalExpiry,
-                LOCAL_EXPIRY_LIMIT,
-                None,
-            )
-            .await?;
-            count = u64::try_from(rows.len())?;
+            count = expire(ctx, &pool, machine, Kind::Clone, &stopped).await?;
         }
         // The node removal contract has no unattended safety intent. Keep the slot
         // inert until the receiving side can prove it preserves local files and refs.
@@ -230,6 +221,7 @@ async fn expire(
     ctx: &FamilyContext,
     pool: &Pool,
     machine: Uuid,
+    kind: Kind,
     stopped: &impl Fn() -> bool,
 ) -> Result<u64> {
     let effects = ctx
@@ -241,15 +233,7 @@ async fn expire(
     let mut seen = HashSet::new();
     while examined < REGISTRY_SCAN_LIMIT && !stopped() {
         let limit = LOCAL_EXPIRY_LIMIT.min(REGISTRY_SCAN_LIMIT - examined);
-        let rows = candidates(
-            pool,
-            machine,
-            Kind::Worktree,
-            Selection::LocalExpiry,
-            limit,
-            after,
-        )
-        .await?;
+        let rows = candidates(pool, machine, kind, Selection::LocalExpiry, limit, after).await?;
         let full_page = i64::try_from(rows.len())? == limit;
         for candidate in rows {
             if stopped() {

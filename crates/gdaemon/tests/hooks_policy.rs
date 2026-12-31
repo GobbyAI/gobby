@@ -30,6 +30,8 @@ mod observer_host;
 mod proxy_block_audit;
 #[path = "hooks_policy/queued_calls.rs"]
 mod queued_calls;
+#[path = "hooks_policy/remote_checkout.rs"]
+mod remote_checkout;
 #[path = "hooks_policy/run_successor.rs"]
 mod run_successor;
 #[path = "hooks_policy/runtime_state.rs"]
@@ -1379,13 +1381,23 @@ fn seed_rules(hub: &Hub) -> Result<()> {
 
 /// One enabled project rule.
 fn seed_rule(hub: &Hub, name: &str, priority: i32, body: Value) -> Result<()> {
+    seed_project_rule(hub, PROJECT, name, priority, body)
+}
+
+fn seed_project_rule(
+    hub: &Hub,
+    project: &str,
+    name: &str,
+    priority: i32,
+    body: Value,
+) -> Result<()> {
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     admin.execute(
         "INSERT INTO rule_definitions
              (id, name, priority, definition_json, enabled, tags, project_id)
          VALUES (gen_random_uuid(), $1, $2, $3::text::jsonb, true, '[\"default\"]'::jsonb,
              $4::text::uuid)",
-        &[&name, &priority, &body.to_string(), &PROJECT],
+        &[&name, &priority, &body.to_string(), &project],
     )?;
     Ok(())
 }

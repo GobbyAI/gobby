@@ -446,6 +446,7 @@ fn companion_swap_uses_signed_inode_and_records_unsigned_receipt() {
         assert_eq!(report.promoted, [name], "{report:?}");
         assert!(report.failure.is_none(), "{report:?}");
         assert_eq!(fs::read(install.binary(name)).unwrap(), b"signed");
+        assert!(!install.binary("gobby").exists());
         assert_eq!(
             fs::metadata(install.binary(name)).unwrap().ino(),
             staged_inode
@@ -460,6 +461,121 @@ fn companion_swap_uses_signed_inode_and_records_unsigned_receipt() {
             state["installed"][name]["sha256"],
             super::super::release::file_digest(&install.binary(name)).unwrap()
         );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn client_swap_refreshes_the_activated_alias() {
+    use std::os::unix::fs::MetadataExt;
+
+    let install = Install::new();
+    let (staged, identity) = stage_companion(&install, "gclient");
+    let alias = install.binary("gobby");
+    let stamp = install.bin.join(".gobby-source-sha256");
+    fs::write(&alias, b"outgoing alias").unwrap();
+    fs::write(&stamp, format!("{}\n", "a".repeat(64))).unwrap();
+    let outgoing = fs::File::open(&alias).unwrap();
+
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        Some("1.2.2".into())
+    });
+
+    assert_eq!(report.promoted, ["gclient"], "{report:?}");
+    assert!(report.failure.is_none(), "{report:?}");
+    assert_eq!(fs::read(&alias).unwrap(), b"signed");
+    assert_ne!(
+        fs::metadata(&alias).unwrap().ino(),
+        outgoing.metadata().unwrap().ino()
+    );
+    assert_eq!(
+        fs::read_to_string(stamp).unwrap().trim(),
+        identity.artifact_sha256
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn client_alias_freshness_checks_bytes_and_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install = Install::new();
+    let (staged, identity) = stage_companion(&install, "gclient");
+    let artifact_sha256 = &identity.artifact_sha256;
+    let alias = install.binary("gobby");
+    let client = install.binary("gclient");
+    let stamp = install.bin.join(".gobby-source-sha256");
+    fs::write(&client, b"signed").unwrap();
+    fs::write(&alias, b"replacement").unwrap();
+    for path in [&alias, &client] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(&stamp, format!("{artifact_sha256}\n")).unwrap();
+
+    assert!(!client_alias_matches_source(&install.bin, artifact_sha256));
+
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        Some("1.2.2".into())
+    });
+    assert_eq!(report.promoted, ["gclient"], "{report:?}");
+    assert!(report.failure.is_none(), "{report:?}");
+    assert_eq!(fs::read(&alias).unwrap(), b"signed");
+    assert!(client_alias_matches_source(&install.bin, artifact_sha256));
+
+    fs::remove_file(&alias).unwrap();
+    fs::write(&alias, b"signed").unwrap();
+    fs::set_permissions(&alias, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!client_alias_matches_source(&install.bin, artifact_sha256));
+
+    fs::set_permissions(&alias, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(!client_alias_matches_source(&install.bin, artifact_sha256));
+
+    fs::set_permissions(&alias, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&stamp, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(!client_alias_matches_source(&install.bin, artifact_sha256));
+}
+
+#[test]
+#[cfg(unix)]
+fn client_swap_rejects_a_symlink_at_the_activation_stamp() {
+    use std::os::unix::fs::symlink;
+
+    let install = Install::new();
+    let (staged, _) = stage_companion(&install, "gclient");
+    let stamp = install.bin.join(".gobby-source-sha256");
+    symlink("missing-source-stamp", &stamp).unwrap();
+
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        Some("1.2.2".into())
+    });
+
+    assert!(report.failure.is_some(), "{report:?}");
+    assert!(report.promoted.is_empty(), "{report:?}");
+    assert_eq!(fs::read(install.binary("gclient")).unwrap(), b"outgoing");
+}
+
+#[test]
+#[cfg(unix)]
+fn client_swap_rejects_a_malformed_activation_digest_before_swapping() {
+    // Only a bounded read refuses this one: its digest is valid once trimmed.
+    let oversized = format!("{}{}", "a".repeat(64), "\n".repeat(4096));
+    for malformed in [String::new(), "a".repeat(63), "z".repeat(64), oversized] {
+        let install = Install::new();
+        let (staged, _) = stage_companion(&install, "gclient");
+        let alias = install.binary("gobby");
+        let stamp = install.bin.join(".gobby-source-sha256");
+        fs::write(&alias, b"outgoing alias").unwrap();
+        fs::write(&stamp, &malformed).unwrap();
+
+        let report = swap_component_with(companion_request(&install, &staged), |_| {
+            Some("1.2.2".into())
+        });
+
+        assert!(report.failure.is_some(), "{report:?}");
+        assert!(report.promoted.is_empty(), "{report:?}");
+        assert_eq!(fs::read(install.binary("gclient")).unwrap(), b"outgoing");
+        assert_eq!(fs::read(&alias).unwrap(), b"outgoing alias");
+        assert_eq!(fs::read_to_string(&stamp).unwrap(), malformed);
     }
 }
 

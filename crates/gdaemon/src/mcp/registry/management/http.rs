@@ -12,7 +12,7 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tower_service::Service as _;
 use uuid::Uuid;
 
@@ -245,11 +245,50 @@ async fn handle(
         model: state.context.extension(),
         registry: state.context.extension(),
     };
-    respond(
-        service
-            .execute(operation, Surface::Http, actor, fallback, name, values)
-            .await,
-    )
+    let event_name = match operation {
+        Operation::Add => value_text(&values, "name").unwrap_or_default().to_owned(),
+        Operation::Import => "bulk".to_owned(),
+        _ => name.clone(),
+    };
+    let reply = service
+        .execute(operation, Surface::Http, actor, fallback, name, values)
+        .await;
+    if let Some(event) = registry_event(operation, &reply) {
+        let frame = json!({
+            "type": "mcp_event",
+            "event": event,
+            "server_name": event_name,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        });
+        if state
+            .context
+            .publisher()
+            .publish_frames(&frame, vec![frame.to_string()])
+            .is_err()
+        {
+            tracing::debug!(target: "gobby.mcp", "Could not publish MCP registry event");
+        }
+    }
+    respond(reply)
+}
+
+fn registry_event(operation: Operation, reply: &Reply) -> Option<&'static str> {
+    if reply.body["success"] != true {
+        return None;
+    }
+    match operation {
+        Operation::Add => Some("server_added"),
+        Operation::Update | Operation::Patch => Some("server_updated"),
+        Operation::Remove => Some("server_removed"),
+        Operation::Import
+            if reply.body["imported"]
+                .as_array()
+                .is_some_and(|imported| !imported.is_empty()) =>
+        {
+            Some("server_imported")
+        }
+        Operation::Import | Operation::List => None,
+    }
 }
 
 pub(in crate::mcp) fn respond(reply: Reply) -> Response {
