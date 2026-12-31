@@ -27,6 +27,7 @@ use crate::ws_retirement::INTAKE_CLOSED;
 mod cleanup;
 mod preparation;
 mod run;
+mod wake;
 pub(crate) use preparation::{PendingTurn, TurnDelivery};
 use run::{Cancellation, TurnControl, run_turn, signal_cancellation};
 
@@ -575,6 +576,9 @@ impl ChatRuntime {
         if *state.intake_closed.borrow() {
             return Err(INTAKE_CLOSED.into());
         }
+        if delivery.hidden_wake && !state.wake_target_is_current(&request.target) {
+            return Err("Chat target is unavailable".into());
+        }
         let token = Arc::new(());
         let hooks = TurnHooks::new(
             self.shared_state(),
@@ -646,6 +650,7 @@ impl ChatRuntime {
         let (cancellation, interrupted) = watch::channel(None);
         let caller_cancellation = cancellation.clone();
         let (completion, finished) = watch::channel(());
+        let storage = storage.filter(|_| !delivery.hidden_wake);
         let task = tokio::spawn(async move {
             let _completion = completion;
             let control = TurnControl {

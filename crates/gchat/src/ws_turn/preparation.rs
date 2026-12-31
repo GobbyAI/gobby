@@ -8,7 +8,7 @@ pub(crate) struct PendingTurn {
     pub(super) target: TurnIdentity,
     token: Arc<()>,
     cancellation: watch::Sender<Option<Cancellation>>,
-    finished: watch::Receiver<Option<Result<(), String>>>,
+    pub(super) finished: watch::Receiver<Option<Result<(), String>>>,
     host: Arc<dyn TurnHost>,
 }
 
@@ -25,12 +25,14 @@ pub(super) struct Prepared {
 pub(crate) struct TurnDelivery {
     pub(super) sender: Arc<dyn WsSender>,
     pub(super) connection: Option<WsConnection>,
+    pub(super) hidden_wake: bool,
 }
 
 impl TurnDelivery {
     pub(crate) fn new(sender: Arc<dyn WsSender>, connection: Option<&WsConnection>) -> Self {
         Self {
             sender,
+            hidden_wake: false,
             connection: connection.map(|socket| WsConnection {
                 id: socket.id,
                 caller: socket.caller.clone(),
@@ -115,7 +117,9 @@ impl ChatRuntime {
             let _ = ended.send(refuse_closed().await);
             return receiver;
         }
-        if let Err(message) = self.supersede_running(host.as_ref(), target, owner).await {
+        if !delivery.hidden_wake
+            && let Err(message) = self.supersede_running(host.as_ref(), target, owner).await
+        {
             let result =
                 preparation_error(delivery.sender.as_ref(), &request, owner, &message).await;
             let _ = ended.send(result);
@@ -131,7 +135,9 @@ impl ChatRuntime {
         let token = Arc::new(());
         let intake = {
             let mut state = self.state();
-            if *state.intake_closed.borrow() {
+            if *state.intake_closed.borrow()
+                || (delivery.hidden_wake && !state.wake_target_is_current(target))
+            {
                 None
             } else {
                 state.pending_turns.insert(
@@ -213,6 +219,12 @@ impl ChatRuntime {
                     }
                     saved_mode = mode;
                 }
+                if delivery.hidden_wake
+                    && !reopen()
+                        .is_some_and(|runtime| runtime.state().wake_target_is_current(&target))
+                {
+                    break;
+                }
                 let prepared = tokio::select! {
                     biased;
                     _ = intake.changed() => None,
@@ -244,6 +256,7 @@ impl ChatRuntime {
                     || (abandoned && ended.is_closed())
                     || !runtime.is_pending_generation(&target, &token)
                     || !runtime.pending_target_matches(id, Some(&target))
+                    || (delivery.hidden_wake && !runtime.state().wake_target_is_current(&target))
                 {
                     break;
                 }
@@ -251,7 +264,9 @@ impl ChatRuntime {
                     mode_unsettled = true;
                     break;
                 }
-                let pending = runtime.pending_configuration(id);
+                let pending = (!delivery.hidden_wake)
+                    .then(|| runtime.pending_configuration(id))
+                    .flatten();
                 let live_config = runtime.live_configuration(id);
                 if prepared.is_ok()
                     && (pending != request.pending || live_config != request.live_config)
@@ -312,7 +327,7 @@ impl ChatRuntime {
             }
             let configuration_changed = mode_unsettled
                 || reopen().is_some_and(|runtime| {
-                    runtime.pending_configuration(id) != request.pending
+                    (!delivery.hidden_wake && runtime.pending_configuration(id) != request.pending)
                         || runtime.live_configuration(id) != request.live_config
                 });
             // The shutdown owner stops an existing live provider after SessionEnd.
@@ -323,9 +338,11 @@ impl ChatRuntime {
                         live.project_id == target.project_id && live.session_id == target.session_id
                     })
             });
+            let stale_wake = delivery.hidden_wake
+                && reopen().is_none_or(|runtime| !runtime.state().wake_target_is_current(&target));
             let cleanup = match cleanup_failure {
                 Some(message) => Err(message),
-                None if shutting_down_live => Ok(()),
+                None if shutting_down_live || stale_wake => Ok(()),
                 None => {
                     host.cancel_preparation(
                         &target,

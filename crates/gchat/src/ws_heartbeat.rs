@@ -69,11 +69,23 @@ pub(crate) struct ChatState {
     pub(crate) provider_modes: HashMap<String, ChatMode>,
     pub(crate) active_turns: HashMap<String, ActiveTurn>,
     pub(crate) pending_turns: HashMap<String, crate::ws_turn::PendingTurn>,
+    /// Each entry has a worker. The flag says whether another wake is queued.
+    pub(crate) web_chat_wakes: HashMap<TurnIdentity, bool>,
     /// The tool context a live conversation owes its next prompt, for one whole identity.
     pub(crate) tool_contexts: HashMap<String, (TurnIdentity, ContextQueue)>,
 }
 
 impl ChatState {
+    pub(crate) fn wake_target_is_current(&self, target: &TurnIdentity) -> bool {
+        !*self.intake_closed.borrow()
+            && self
+                .conversations
+                .get(&target.conversation_id)
+                .is_some_and(|(live, _)| {
+                    live.project_id == target.project_id && live.session_id == target.session_id
+                })
+    }
+
     pub(crate) fn conversation_for_session(&self, session: Uuid) -> Option<TurnIdentity> {
         let mut matches = self
             .conversations
