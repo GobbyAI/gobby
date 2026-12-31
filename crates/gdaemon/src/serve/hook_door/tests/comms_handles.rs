@@ -55,7 +55,7 @@ async fn the_lanes_take_the_bound_mirror_read() -> Result<()> {
 fn a_terminal_question_is_asked_only_through_a_bound_owner() -> Result<()> {
     with_hook_database(async |pool| {
         let home = tempfile::tempdir()?;
-        let (machine, user, project) = (Uuid::from_u128(1), Uuid::new_v4(), Uuid::from_u128(2));
+        let (machine, user, project) = (Uuid::from_u128(1), Uuid::new_v4(), Uuid::new_v4());
         pool.transaction::<_, TransactionError, _>(None, async |tx| {
             tx.execute(
                 "INSERT INTO deployment_runtime
