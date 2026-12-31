@@ -12027,6 +12027,7 @@ The native refusals for a task claimed by another session and for a spawn alread
 - **Launch under way:** a fresh launch or a relaunch keeps the endpoint address and key it has read, also when the endpoint is changed, disabled or given a new key meanwhile.
 - **Difference from Python, admission:** a launch is refused when its selected model, or the address or key text of its definition, changes while it is admitted.
 - **Activation condition:** native spawn does not go live before Codex reaches the hub's Ollama and LM Studio from another machine, and before `auto` with a loopback address is answered by the machine the agent runs on. Both are built; they still have to land.
+- **Activation condition of #26041:** a daemon without `hub: true` must start its own agents. The native spawn host used to start only on a hub, so a standalone daemon would have refused every launch. It now starts there too, with no connected nodes, and answers a run for another machine with `node_offline`, as Python does.
 
 ### #26001 Names that start with `GOBBY_` belong to Gobby
 

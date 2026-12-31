@@ -11,7 +11,7 @@ use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_ai::AiState;
 use gobby_ai::llm::endpoint_prepare::{UNKNOWN, prepare_launch};
 use gobby_ai::providers::capabilities::CapabilityCoordinator;
-use gobby_core::bootstrap::HubDatabaseBootstrap;
+use gobby_core::bootstrap::{HubDatabaseBootstrap, RunMode};
 use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::process_identity::group::System;
@@ -87,13 +87,22 @@ impl Binding {
         if !native_spawn {
             return;
         }
-        let NativeRoutes::Hub(nodes) = routes else {
-            tracing::warn!(
-                stage = "activate",
-                reason = "hub_route",
-                "Native spawn host unavailable"
-            );
-            return;
+        let nodes = match (routes, bootstrap.mode) {
+            (NativeRoutes::Hub(nodes), _) => Arc::clone(nodes),
+            // It starts its own agents and has no nodes, so another machine is never connected.
+            (NativeRoutes::Standalone(_), RunMode::Standalone) => Arc::new(HubNodes {
+                db: Arc::clone(pool),
+                registry: Default::default(),
+                timing: Default::default(),
+            }),
+            _ => {
+                tracing::warn!(
+                    stage = "activate",
+                    reason = "run_mode",
+                    "Native spawn host unavailable"
+                );
+                return;
+            }
         };
         let Some(worker) = context.extension::<WorkerOps>() else {
             tracing::warn!(
@@ -166,7 +175,7 @@ impl Binding {
         let io = HostIo {
             worker,
             native: context.extension(),
-            nodes: Arc::clone(nodes),
+            nodes,
             machine,
             home: home.to_owned(),
             pool: Arc::clone(pool),
