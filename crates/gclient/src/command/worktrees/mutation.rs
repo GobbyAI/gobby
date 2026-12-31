@@ -5,6 +5,7 @@ use crate::command::{
     click::{Arguments, Click, ValueOption},
     operator::{
         escape_terminal_text,
+        project_json_id,
         tasks::{resolve_task, Resolution},
         OperatorClient, OperatorOutput,
     },
@@ -150,7 +151,7 @@ async fn claim(
     worktree: &str,
     reference: &str,
 ) -> Result<OperatorOutput, CommandError> {
-    let project = client.resolve_project(&context.cwd, None).await?;
+    let project = project_json_id(&context.cwd);
     let mut query = vec![("reference", reference)];
     if let Some(project) = project.as_deref() {
         query.push(("project_id", project));

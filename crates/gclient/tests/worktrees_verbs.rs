@@ -380,7 +380,20 @@ async fn claim_resolves_the_session_before_looking_up_the_worktree() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
     let _claim = claim_daemon(home.path());
-    let context = context(home.path(), daemon.url());
+    let mut context = context(home.path(), daemon.url());
+    context.cwd = home.path().join("indexed-subdir");
+    std::fs::create_dir_all(context.cwd.join(".gobby")).expect("create index marker directory");
+    std::fs::create_dir_all(home.path().join(".gobby")).expect("create project marker directory");
+    std::fs::write(
+        context.cwd.join(".gobby/gcode.json"),
+        json!({"id": "00000000-0000-0000-0000-000000000bad"}).to_string(),
+    )
+    .expect("write index marker");
+    std::fs::write(
+        home.path().join(".gobby/project.json"),
+        json!({"id": PROJECT}).to_string(),
+    )
+    .expect("write project marker");
     let target = "/api/mcp/gobby-worktrees/tools/claim_worktree";
     let case = golden("claim_own_machine");
     let session = case.invocation.argv[3].as_str();
@@ -394,7 +407,7 @@ async fn claim_resolves_the_session_before_looking_up_the_worktree() {
     );
 
     let mut args = case.invocation.argv.clone();
-    args[3] = "a3110000".to_owned();
+    args[3] = "#7".to_owned();
     let output = operator_dispatch::run(&args, &context).await;
     let stdout = output
         .stdout
@@ -406,7 +419,7 @@ async fn claim_resolves_the_session_before_looking_up_the_worktree() {
     assert_eq!(requests.len(), 3);
     assert_eq!(
         requests[0].target,
-        format!("{CLAIM_SESSION}?reference=a3110000")
+        format!("{CLAIM_SESSION}?reference=%237&project_id={PROJECT}")
     );
     assert_eq!(requests[1].target, format!("{LIST}?worktree_id={WORKTREE}"));
     assert_eq!(requests[2].target, target);
