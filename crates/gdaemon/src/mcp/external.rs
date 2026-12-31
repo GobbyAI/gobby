@@ -1,6 +1,6 @@
 //! External MCP dispatch and lifecycle owned by the gateway.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -77,7 +77,10 @@ pub struct ExternalBackend {
     description_model: OnceLock<Arc<TextGenerationService>>,
     seen: Mutex<HashMap<(Uuid, String), Uuid>>,
     /// Servers whose last preparation lacked a secret or an authorization.
-    unconfigured: Mutex<HashSet<Uuid>>,
+    unconfigured: Mutex<HashMap<Uuid, Vec<String>>>,
+    empty_inventory: Mutex<HashMap<Uuid, String>>,
+    #[cfg(feature = "mcp-fixture")]
+    inventory_fixture_budget: Option<Duration>,
 }
 
 pub(super) struct Attempt {
@@ -164,11 +167,21 @@ impl ExternalBackend {
             description_model: OnceLock::new(),
             seen: Mutex::default(),
             unconfigured: Mutex::default(),
+            empty_inventory: Mutex::default(),
+            #[cfg(feature = "mcp-fixture")]
+            inventory_fixture_budget: None,
         }
     }
 
+    /// Gives fixture discovery a budget independent of the caller deadline.
+    #[cfg(feature = "mcp-fixture")]
+    pub fn with_inventory_fixture_budget(mut self, budget: Duration) -> Self {
+        self.inventory_fixture_budget = Some(budget);
+        self
+    }
+
     /// Supplies the configuration stream for native tool and background callers.
-    pub(crate) fn bind_config(&self, config: tokio::sync::watch::Receiver<ConfigEpoch>) {
+    pub fn bind_config(&self, config: tokio::sync::watch::Receiver<ConfigEpoch>) {
         let _ = self.config.set(config);
     }
 
@@ -372,13 +385,39 @@ impl ExternalBackend {
         budget: Duration,
         oauth_operator: bool,
     ) -> anyhow::Result<ToolChanges> {
+        self.refresh_selected(project, server, budget, oauth_operator, None)
+            .await
+    }
+
+    /// Discover tools for a row already selected by the evaluation's project scope.
+    pub(super) async fn refresh_inventory(
+        &self,
+        project: Uuid,
+        row: &ServerRow,
+        budget: Duration,
+    ) -> anyhow::Result<ToolChanges> {
+        let expected = ServerIdentity::from(row);
+        #[cfg(feature = "mcp-fixture")]
+        let budget = self.inventory_fixture_budget.unwrap_or(budget);
+        self.refresh_selected(project, &row.name, budget, false, Some(&expected))
+            .await
+    }
+
+    async fn refresh_selected(
+        &self,
+        project: Uuid,
+        server: &str,
+        budget: Duration,
+        oauth_operator: bool,
+        expected: Option<&ServerIdentity>,
+    ) -> anyhow::Result<ToolChanges> {
         let deadline = Instant::now()
             .checked_add(budget)
             .context("invalid inventory budget")?;
         let fence = self.capture();
         let (row, resolved) = timeout_at(
             deadline,
-            self.prepare(project, server, None, &fence, oauth_operator),
+            self.prepare(project, server, expected, &fence, oauth_operator),
         )
         .await??;
         let request = McpRequest {
@@ -424,6 +463,25 @@ impl ExternalBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.empty_inventory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(super) fn empty_inventory_current(&self, server: Uuid, revision: &str) -> bool {
+        self.empty_inventory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&server)
+            .is_some_and(|cached| cached == revision)
+    }
+
+    pub(super) fn remember_empty_inventory(&self, server: Uuid, revision: String) {
+        self.empty_inventory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(server, revision);
     }
 
     pub(crate) fn capture(&self) -> FenceCapture {
@@ -502,17 +560,18 @@ impl ExternalBackend {
             .bearer(&row, oauth_operator)
             .await
             .inspect_err(|failure| {
-                self.note_configuration(row.id, failure.auth_command.is_some());
+                self.note_configuration(row.id, failure.auth_command.as_ref().map(|_| &[][..]));
             })?;
         let spec = build_spec_with_bearer(&self.db, &self.secrets, &row, bearer).await;
         self.note_configuration(
             row.id,
-            matches!(
-                spec,
-                Err(SpecError::NeedsConfiguration { .. }
-                    | SpecError::ReservedSecretValue { .. }
-                    | SpecError::AuthorizationRequired { .. })
-            ),
+            match &spec {
+                Err(SpecError::NeedsConfiguration { missing, .. }) => Some(missing),
+                Err(
+                    SpecError::ReservedSecretValue { .. } | SpecError::AuthorizationRequired { .. },
+                ) => Some(&[]),
+                _ => None,
+            },
         );
         let spec = match spec {
             Ok(spec) => spec,

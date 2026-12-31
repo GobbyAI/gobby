@@ -1,8 +1,8 @@
 use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as GenerationSlot, PoisonError};
 use std::time::Duration;
 
 use futures_util::stream;
@@ -18,7 +18,7 @@ use crate::stt::artifact_resolver::FetchState;
 
 pub(super) struct LocalSpeech {
     invocation: Arc<Invocation>,
-    generation: Arc<Generation>,
+    generation: GenerationSlot<Arc<Generation>>,
 }
 
 struct Invocation {
@@ -50,19 +50,27 @@ impl LocalSpeech {
                 reference_wav,
                 reference_text,
             }),
-            generation: Arc::default(),
+            generation: GenerationSlot::default(),
         }
+    }
+
+    fn generation(&self) -> Arc<Generation> {
+        self.generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
 impl SpeechEngine for LocalSpeech {
     fn started_on_demand(&self) -> bool {
-        self.generation.started.load(Ordering::Relaxed) && !self.generation.cancel.is_cancelled()
+        let generation = self.generation();
+        generation.started.load(Ordering::Relaxed) && !generation.cancel.is_cancelled()
     }
 
     fn ready(&self) -> BoxFut<'_, Result<(), EngineError>> {
         Box::pin(async {
-            let generation = Arc::clone(&self.generation);
+            let generation = self.generation();
             let invocation = Arc::clone(&self.invocation);
             tokio::spawn(async move {
                 if generation.cancel.is_cancelled() {
@@ -99,10 +107,10 @@ impl SpeechEngine for LocalSpeech {
 
     fn synthesize<'a>(&'a self, text: &'a str) -> BoxFut<'a, Result<SpeechStream, EngineError>> {
         Box::pin(async {
-            if self.generation.cancel.is_cancelled() {
+            let generation = self.generation();
+            if generation.cancel.is_cancelled() {
                 return Err(EngineError::Unavailable);
             }
-            let generation = Arc::clone(&self.generation);
             let invocation = Arc::clone(&self.invocation);
             let text = text.to_owned();
             let cancel = generation.cancel.clone();
@@ -127,11 +135,18 @@ impl SpeechEngine for LocalSpeech {
     }
 
     fn unload(&self) -> BoxFut<'_, ()> {
+        Box::pin(async { self.generation().stop().await })
+    }
+
+    fn retire_idle(&self) -> BoxFut<'_, ()> {
         Box::pin(async {
-            self.generation.cancel.cancel();
-            let mut child = self.generation.child.lock().await;
-            stop(&mut child).await;
-            self.generation.fetch.lock().await.cancel().await;
+            let retired = std::mem::take(
+                &mut *self
+                    .generation
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            retired.stop().await;
         })
     }
 }
@@ -183,6 +198,13 @@ impl Invocation {
 }
 
 impl Generation {
+    async fn stop(&self) {
+        self.cancel.cancel();
+        let mut child = self.child.lock().await;
+        stop(&mut child).await;
+        self.fetch.lock().await.cancel().await;
+    }
+
     async fn speak(
         &self,
         voice: &Invocation,

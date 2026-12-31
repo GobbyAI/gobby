@@ -12,6 +12,8 @@ from gobby.storage.workspace_machine_scope import MachineOwnershipMismatchError
 from gobby.utils.datetime import to_aware_utc, utc_now
 from gobby.utils.machine_id import require_machine_id
 
+from ._constants import logger
+
 if TYPE_CHECKING:
     from gobby.storage.hub.protocol import HubDatabase
 
@@ -53,10 +55,23 @@ class _TerminalMixin:
             )
 
         now = utc_now()
-        context_json = json.dumps(
-            {key: value for key, value in (terminal_context or {}).items() if value is not None}
-        )
+        context = {
+            key: value for key, value in (terminal_context or {}).items() if value is not None
+        }
+        context_json = json.dumps(context)
         with self.db.transaction() as conn:
+            previous = conn.execute(
+                """
+                SELECT terminal_context->'gobby_terminal_id' IS NOT NULL AS had_terminal_id,
+                       terminal_context->'gobby_pane_ref' IS NOT NULL AS had_pane_ref
+                FROM sessions
+                WHERE id = %s AND session_type = 'terminal' AND status != 'deleted'
+                FOR UPDATE
+                """,
+                (session_id,),
+            ).fetchone()
+            if previous is None:
+                return None
             cursor = conn.execute(
                 """
                 UPDATE sessions
@@ -90,6 +105,16 @@ class _TerminalMixin:
             )
             if cursor.rowcount <= 0:
                 return None
+            if (previous["had_terminal_id"] and "gobby_terminal_id" not in context) or (
+                previous["had_pane_ref"] and "gobby_pane_ref" not in context
+            ):
+                conn.after_commit(
+                    lambda: logger.info(
+                        "session pane context cleared session_id=%s "
+                        "reason=python_resume_context_replaced",
+                        session_id,
+                    )
+                )
 
         updated = self.get(session_id)
         if updated is not None:

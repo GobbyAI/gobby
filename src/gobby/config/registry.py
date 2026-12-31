@@ -619,6 +619,10 @@ _RESTART_PATHS = frozenset(
         "mcp_allowed_hosts",
         "test_mode",
         "memory.backend",
+        "hooks.hook_inbox_barrier_budget_seconds",
+        "hooks.hook_inbox_barrier_hard_limit_seconds",
+        "hooks.hook_inbox_barrier_poll_ms",
+        "logging.allow_audit_drain_margin_seconds",
     }
 )
 _RESTART_PREFIXES = (
@@ -689,6 +693,7 @@ _MACHINE_EXPORT_KEYS = frozenset(
         "hooks.quarantine_scan_limit",
         "hooks.quarantine_sidecar_bytes",
         "indexing.respect_gitignore",
+        "code_index.grep_statement_timeout_ms",
         "runtime_handshake_timeout_seconds",
     }
 )

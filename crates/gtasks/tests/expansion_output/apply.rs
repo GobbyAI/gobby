@@ -1,5 +1,63 @@
 //! A first expansion of a task. T = `expansion/test_tasks_expansion_apply.py`.
+use std::path::PathBuf;
+
 use super::*;
+
+struct CheckoutFixture(PathBuf);
+
+impl CheckoutFixture {
+    fn new() -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("gobby-expansion-output-{}", Uuid::new_v4()));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for CheckoutFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn apply_preserves_declared_paths_as_expansion_annotations() -> Result<()> {
+    database(async |fx| {
+        let parent = fx.parent().await?;
+        let sandbox = CheckoutFixture::new()?;
+        let checkout = sandbox.0.join("repo");
+        let sibling = sandbox.0.join("sibling");
+        std::fs::create_dir(&checkout)?;
+        std::fs::create_dir(&sibling)?;
+        let root = checkout.canonicalize()?;
+        let root = root.to_str().context("fixture checkout path")?;
+        fx.exec(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             VALUES ($1::text::uuid, $2::text::uuid, $3)",
+            &[&MACHINE, &PROJECT, &root],
+        )
+        .await?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sibling, checkout.join("linked"))?;
+
+        let outside = sibling.join("fixture.txt");
+        let paths = [
+            "src/valid.rs",
+            "../sibling/fixture.txt",
+            #[cfg(unix)]
+            "linked/fixture.txt",
+            outside.to_str().context("synthetic absolute declaration")?,
+        ];
+        let mut leaf = plain_leaf("leaf-1", "phase-1", "Leaf 1");
+        leaf["affected_files"] = json!(paths);
+        let run = fx.expand(parent, &spec(&[leaf], &[])).await?;
+        let mut stored = fx.files(leaf_id(&run, "leaf-1")?).await?;
+        let mut expected = paths.map(|path| (path.to_owned(), "expansion".to_owned()));
+        stored.sort();
+        expected.sort();
+        assert_eq!(stored, expected);
+        Ok(())
+    })
+}
 
 fn two_phases() -> Value {
     spec(
