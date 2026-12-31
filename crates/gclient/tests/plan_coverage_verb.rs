@@ -240,6 +240,11 @@ async fn standalone_matrix_task_evidence_matches_local_python_outcomes() {
 async fn standalone_db_unreachable_daemon_writes_no_manifest() {
     let root = TempDir::new().expect("fixture directory");
     let cwd = root.path();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("allocate fixture port");
+    let address = listener.local_addr().expect("fixture address");
+    drop(listener);
+    let mut context = context(cwd);
+    context.daemon_url = Some(format!("http://{address}"));
     let hash = input_plan(cwd);
     let mut args = arguments(cwd, "plan", &hash, "db");
     args.extend([
@@ -248,9 +253,9 @@ async fn standalone_db_unreachable_daemon_writes_no_manifest() {
         "--project-id".into(),
         PROJECT.into(),
     ]);
-    let output = run(&args, &context(cwd)).await;
-    assert!(!matches!(output.exit, 0 | 2..=8), "{}", output.stderr);
-    assert!(output.stderr.contains("gobby start"), "{}", output.stderr);
+    let output = run(&args, &context).await;
+    assert_eq!(output.exit, 3, "{}", output.stderr);
+    assert_eq!(output.stderr, "Error: daemon request failed\n");
     assert!(!cwd.join(".gobby").exists());
 }
 

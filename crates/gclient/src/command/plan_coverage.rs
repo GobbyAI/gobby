@@ -128,7 +128,12 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
     }
     coverage(parsed, source, context)
         .await
-        .unwrap_or_else(OperatorOutput::from_error)
+        .unwrap_or_else(|mut error| {
+            if !error.message.starts_with("Error: ") {
+                error.message = format!("Error: {}", error.message);
+            }
+            OperatorOutput::from_error(error)
+        })
 }
 
 async fn coverage(
