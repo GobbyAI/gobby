@@ -40,6 +40,7 @@ use super::gateway::GatewayPolicy;
 use super::observer_host::{ComposedObserverReads, ObserverHost};
 use super::path_host::{HubPathFacts, path_host};
 use crate::hook_fact_reads::StopConfirmationModel;
+use crate::hook_rule_queries::{HookRuleHost, step_helper_reads};
 use crate::mcp::dispatch::{InstalledScope, PreDispatch};
 use crate::mcp::registry_hook::NativeToolsSlot;
 use lending::LendingDriver;
@@ -257,7 +258,11 @@ pub(super) fn rule_pass_with_commands(
     let definitions = crate::hook_definition_reads::hook_definition_reads(Arc::clone(&pool));
     // A step handler's `when` reads sessions and tasks in the step check's own transaction,
     // confined to the verified project (safe_evaluator.py:579, :612).
-    let (sessions, tasks) = crate::hook_rule_queries::step_helper_reads();
+    let host = hub_paths.as_ref().map(|paths| HookRuleHost {
+        machine: hub,
+        workspaces: paths.gobby_home.join("agents_workspaces"),
+    });
+    let (sessions, tasks) = step_helper_reads(host.clone());
     let enforcement = HubToolEnforcement::new(
         Arc::clone(&pool),
         helpers,
@@ -344,6 +349,7 @@ pub(super) fn rule_pass_with_commands(
         scope,
         pool,
         hub,
+        host,
     });
     RulePasses {
         allow_audit,

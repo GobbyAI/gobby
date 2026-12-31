@@ -36,6 +36,8 @@ use tower_service::Service;
 
 use super::fixture_database::migrated_database;
 
+#[path = "sessions_lookup/rule_reads.rs"]
+mod rule_reads;
 #[path = "sessions_lookup/task_pass.rs"]
 mod task_pass;
 
@@ -157,7 +159,7 @@ fn hook_rule_session_queries_separate_misses_from_unavailable_reads() {
             Err(HelperError::Exception)
         );
         assert_eq!(
-            queries.has_pending_messages(SESSION).await,
+            queries.live_terminal(SESSION).await,
             Err(HelperError::UnavailableReader)
         );
     });
