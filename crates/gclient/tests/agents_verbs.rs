@@ -11,6 +11,7 @@ const DEFINITION_ID: &str = "a3110000-0000-4000-8000-000000000002";
 const PROJECT_ID: &str = "00000000-0000-4000-8000-000000000e2e";
 const RUNS: &str = "/api/agents/operator/runs";
 const SESSION_LOOKUP: &str = "/api/mcp/gobby-sessions/tools/get_session";
+const SPAWN: &str = "/api/mcp/gobby-agents/tools/spawn_agent";
 const RUN_MASKS: [(&str, &str); 4] = [
     ("@uuid:1@", "a3110000-0000-4000-8000-000000000004"),
     ("@uuid:2@", "a3110000-0000-4000-8000-000000000001"),
@@ -75,6 +76,28 @@ async fn help_and_usage_errors_do_not_contact_the_daemon() {
         "runs_unknown_subcommand",
         "list_unknown_option",
         "runs_list_unknown_option",
+    ] {
+        let case = golden(name);
+        let output = operator_dispatch::run(&case.invocation.argv, &context).await;
+        case.assert_output(output.exit, &output.stdout, &output.stderr);
+    }
+    assert_eq!(daemon.http_request_count(), 0);
+}
+
+#[tokio::test]
+async fn lifecycle_and_inspection_usage_errors_precede_daemon_access() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let context = context(home.path(), &daemon);
+
+    for name in [
+        "cleanup_unknown_option",
+        "kill_unknown_option",
+        "spawn_unknown_option",
+        "spawn_missing_reasoning_effort",
+        "stats_unknown_option",
+        "steps_unknown_option",
+        "stop_unknown_option",
     ] {
         let case = golden(name);
         let output = operator_dispatch::run(&case.invocation.argv, &context).await;
@@ -260,4 +283,94 @@ async fn runs_list_resolves_the_parent_and_prints_the_frozen_full_projection() {
     assert_eq!(query.len(), 2);
     assert_eq!(query.get("session_id").map(AsRef::as_ref), Some(parent));
     assert_eq!(query.get("limit").map(AsRef::as_ref), Some("20"));
+}
+
+#[tokio::test]
+async fn spawn_passes_the_resolved_parent_and_reports_the_upstream_outcome() {
+    let parent = RUN_MASKS[1].1;
+    let run = RUN_MASKS[0].1;
+    let child = "a3110000-0000-4000-8000-000000000005";
+    let args = [
+        "agents",
+        "spawn",
+        "Inspect the fixture",
+        "--session",
+        "#12",
+        "--workflow",
+        "synthetic-workflow",
+        "--task",
+        "#42",
+        "--no-claim",
+        "--provider",
+        "codex",
+        "--model",
+        "synthetic-model",
+        "--network",
+        "none",
+        "--reasoning-effort",
+        "high",
+        "--reasoning-required",
+        "--timeout",
+        "12.5",
+    ]
+    .map(str::to_owned);
+    let cases = [
+        (
+            json!({"success": true, "result": {
+                "run_id": run, "child_session_id": child, "status": "pending",
+                "reasoning": {"message": "Synthetic reasoning response"},
+            }}),
+            0,
+            format!("Started agent run: {run}\n  Child session: {child}\n  Status: pending\n  Reasoning: Synthetic reasoning response\n"),
+            "",
+        ),
+        (
+            json!({"success": false, "error": "Synthetic launch refused"}),
+            1,
+            String::new(),
+            "Failed to start agent: Synthetic launch refused\n",
+        ),
+    ];
+    for (reply, exit, stdout, stderr) in cases {
+        let home = tempfile::tempdir().expect("temporary home");
+        let daemon = MockDaemon::start("fixture-token").await;
+        fake_bootstrap(home.path());
+        daemon.enqueue(
+            "POST",
+            SESSION_LOOKUP,
+            200,
+            json!({
+                "success": true, "result": {"found": true, "id": parent},
+            }),
+        );
+        daemon.enqueue("POST", SPAWN, 200, reply);
+
+        let output = operator_dispatch::run(&args, &context(home.path(), &daemon)).await;
+        assert_eq!(output.exit, exit);
+        assert_eq!(output.stdout, stdout);
+        assert_eq!(output.stderr, stderr);
+        let requests = daemon.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, SESSION_LOOKUP);
+        assert_eq!(requests[0].body, Some(json!({"session_id": "#12"})));
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].target, SPAWN);
+        assert_eq!(
+            requests[1].body,
+            Some(json!({
+                "prompt": "Inspect the fixture",
+                "parent_session_id": parent,
+                "provider": "codex",
+                "timeout": 12.5,
+                "claim": false,
+                "workflow": "synthetic-workflow",
+                "task_id": "#42",
+                "model": "synthetic-model",
+                "network": "none",
+                "reasoning_effort": "high",
+                "reasoning_required": true,
+            }))
+        );
+    }
 }
