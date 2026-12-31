@@ -172,6 +172,7 @@ fn recorded_passes(
         driver: driver.clone(),
         tools: Arc::new(NativeToolsSlot::default()),
         activation: Arc::new(UnboundActivation),
+        composer: None,
     });
     let publisher = Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default()));
     extensions.insert(LaneHandles {

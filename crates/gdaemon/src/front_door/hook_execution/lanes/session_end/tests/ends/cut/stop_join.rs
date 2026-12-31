@@ -106,6 +106,7 @@ impl Daemon {
             driver: Arc::new(AllowEnd(Some(Arc::clone(&rules)))),
             tools: handles.tools.clone(),
             activation: Arc::new(UnboundActivation),
+            composer: None,
         });
         let lifetime = Lifetime::over_extensions(fixture, hold, handles, None, extensions)?;
         #[cfg(unix)]

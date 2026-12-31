@@ -440,6 +440,7 @@ async fn door_start(
             }),
             tools: handles.tools.clone(),
             activation: Arc::new(UnboundActivation),
+            composer: None,
         });
         // The oversized reply can page successfully while it has a carrier.
         if caller != StartCaller::ReplyFailure {

@@ -293,6 +293,7 @@ pub(crate) async fn hook_extensions_for_backend(
             runs: Arc::new(UnboundRunTermination::default()),
             pending_tool_contexts: Arc::new(UnboundPendingContexts),
             activation,
+            composer: None,
         },
         commands,
         extensions.get::<StopConfirmationModel>(),
@@ -309,6 +310,7 @@ pub(crate) async fn hook_extensions_for_backend(
         driver: Arc::clone(&passes.hook.driver),
         tools: Arc::clone(&passes.hook.tools),
         activation: Arc::clone(&passes.hook.activation),
+        composer: passes.hook.composer.clone(),
     });
     let slot = Arc::new(OnceLock::new());
     extensions.insert(ArchiveCallPort(Arc::new(NodeArchiveCall {

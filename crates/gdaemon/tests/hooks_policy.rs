@@ -4,6 +4,9 @@
 
 #[path = "hooks_policy/allow_audit.rs"]
 mod allow_audit;
+#[cfg(unix)]
+#[path = "hooks_policy/composer_readers.rs"]
+mod composer_readers;
 #[path = "hooks_policy/direct_completion.rs"]
 mod direct_completion;
 #[path = "hooks_policy/flip_lifecycle.rs"]
@@ -1595,6 +1598,7 @@ fn seams_with_config(hub: &Hub, config: watch::Receiver<ConfigEpoch>) -> PolicyS
         pending_tool_contexts: Arc::new(NotPending),
         activation: Arc::new(UnboundActivation),
         inline_tools: NativeToolsSlot::default(),
+        composer: None,
     }
 }
 

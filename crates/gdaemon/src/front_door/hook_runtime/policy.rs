@@ -14,6 +14,7 @@ use gobby_ingress::adapter_execution::AdapterExecutionPort;
 use gobby_ingress::pending_tool_context::PendingToolContexts as IngressPendingContexts;
 use gobby_sessions::SessionServices;
 use gobby_sessions::mutate::StatusSink;
+use gobby_terminals::composer_ledger::ComposerLedger;
 use gobby_workflows::engine::compiled::HubRuleSource;
 use gobby_workflows::engine::driver::{DriverError, RuleDriver};
 use gobby_workflows::engine::eval_context::RuleConfig;
@@ -56,6 +57,8 @@ pub struct PolicySeams {
     pub activation: Arc<dyn SessionActivation>,
     /// The served tools a rule's inline call runs on. The default, empty slot serves none.
     pub inline_tools: NativeToolsSlot,
+    /// The composer states both passes read. `None` answers unavailable.
+    pub composer: Option<Arc<tokio::sync::Mutex<ComposerLedger>>>,
 }
 
 /// The gateway's tool registrations as a rule pass reads them: each tool's `read_only` flag, and
@@ -253,6 +256,7 @@ pub(super) fn rule_pass_with_commands(
         pending_tool_contexts,
         activation,
         inline_tools,
+        composer,
     } = seams;
     let definitions = crate::hook_definition_reads::hook_definition_reads(Arc::clone(&pool));
     // A step handler's `when` reads sessions and tasks in the step check's own transaction,
@@ -354,6 +358,7 @@ pub(super) fn rule_pass_with_commands(
             driver,
             tools: registrations,
             activation,
+            composer,
         },
     }
 }
