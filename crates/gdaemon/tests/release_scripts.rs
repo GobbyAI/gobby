@@ -20,11 +20,6 @@ struct SigningFixture {
 impl SigningFixture {
     fn new() -> Self {
         let directory = tempfile::tempdir().expect("release test directory");
-        let openssl = run(Command::new("openssl").arg("version"));
-        assert!(
-            String::from_utf8_lossy(&openssl.stdout).starts_with("OpenSSL 3."),
-            "release script tests require OpenSSL 3 on PATH"
-        );
         run(Command::new("sha256sum").arg("--version"));
         run(Command::new("openssl").current_dir(directory.path()).args([
             "genpkey",
