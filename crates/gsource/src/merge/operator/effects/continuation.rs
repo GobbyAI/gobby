@@ -420,27 +420,44 @@ impl GitOperation<'_> {
     }
 
     async fn index_entries(&self, path: &str) -> Result<Vec<String>, Error> {
-        let output = self.repo.text(&["ls-files", "--stage", "-z", "--", path]).await.map_err(|_| Error::Refused)?;
+        let output = self
+            .repo
+            .text(&["ls-files", "--stage", "-z", "--", path])
+            .await
+            .map_err(|_| Error::Refused)?;
         let entries: Vec<_> = output.split_terminator('\0').map(str::to_owned).collect();
-        if entries.is_empty() || entries.iter().any(|entry| {
-            !entry.split_once('\t').is_some_and(|(_, name)| name == path)
-                || index_mode_and_stage(entry).is_none()
-        }) {
+        if entries.is_empty()
+            || entries.iter().any(|entry| {
+                !entry.split_once('\t').is_some_and(|(_, name)| name == path)
+                    || index_mode_and_stage(entry).is_none()
+            })
+        {
             return Err(Error::Refused);
         }
         Ok(entries)
     }
 
-    async fn check_index_contents(&self, operation: &Value, path: &str, resolved_in_worktree: bool) -> Result<(), Error> {
+    async fn check_index_contents(
+        &self,
+        operation: &Value,
+        path: &str,
+        resolved_in_worktree: bool,
+    ) -> Result<(), Error> {
         let entries = self.index_entries(path).await?;
         let original = operation["operator_original_index"][path].as_array();
         if let Some(original) = original {
             if entries.len() == original.len()
-                && entries.iter().map(String::as_str).eq(original.iter().filter_map(Value::as_str))
+                && entries
+                    .iter()
+                    .map(String::as_str)
+                    .eq(original.iter().filter_map(Value::as_str))
             {
                 return Ok(());
             }
-        } else if entries.iter().all(|entry| index_mode_and_stage(entry).is_some_and(|(_, stage)| stage != "0")) {
+        } else if entries
+            .iter()
+            .all(|entry| index_mode_and_stage(entry).is_some_and(|(_, stage)| stage != "0"))
+        {
             return Ok(());
         }
         let [entry] = entries.as_slice() else {
@@ -451,13 +468,21 @@ impl GitOperation<'_> {
             return Err(Error::Refused);
         }
         if let Some(original) = original {
-            let expected_mode = original.iter().filter_map(Value::as_str).filter_map(index_mode_and_stage)
-                .filter(|(_, stage)| matches!(*stage, "2" | "3")).min_by_key(|(_, stage)| *stage);
+            let expected_mode = original
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(index_mode_and_stage)
+                .filter(|(_, stage)| matches!(*stage, "2" | "3"))
+                .min_by_key(|(_, stage)| *stage);
             if !expected_mode.is_some_and(|(expected, _)| expected == mode) {
                 return Err(Error::Refused);
             }
         }
-        let blob = self.repo.text(&["hash-object", "--no-filters", "--", path]).await.map_err(|_| Error::Refused)?;
+        let blob = self
+            .repo
+            .text(&["hash-object", "--no-filters", "--", path])
+            .await
+            .map_err(|_| Error::Refused)?;
         if *entry != format!("{mode} {blob} 0\t{path}") {
             return Err(Error::Refused);
         }
@@ -540,8 +565,10 @@ fn index_mode_and_stage(entry: &str) -> Option<(&str, &str)> {
     let mode = parts.next()?;
     let _ = parts.next()?;
     let stage = parts.next()?;
-    (matches!(mode, "100644" | "100755") && matches!(stage, "0" | "1" | "2" | "3") && parts.next().is_none())
-        .then_some((mode, stage))
+    (matches!(mode, "100644" | "100755")
+        && matches!(stage, "0" | "1" | "2" | "3")
+        && parts.next().is_none())
+    .then_some((mode, stage))
 }
 
 async fn save_intent(

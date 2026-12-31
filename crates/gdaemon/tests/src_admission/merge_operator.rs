@@ -675,9 +675,17 @@ fn merge_operator_refusal_and_partial_staging_both_allow_abort() -> Result<()> {
                 assert_eq!(refused.status(), StatusCode::FORBIDDEN);
                 assert_eq!(std::fs::read(root.join(".git/index"))?, independent_index);
                 assert_eq!(command(&["show", ":conflict"])?, "independently staged");
-                assert_eq!(std::fs::read_to_string(root.join("conflict"))?, "combined\n");
+                assert_eq!(
+                    std::fs::read_to_string(root.join("conflict"))?,
+                    "combined\n"
+                );
                 assert!(root.join(".git/MERGE_HEAD").exists());
-                let row = db.query_one("SELECT git_operation ->> 'phase' FROM merge_resolutions WHERE id=$1", &[&resolution]).await?;
+                let row = db
+                    .query_one(
+                        "SELECT git_operation ->> 'phase' FROM merge_resolutions WHERE id=$1",
+                        &[&resolution],
+                    )
+                    .await?;
                 assert_eq!(row.get::<_, &str>(0), "operator_staging");
                 command(&["add", "conflict"])?;
             } else {
