@@ -16,6 +16,16 @@ const OTHER: &str = "another conversation";
 pub(super) const STAGED_STREAM: &str = "rebind during stream";
 pub(super) const WAKE_PROMPT: &str = "[Gobby] Check messages";
 
+fn queue_fixture_wake(runtime: &ChatRuntime, target: TurnIdentity) -> bool {
+    runtime.queue_web_chat_wake_with_admission(
+        target,
+        WebChatWakeAdmission {
+            fence: None,
+            still_pending: Arc::new(|| Box::pin(async { true })),
+        },
+    )
+}
+
 pub(super) async fn staged_stream(
     host: &FakeHost,
     output: &mut TurnOutput<'_>,
@@ -268,8 +278,8 @@ async fn web_chat_wake_waits_for_the_user_turn_and_keeps_its_output_hidden() {
         .expect("user stream started");
 
     let expected = target(SHARED, SESSION);
-    assert!(runtime.queue_web_chat_wake(expected.clone()));
-    assert!(runtime.queue_web_chat_wake(expected));
+    assert!(queue_fixture_wake(&runtime, expected.clone()));
+    assert!(queue_fixture_wake(&runtime, expected));
     assert_eq!(
         *host.events.lock().expect("events"),
         [Event::Prepared("user-turn".into())]
@@ -309,7 +319,7 @@ async fn web_chat_wake_cleans_up_the_prepared_provider_after_target_replacement(
     let runtime = ChatRuntime::default().with_turn_host(host.clone());
     register(&runtime, SHARED, SESSION);
     let original = target(SHARED, SESSION);
-    assert!(runtime.queue_web_chat_wake(original.clone()));
+    assert!(queue_fixture_wake(&runtime, original.clone()));
     tokio::time::timeout(WAIT, host.started.notified())
         .await
         .expect("wake preparation entered the host");

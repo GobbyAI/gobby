@@ -7,23 +7,41 @@ use super::*;
 const WEB_CHAT_WAKE_PROMPT: &str = "[Gobby] Check messages";
 
 /// The serving capture and mailbox check supplied by the native wake binding.
+#[derive(Clone)]
 pub struct WebChatWakeAdmission {
+    /// The native binding supplies its armed capture. In-memory hosts have no pool.
     pub fence: Option<FenceCapture>,
     pub still_pending: Arc<dyn Fn() -> BoxFut<'static, bool> + Send + Sync>,
 }
 
+impl WebChatWakeAdmission {
+    pub(super) fn is_current(&self) -> bool {
+        self.fence.as_ref().is_none_or(FenceCapture::is_current)
+    }
+
+    pub(super) async fn has_pending(&self) -> bool {
+        self.is_current() && (self.still_pending)().await && self.is_current()
+    }
+}
+
+pub(super) async fn in_scope<F: Future>(fence: Option<FenceCapture>, work: F) -> F::Output {
+    match fence {
+        Some(fence) => fence.scope(work).await,
+        None => work.await,
+    }
+}
+
 impl ChatRuntime {
+    /// Queue a hidden turn for a live chat identity. Wakes waiting for the same
+    /// turn coalesce. Before preparing a provider, confirm there is still mail.
     pub fn queue_web_chat_wake_with_admission(
         &self,
         target: TurnIdentity,
-        _admission: WebChatWakeAdmission,
+        admission: WebChatWakeAdmission,
     ) -> bool {
-        self.queue_web_chat_wake(target)
-    }
-
-    /// Queue a hidden turn for a live chat identity. Wake requests waiting for the
-    /// same turn coalesce. A newer request during delivery can queue another turn.
-    pub fn queue_web_chat_wake(&self, target: TurnIdentity) -> bool {
+        if !admission.is_current() {
+            return false;
+        }
         let Ok(executor) = tokio::runtime::Handle::try_current() else {
             return false;
         };
@@ -41,7 +59,7 @@ impl ChatRuntime {
             state.intake_closed.subscribe()
         };
         let reopen = self.preparation_handle();
-        executor.spawn(async move {
+        executor.spawn(in_scope(admission.fence.clone(), async move {
             while let Some(runtime) = reopen() {
                 let lock = runtime.configuration_lock(&ConfigTarget::Conversation(
                     target.conversation_id.clone(),
@@ -79,6 +97,14 @@ impl ChatRuntime {
                         }
                     }
                     WakeWork::Ready => {
+                        let pending = tokio::select! {
+                            biased;
+                            _ = intake.changed() => break,
+                            pending = admission.has_pending() => pending,
+                        };
+                        if !pending || !runtime.state().wake_target_is_current(&target) {
+                            continue;
+                        }
                         let id = &target.conversation_id;
                         let request = TurnRequest {
                             target: target.clone(),
@@ -95,7 +121,7 @@ impl ChatRuntime {
                         let delivery = TurnDelivery {
                             sender: Arc::new(HiddenOutput),
                             connection: None,
-                            hidden_wake: true,
+                            hidden_wake: Some(admission.clone()),
                         };
                         let caller = Caller::Internal {
                             family: "agents",
@@ -117,7 +143,7 @@ impl ChatRuntime {
             if let Some(runtime) = reopen() {
                 runtime.state().web_chat_wakes.remove(&target);
             }
-        });
+        }));
         true
     }
 }

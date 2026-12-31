@@ -25,14 +25,14 @@ pub(super) struct Prepared {
 pub(crate) struct TurnDelivery {
     pub(super) sender: Arc<dyn WsSender>,
     pub(super) connection: Option<WsConnection>,
-    pub(super) hidden_wake: bool,
+    pub(super) hidden_wake: Option<wake::WebChatWakeAdmission>,
 }
 
 impl TurnDelivery {
     pub(crate) fn new(sender: Arc<dyn WsSender>, connection: Option<&WsConnection>) -> Self {
         Self {
             sender,
-            hidden_wake: false,
+            hidden_wake: None,
             connection: connection.map(|socket| WsConnection {
                 id: socket.id,
                 caller: socket.caller.clone(),
@@ -45,6 +45,18 @@ impl TurnDelivery {
         self.connection
             .as_ref()
             .map_or(TurnOwner::Caller, |socket| TurnOwner::Connection(socket.id))
+    }
+
+    pub(super) fn wake_fence(&self) -> Option<gobby_core::postgres_pool::FenceCapture> {
+        self.hidden_wake
+            .as_ref()
+            .and_then(|wake| wake.fence.clone())
+    }
+
+    pub(super) fn wake_is_current(&self, state: &ChatState, target: &TurnIdentity) -> bool {
+        self.hidden_wake
+            .as_ref()
+            .is_none_or(|wake| wake.is_current() && state.wake_target_is_current(target))
     }
 }
 
@@ -117,7 +129,7 @@ impl ChatRuntime {
             let _ = ended.send(refuse_closed().await);
             return receiver;
         }
-        if !delivery.hidden_wake
+        if delivery.hidden_wake.is_none()
             && let Err(message) = self.supersede_running(host.as_ref(), target, owner).await
         {
             let result =
@@ -135,9 +147,7 @@ impl ChatRuntime {
         let token = Arc::new(());
         let intake = {
             let mut state = self.state();
-            if *state.intake_closed.borrow()
-                || (delivery.hidden_wake && !state.wake_target_is_current(target))
-            {
+            if *state.intake_closed.borrow() || !delivery.wake_is_current(&state, target) {
                 None
             } else {
                 state.pending_turns.insert(
@@ -158,7 +168,7 @@ impl ChatRuntime {
             let _ = ended.send(refuse_closed().await);
             return receiver;
         };
-        tokio::spawn(async move {
+        tokio::spawn(wake::in_scope(delivery.wake_fence(), async move {
             let target = request.target.clone();
             let selection = host.preparation_selection(&target);
             let abandoned = owner == TurnOwner::Caller;
@@ -220,9 +230,9 @@ impl ChatRuntime {
                     }
                     saved_mode = mode;
                 }
-                if delivery.hidden_wake
+                if delivery.hidden_wake.is_some()
                     && !reopen()
-                        .is_some_and(|runtime| runtime.state().wake_target_is_current(&target))
+                        .is_some_and(|runtime| delivery.wake_is_current(&runtime.state(), &target))
                 {
                     break;
                 }
@@ -258,7 +268,7 @@ impl ChatRuntime {
                     || (abandoned && ended.is_closed())
                     || !runtime.is_pending_generation(&target, &token)
                     || !runtime.pending_target_matches(id, Some(&target))
-                    || (delivery.hidden_wake && !runtime.state().wake_target_is_current(&target))
+                    || !delivery.wake_is_current(&runtime.state(), &target)
                 {
                     break;
                 }
@@ -266,7 +276,9 @@ impl ChatRuntime {
                     mode_unsettled = true;
                     break;
                 }
-                let pending = (!delivery.hidden_wake)
+                let pending = delivery
+                    .hidden_wake
+                    .is_none()
                     .then(|| runtime.pending_configuration(id))
                     .flatten();
                 let live_config = runtime.live_configuration(id);
@@ -293,6 +305,19 @@ impl ChatRuntime {
                 let mut launch_end = Some(ended);
                 let outcome = match prepared {
                     Ok(mut prepared) => {
+                        if let Some(wake) = &delivery.hidden_wake {
+                            let pending = tokio::select! {
+                                biased;
+                                _ = intake.changed() => false,
+                                _ = interrupted.changed() => false,
+                                pending = wake.has_pending() => pending,
+                            };
+                            if !pending || !delivery.wake_is_current(&runtime.state(), &target) {
+                                ended =
+                                    launch_end.expect("unpublished turn retains completion sender");
+                                break;
+                            }
+                        }
                         prepared.saved_mode = saved_mode;
                         tokio::select! {
                             biased;
@@ -329,7 +354,8 @@ impl ChatRuntime {
             }
             let configuration_changed = mode_unsettled
                 || reopen().is_some_and(|runtime| {
-                    (!delivery.hidden_wake && runtime.pending_configuration(id) != request.pending)
+                    (delivery.hidden_wake.is_none()
+                        && runtime.pending_configuration(id) != request.pending)
                         || runtime.live_configuration(id) != request.live_config
                 });
             // The shutdown owner stops an existing live provider after SessionEnd.
@@ -342,7 +368,9 @@ impl ChatRuntime {
             });
             let cleanup = match cleanup_failure {
                 Some(message) => Err(message),
-                None if shutting_down_live || (delivery.hidden_wake && !preparation_began) => {
+                None if shutting_down_live
+                    || (delivery.hidden_wake.is_some() && !preparation_began) =>
+                {
                     Ok(())
                 }
                 None => {
@@ -385,7 +413,7 @@ impl ChatRuntime {
                 runtime.remove_pending_generation(&target, &token);
             }
             completion.send_replace(Some(cleanup));
-        });
+        }));
         receiver
     }
 

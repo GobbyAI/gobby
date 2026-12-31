@@ -576,7 +576,7 @@ impl ChatRuntime {
         if *state.intake_closed.borrow() {
             return Err(INTAKE_CLOSED.into());
         }
-        if delivery.hidden_wake && !state.wake_target_is_current(&request.target) {
+        if !delivery.wake_is_current(&state, &request.target) {
             return Err("Chat target is unavailable".into());
         }
         let token = Arc::new(());
@@ -650,8 +650,8 @@ impl ChatRuntime {
         let (cancellation, interrupted) = watch::channel(None);
         let caller_cancellation = cancellation.clone();
         let (completion, finished) = watch::channel(());
-        let storage = storage.filter(|_| !delivery.hidden_wake);
-        let task = tokio::spawn(async move {
+        let storage = storage.filter(|_| delivery.hidden_wake.is_none());
+        let task = tokio::spawn(wake::in_scope(delivery.wake_fence(), async move {
             let _completion = completion;
             let control = TurnControl {
                 owner,
@@ -682,7 +682,7 @@ impl ChatRuntime {
             if let Some(result) = result {
                 let _ = ended.send(result);
             }
-        });
+        }));
         state.active_turns.insert(
             id,
             ActiveTurn {
