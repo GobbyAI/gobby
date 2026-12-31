@@ -680,6 +680,13 @@ impl HookExecution {
             _ => project,
         };
         let picked = OnceLock::new();
+        if matches!(binding.scope, EpochScope::Remote(_)) {
+            let checkout = super::node_checkout::NodeCheckout::current();
+            checkout.require_project(project);
+            if let Some(row) = &row {
+                checkout.require_project(row.project_id);
+            }
+        }
         let session_id = row.as_ref().map(|row| row.id);
         if session_id.is_none() {
             refuse_missing_claude_node_session(binding, event, project).await?;
@@ -805,6 +812,54 @@ impl HookExecution {
 
     /// Runs one delivery, then settles the claim its caller proved. A failed hook settles none.
     pub(super) async fn run(
+        &self,
+        delivery: AdmittedDelivery,
+        mode: SweepMode,
+    ) -> Result<AdapterOutcome, AdapterExecutionError> {
+        use super::node_checkout::{DELIVERY, NodeCheckout};
+        use gobby_agents::effects::MachineEffects;
+
+        let (EpochScope::Remote(machine), Some(pool), Some(effects)) = (
+            delivery.scope,
+            self.context.serve_pool(),
+            self.context.extension::<Arc<dyn MachineEffects>>(),
+        ) else {
+            return self.run_delivery(delivery, mode).await;
+        };
+        super::origin::bind(delivery.hub, delivery.scope)?;
+        let cwd = delivery
+            .envelope
+            .input_data
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let checkout = NodeCheckout::admit(
+            Arc::clone(&pool),
+            Arc::clone(effects.as_ref()),
+            machine,
+            cwd,
+            delivery.deadline,
+        )
+        .await;
+        let runtime = tokio::runtime::Handle::current();
+        let capture = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
+        let execution = self.clone();
+        let (_caller, cancelled) = tokio::sync::oneshot::channel::<()>();
+        // The hosted rule engine has synchronous read callbacks. Its worker waits for the
+        // node sender on the daemon runtime, whose own threads remain available to route it.
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(capture.scope(DELIVERY.scope(checkout, async move {
+                tokio::select! {
+                    _ = cancelled => Err(super::unavailable("the hook delivery was dropped")),
+                    answer = execution.run_delivery(delivery, mode) => answer,
+                }
+            })))
+        })
+        .await
+        .map_err(|_| super::unavailable("the remote hook worker did not finish"))?
+    }
+
+    async fn run_delivery(
         &self,
         delivery: AdmittedDelivery,
         mode: SweepMode,
