@@ -129,7 +129,7 @@ impl Fixture {
             )?;
             let pool = Arc::new(Pool::build(database.url(), PoolSettings {
                 max_size: 2,
-                application_name: "gobby-agent-read-mcp-test".into(),
+                application_name: "gobby-gdaemon-agent-read-mcp-test".into(),
                 acquire_timeout: Duration::from_secs(5),
             })?);
             let mut extensions = Extensions::default();

@@ -97,7 +97,7 @@ async fn replay(
         client.batch_execute(seed)?;
         let pool = Pool::build(database.url(), PoolSettings {
             max_size: 2,
-            application_name: "gobby-agents-run-detail-test".into(),
+            application_name: "gobby-gdaemon-agents-run-detail-test".into(),
             acquire_timeout: Duration::from_secs(5),
         })?;
         Ok::<_, TestError>((database, pool))
