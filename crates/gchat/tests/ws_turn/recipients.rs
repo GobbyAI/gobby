@@ -364,6 +364,94 @@ async fn queued_web_chat_wake_rechecks_the_mailbox_before_preparing() {
 }
 
 #[tokio::test]
+async fn hidden_web_chat_wake_keeps_the_admission_of_a_recording_in_progress() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    register(&runtime, SHARED, SESSION);
+    let (socket, socket_frames) = peer(1, PROJECT, Some(SESSION));
+    bind(&runtime, &socket, SHARED).await;
+    let recording = runtime
+        .capture_voice_admission(&socket, Some(SHARED))
+        .expect("recording admitted");
+
+    assert!(queue_fixture_wake(&runtime, target(SHARED, SESSION)));
+    tokio::time::timeout(WAIT, host.started.notified())
+        .await
+        .expect("hidden wake streamed");
+
+    socket_frames.take();
+    assert!(
+        runtime
+            .submit_voice_transcript(
+                &socket,
+                &recording,
+                json!({ "request_id": "voice-turn", "content": "recorded speech" }),
+            )
+            .await
+            .expect("submitted transcript"),
+        "a hidden wake must not cancel the recording"
+    );
+    socket_frames.wait_for_done().await;
+    assert!(
+        host.events
+            .lock()
+            .expect("events")
+            .contains(&Event::Prepared("voice-turn".into()))
+    );
+}
+
+#[tokio::test]
+async fn queued_web_chat_wake_is_refused_when_its_target_is_replaced_during_the_mailbox_check() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    register(&runtime, SHARED, SESSION);
+    let checking = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let still_pending = Arc::new({
+        let checking = checking.clone();
+        let resume = resume.clone();
+        move || -> BoxFut<'static, bool> {
+            let checking = checking.clone();
+            let resume = resume.clone();
+            Box::pin(async move {
+                checking.notify_one();
+                resume.notified().await;
+                true
+            })
+        }
+    });
+    assert!(runtime.queue_web_chat_wake_with_admission(
+        target(SHARED, SESSION),
+        WebChatWakeAdmission {
+            fence: None,
+            still_pending,
+        },
+    ));
+    tokio::time::timeout(WAIT, checking.notified())
+        .await
+        .expect("mailbox check started");
+
+    let replacement = "22222222-0000-4000-8000-000000000002";
+    register(&runtime, SHARED, replacement);
+    resume.notify_one();
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), host.started.notified())
+            .await
+            .is_err(),
+        "a wake for a replaced target must not start a hidden turn"
+    );
+    assert!(host.events.lock().expect("events").is_empty());
+    assert_eq!(
+        runtime
+            .conversation(SHARED)
+            .expect("live replacement")
+            .session_id,
+        replacement
+    );
+}
+
+#[tokio::test]
 async fn queued_web_chat_wake_keeps_its_fence_across_the_mailbox_check() -> anyhow::Result<()> {
     let pool = Arc::new(
         Pool::build(

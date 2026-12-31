@@ -57,11 +57,13 @@ pub struct LiveConversation {
 pub(crate) struct ChatState {
     pub(crate) intake_closed: tokio::sync::watch::Sender<bool>,
     pub(crate) conversations: HashMap<String, (LiveConversation, LiveConfig)>,
+    pub(crate) web_conversations: HashSet<String>,
     pub(crate) retirement_events: HashMap<String, TurnIdentity>,
     pub(crate) continuation_sources: HashMap<String, String>,
     pub(crate) continuation_contexts: HashMap<TurnIdentity, String>,
     pub(crate) pending_configuration: HashMap<String, PendingChatConfig>,
     pub(crate) connections: HashMap<WsConnectionId, ChatBinding>,
+    pub(crate) voice_admissions: HashMap<WsConnectionId, Weak<TurnIdentity>>,
     /// Who each connected client is, bound to a conversation or not.
     callers: HashMap<WsConnectionId, Caller>,
     pub(crate) configuration_locks: HashMap<ConfigTarget, Weak<tokio::sync::Mutex<()>>>,
@@ -102,7 +104,12 @@ impl ChatState {
         })
     }
 
+    pub(crate) fn voice_connection_is_open(&self, connection: &WsConnection) -> bool {
+        self.callers.get(&connection.id) == Some(&connection.caller)
+    }
+
     pub(crate) fn revoke_turn_delivery(&mut self, conversation_id: &str) {
+        self.forget_voice_admissions_for(conversation_id);
         for binding in self.connections.values_mut() {
             if binding.conversation_id == conversation_id {
                 // Keep the socket bound while its next heartbeat reauthorizes turn output.
@@ -124,6 +131,7 @@ pub(crate) struct ChatBinding {
     pub(crate) conversation_id: String,
     pub(crate) project_id: Option<String>,
     pub(crate) delivery: Option<ChatDelivery>,
+    pub(crate) voice_prefill: bool,
 }
 
 pub(crate) struct ChatDelivery {
@@ -148,6 +156,7 @@ impl ChatBinding {
                 caller: caller.clone(),
                 sender: sender.clone(),
             }),
+            voice_prefill: false,
         }
     }
 }
@@ -232,6 +241,11 @@ impl ChatRuntime {
             .map(|(live, _)| live.clone())
     }
 
+    /// Web chats own the interactive voice lifetime; caller turns do not.
+    pub fn web_chat_idle(&self) -> bool {
+        self.state().web_conversations.is_empty()
+    }
+
     /// Return the associated conversation and its known project.
     pub fn connection_conversation(&self, connection: WsConnectionId) -> Option<(String, String)> {
         let state = self.state();
@@ -258,8 +272,23 @@ impl ChatRuntime {
         self.state().callers.contains_key(&connection)
     }
 
+    /// Check the currently admitted socket caller against an already resolved scope.
+    pub fn connection_permits(
+        &self,
+        connection: WsConnectionId,
+        project: &str,
+        session: &str,
+    ) -> bool {
+        self.state()
+            .callers
+            .get(&connection)
+            .is_some_and(|caller| caller_permits(caller, Some(project), Some(session)))
+    }
+
     fn refresh_activity(&self, connection: &WsConnection, id: &str) {
         let mut state = self.state();
+        let stale_voice_admission = state.voice_admissions.contains_key(&connection.id)
+            && state.voice_chat_target(connection, Some(id)).is_none();
         let Some((conversation, _)) = state.conversations.get_mut(id) else {
             return;
         };
@@ -278,6 +307,9 @@ impl ChatRuntime {
             &connection.caller,
             &connection.sender,
         );
+        if stale_voice_admission {
+            state.forget_voice_admission(connection.id);
+        }
         state.connections.insert(connection.id, binding);
     }
 }
@@ -358,6 +390,7 @@ impl WsLifecyclePort for ChatRuntime {
             {
                 let mut state = self.state();
                 state.connections.remove(&connection.id);
+                state.forget_voice_admission(connection.id);
                 state.callers.remove(&connection.id);
             }
             self.disconnect_turns(connection.id).await;

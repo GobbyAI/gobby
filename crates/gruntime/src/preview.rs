@@ -2,8 +2,8 @@
 //! the published active configuration, or under the one in the body. It reads at most the
 //! published state and writes nothing. The answers are Python's
 //! (`src/gobby/servers/routes/configuration_validation_detection.py`), except that an
-//! invalid body's 422 has a fixed text and that a refused configuration's 400 names each
-//! field without pydantic's full text.
+//! invalid body's 422 has a fixed text and that a refused configuration's 400 shows the
+//! model, locations and reasons without printing submitted values.
 //!
 //! The body is bounded by axum's default extractor limit of 2 MiB: a larger body answers
 //! 413, where Python has no bound.
@@ -24,7 +24,7 @@ use crate::config::{active_state, json_response, runtime_starting};
 use crate::json::dumps;
 use crate::prompt_variables::{BodyRefusal, Member, PyJson, loads_body};
 use crate::prompts::{declares_json, detail, internal, unhandled};
-use crate::validation::{ModelError, validate_model};
+use crate::validation::{ModelError, validate_model_preview};
 use crate::verify::first_difference;
 
 pub(crate) const PATH: &str = "/api/config/validation-detection/preview";
@@ -156,7 +156,7 @@ fn supplied(config: &PyJson) -> Result<ValidationDetectionConfig, Box<Response<B
         tracing::error!(target: "gobby.runtime", "failed to {ACTION}: {error}");
         unhandled()
     })?;
-    let valid = validate_model(MODEL, &config).map_err(|error| match error {
+    let valid = validate_model_preview(MODEL, &config).map_err(|error| match error {
         ModelError::Invalid(message) => detail(StatusCode::BAD_REQUEST, &message),
         error => internal(ACTION, &error.into()),
     })?;

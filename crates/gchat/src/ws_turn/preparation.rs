@@ -1,4 +1,5 @@
 use super::*;
+use crate::voice_admission::VoiceChatAdmission;
 use crate::ws_config::ChatMode;
 use gobby_core::admission::Caller;
 use tokio::sync::Mutex;
@@ -26,6 +27,8 @@ pub(crate) struct TurnDelivery {
     pub(super) sender: Arc<dyn WsSender>,
     pub(super) connection: Option<WsConnection>,
     pub(super) hidden_wake: Option<wake::WebChatWakeAdmission>,
+    pub(super) voice_admission: Option<VoiceChatAdmission>,
+    pub(super) voice_speech: Option<bool>,
 }
 
 impl TurnDelivery {
@@ -38,6 +41,8 @@ impl TurnDelivery {
                 caller: socket.caller.clone(),
                 sender: socket.sender.clone(),
             }),
+            voice_admission: None,
+            voice_speech: None,
         }
     }
 
@@ -57,6 +62,20 @@ impl TurnDelivery {
         self.hidden_wake
             .as_ref()
             .is_none_or(|wake| wake.is_current() && state.wake_target_is_current(target))
+    }
+
+    fn reserve_voice_admission(&self, state: &mut ChatState) -> bool {
+        let Some(admission) = &self.voice_admission else {
+            return true;
+        };
+        let Some(socket) = &self.connection else {
+            return false;
+        };
+        if !state.voice_admission_matches(socket, admission) {
+            return false;
+        }
+        state.forget_voice_admission(socket.id);
+        true
     }
 }
 
@@ -112,7 +131,7 @@ impl ChatRuntime {
         caller: &Caller,
         effort: Option<&str>,
         lock: Arc<Mutex<()>>,
-    ) -> oneshot::Receiver<Result<(), WsHandlerError>> {
+    ) -> (bool, oneshot::Receiver<Result<(), WsHandlerError>>) {
         let owner = delivery.owner();
         let (mut ended, receiver) = oneshot::channel();
         let target = &request.target;
@@ -127,7 +146,7 @@ impl ChatRuntime {
         };
         if self.intake_is_closed() {
             let _ = ended.send(refuse_closed().await);
-            return receiver;
+            return (false, receiver);
         }
         if delivery.hidden_wake.is_none()
             && let Err(message) = self.supersede_running(host.as_ref(), target, owner).await
@@ -135,7 +154,7 @@ impl ChatRuntime {
             let result =
                 preparation_error(delivery.sender.as_ref(), &request, owner, &message).await;
             let _ = ended.send(result);
-            return receiver;
+            return (false, receiver);
         }
         let launched = self.is_launch(target);
         let host = host.clone();
@@ -147,8 +166,12 @@ impl ChatRuntime {
         let token = Arc::new(());
         let intake = {
             let mut state = self.state();
-            if *state.intake_closed.borrow() || !delivery.wake_is_current(&state, target) {
-                None
+            if *state.intake_closed.borrow() {
+                Err(INTAKE_CLOSED)
+            } else if !delivery.wake_is_current(&state, target)
+                || !delivery.reserve_voice_admission(&mut state)
+            {
+                Err("Chat target is unavailable")
             } else {
                 state.pending_turns.insert(
                     target.conversation_id.clone(),
@@ -161,15 +184,38 @@ impl ChatRuntime {
                         host: host.clone(),
                     },
                 );
-                Some(state.intake_closed.subscribe())
+                Ok(state.intake_closed.subscribe())
             }
         };
-        let Some(mut intake) = intake else {
-            let _ = ended.send(refuse_closed().await);
-            return receiver;
+        let mut intake = match intake {
+            Ok(intake) => intake,
+            Err(message) => {
+                let result = if message == INTAKE_CLOSED {
+                    refuse_closed().await
+                } else {
+                    error(delivery.sender.as_ref(), &request.request_id, message).await
+                };
+                let _ = ended.send(result);
+                return (false, receiver);
+            }
         };
+        let voice_speech = delivery.voice_speech.and_then(|enabled| {
+            Some((
+                Arc::clone(self.speech.as_ref()?),
+                delivery.connection.as_ref()?.id,
+                enabled,
+            ))
+        });
         tokio::spawn(wake::in_scope(delivery.wake_fence(), async move {
             let target = request.target.clone();
+            if let Some((speech, connection, enabled)) = voice_speech
+                && interrupted.borrow().is_none()
+                && !*intake.borrow()
+            {
+                speech
+                    .set_speech(connection, &target.session_id, enabled)
+                    .await;
+            }
             let selection = host.preparation_selection(&target);
             let abandoned = owner == TurnOwner::Caller;
             let mut preparation_began = false;
@@ -414,7 +460,7 @@ impl ChatRuntime {
             }
             completion.send_replace(Some(cleanup));
         }));
-        receiver
+        (true, receiver)
     }
 
     fn is_pending_generation(&self, target: &TurnIdentity, token: &Arc<()>) -> bool {

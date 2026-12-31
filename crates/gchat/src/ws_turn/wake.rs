@@ -118,16 +118,13 @@ impl ChatRuntime {
                             live_config: runtime.live_configuration(id),
                             injected_context: None,
                         };
-                        let delivery = TurnDelivery {
-                            sender: Arc::new(HiddenOutput),
-                            connection: None,
-                            hidden_wake: Some(admission.clone()),
-                        };
+                        let mut delivery = TurnDelivery::new(Arc::new(HiddenOutput), None);
+                        delivery.hidden_wake = Some(admission.clone());
                         let caller = Caller::Internal {
                             family: "agents",
                             on_behalf: None,
                         };
-                        let finished = runtime
+                        let (_, finished) = runtime
                             .admit_preparation(&host, request, delivery, &caller, None, lock)
                             .await;
                         drop(guard);

@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use super::admission;
 use super::scheduler::{Intent, Running, Scheduler};
+use crate::wake_host::barrier_ids;
 
 pub(crate) const FAMILY: &str = "agents";
 const TARGET: &str = "gobby.wake";
@@ -427,9 +428,13 @@ impl NativeRecoveryStep for WakeReplay {
     fn run<'a>(
         &'a self,
         _ctx: &'a FamilyContext,
-        _input: StepInput<'a>,
+        input: StepInput<'a>,
     ) -> BoxFut<'a, Result<StepOutput, HookError>> {
         Box::pin(async move {
+            // A queued session that cannot be read cannot be held, so nobody is woken.
+            if let Some(outcome) = input.outcome {
+                barrier_ids(&outcome.queued_session_ids)?;
+            }
             self.open(self.pool.capture_fence())
                 .await
                 .map_err(|error| HookError::Ordinary {

@@ -8,9 +8,12 @@ use gobby_agents::messaging::acknowledge_in;
 use gobby_agents::messaging::mailbox::{Message, WakeDispatcher};
 use gobby_agents::messaging::wake::{LiveWake, WakeMethod};
 use gobby_core::domain_error::DomainError;
+use gobby_core::family::lifecycle::{HookError, SpawnKind};
 use gobby_core::family::{ConfigEpoch, FamilyContext, config_channel};
 use gobby_core::postgres_pool::FenceCapture;
-use gobby_core::recovery_step::{RecoveryRegistry, RecoverySlot, StepTiming};
+use gobby_core::recovery_step::{
+    BarrierOutcome, NativeRecoveryStep, RecoveryRegistry, RecoverySlot, StepInput, StepTiming,
+};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_sessions::events::{StatusEffects, StatusTransition};
@@ -301,6 +304,39 @@ async fn native_startup_is_registered_for_agents_with_python_fallback() -> Resul
     assert_eq!(entries[0].family, "agents");
     assert_eq!(entries[0].slot, slot);
     assert_eq!(entries[0].timing, StepTiming::EveryStart);
+    Ok(())
+}
+
+/// A queued session that cannot be read cannot be held, so the step wakes nobody.
+#[tokio::test]
+async fn startup_wakes_nobody_after_an_unreadable_queued_session() -> Result<()> {
+    let (hub, _) = fixture().await?;
+    let (replay, sends) = recorder(&hub);
+    let turn_end = Utc::now();
+    hub.session(id(1), "idle", 0, "terminal", None).await?;
+    set_status(&hub, id(1), "idle", turn_end).await?;
+    message(&hub, id(1), turn_end - TimeDelta::minutes(1)).await?;
+    let barrier = BarrierOutcome {
+        settled: true,
+        session_recovery_safe: true,
+        queued_session_ids: vec!["not-a-session".to_owned()],
+        ..BarrierOutcome::fail_closed()
+    };
+    let result = replay
+        .run(
+            &FamilyContext::unconfigured(),
+            StepInput {
+                spawn: SpawnKind::FirstStart,
+                restart_horizon_ms: 0,
+                drain: None,
+                outcome: Some(&barrier),
+                barrier: None,
+                barrier_complete: Some(true),
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(HookError::Ordinary { .. })));
+    assert!(sends.lock().unwrap().is_empty());
     Ok(())
 }
 
