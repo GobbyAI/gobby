@@ -84,6 +84,21 @@ pub fn companion_addr(bound: SocketAddr) -> Option<SocketAddr> {
     Some(SocketAddr::new(loopback, bound.port()))
 }
 
+/// Derive the worker's dial address from the bound public HTTP sockets.
+pub(super) fn native_external_worker_addr(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+) -> Option<SocketAddr> {
+    addresses.into_iter().find_map(|mut address| {
+        if address.ip().is_unspecified() {
+            address.set_ip(match address.ip() {
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            });
+        }
+        address.ip().is_loopback().then_some(address)
+    })
+}
+
 /// Whether a connection that did not open with a TLS handshake may be served
 /// in plaintext: only from loopback, counting IPv4-mapped IPv6 peers.
 pub fn plaintext_allowed(peer: IpAddr) -> bool {
@@ -354,6 +369,32 @@ async fn wait_signal<T>(
         Err(error) => {
             tracing::warn!(target: TARGET, signal = name, %error, "shutdown signal registration failed");
             std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod worker_address_tests {
+    use super::*;
+
+    #[test]
+    fn native_external_worker_dials_the_bound_loopback_address() {
+        for (listeners, expected) in [
+            (&["127.0.0.2:60887"][..], Some("127.0.0.2:60887")),
+            (&["0.0.0.0:60887"][..], Some("127.0.0.1:60887")),
+            (&["[::]:60887"][..], Some("[::1]:60887")),
+            (
+                &["192.0.2.1:60887", "127.0.0.1:60887"][..],
+                Some("127.0.0.1:60887"),
+            ),
+            (&["192.0.2.1:60887"][..], None),
+        ] {
+            let addresses = listeners.iter().map(|address| address.parse().unwrap());
+            assert_eq!(
+                native_external_worker_addr(addresses),
+                expected.map(|address| address.parse().unwrap()),
+                "bound HTTP addresses: {listeners:?}"
+            );
         }
     }
 }

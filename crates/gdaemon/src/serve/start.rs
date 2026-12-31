@@ -791,6 +791,14 @@ where
             false,
         )
         .await?;
+        let worker_address = if native_external_mcp {
+            super::doors::native_external_worker_addr(
+                listeners.iter().filter_map(|door| door.listener.local_addr().ok()),
+            )
+        } else {
+            None
+        };
+        supervisor.set_native_external_mcp_address(worker_address);
         listeners.extend(
             bind(
                 &bootstrap.bind_host,
