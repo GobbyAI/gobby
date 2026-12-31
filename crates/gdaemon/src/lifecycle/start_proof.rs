@@ -418,6 +418,23 @@ mod tests {
     #[cfg(unix)]
     use super::{installed_set, native_bin_name, prove_oneshot_at, run_oneshot_schema};
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_proof_refuses_native_pipeline_route_while_recovery_is_dormant() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let bootstrap = fixture.path().join("bootstrap.yaml");
+        fs::write(
+            &bootstrap,
+            "front_door:\n  routes:\n    pipelines: native\n",
+        )?;
+        fs::set_permissions(&bootstrap, Permissions::from_mode(0o600))?;
+
+        let result = prove_oneshot_at(Some(bootstrap), None, None, None, None).await;
+
+        assert_eq!(result, Err("pipelines".to_owned()));
+        Ok(())
+    }
+
     pub(super) fn migrated_proof_database() -> Result<RunDatabase> {
         let url = database_url_for_tests()?;
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;

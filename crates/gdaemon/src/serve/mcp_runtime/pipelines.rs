@@ -149,3 +149,30 @@ fn settings(config: watch::Receiver<ConfigEpoch>) -> ConfigSource {
         settings
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn settings_read_dotted_pipeline_values_from_the_current_epoch() {
+        let (publisher, config) = watch::channel(ConfigEpoch::unpublished());
+        let read_settings = settings(config);
+        publisher.send_replace(ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(serde_json::Map::from_iter([
+                ("pipelines.nesting_depth_limit".to_owned(), json!(23)),
+                (
+                    "pipelines.prompt_step.profile".to_owned(),
+                    json!("feature_high"),
+                ),
+            ])),
+        });
+
+        let actual = read_settings();
+        assert_eq!(actual.nesting_depth_limit, 23);
+        assert_eq!(actual.prompt_step, json!({"profile": "feature_high"}));
+    }
+}
