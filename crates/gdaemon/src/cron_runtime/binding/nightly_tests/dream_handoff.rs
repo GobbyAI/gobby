@@ -8,17 +8,17 @@ use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
     PublishRefused, config_channel,
 };
-use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::postgres_pool::{PoolSettings, TransactionError};
 use gobby_core::recovery_step::{
     RecoveryProgress, RecoveryRegistry, RecoverySlot, StepInput, StepOutput,
 };
 use gobby_core::route_family::RouteFamily;
-use gobby_core::write_fence::WriteFence;
+use gobby_core::write_fence::{StaleAuthority, WriteFence};
 use gobby_cron::model::CronRun;
 use gobby_memory::MemoryFamily;
 use gobby_memory::dream::{
-    DreamPlanner, DreamPlannerRequest, DreamRunRequest, DreamServiceConfig, DreamSweepConfig,
-    MemoryDreamService,
+    DreamPlanner, DreamPlannerRequest, DreamRunRequest, DreamServiceConfig, DreamServiceError,
+    DreamStoreError, DreamSweepConfig, MemoryDreamService,
 };
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -428,7 +428,19 @@ async fn the_next_lease_owner_resumes_the_nightly_dream() -> Result<()> {
         .pool
         .rebind_fence(WriteFence::new(&token, first_epoch));
     let stale = first.service.admit(&DreamRunRequest::default()).await;
-    assert!(stale.is_err(), "a stale epoch must not resume the dream");
+    let refusal = StaleAuthority {
+        expected: Some(first_epoch),
+        found: Some(fencing_epoch(&fixture, &token).await?),
+    };
+    assert!(
+        matches!(
+            &stale,
+            Err(DreamServiceError::Store(DreamStoreError::Transaction(
+                TransactionError::Stale(found)
+            ))) if *found == refusal
+        ),
+        "a stale epoch must not resume the dream: {stale:?}"
+    );
     assert_eq!(dream_rows(&fixture).await?, reconciled);
 
     // The next nightly run resumes the same dream, alone, and completes it.
