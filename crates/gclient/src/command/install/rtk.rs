@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Context};
 use gobby_core::deployment::resolve_user_path;
-use gobby_core::durable_file::{FileLock, try_exclusive_lock};
+use gobby_core::durable_file::{try_exclusive_lock, FileLock};
 use gobby_core::files_home::{
-    Admitted, Durability, FilesHomeError,
     held_folder::{HeldEditError, HeldFolder},
+    Admitted, Durability, FilesHomeError,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -232,7 +232,10 @@ fn artifact_bytes(file: &File) -> io::Result<Vec<u8>> {
 fn revalidate_parent(home: &Path, parent: &str, folder: &HeldFolder) -> anyhow::Result<()> {
     let root = HeldFolder::hold(home).context("reopen RTK user home")?;
     let current = open_folder(&root, parent)?.context("RTK parent no longer exists")?;
-    ensure!(folder.same_directory(&current)?, "RTK parent directory changed");
+    ensure!(
+        folder.same_directory(&current)?,
+        "RTK parent directory changed"
+    );
     Ok(())
 }
 
@@ -273,7 +276,11 @@ fn admit_managed_install(home: &Path, bin: &HeldFolder) -> anyhow::Result<Option
             "managed RTK binary was modified and was preserved"
         );
     }
-    Ok(Some(ManagedInstall { sidecar, record, binary }))
+    Ok(Some(ManagedInstall {
+        sidecar,
+        record,
+        binary,
+    }))
 }
 
 fn lock_managed_install(bin: &HeldFolder) -> anyhow::Result<FileLock> {
@@ -285,7 +292,10 @@ fn lock_managed_install(bin: &HeldFolder) -> anyhow::Result<FileLock> {
         }
         Err(error) => return Err(error.into()),
     };
-    ensure!(try_exclusive_lock(&file)?, "another RTK installation operation is active");
+    ensure!(
+        try_exclusive_lock(&file)?,
+        "another RTK installation operation is active"
+    );
     Ok(FileLock::from_locked(file))
 }
 
@@ -306,7 +316,9 @@ fn remove_managed_binary(home: &Path, root: &HeldFolder) -> RtkCleanup {
         Ok(())
     })();
     if let Err(error) = remove {
-        cleanup.conflicts.push(format!("{}: {error:#}", path.display()));
+        cleanup
+            .conflicts
+            .push(format!("{}: {error:#}", path.display()));
     }
     cleanup
 }
@@ -338,11 +350,21 @@ fn retire_managed_install(
                     binary_captured = true;
                     bail!("managed RTK binary retirement durability is uncertain");
                 }
-                Err(error) => return Err(managed_capture_error(error, &recovery, binary_name, cleanup)),
+                Err(error) => {
+                    return Err(managed_capture_error(
+                        error,
+                        &recovery,
+                        binary_name,
+                        cleanup,
+                    ))
+                }
             }
         }
         revalidate_parent(home, MANAGED_BIN_DIR, bin)?;
-        ensure!(admit_file(bin, binary_name)?.is_none(), "managed RTK binary name became occupied");
+        ensure!(
+            admit_file(bin, binary_name)?.is_none(),
+            "managed RTK binary name became occupied"
+        );
         match bin.edit_owned_file(
             sidecar_name,
             &install.sidecar.admitted,
@@ -355,7 +377,12 @@ fn retire_managed_install(
                 cleanup.backups.push(recovery.join(sidecar_name));
                 bail!("managed RTK ownership record retirement durability is uncertain");
             }
-            Err(error) => Err(managed_capture_error(error, &recovery, sidecar_name, cleanup)),
+            Err(error) => Err(managed_capture_error(
+                error,
+                &recovery,
+                sidecar_name,
+                cleanup,
+            )),
         }
     })();
     if let Err(error) = capture {
@@ -364,12 +391,17 @@ fn retire_managed_install(
                 Ok(()) => {
                     let bin_sync = bin.sync();
                     if let Err(sync) = bin_sync.and(stage.sync()) {
-                        cleanup.conflicts.push(format!("restored RTK binary durability is uncertain: {sync}"));
+                        cleanup.conflicts.push(format!(
+                            "restored RTK binary durability is uncertain: {sync}"
+                        ));
                     }
                 }
                 Err(restore) => {
                     let backup = recovery.join(binary_name);
-                    cleanup.conflicts.push(format!("recover the RTK binary at {}: {restore}", backup.display()));
+                    cleanup.conflicts.push(format!(
+                        "recover the RTK binary at {}: {restore}",
+                        backup.display()
+                    ));
                     cleanup.backups.push(backup);
                 }
             }
@@ -386,7 +418,10 @@ fn retire_managed_install(
         cleanup.removed.push(path.join(name));
         if let Err(error) = stage.remove(name) {
             let backup = recovery.join(name);
-            cleanup.conflicts.push(format!("could not dispose of {}: {error}", backup.display()));
+            cleanup.conflicts.push(format!(
+                "could not dispose of {}: {error}",
+                backup.display()
+            ));
             cleanup.backups.push(backup);
         }
     }
@@ -409,9 +444,10 @@ fn managed_capture_error(
             cleanup.backups.push(backup);
             anyhow::Error::from(error).context(message)
         }
-        HeldEditError::Restored { durability: Durability::Uncertain, .. } => {
-            anyhow::Error::from(error).context("restored RTK file durability is uncertain")
-        }
+        HeldEditError::Restored {
+            durability: Durability::Uncertain,
+            ..
+        } => anyhow::Error::from(error).context("restored RTK file durability is uncertain"),
         _ => error.into(),
     }
 }
@@ -557,15 +593,20 @@ fn apply_artifact_edit(
             result.removed.push(home.join(relative));
             Ok(())
         }
-        Err(error @ HeldEditError::Parked { .. }) => {
-            Err(error).with_context(|| format!("recover the captured RTK artifact at {}", backup.display()))
-        }
+        Err(error @ HeldEditError::Parked { .. }) => Err(error)
+            .with_context(|| format!("recover the captured RTK artifact at {}", backup.display())),
         Err(error) => {
             if replacement.is_some() {
                 let _ = stage.remove(staged);
             }
             let _ = folder.remove_private_folder(stage_name, &stage);
-            if matches!(error, HeldEditError::Restored { durability: Durability::Uncertain, .. }) {
+            if matches!(
+                error,
+                HeldEditError::Restored {
+                    durability: Durability::Uncertain,
+                    ..
+                }
+            ) {
                 return Err(error).context("restored RTK artifact durability is uncertain");
             }
             Err(error.into())
