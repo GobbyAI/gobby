@@ -57,6 +57,7 @@ use crate::front_door::{FrontDoorState, proxy};
 
 mod call_payload;
 mod caller_context;
+mod inventory;
 use call_payload::{RestCall, read_call, truthy};
 pub use caller_context::ContextBarrier;
 use caller_context::{
@@ -207,6 +208,13 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
             .into_response();
     }
     let runtime = state.context.extension::<NativeRuntime>();
+    if let Some(backend) = state
+        .context
+        .extension::<super::external::ExternalBackend>()
+        && (request.method() == Method::GET || request_path::of(&request) == SCHEMA_PATH)
+    {
+        return inventory::serve(state, runtime.as_deref(), &backend, request).await;
+    }
     let Some(ready) = runtime.as_deref().and_then(Ready::of) else {
         return proxy::forward(state, request).await;
     };

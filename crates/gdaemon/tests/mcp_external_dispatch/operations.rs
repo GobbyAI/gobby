@@ -33,8 +33,31 @@ const REFRESHED: &str = include_str!("../../../../tests/contracts/v3/mux_refresh
 const INTERNAL: &str = "gobby-synthetic";
 const TOOLS: &str = "/api/mcp/tools";
 const SCHEMA: &str = "/api/mcp/tools/schema";
+const INVENTORY_MACHINE: Uuid = Uuid::from_u128(903);
 
 async fn inventory_state(world: &World) -> Result<FrontDoorState> {
+    let session = Uuid::parse_str(SESSION)?;
+    let user = Uuid::from_u128(904);
+    let client = world.db.get().await?;
+    client
+        .execute(
+            "INSERT INTO users (id, email, name, password_hash)
+         VALUES ($1, 'inventory@example.test', 'Fixture', 'fixture')",
+            &[&user],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+            &[&INVENTORY_MACHINE, &user],
+        )
+        .await?;
+    client.execute(
+        "INSERT INTO sessions (id, machine_id, external_id, source, project_id, status, session_type)
+         VALUES ($1, $2, $3, 'codex', $4, 'active', 'terminal')",
+        &[&session, &INVENTORY_MACHINE, &SESSION, &PROJECT],
+    ).await?;
+    drop(client);
     let auth = Arc::new(AuthState::new(
         "unserved-inventory-fixture".into(),
         None,
@@ -165,6 +188,22 @@ async fn native_rest_inventory_is_passive_and_filters_before_cold_discovery() ->
     assert!(world.launched());
     assert_eq!(world.tool_ids(local).await?.len(), 1);
     assert!(world.tool_ids(foreign).await?.is_empty());
+    let (status, body) = inventory_request(
+        &state,
+        agent(PROJECT),
+        "/api/mcp/tools?include_metrics=true",
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["tools"]["local-inventory"],
+        json!([{
+            "name": "cached_tool", "brief": "Discovered", "call_count": 0,
+            "success_rate": null, "avg_latency_ms": null
+        }])
+    );
     world.backend.shutdown().await;
     Ok(())
 }
@@ -482,7 +521,7 @@ fn agent(project: Uuid) -> Caller {
         kind: "session".into(),
         session_id: SESSION.into(),
         project_id: project.to_string(),
-        machine_id: Uuid::from_u128(903).to_string(),
+        machine_id: INVENTORY_MACHINE.to_string(),
         agent_run_id: None,
         managed_execution_id: None,
         iat: 0,
