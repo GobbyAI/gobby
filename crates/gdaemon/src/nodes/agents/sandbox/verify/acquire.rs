@@ -145,22 +145,45 @@ fn promote(staging: &Path, root: &Path, previous: &Path) -> Result<()> {
     match fs::symlink_metadata(root) {
         Ok(_) => {
             remove_tree(previous)?;
-            fs::rename(root, previous).context("move the old managed SRT installation aside")?;
+            rename_install(root, previous)
+                .context("move the old managed SRT installation aside")?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("inspect the existing managed SRT installation"),
     }
-    if let Err(error) = fs::rename(staging, root) {
-        if fs::symlink_metadata(previous).is_ok() {
-            fs::rename(previous, root).with_context(|| {
-                format!(
-                    "restore the previous managed SRT installation after promotion failed: {error}"
-                )
-            })?;
-        }
+    if let Err(error) = rename_install(staging, root) {
+        restore_previous(previous, root).with_context(|| {
+            format!("restore the previous managed SRT installation after promotion failed: {error}")
+        })?;
         return Err(error).context("publish the staged managed SRT installation");
     }
     remove_tree(previous).context("clean the previous managed SRT installation")
+}
+
+fn restore_previous(previous: &Path, root: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(previous) {
+        Ok(_) => match rename_install(previous, root) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
+fn rename_install(source: &Path, destination: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "linux")))]
+fn rename_install(_source: &Path, _destination: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic managed SRT publication is unavailable on this platform",
+    ))
 }
 
 fn remove_tree(path: &Path) -> io::Result<()> {

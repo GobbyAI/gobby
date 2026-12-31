@@ -1,5 +1,6 @@
 use flate2::read::GzDecoder;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 
 use super::super::PROXY_PATCHES;
 use super::*;
@@ -109,5 +110,25 @@ fn failed_publish_restores_the_previous_tree() -> Result<()> {
     assert!(failure.to_string().contains("publish the staged"));
     assert_eq!(fs::read(root.join("runner.mjs"))?, b"// earlier runner\n");
     assert!(!previous.exists());
+    Ok(())
+}
+
+#[test]
+fn rollback_preserves_a_newly_occupied_destination_and_the_backup() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let root = home.0.path().join("install");
+    let previous = home.0.path().join(".previous");
+    fs::create_dir(&root)?;
+    fs::create_dir(&previous)?;
+    fs::write(previous.join("runner.mjs"), b"// earlier runner\n")?;
+    let destination_inode = fs::metadata(&root)?.ino();
+
+    restore_previous(&previous, &root)?;
+
+    assert_eq!(fs::metadata(root)?.ino(), destination_inode);
+    assert_eq!(
+        fs::read(previous.join("runner.mjs"))?,
+        b"// earlier runner\n"
+    );
     Ok(())
 }
