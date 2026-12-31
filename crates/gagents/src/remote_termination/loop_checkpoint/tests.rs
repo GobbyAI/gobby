@@ -31,6 +31,45 @@ fn commit_file(cwd: &Path) -> String {
     git(cwd, &["rev-parse", "HEAD"]).trim_end().to_owned()
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn held_checkpoint_stages_locally_and_preserves_the_real_checkout() -> Result<()> {
+    use gobby_core::git_checkout::{CheckpointView, HeldCheckoutGit};
+
+    let repo = tempfile::tempdir()?;
+    let cwd = repo.path().canonicalize()?;
+    init_repo(&cwd);
+    let head = commit_file(&cwd);
+    let held = HeldCheckoutGit::open(&cwd, File::open(&cwd)?)?;
+    let mut clean = CheckpointView::open(&held).await?;
+    assert!(stage_held_checkpoint(&mut clean, TASK, RUN).await?.is_none());
+    drop(clean);
+
+    fs::write(cwd.join("tracked"), "staged\n")?;
+    git(&cwd, &["add", "tracked"]);
+    fs::write(cwd.join("tracked"), "working copy\n")?;
+    fs::write(cwd.join("untracked"), "leave alone\n")?;
+    let index = cwd.join(".git/index");
+    let before = fs::read(&index)?;
+    let mut view = CheckpointView::open(&held).await?;
+    let checkpoint = stage_held_checkpoint(&mut view, TASK, RUN)
+        .await?
+        .expect("dirty checkout yields a privately staged checkpoint");
+    assert_eq!(checkpoint.parent_sha, head);
+    assert_ne!(checkpoint.commit_sha, checkpoint.parent_sha);
+    assert_eq!(checkpoint.files_changed, 2);
+    assert_eq!(checkpoint.message, MESSAGE);
+    assert_eq!(view.status().await?, b"M  tracked\0?? untracked\0");
+    assert_eq!(fs::read(index)?, before);
+    assert_eq!(git(&cwd, &["show", ":tracked"]), "staged\n");
+    assert_eq!(git(&cwd, &["rev-parse", "HEAD"]).trim_end(), head);
+    assert_eq!(git(&cwd, &["for-each-ref", "refs/gobby/ckpt"]), "");
+    let args = ["cat-file", "-e", &checkpoint.commit_sha].map(OsString::from);
+    let object = run_git(&cwd, &args, None, Duration::from_secs(30))?;
+    assert_ne!(object.status, GitExit::Code(0));
+    Ok(())
+}
+
 #[tokio::test]
 async fn checkpoints_tracked_work_under_sequenced_ref_and_preserves_staging() {
     let repo = tempfile::tempdir().unwrap();

@@ -32,6 +32,15 @@ struct CheckpointCommit {
     message: String,
 }
 
+#[cfg(unix)]
+async fn stage_held_checkpoint(
+    _view: &mut gobby_core::git_checkout::CheckpointView,
+    _task_id: Uuid,
+    _run_id: Uuid,
+) -> Result<Option<CheckpointCommit>> {
+    Ok(None)
+}
+
 /// Checkpoint a run with a task and dirty files in its authorized checkout root.
 /// The caller logs any error and proceeds with termination.
 pub async fn checkpoint_agent_work(
