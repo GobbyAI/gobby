@@ -1,4 +1,7 @@
-use std::io;
+use std::{
+    io,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -7,14 +10,22 @@ use tokio::{
 };
 
 const MEMORY_MERGE: &[u8] = b"MERGE (m:Memory {memory_id: $memory})";
+const EXISTING_RELATIONS: &[u8] = b"a.entity_key IN $keys OR b.entity_key IN $keys";
+
+pub(super) enum ReplyFault<'a> {
+    HoldMemoryMerge {
+        entered: &'a Notify,
+        release: &'a Notify,
+    },
+    RejectRelationRead(&'a AtomicBool),
+}
 
 // Same RESP2 framing as the promotion-fault relay in rebuild_seam.rs. The
 // graph writer opens its connections serially, including the initial handshake.
 pub(super) async fn relay(
     listener: TcpListener,
     upstream: u16,
-    entered: &Notify,
-    release: &Notify,
+    fault: ReplyFault<'_>,
 ) -> io::Result<()> {
     let mut held = false;
     loop {
@@ -27,12 +38,27 @@ pub(super) async fn relay(
         let mut replies = BufReader::new(replies);
         while !requests.fill_buf().await?.is_empty() {
             let request = frame(&mut requests).await?;
+            if let ReplyFault::RejectRelationRead(rejected) = fault
+                && request
+                    .windows(EXISTING_RELATIONS.len())
+                    .any(|bytes| bytes == EXISTING_RELATIONS)
+            {
+                rejected.store(true, Ordering::Relaxed);
+                deliver
+                    .write_all(b"-ERR synthetic relation read failure\r\n")
+                    .await?;
+                continue;
+            }
             forward.write_all(&request).await?;
             let response = frame(&mut replies).await?;
             let memory_merge = request
                 .windows(MEMORY_MERGE.len())
                 .any(|bytes| bytes == MEMORY_MERGE);
-            if !held && response[0] != b'-' && memory_merge {
+            if let ReplyFault::HoldMemoryMerge { entered, release } = fault
+                && !held
+                && response[0] != b'-'
+                && memory_merge
+            {
                 held = true;
                 entered.notify_one();
                 release.notified().await;
