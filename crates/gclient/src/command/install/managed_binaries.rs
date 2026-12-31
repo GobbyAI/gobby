@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use gobby_core::installed_set::native_bin_name;
-use gobby_core::version_pins::MANAGED_BIN_VERSION_PINS;
+use gobby_core::version_pins::{ManagedBinaryPin, MANAGED_BIN_VERSION_PINS};
 
 // Until S3-NAME, the Homebrew wrapper still supplies the Python-era helper list.
 const HOMEBREW_HELPERS: [(&str, &str); 4] = [
@@ -10,6 +10,34 @@ const HOMEBREW_HELPERS: [(&str, &str); 4] = [
     ("gterm", "gobby-terminal"),
     ("gclient", "gobby-client"),
 ];
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Acquisition {
+    Workspace,
+    PublishedRelease,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct BinaryInstall {
+    pub name: &'static str,
+    pub acquisition: Acquisition,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct NativeInstallPlan {
+    pub daemon: Option<BinaryInstall>,
+    pub helpers: Vec<BinaryInstall>,
+}
+
+pub(super) fn plan_native_install(
+    _homebrew: bool,
+    _current: impl FnMut(&ManagedBinaryPin) -> bool,
+) -> NativeInstallPlan {
+    NativeInstallPlan {
+        daemon: None,
+        helpers: Vec::new(),
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct VerifiedHelper {
@@ -84,5 +112,8 @@ fn version_tuple(version: &str) -> Option<[u64; 4]> {
     let minor = parts.next()?.parse().ok()?;
     let patch = parts.next()?.parse().ok()?;
     let revision = parts.next().unwrap_or("0").parse().ok()?;
-    parts.next().is_none().then_some([major, minor, patch, revision])
+    parts
+        .next()
+        .is_none()
+        .then_some([major, minor, patch, revision])
 }
