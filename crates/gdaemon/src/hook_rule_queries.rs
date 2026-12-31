@@ -388,14 +388,18 @@ fn local_project_context(path: &Path) -> Result<Option<Map<String, Value>>, Help
     options.read(true);
     #[cfg(unix)]
     options.custom_flags(libc::O_NONBLOCK);
-    let Ok(mut file) = options.open(root.join(".gobby/project.json")) else {
+    let Ok(file) = options.open(root.join(".gobby/project.json")) else {
         return Ok(None);
     };
-    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+    let Ok(metadata) = file.metadata() else {
+        return Ok(None);
+    };
+    if !metadata.is_file() {
         return Ok(None);
     }
     let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
+    // Read the opened file's observed length even if another process keeps appending.
+    if file.take(metadata.len()).read_to_end(&mut bytes).is_err() {
         return Ok(None);
     }
     // Python propagates decoding errors before spawn project selection can use the parent.
