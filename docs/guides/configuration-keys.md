@@ -372,6 +372,9 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.edit_claim_wait_ms` | `integer` | `250` | > `0` | live | public | Milliseconds per attempt to hold a claimed task row for structured edit attribution in the native hook door. Each attempt is capped by the hook settlement cutoff. |
 | `hooks.grok_pending_message_selection` | `integer` | `16` | > `0` | live | public | Maximum pending inter-session messages considered for one Native Grok briefing. |
 | `hooks.hold_answer_margin_seconds` | `number` | `30.0` | > `0`, ≤ `300` | live | public | Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. The hook client accepts at most 600 seconds in total. The limit AGY itself enforces changes only with the next gobby install. |
+| `hooks.hook_inbox_barrier_budget_seconds` | `number` | `5.0` | > `0` | restart_required | public | Seconds the native hook inbox barrier waits without progress. |
+| `hooks.hook_inbox_barrier_hard_limit_seconds` | `number` | `60.0` | > `0` | restart_required | public | Maximum seconds the native hook inbox barrier waits even with progress. |
+| `hooks.hook_inbox_barrier_poll_ms` | `integer` | `50` | ≥ `1` | restart_required | public | Milliseconds between native hook inbox barrier polls. |
 | `hooks.inline_mcp_credential_ttl_seconds` | `integer` | `30` | ≥ `1`, ≤ `60` | live | public | Lifetime in seconds of a per-call credential for inline MCP compatibility. |
 | `hooks.inline_mcp_shared_timeout_seconds` | `number` | `30.0` | > `0`, ≤ `120` | live | public | Timeout in seconds for a shared inline MCP execution. |
 | `hooks.inline_mcp_wait_seconds` | `number` | `10.0` | > `0`, ≤ `30` | live | public | Maximum hook wait for an inline MCP call, capped by the effect's limit. |
@@ -420,6 +423,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
+| `logging.allow_audit_drain_margin_seconds` | `integer` | `3` | ≥ `0` | restart_required | public | Extra seconds native shutdown waits beyond the rule allow audit deadline. |
 | `logging.allow_audit_max_size_mb` | `integer` | `256` | — | live | public | Maximum size of each rule allow audit rotation |
 | `logging.allow_audit_queue_capacity` | `integer` | `8192` | — | live | public | Maximum queued rule allow audit lines; overflow drops newest |
 | `logging.allow_audit_retention_days` | `integer` | `14` | ≥ `14` | live | public | Target retention in days for durable rule allow audit lines |
