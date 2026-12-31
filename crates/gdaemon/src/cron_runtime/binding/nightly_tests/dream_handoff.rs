@@ -13,10 +13,12 @@ use gobby_core::recovery_step::{
     RecoveryProgress, RecoveryRegistry, RecoverySlot, StepInput, StepOutput,
 };
 use gobby_core::route_family::RouteFamily;
+use gobby_core::write_fence::WriteFence;
 use gobby_cron::model::CronRun;
 use gobby_memory::MemoryFamily;
 use gobby_memory::dream::{
-    DreamPlanner, DreamPlannerRequest, DreamServiceConfig, DreamSweepConfig, MemoryDreamService,
+    DreamPlanner, DreamPlannerRequest, DreamRunRequest, DreamServiceConfig, DreamSweepConfig,
+    MemoryDreamService,
 };
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,6 +75,8 @@ impl DreamPlanner for PausedPlanner {
 
 /// One daemon process on the shared database: its lease, cron scheduler and memory family.
 struct Owner {
+    pool: Arc<Pool>,
+    service: Arc<MemoryDreamService<PausedPlanner>>,
     lease: ActiveDaemonLease,
     cron: Arc<CronLease>,
     context: FamilyContext,
@@ -143,12 +147,15 @@ impl Owner {
             },
         ));
         let job_config = service.nightly_action_config()?;
-        anyhow::ensure!(family.bind_dream_http(service), "bind the dream service");
+        anyhow::ensure!(
+            family.bind_dream_http(Arc::clone(&service)),
+            "bind the dream service"
+        );
 
         let mut handlers = NativeCronHandlers::default();
         memory_dream::register(&mut handlers, family)?;
         let binding = CronBinding::new(
-            pool,
+            Arc::clone(&pool),
             || {
                 Ok(CronSettings {
                     scheduler: SchedulerConfig::default(),
@@ -172,6 +179,8 @@ impl Owner {
             &fence,
         )?;
         Ok(Self {
+            pool,
+            service,
             lease,
             cron,
             context,
@@ -242,7 +251,7 @@ impl Owner {
         .context("the nightly run never reached its planner")?
     }
 
-    async fn end(mut self) -> Result<()> {
+    async fn end(&mut self) -> Result<()> {
         self.cron.stop(LEASE_LOSS_BOUND).await;
         self.lease.release().await
     }
@@ -301,6 +310,17 @@ async fn aggregates(fixture: &cron_fixture::TestDb, status: &str) -> Result<Vec<
         .collect())
 }
 
+async fn fencing_epoch(fixture: &cron_fixture::TestDb, token: &str) -> Result<i64> {
+    Ok(fixture
+        .client
+        .query_one(
+            "SELECT fencing_epoch FROM deployment_runtime WHERE deployment_token = $1",
+            &[&token],
+        )
+        .await?
+        .get(0))
+}
+
 async fn seed(fixture: &cron_fixture::TestDb) -> Result<()> {
     fixture
         .client
@@ -331,7 +351,9 @@ async fn the_next_lease_owner_resumes_the_nightly_dream() -> Result<()> {
     let token = Uuid::new_v4().to_string();
     seed(&fixture).await?;
 
-    let first = Owner::start(&fixture, machine, &token).await?;
+    let mut first = Owner::start(&fixture, machine, &token).await?;
+    let first_epoch = fencing_epoch(&fixture, &token).await?;
+    let captured = first.pool.capture_fence();
     first.cron.recover().await?;
     first.reconcile_dreams().await?;
     let job = Uuid::new_v4();
@@ -370,12 +392,18 @@ async fn the_next_lease_owner_resumes_the_nightly_dream() -> Result<()> {
     })
     .await
     .context("the dream outlived the lease-loss bound")?;
+    first.cron.stop(LEASE_LOSS_BOUND).await;
+    assert!(
+        tokio::time::Instant::now() < settle_by,
+        "the whole handler must end within the lease-loss bound"
+    );
     first.end().await?;
     assert_eq!(dream_rows(&fixture).await?, before);
     assert!(active(cron_run(&fixture, lost_run).await?.status));
 
     // The next owner admits nothing before it has recovered the old owner's cron run.
-    let next = Owner::start(&fixture, machine, &token).await?;
+    let mut next = Owner::start(&fixture, machine, &token).await?;
+    assert!(fencing_epoch(&fixture, &token).await? > first_epoch);
     let refused = next.cron.manual(fixture.project, job).await;
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(next.cron.recover().await?.interrupted, 1);
@@ -391,6 +419,17 @@ async fn the_next_lease_owner_resumes_the_nightly_dream() -> Result<()> {
     next.reconcile_dreams().await?;
     assert_eq!(aggregates(&fixture, "interrupted").await?, [dream]);
     assert!(aggregates(&fixture, "running").await?.is_empty());
+
+    // The old owner cannot resume the dream now: its captured fence is dead, and the database
+    // refuses its epoch even where nothing marked the loss.
+    let reconciled = dream_rows(&fixture).await?;
+    assert!(captured.write_fence_for(&first.pool).is_err());
+    first
+        .pool
+        .rebind_fence(WriteFence::new(&token, first_epoch));
+    let stale = first.service.admit(&DreamRunRequest::default()).await;
+    assert!(stale.is_err(), "a stale epoch must not resume the dream");
+    assert_eq!(dream_rows(&fixture).await?, reconciled);
 
     // The next nightly run resumes the same dream, alone, and completes it.
     let resumed = next.admit(fixture.project, job).await?;
