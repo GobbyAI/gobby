@@ -19,7 +19,7 @@ use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
     Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent, bind_intent,
-    store_intent, superseded, withdraw_replaced_intent,
+    idle_termination_lock, store_intent, superseded, withdraw_replaced_intent,
 };
 
 /// An active run whose termination was recorded, or whose session ended under a terminal that
@@ -281,6 +281,16 @@ async fn admit(
     candidate: &TerminationCandidate,
     intent: &TerminationIntent<'_>,
 ) -> Result<Option<Admission>, RunReadError> {
+    let idle_owned: bool = tx
+        .query_one(
+            "SELECT NOT pg_try_advisory_xact_lock(hashtext($1))",
+            &[&idle_termination_lock(candidate.run_id)],
+        )
+        .await?
+        .get(0);
+    if idle_owned {
+        return Ok(None);
+    }
     let Some(row) = tx
         .query_opt(
             "SELECT status IN ('pending', 'running'), terminal_id, child_session_id,

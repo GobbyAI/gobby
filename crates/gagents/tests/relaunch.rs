@@ -19,6 +19,9 @@ use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "relaunch/reap.rs"]
+mod reap;
+
 const PROJECT: Uuid = Uuid::from_u128(101);
 const MACHINE: Uuid = Uuid::from_u128(201);
 const PARENT: Uuid = Uuid::from_u128(301);

@@ -423,6 +423,10 @@ pub struct TerminationIntent<'a> {
     pub result_prefix: Option<&'a str>,
 }
 
+pub(crate) fn idle_termination_lock(run: Uuid) -> String {
+    format!("watchdog-termination:{run}")
+}
+
 /// What the capture write must find unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureState {

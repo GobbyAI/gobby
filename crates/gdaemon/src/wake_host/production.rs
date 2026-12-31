@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 
 use gobby_agents::host::ForegroundProcess;
 use gobby_agents::messaging::wake::{LiveWakeDispatcher, WebChatWake};
+use gobby_agents::watchdog_recovery::provider::SpawnedCapacityEpisode;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use gobby_sessions::tail_cursor::{TurnObservation, TurnObserver};
+use gobby_sessions::tail_cursor::{TurnObservation, TurnObserver, read_watchdog};
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead};
 use gobby_terminals::leases::{FocusObserver, Registry};
@@ -233,6 +234,29 @@ impl TurnProbe for TranscriptTurn {
             })
             .await
             .ok()?
+        })
+    }
+
+    fn capacity_current<'a>(
+        &'a self,
+        session: Uuid,
+        episode: &'a SpawnedCapacityEpisode<'_>,
+    ) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            let Some((source, Some(path))) = self.transcript(session).await else {
+                return false;
+            };
+            let path = Path::new(&path);
+            if source != "codex" || path != episode.transcript {
+                return false;
+            }
+            let folders = {
+                let config = self.config.borrow();
+                TranscriptFolders::new(&self.user_home, Some(&config))
+            };
+            read_watchdog(&folders, &source, path)
+                .await
+                .is_some_and(|snapshot| episode.matches(&snapshot))
         })
     }
 }
