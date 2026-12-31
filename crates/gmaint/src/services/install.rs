@@ -1,6 +1,6 @@
 //! Provision one managed datastore from the assets deployed by the operator CLI.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
@@ -13,7 +13,10 @@ use serde_yaml::{Mapping, Value};
 
 use crate::bootstrap_file;
 
-use super::{CancelSignal, Docker, Profile, Services, compose, environment, lock};
+use super::{
+    CancelSignal, Docker, DockerError, Invocation, Profile, ProviderEnvironment, Services, compose,
+    environment, lock,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub enum InstallTarget {
@@ -25,9 +28,61 @@ impl Services {
     /// Persists and applies the restart policy for the managed local stack.
     pub async fn set_restart_policy(
         &self,
-        _enabled: bool,
-        _cancel: &CancelSignal,
+        enabled: bool,
+        cancel: &CancelSignal,
     ) -> Result<(), String> {
+        let services = self.home.join("services");
+        let _lock = lock::acquire(
+            &self.home,
+            "managed-services restart policy",
+            self.limits.lock,
+            cancel,
+        )
+        .await?;
+        let home = HeldFolder::hold(&self.home).map_err(|error| error.to_string())?;
+        read_bootstrap(&home)?;
+        let directory = self.install_assets(&home, &services)?;
+        if cancel.is_cancelled() {
+            return Err("Interrupted before saving the managed restart policy".into());
+        }
+        compose::write_restart_policy(&directory, enabled)?;
+
+        let saved =
+            |cause: &str| format!("Restart policy was saved but could not be applied: {cause}");
+        let docker = Docker::find(&self.environment).ok_or_else(|| saved("Docker not found"))?;
+        let policy = if enabled { "unless-stopped" } else { "no" };
+        let output = docker
+            .run(Invocation {
+                context: "managed-services docker update",
+                args: [
+                    "update",
+                    "--restart",
+                    policy,
+                    "gobby-postgres",
+                    "services-falkordb-1",
+                    "services-qdrant-1",
+                ]
+                .map(OsString::from)
+                .to_vec(),
+                directory: &services,
+                environment: &self.environment,
+                overlay: ProviderEnvironment::new(),
+                limit: self.limits.stop,
+                cancel,
+            })
+            .await
+            .map_err(|error| match error {
+                DockerError::Protected(text) => saved(&text),
+                DockerError::TimedOut => saved("Docker update timed out"),
+                DockerError::Interrupted => saved("Docker update was interrupted"),
+                DockerError::Failed(error) => saved(&format!("Docker update failed: {error}")),
+            })?;
+        if output.code != 0 {
+            return Err(saved(&format!(
+                "Docker update exited with status {}",
+                output.code
+            )));
+        }
         Ok(())
     }
 
@@ -46,15 +101,8 @@ impl Services {
     ) -> Result<lock::ServicesLock, String> {
         self.check_install_docker().await?;
         let services = self.home.join("services");
-        if self.assets != services {
-            return Err(
-                "Managed install assets must be in the Gobby home services directory".into(),
-            );
-        }
         let home = HeldFolder::hold(&self.home).map_err(|error| error.to_string())?;
-        let directory = home
-            .folder(OsStr::new("services"))
-            .map_err(|error| error.to_string())?;
+        let directory = self.install_assets(&home, &services)?;
         let lock = lock::acquire(
             &self.home,
             "managed-services install",
@@ -118,6 +166,16 @@ impl Services {
             Some(reason) => Err(reason),
             None => Ok(()),
         }
+    }
+
+    fn install_assets(&self, home: &HeldFolder, services: &Path) -> Result<HeldFolder, String> {
+        if self.assets != services {
+            return Err(
+                "Managed install assets must be in the Gobby home services directory".into(),
+            );
+        }
+        home.folder(OsStr::new("services"))
+            .map_err(|error| error.to_string())
     }
 }
 
