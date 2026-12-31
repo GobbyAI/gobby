@@ -18,7 +18,7 @@ use super::gdaemon_exec::Gdaemon;
 use super::observations;
 use super::operator::{projects, tasks, OperatorClient, OperatorOutput};
 use super::plans;
-use super::rollback::python_repr;
+use super::root_options::{self, Invocation};
 use super::{
     comms, config, cron, cutover, datastores, health, hooks, hub_backup, lease, mcp_proxy, memory,
     pack, postgres, postgres_admin, postgres_backup, qdrant, restart, rollback, rules, schema,
@@ -141,17 +141,22 @@ pub fn dispatch(arguments: &[String]) -> i32 {
 
 /// Runs one operator command line.
 pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
-    let Some((verb, rest)) = arguments.split_first() else {
+    if arguments.is_empty() {
         return not_ported("without a command");
-    };
-    if verb.starts_with('-') {
-        let option = verb.split_once('=').map_or(verb.as_str(), |(name, _)| name);
-        return match option {
-            "--help" | "--version" | "--config" => not_ported(option),
-            _ => misused(&format!("No such option {}.", python_repr(option))),
-        };
     }
-    match verb.as_str() {
+    let Invocation {
+        verb,
+        arguments: rest,
+        config: config_file,
+    } = match root_options::parse(arguments, &context.cwd) {
+        Ok(invocation) => invocation,
+        Err(answer) => return answer,
+    };
+    // No verb reads another configuration file yet, and none may ignore the one it was given.
+    if config_file.is_some() && root_options::is_command(verb) {
+        return not_ported("--config");
+    }
+    match verb {
         "auth" => super::auth::run(rest, context).await,
         "config" => config::run(rest, context).await,
         "cutover" => cutover::run(rest, context).await,
@@ -198,7 +203,8 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
             Ok(client) => run_with_client(verb, rest, context, &client).await,
             Err(error) => OperatorOutput::from_error(error),
         },
-        _ => misused(&format!("No such command {}.", python_repr(verb))),
+        _ if root_options::is_command(verb) => not_ported(verb),
+        _ => root_options::unknown_command(verb),
     }
 }
 
@@ -233,18 +239,6 @@ pub(super) fn not_ported(command: &str) -> OperatorOutput {
     OperatorOutput {
         exit: 1,
         stderr: format!("Error: gobby {command} is not ported yet.\n"),
-        ..OperatorOutput::default()
-    }
-}
-
-/// Click's usage error for the top-level command.
-fn misused(message: &str) -> OperatorOutput {
-    OperatorOutput {
-        exit: 2,
-        stderr: format!(
-            "Usage: gobby [OPTIONS] COMMAND [ARGS]...\n\
-             Try 'gobby --help' for help.\n\nError: {message}\n"
-        ),
         ..OperatorOutput::default()
     }
 }

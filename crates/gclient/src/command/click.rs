@@ -169,11 +169,11 @@ impl Click<'_> {
     }
 }
 
-fn is_option(word: &str) -> bool {
+pub(crate) fn is_option(word: &str) -> bool {
     word.starts_with('-') && word != "-"
 }
 
-fn split_option(word: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_option(word: &str) -> (&str, Option<&str>) {
     if word.starts_with("--") {
         return word
             .split_once('=')
