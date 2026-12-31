@@ -198,6 +198,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `code_index.embedding_enabled` | `boolean` | `true` | — | live | public | Enable Qdrant vector embeddings for semantic search |
 | `code_index.enabled` | `boolean` | `true` | — | live | public | Enable code indexing via tree-sitter AST parsing |
 | `code_index.graph_enabled` | `boolean` | `true` | — | live | public | Enable FalkorDB call/import graph |
+| `code_index.grep_statement_timeout_ms` | `integer` | `10000` | ≥ `1`, ≤ `2147483647` | live | public | PostgreSQL statement timeout in milliseconds for gcode grep |
 | `code_index.maintenance_index_timeout_seconds` | `integer` | `900` | ≥ `1` | live | public | Timeout for each lightweight maintenance gcode index command |
 | `code_index.maintenance_interval_seconds` | `integer` | `3600` | ≥ `1` | live | public | Lightweight background reindex interval in seconds |
 | `code_index.maintenance_log_file` | `string` | `"~/.gobby/logs/code-index-maintenance.log"` | — | live | public | Dedicated rotating log file for code-index prune and nightly maintenance |
@@ -305,7 +306,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `database_concurrency.coverage_max_concurrency` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Concurrent plan coverage evaluations, or 'auto' for CPU sizing. |
 | `database_concurrency.executor_max_workers` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Blocking database worker count, or 'auto' for CPU sizing. |
-| `database_concurrency.native_pool_max_size` | `string` or `integer` | `auto` | `auto` or at least `2` within the native budget | restart_required | public | Native serving pool maximum, or `auto` for the rest of the native budget. |
+| `database_concurrency.native_pool_max_size` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Native serving pool maximum, or 'auto' for the rest of the native budget. |
 | `database_concurrency.native_pool_share` | `integer` | `2` | ≥ `2`, ≤ `4294967295` | restart_required | public | Ceiling for each native control pool and basis of the native budget. |
 | `database_concurrency.pool_max_size` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Runtime PostgreSQL pool maximum, or 'auto' for capacity sizing. |
 | `database_concurrency.pool_recycle_timeout_ms` | `integer` | `1000` | ≥ `1` | restart_required | public | Milliseconds a returned pool connection may spend resetting before discard. |
