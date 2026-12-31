@@ -271,7 +271,7 @@ fn fixture_with_timeout(
             .insert("HOME".into(), home.into_os_string());
         let guard = std::env::var_os("GOBBY_TEST_AGY_ACP_GHOOK")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/bin/true"));
+            .expect("nextest AGY guard fixture");
         ConfiguredAcpHost::new_agy(config, guard, Duration::from_secs(30))
     } else {
         ConfiguredAcpHost::new(config)

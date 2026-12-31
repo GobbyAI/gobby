@@ -36,7 +36,7 @@ printf 'GOBBY_TEST_AGY_ACP_GHOOK=%s\n' "$exe" >> "$NEXTEST_ENV"
 ''']
 
 [[profile.default.scripts]]
-filter = 'package(gobby-chat) & test(/^hosts::tests::acp::native::agy::agy_(managed_hook|refused_rewrite|unrelated_next_prompt)/)'
+filter = 'package(gobby-chat) & test(/^hosts::tests::acp::native::agy(::|_)/)'
 setup = 'gchat-agy-guard'
 
 [[profile.default.scripts]]
