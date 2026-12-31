@@ -467,6 +467,8 @@ async fn the_run_list_still_answers_through_the_family() -> TestResult {
 }
 
 const OPERATOR_RUNS: &str = "/api/agents/operator/runs";
+const OPERATOR_RUN_DETAIL: &str = "/api/agents/operator/run-detail";
+const OPERATOR_RUN_STATS: &str = "/api/agents/operator/run-stats";
 
 #[test]
 fn the_cli_projection_has_an_exact_get_claim() {
@@ -606,5 +608,100 @@ async fn cli_running_rows_honor_the_cli_limit_and_order() -> TestResult {
     let (status, body) = fixture.get(&format!("{OPERATOR_RUNS}?limit=-1")).await?;
     assert!(status.is_server_error(), "{status}: {body}");
     assert!(body.get("runs").is_none(), "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_run_detail_resolves_exact_literal_missing_and_ambiguous_references() -> TestResult {
+    let fixture = Fixture::open(1).await?;
+    let uri = format!("{OPERATOR_RUN_DETAIL}?run_ref=%20{LATE}%20");
+    let (status, body) = fixture.get(&uri).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["run"]["id"], LATE.to_string());
+    assert_eq!(body["run"]["parent_session_id"], DEAD.to_string());
+    assert_eq!(body["run"]["prompt"], "running-prompt");
+    assert_eq!(
+        body["run"]["sandbox"]["violations"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    let id = Uuid::from_u128(EXTRA_BASE).to_string();
+    let prefix = id.strip_suffix('8').expect("fixture run ends in 8");
+    let (status, body) = fixture
+        .get(&format!("{OPERATOR_RUN_DETAIL}?run_ref={prefix}"))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["run"]["id"], id);
+
+    for (reference, expected) in [
+        ("%20", StatusCode::BAD_REQUEST),
+        ("nonexistent", StatusCode::NOT_FOUND),
+        ("%25", StatusCode::NOT_FOUND),
+        ("%5F", StatusCode::NOT_FOUND),
+        ("%5C", StatusCode::NOT_FOUND),
+    ] {
+        let (status, body) = fixture
+            .get(&format!("{OPERATOR_RUN_DETAIL}?run_ref={reference}"))
+            .await?;
+        assert_eq!(status, expected, "{reference}: {body}");
+        assert!(body.get("run").is_none(), "{body}");
+        assert!(body.get("matches").is_none(), "{body}");
+    }
+
+    let (status, body) = fixture
+        .get(&format!("{OPERATOR_RUN_DETAIL}?run_ref=00000000"))
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let matches = body["matches"].as_array().expect("bounded matches");
+    assert_eq!(matches.len(), 5);
+    assert!(
+        matches
+            .iter()
+            .all(|value| value.as_str().is_some_and(|id| Uuid::parse_str(id).is_ok()))
+    );
+    assert!(body.get("run").is_none(), "{body}");
+    assert!(!body.to_string().contains("running-prompt"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_run_stats_count_unenumerated_statuses_and_use_the_stored_parent() -> TestResult {
+    let fixture = Fixture::open(0).await?;
+    let (status, body) = fixture.get(OPERATOR_RUN_STATS).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 7);
+    assert_eq!(body["running"], 2);
+    assert_eq!(body["pending"], 1);
+    assert_eq!(body["success"], 1);
+    assert_eq!(body["error"], 1);
+    assert_eq!(body["timeout"], 0);
+    assert_eq!(body["cancelled"], 1);
+
+    let uri = format!("{OPERATOR_RUN_STATS}?session_id={PARENT}");
+    let (status, body) = fixture.get(&uri).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 6);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_run_detail_and_stats_refuse_browser_callers_before_reading_parameters() -> TestResult {
+    let fixture = Fixture::open(0).await?;
+    let browser = Admission::Admitted(Caller::Browser {
+        user_id: OWNER.to_string(),
+    });
+    for path in [
+        format!("{OPERATOR_RUN_DETAIL}?run_ref=00000000"),
+        format!("{OPERATOR_RUN_STATS}?session_id=invalid"),
+    ] {
+        let (status, body) = fixture.get_as(&path, browser.clone()).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "operator_required");
+        assert!(body.get("matches").is_none());
+        assert!(body.get("run").is_none());
+        assert!(body.get("total").is_none());
+    }
     Ok(())
 }

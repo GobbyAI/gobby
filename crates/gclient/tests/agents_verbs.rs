@@ -10,6 +10,10 @@ const MISSING: &str = "/api/agents/definitions/synthetic-unknown";
 const DEFINITION_ID: &str = "a3110000-0000-4000-8000-000000000002";
 const PROJECT_ID: &str = "00000000-0000-4000-8000-000000000e2e";
 const RUNS: &str = "/api/agents/operator/runs";
+const RUN_DETAIL: &str = "/api/agents/operator/run-detail";
+const RUN_STATS: &str = "/api/agents/operator/run-stats";
+const EXACT_RUN: &str = "a3110000-0000-4000-8000-000000000002";
+const MISSING_RUN: &str = "a3110000-0000-4000-8000-000000000099";
 const SESSION_LOOKUP: &str = "/api/mcp/gobby-sessions/tools/get_session";
 const SPAWN: &str = "/api/mcp/gobby-agents/tools/spawn_agent";
 const RUN_MASKS: [(&str, &str); 4] = [
@@ -283,6 +287,181 @@ async fn runs_list_resolves_the_parent_and_prints_the_frozen_full_projection() {
     assert_eq!(query.len(), 2);
     assert_eq!(query.get("session_id").map(AsRef::as_ref), Some(parent));
     assert_eq!(query.get("limit").map(AsRef::as_ref), Some("20"));
+}
+
+#[tokio::test]
+async fn run_show_and_status_use_exact_lookup_and_preserve_their_own_output() {
+    let detail = golden("runs_show_seeded");
+    let masks = [
+        ("@uuid:1@", EXACT_RUN),
+        RUN_MASKS[1],
+        RUN_MASKS[2],
+        RUN_MASKS[3],
+    ];
+    let unmasked = masks
+        .iter()
+        .fold(detail.response.stdout, |text, (mask, value)| {
+            text.replace(*mask, value)
+        });
+    let mut row: Value = serde_json::from_str(&unmasked).expect("recorded run detail");
+    row.as_object_mut().expect("run object").sort_keys();
+    for (name, reference, status, body) in [
+        ("runs_show_seeded", EXACT_RUN, 200, json!({"run": row})),
+        ("status_seeded", EXACT_RUN, 200, json!({"run": row})),
+        (
+            "runs_show_unknown",
+            MISSING_RUN,
+            404,
+            json!({"error": "Agent run not found"}),
+        ),
+        (
+            "status_unknown",
+            MISSING_RUN,
+            404,
+            json!({"error": "Agent run not found"}),
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let daemon = MockDaemon::start("fixture-token").await;
+        fake_bootstrap(home.path());
+        daemon.enqueue("GET", RUN_DETAIL, status, body);
+        let case = golden(name);
+        let output =
+            operator_dispatch::run(&case.invocation.argv, &context(home.path(), &daemon)).await;
+        let stdout = masks.iter().fold(output.stdout, |text, (mask, value)| {
+            text.replace(*value, mask)
+        });
+        let stderr = output.stderr.replace(reference, "@uuid:1@");
+        case.assert_output(output.exit, &stdout, &stderr);
+        let requests = daemon.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(
+            requests[0].target,
+            format!("{RUN_DETAIL}?run_ref={reference}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn run_status_prints_ambiguous_ids_and_refuses_empty_references_locally() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let context = context(home.path(), &daemon);
+    let mut args = ["agents", "status", "  "].map(str::to_owned);
+    let output = operator_dispatch::run(&args, &context).await;
+    assert_eq!(output.exit, 1);
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        "Error: Agent run reference cannot be empty\n"
+    );
+    assert_eq!(daemon.http_request_count(), 0);
+
+    fake_bootstrap(home.path());
+    let second = RUN_MASKS[0].1;
+    daemon.enqueue(
+        "GET",
+        RUN_DETAIL,
+        409,
+        json!({"matches": [EXACT_RUN, second]}),
+    );
+    args[2] = "a311".to_owned();
+    let output = operator_dispatch::run(&args, &context).await;
+    assert_eq!(output.exit, 1);
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        format!("Ambiguous agent run reference 'a311' matches:\n  {EXACT_RUN}\n  {second}\nError: Ambiguous agent run reference: a311\n")
+    );
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, format!("{RUN_DETAIL}?run_ref=a311"));
+}
+
+#[tokio::test]
+async fn stats_resolve_the_parent_and_preserve_the_global_success_rate_denominator() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    fake_bootstrap(home.path());
+    let context = context(home.path(), &daemon);
+    let parent = RUN_MASKS[1].1;
+    daemon.enqueue(
+        "POST",
+        SESSION_LOOKUP,
+        200,
+        json!({
+            "success": true, "result": {"found": true, "id": parent},
+        }),
+    );
+    daemon.enqueue("GET", RUN_STATS, 200, json!({"total": 1}));
+    let case = golden("stats_seeded");
+    let output = operator_dispatch::run(&case.invocation.argv, &context).await;
+    case.assert_output(output.exit, &output.stdout, &output.stderr);
+
+    daemon.enqueue(
+        "GET",
+        RUN_STATS,
+        200,
+        json!({
+            "total": 3, "success": 1, "running": 0, "pending": 1,
+            "error": 0, "timeout": 0, "cancelled": 0,
+        }),
+    );
+    let args = ["agents".to_owned(), "stats".to_owned()];
+    let output = operator_dispatch::run(&args, &context).await;
+    assert_eq!(output.exit, 0);
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        concat!(
+            "Agent Run Statistics:\n",
+            "  Total Runs: 3\n",
+            "  Running: 0\n",
+            "  Pending: 1\n",
+            "  Success: 1\n",
+            "  Error: 0\n",
+            "  Timeout: 0\n",
+            "  Cancelled: 0\n",
+            "\n  Success Rate: 33.3%\n",
+        )
+    );
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].target, SESSION_LOOKUP);
+    assert_eq!(requests[0].body, Some(json!({"session_id": parent})));
+    assert_eq!(
+        requests[1].target,
+        format!("{RUN_STATS}?session_id={parent}")
+    );
+    assert_eq!(requests[2].target, RUN_STATS);
+
+    daemon.enqueue(
+        "GET",
+        RUN_STATS,
+        200,
+        json!({
+            "total": 0, "success": null, "running": null, "pending": null,
+            "error": null, "timeout": null, "cancelled": null,
+        }),
+    );
+    let output = operator_dispatch::run(&args, &context).await;
+    assert_eq!(output.exit, 0);
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        concat!(
+            "Agent Run Statistics:\n",
+            "  Total Runs: 0\n",
+            "  Running: None\n",
+            "  Pending: None\n",
+            "  Success: None\n",
+            "  Error: None\n",
+            "  Timeout: None\n",
+            "  Cancelled: None\n",
+        )
+    );
 }
 
 #[tokio::test]
