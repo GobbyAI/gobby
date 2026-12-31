@@ -193,6 +193,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "unpack" => pack::run_unpack(rest, context).await,
         "variables" => super::variables::run(rest, context).await,
         "wakes" => super::wakes::run(rest, context).await,
+        "webhooks" => super::webhooks::run(rest, context).await,
         "worktrees" => worktrees::run(rest, context).await,
         "comms" | "cron" | "memory" | "plans" | "projects" | "rules" | "sessions" | "tasks" => {
             match context.client() {

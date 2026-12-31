@@ -38,6 +38,9 @@ mod embeddings_verbs;
 #[path = "hooks_run_operator.rs"]
 mod hooks_run_operator;
 
+#[path = "webhook_verbs.rs"]
+mod webhook_verbs;
+
 #[path = "feedback_verbs.rs"]
 mod feedback_verbs;
 
