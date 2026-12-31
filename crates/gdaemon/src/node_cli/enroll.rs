@@ -175,7 +175,13 @@ async fn verified(
         "the hub refused enrollment (HTTP {}).",
         status.as_u16()
     );
-    let bytes = read_reply(response, max_response_bytes).await?;
+    let bytes = read_reply(response, max_response_bytes)
+        .await
+        .with_context(|| {
+            format!(
+                "the hub may have minted an API key. Review recently minted keys in {KEY_CLEANUP}"
+            )
+        })?;
     let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
     verified_body(&body, machine_id, prior)
 }
