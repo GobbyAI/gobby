@@ -290,7 +290,9 @@ fn mutation_corpus_cleanup_executes_the_acknowledged_sweep() -> Result<()> {
             extensions,
         });
         let family = AgentsFamily::new();
-        <AgentsFamily as RouteFamily<()>>::start(&family, &context).await?;
+        <AgentsFamily as RouteFamily<()>>::start(&family, &context)
+            .await
+            .map_err(|error| anyhow::anyhow!("start agent family for sweep fixture: {error:?}"))?;
         let recording: Value = serde_json::from_str(include_str!(
             "../../../tests/contracts/v3/agents_http_cleanup_nothing_stale.json"
         ))?;
