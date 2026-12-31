@@ -17,6 +17,7 @@ use super::service_inventory::{
     LIFESPAN_START_ORDER, LifespanEntry, SERVICE_START_ORDER, StartEntry,
 };
 use crate::agent_tools::coordination_wait::WaitsOwner;
+use crate::hook_handoff_delivery::ProductionHandoff;
 use crate::mcp::registry_hook::ServeMemory;
 use crate::periodic::{GroupSpec, SegmentSpec, natives, steps};
 
@@ -86,6 +87,17 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
             )
         },
     },
+    // Only a processor composed with the native terminal owner registers this step.
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::DeadHandoffResume)],
+        family: "hooks",
+        cut: |ctx| {
+            matches!(
+                ctx.extension::<ProcessorOwner>().as_deref(),
+                Some(ProcessorOwner::Native(_))
+            ) && ctx.extension::<ProductionHandoff>().is_some()
+        },
+    },
     OwnerRow {
         keys: &[OwnerKey::Start(StartEntry::CoordinationWaits)],
         family: "agents",
@@ -116,6 +128,13 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         )],
         family: "agents",
         cut: crate::completion_delivery::native::cut_active,
+    },
+    // Dormant (#27256): the worker reaps orphaned runners and leftover sandbox roots until the
+    // agents cut activates the registered native step.
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::SandboxReaping)],
+        family: "agents",
+        cut: |_| false,
     },
     OwnerRow {
         keys: &[OwnerKey::Recovery(RecoverySlot::PipelineRecovery)],

@@ -612,6 +612,16 @@ fn confined_rest_calls_refuse_before_body_or_outbound_work() {
                 Req::per_tool(NATIVE, "native_tool", json!({})).build(),
             ),
             (
+                "plan coverage snapshot",
+                &state,
+                Req::per_tool(
+                    "gobby-plans",
+                    "get_coverage_snapshot",
+                    json!({"project_id": CALLER_PROJECT}),
+                )
+                .build(),
+            ),
+            (
                 "proxy call",
                 &state,
                 Req::call(REMOTE, "remote_tool", json!({})).build(),

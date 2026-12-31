@@ -769,6 +769,7 @@ impl PendingSidebar {
 #[derive(Debug, Default)]
 pub(super) struct SidebarStamps {
     last: u64,
+    pub(super) project_scope_changed_at: u64,
     pub(super) projects: u64,
     pub(super) project_rows: HashMap<String, u64>,
     pub(super) sessions: HashMap<String, u64>,

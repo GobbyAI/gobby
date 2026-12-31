@@ -41,12 +41,12 @@ use tokio::sync::{Mutex, Notify};
 
 pub struct NodeAgents {
     pub home: PathBuf,
-    pub state: Mutex<AgentState>,
+    pub state: std::sync::Arc<Mutex<AgentState>>,
     pub changed: Notify,
     /// Serializes node reports, so a slower report never posts after a newer one.
     pub report_lock: Mutex<()>,
-    /// Checkout roots the hub has accepted from this node. A root is added only after a 2xx.
-    pub registered: Mutex<std::collections::BTreeSet<PathBuf>>,
+    /// Checkout roots and project IDs the hub has accepted from this node.
+    pub registered: Mutex<std::collections::BTreeMap<PathBuf, uuid::Uuid>>,
     /// Checkout roots with a registration in flight. The flag records a hook that arrived during it.
     pub checkout_attempts: Mutex<std::collections::BTreeMap<PathBuf, bool>>,
     /// The node's services, set once they exist. Background delivery reaches the hub relay here.
@@ -82,7 +82,7 @@ impl NodeAgents {
         state.commit(home, &changed)?;
         Ok(Self {
             home: home.to_owned(),
-            state: Mutex::new(state),
+            state: std::sync::Arc::new(Mutex::new(state)),
             changed,
             report_lock: Mutex::new(()),
             registered: Mutex::default(),

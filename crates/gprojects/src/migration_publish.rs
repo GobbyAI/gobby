@@ -77,6 +77,10 @@ impl Directory {
         &self.0.path
     }
 
+    pub(super) fn file(&self) -> &File {
+        &self.0.file
+    }
+
     fn within(&self, ancestor: &Directory) -> Result<bool> {
         let ancestor = identity(&ancestor.0.file.metadata()?);
         let mut current = self;

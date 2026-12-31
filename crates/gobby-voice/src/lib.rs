@@ -35,6 +35,7 @@ pub mod stt;
 pub mod text;
 mod vocab;
 pub mod ws;
+pub mod ws_models;
 
 pub use api::VoiceService;
 pub use compose::VoiceSttProbe;

@@ -1,4 +1,4 @@
-//! Tests-first interface for an exact shared Codex seat.
+//! Dormant reader and checked effects for an exact shared Codex seat.
 
 use chrono::{DateTime, Utc};
 use gobby_core::{postgres_pool::Transaction, session_variables::SessionVariableMutation};
@@ -12,6 +12,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{Monitor, TerminalProbe};
+
+pub(crate) mod binding;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexThreadSeatRead {
@@ -27,7 +29,7 @@ pub(crate) enum CodexThreadSeatLookup {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CodexConnectionGeneration(pub(super) Uuid);
+pub(crate) struct CodexConnectionGeneration(pub(crate) Uuid);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum CodexWorkerEvidence {
@@ -81,11 +83,11 @@ enum BindingEvidence {
     Bound(Box<CodexThreadSeatSnapshot>),
 }
 
-struct ProviderRead {
-    generation: CodexConnectionGeneration,
-    thread_id: String,
-    ephemeral: Option<bool>,
-    state: CodexThreadState,
+pub(crate) struct ProviderRead {
+    pub(crate) generation: CodexConnectionGeneration,
+    pub(crate) thread_id: String,
+    pub(crate) ephemeral: Option<bool>,
+    pub(crate) state: CodexThreadState,
 }
 
 fn lookup(
@@ -285,5 +287,6 @@ async fn lock_current_seat(
         .is_some())
 }
 
+#[cfg(test)]
 #[path = "codex_shared/tests.rs"]
 mod tests;

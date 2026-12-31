@@ -144,3 +144,7 @@ path = "tests/expansion_output.rs"
 [[test]]
 name = "plan_file_platform"
 path = "tests/plan_file_platform.rs"
+
+[[test]]
+name = "workspace_registration"
+path = "tests/workspace_registration.rs"

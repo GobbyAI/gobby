@@ -136,7 +136,7 @@ fn operator_ready_filters_priority_and_type_before_paging() -> Result<()> {
                 acquire_timeout: Duration::from_secs(2),
             },
         )?);
-        let mut router = gobby_tasks::operator_list::router::<()>(pool);
+        let mut router = gobby_tasks::operator_list::router::<()>(pool, "test-machine");
         let request = Request::builder()
             .method(Method::POST)
             .uri("/api/operator/tasks/list")

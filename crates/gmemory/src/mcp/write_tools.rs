@@ -95,7 +95,7 @@ pub(crate) async fn invoke(
     policy: MemoryWritePolicy,
     before_write: Option<&BeforeMemoryWrite<'_>>,
 ) -> Value {
-    let mut scope = match ToolScope::of_write(context) {
+    let mut scope = match ToolScope::of_with_run(context) {
         Ok(scope) => scope,
         Err(refusal) => return refusal,
     };

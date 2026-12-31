@@ -35,10 +35,11 @@ async fn register(node: &NodeServices, cwd: &Path) -> Result<()> {
     else {
         return Ok(());
     };
+    let project = uuid::Uuid::parse_str(&project_id)?;
     {
         // Lock order: attempts, then registered. A success updates both under the attempts lock.
         let mut attempts = agents.checkout_attempts.lock().await;
-        if agents.registered.lock().await.contains(&root) {
+        if agents.registered.lock().await.contains_key(&root) {
             return Ok(());
         }
         if let Some(retry) = attempts.get_mut(&root) {
@@ -56,7 +57,7 @@ async fn register(node: &NodeServices, cwd: &Path) -> Result<()> {
         }
         attempts.remove(&root);
         if outcome.is_ok() {
-            agents.registered.lock().await.insert(root);
+            agents.registered.lock().await.insert(root, project);
         }
         return outcome;
     }

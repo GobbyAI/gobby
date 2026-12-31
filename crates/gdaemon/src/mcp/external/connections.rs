@@ -10,16 +10,25 @@ use super::*;
 
 impl ExternalBackend {
     /// Keeps whether a server's last preparation lacked a secret or an authorization.
-    pub(super) fn note_configuration(&self, server: Uuid, missing: bool) {
+    pub(super) fn note_configuration(&self, server: Uuid, missing: Option<&[String]>) {
         let mut unconfigured = self
             .unconfigured
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if missing {
-            unconfigured.insert(server);
+        if let Some(missing) = missing {
+            unconfigured.insert(server, missing.to_vec());
         } else {
             unconfigured.remove(&server);
         }
+    }
+
+    pub(in crate::mcp) fn missing_secrets(&self, server: Uuid) -> Vec<String> {
+        self.unconfigured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&server)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -42,7 +51,7 @@ impl ExternalMcpStatus for ExternalBackend {
             .unconfigured
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .iter()
+            .keys()
         {
             connections.entry(*server).or_default().needs_configuration = true;
         }

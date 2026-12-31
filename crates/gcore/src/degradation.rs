@@ -105,6 +105,28 @@ pub fn redact_database_url(database_url: &str) -> String {
     printable_postgres_uri(database_url.trim()).unwrap_or_else(|| REDACTED_DATABASE_URL.into())
 }
 
+/// Remove the configured database URL and its encoded and decoded password from diagnostics.
+pub fn redact_database_diagnostic(text: &str, database_url: &str) -> String {
+    if database_url.is_empty() {
+        return text.to_owned();
+    }
+    let mut safe = text.replace(database_url, REDACTED_DATABASE_URL);
+    let Ok(url) = url::Url::parse(database_url) else {
+        return safe;
+    };
+    let Some(encoded) = url.password().filter(|password| !password.is_empty()) else {
+        return safe;
+    };
+    let decoded = percent_encoding::percent_decode_str(encoded).decode_utf8_lossy();
+    let mut passwords = [encoded, decoded.as_ref()];
+    passwords.sort_by_key(|password| std::cmp::Reverse(password.len()));
+    safe = safe.replace(passwords[0], "<redacted credential>");
+    if passwords[0] != passwords[1] && !passwords[1].is_empty() {
+        safe = safe.replace(passwords[1], "<redacted credential>");
+    }
+    safe
+}
+
 /// Two token forms that only this side redacts, then the secret patterns of
 /// `src/gobby/utils/terminal_output.py` in Python's order: specific secrets first, then
 /// generic key/value assignments. The home rewrite runs after them.

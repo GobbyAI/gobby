@@ -1,4 +1,5 @@
-use super::{BarrierClassifier, HookRecoveryPool};
+use super::BarrierClassifier;
+use crate::native_pools::ActiveLeasePool;
 use gobby_core::family::{FamilyContext, lifecycle::SpawnKind};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::recovery_step::{DrainFields, NativeRecoveryStep, StepInput};
@@ -20,7 +21,7 @@ fn unused_pool() -> Arc<Pool> {
 
 #[tokio::test]
 async fn classifier_follows_the_published_lease_pool_and_refuses_between_lifetimes() {
-    let slot = Arc::new(HookRecoveryPool::default());
+    let slot = Arc::new(ActiveLeasePool::default());
     let classifier = BarrierClassifier(Arc::clone(&slot));
     let first = unused_pool();
     let binding = slot.bind(Arc::clone(&first));

@@ -2,14 +2,13 @@
 
 #[cfg(unix)]
 mod srt;
-#[cfg(all(test, unix))]
-use srt::sensitive_write_roots;
 #[cfg(unix)]
 pub(super) use srt::{
     ResolvedPaths, assert_credential_read_contract, canonical_paths, compute,
     credential_read_roots, provider_credential_read_exceptions, which,
 };
 
+#[cfg(unix)]
 use anyhow::{Result, bail};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -221,7 +220,28 @@ pub(super) fn sensitive_roots(
     deny_paths(roots.iter().map(|root| text(root)), None, home)
 }
 
+/// `sensitive_write_roots`: credential and daemon-state roots no write grant may override.
+pub(super) fn sensitive_write_roots(
+    gobby: &Path,
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    hub: &[PathBuf],
+    operator_bootstrap: Option<&Path>,
+) -> Vec<String> {
+    let mut roots = vec![
+        home.join(".ssh"),
+        home.join(".aws"),
+        home.join(".gnupg"),
+        home.join(".kube"),
+        home.join(".config").join("gcloud"),
+    ];
+    roots.extend(credential_roots(gobby, hub, operator_bootstrap));
+    roots.extend(private_srt_socket_roots(gobby, env));
+    deny_paths(roots.iter().map(|root| text(root)), None, home)
+}
+
 /// `assert_sensitive_path_contract`: reject a grant that exposes a sensitive root.
+#[cfg(unix)]
 pub(super) fn assert_sensitive_path_contract(
     allow_lists: &[&[String]],
     gobby: &Path,
@@ -249,19 +269,10 @@ pub(super) fn assert_sensitive_path_contract(
     .map(PathBuf::from)
     .collect();
     for allowed_text in allow_lists.iter().flat_map(|list| list.iter()) {
-        #[cfg(unix)]
         let allowed = resolve_nonstrict(Path::new(&subtree_prefix(allowed_text)));
-        #[cfg(unix)]
         let is_glob = allowed_text.contains(['*', '?', '[', '{']);
-        // Only the Unix policy compiler accepts glob grants. The other caller
-        // supplies canonical directories, which may have a Windows verbatim prefix.
-        #[cfg(not(unix))]
-        let (allowed, is_glob) = (resolve_nonstrict(Path::new(allowed_text)), false);
         for sensitive in &protected {
-            #[cfg(unix)]
             let contains_sensitive = super::grant_glob::reaches(allowed_text, sensitive);
-            #[cfg(not(unix))]
-            let contains_sensitive = sensitive.starts_with(&allowed);
             let exposes = contains_sensitive
                 || ((is_glob
                     || grant_cache.contains(sensitive)

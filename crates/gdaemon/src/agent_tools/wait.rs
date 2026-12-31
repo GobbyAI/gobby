@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 mod agent;
+mod live_tail;
 mod output;
 mod scope;
 
@@ -47,6 +48,11 @@ pub(super) struct TerminalRuntime {
 }
 
 impl TerminalRuntime {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn native(&self) -> Option<Arc<crate::run_terminal::RunTerminals>> {
+        self.runtime.clone()
+    }
+
     pub(super) fn new(pool: &Arc<Pool>, services: &Extensions) -> Self {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -75,7 +81,7 @@ impl TerminalRuntime {
         }
     }
 
-    fn available(&self) -> bool {
+    pub(super) fn available(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return self.runtime.is_some();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]

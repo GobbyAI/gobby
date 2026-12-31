@@ -397,7 +397,12 @@ impl ChatSpeech for CompletionProbe {
         Box::pin(async {})
     }
 
-    fn final_reply<'a>(&'a self, _: &'a str, _: &'a str, text: &'a str) -> BoxFut<'a, ()> {
+    fn final_reply<'a>(
+        &'a self,
+        _: &'a crate::ws_turn::TurnIdentity,
+        _: &'a str,
+        text: &'a str,
+    ) -> BoxFut<'a, ()> {
         Box::pin(async move {
             self.speech_entered.notify_one();
             self.release_speech.notified().await;

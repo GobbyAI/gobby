@@ -45,6 +45,23 @@ pub(crate) async fn catalog(hub: &Hub) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Store one config row at the current revision and return that revision.
+async fn store_config(hub: &Hub, key: &str, value: Value) -> anyhow::Result<i64> {
+    let row = hub
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "INSERT INTO config_store (key, value, revision)
+             SELECT $1, $2, revision FROM config_state WHERE id IS TRUE
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, revision = EXCLUDED.revision
+             RETURNING revision",
+            &[&key, &value.to_string()],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
 pub(crate) struct Vectors {
     base: String,
     pub(crate) embeddings: Arc<Mutex<Vec<Value>>>,
@@ -121,6 +138,13 @@ impl Vectors {
         &self,
         hub: &Hub,
     ) -> anyhow::Result<(ConfigEpoch, Extensions)> {
+        for (key, value) in [
+            ("ai.embeddings.api_base", json!(format!("{}/v1", self.base))),
+            ("ai.embeddings.model", json!("discovery-fixture")),
+            ("ai.embeddings.dim", json!(3)),
+        ] {
+            store_config(hub, key, value).await?;
+        }
         let snapshot = EmbeddingGenerationSnapshot::read(&hub.pool).await?;
         let binding = serving_binding(
             &snapshot,
@@ -390,6 +414,47 @@ fn discovery_returns_an_empty_read_without_promising_a_fill() -> anyhow::Result<
                 "success": true, "query": "missing tool", "results": [], "total_results": 0
             }))
         );
+        assert!(fixture.log.relays().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn discovery_search_outlives_config_writes_until_the_model_changes() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        catalog(&hub).await?;
+        let vectors = Vectors::new(vec![hit(POINT, LOCAL, "shared", "inspect", 0.8)]).await?;
+        let (epoch, extensions) = vectors.context_parts(&hub).await?;
+        let fixture = Fixture::new(&hub).await;
+        let home = tempfile::tempdir()?;
+        let search = Req::post(SEARCH, &json!({"query": "inspect"})).agent();
+        for (key, value, found) in [
+            ("logging.level", "debug", 1),
+            ("ai.embeddings.model", "fixture-next-model", 0),
+        ] {
+            hub.pool
+                .get()
+                .await?
+                .execute(
+                    "UPDATE config_state SET revision = revision + 1 WHERE id IS TRUE",
+                    &[],
+                )
+                .await?;
+            let mut epoch = epoch.clone();
+            epoch.revision = store_config(&hub, key, json!(value)).await?;
+            let mut handles = ContextHandles::new(None, epoch);
+            handles.serve_pool = Some(Arc::clone(&hub.pool));
+            handles.home = home.path().to_owned();
+            let context = handles
+                .install(extensions.clone(), GatewayMount::Native, no_node_name())
+                .await;
+            let active = fixture.discovery_door_with_context(Some(context));
+            let matches = send(&active, &search).await;
+            assert_eq!(matches.status, 200);
+            assert_eq!(matches.body["total_results"], found, "{key}");
+        }
+        assert_eq!(vectors.searches.lock().expect("observed searches").len(), 1);
         assert!(fixture.log.relays().is_empty());
         Ok(())
     })

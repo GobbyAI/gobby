@@ -24,6 +24,10 @@ use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use super::chat_backend::{ChatComms, turn_content, while_typing};
+use super::chat_comms::TelegramReplyVoice;
+pub use super::chat_comms::{
+    TelegramReplySpeech, TelegramReplySpeechError, TelegramVoiceDelivery, TelegramVoiceNote,
+};
 use super::chat_transport::ChatReplyTransport;
 use super::inbound_store::PERSONAL_PROJECT;
 use crate::front_door::sessions::current_chat_policy;
@@ -48,6 +52,7 @@ pub struct ChatSessionParts {
 
 /// One chat for each comms session, found again until the daemon stops.
 pub struct ChatSessionBackend {
+    telegram_voice: Option<Arc<TelegramReplyVoice>>,
     parts: ChatSessionParts,
     conversations: Mutex<HashMap<Uuid, Arc<Conversation>>>,
 }
@@ -108,9 +113,20 @@ struct Refused(String);
 impl ChatSessionBackend {
     pub fn new(parts: ChatSessionParts) -> Self {
         Self {
+            telegram_voice: None,
             parts,
             conversations: Mutex::default(),
         }
+    }
+
+    /// Supplies the speech and attachment ports for completed Telegram replies.
+    pub fn with_telegram_speech(
+        mut self,
+        speech: Arc<dyn TelegramReplySpeech>,
+        delivery: Arc<dyn TelegramVoiceDelivery>,
+    ) -> Self {
+        self.telegram_voice = Some(Arc::new(TelegramReplyVoice::new(speech, delivery)));
+        self
     }
 
     fn conversations(&self) -> MutexGuard<'_, HashMap<Uuid, Arc<Conversation>>> {
@@ -132,10 +148,10 @@ impl ChatSessionBackend {
         let parts = &self.parts;
         let capture =
             FenceCapture::current_for(&parts.pool).unwrap_or_else(|| parts.pool.capture_fence());
-        let transport = Arc::new(ChatReplyTransport::new(
-            Arc::clone(&parts.comms),
-            context.clone(),
-        ));
+        let transport = Arc::new(
+            ChatReplyTransport::new(Arc::clone(&parts.comms), context.clone())
+                .with_telegram_voice(self.telegram_voice.clone()),
+        );
         let (holder, held) = watch::channel(());
         let sink: Arc<dyn WsSender> = Arc::new(TurnSink {
             transport: Arc::clone(&transport),

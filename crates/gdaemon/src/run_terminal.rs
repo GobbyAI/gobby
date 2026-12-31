@@ -337,10 +337,28 @@ pub(crate) async fn settled_snapshot(
     max_bytes: usize,
     max_lines: usize,
 ) -> Result<Snapshot, ControlError> {
+    settled_snapshot_in(
+        control,
+        host_terminal_id,
+        SNAPSHOT_MODE,
+        max_bytes,
+        max_lines,
+    )
+    .await
+}
+
+/// [`settled_snapshot`] in the named host mode.
+pub(crate) async fn settled_snapshot_in(
+    control: &mut dyn RunHostControl,
+    host_terminal_id: &str,
+    mode: &str,
+    max_bytes: usize,
+    max_lines: usize,
+) -> Result<Snapshot, ControlError> {
     let mut attempt = 1;
     loop {
         match control
-            .snapshot(host_terminal_id, SNAPSHOT_MODE, max_bytes, max_lines)
+            .snapshot(host_terminal_id, mode, max_bytes, max_lines)
             .await
         {
             Err(ControlError::Host { error, .. })
@@ -352,6 +370,11 @@ pub(crate) async fn settled_snapshot(
             reply => return reply,
         }
     }
+}
+
+/// Whether the host refused because the slot holds no terminal.
+pub(crate) fn slot_is_gone(error: &ControlError) -> bool {
+    matches!(error, ControlError::Host { error, .. } if GONE.contains(&error.as_str()))
 }
 
 fn captured(snapshot: Snapshot) -> CapturedOutput {
@@ -387,6 +410,8 @@ impl RunTerminalPort {
             .ok()?;
         Some(match row {
             None => Read::Missing,
+            // The run names a terminal; only the terminal's own row says whose it is.
+            Some(row) if row.agent_run_id != Some(self.run_id) => Read::OtherAttempt,
             Some(row)
                 if bound
                     .is_some_and(|bound| bound.attempt_generation != row.attempt_generation) =>
@@ -496,9 +521,7 @@ impl RunTerminalPort {
         );
         match timeout_at(end, capture).await {
             Ok(Ok(snapshot)) => Ok(Held::Attempt(Some(captured(snapshot)))),
-            Ok(Err(ControlError::Host { error, .. })) if GONE.contains(&error.as_str()) => {
-                Ok(Held::Attempt(None))
-            }
+            Ok(Err(error)) if slot_is_gone(&error) => Ok(Held::Attempt(None)),
             Ok(Err(_)) | Err(_) => Err(failure(CAPTURE_UNAVAILABLE)),
         }
     }

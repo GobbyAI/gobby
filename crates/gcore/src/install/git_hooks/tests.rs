@@ -1,0 +1,562 @@
+use super::*;
+use std::fs;
+
+const HOOK_NAMES: [&str; 8] = [
+    "pre-commit",
+    "pre-push",
+    "pre-merge-commit",
+    "post-commit",
+    "post-checkout",
+    "post-merge",
+    "post-rewrite",
+    "reference-transaction",
+];
+
+fn temp_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap()
+}
+
+fn repo() -> tempfile::TempDir {
+    let repo = temp_dir();
+    fs::create_dir(repo.path().join(".git")).unwrap();
+    repo
+}
+
+#[test]
+fn git_hooks_report_missing_repository() {
+    let directory = temp_dir();
+    let install = install_git_hooks(directory.path());
+    assert!(!install.success());
+    assert_eq!(
+        install.error.as_deref(),
+        Some("Not a git repository (no .git directory found)")
+    );
+    let remove = uninstall_git_hooks(directory.path());
+    assert!(!remove.success());
+    assert_eq!(remove.error.as_deref(), Some("Not a git repository"));
+}
+
+#[test]
+fn git_hooks_install_in_template_order_and_skip_unchanged() {
+    let repo = repo();
+    let first = install_git_hooks(repo.path());
+    assert!(first.success(), "{first:?}");
+    assert_eq!(first.installed, HOOK_NAMES);
+    assert!(first.skipped.is_empty());
+    assert!(first.backups.is_empty());
+
+    let hooks = repo.path().join(".git/hooks");
+    for name in HOOK_NAMES {
+        let path = hooks.join(name);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("#!/usr/bin/env bash\n\n# >>> GOBBY HOOK START >>>\n"));
+        assert!(text.ends_with("\n# <<< GOBBY HOOK END <<<\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o111,
+                0o111
+            );
+        }
+    }
+
+    let second = install_git_hooks(repo.path());
+    assert!(second.success(), "{second:?}");
+    assert!(second.installed.is_empty());
+    assert_eq!(
+        second.skipped,
+        HOOK_NAMES.map(|name| format!("{name} (already installed)"))
+    );
+}
+
+#[test]
+fn git_hooks_share_linked_worktree_hooks_directory() {
+    let repo = repo();
+    let worktree = repo.path().join("linked");
+    let gitdir = repo.path().join(".git/worktrees/linked");
+    fs::create_dir(&worktree).unwrap();
+    fs::create_dir_all(&gitdir).unwrap();
+    fs::write(worktree.join(".git"), "gitdir: ../.git/worktrees/linked\n").unwrap();
+    fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        gitdir.join("gitdir"),
+        format!("{}\n", worktree.join(".git").display()),
+    )
+    .unwrap();
+
+    let install = install_git_hooks(&worktree);
+    assert!(install.success(), "{install:?}");
+    let shared_hook = repo.path().join(".git/hooks/pre-commit");
+    assert!(shared_hook.is_file());
+    assert!(!gitdir.join("hooks").exists());
+    #[cfg(unix)]
+    {
+        let remove = uninstall_git_hooks(&worktree);
+        assert!(remove.success(), "{remove:?}");
+        assert_eq!(remove.removed, HOOK_NAMES);
+        assert_eq!(
+            fs::read_to_string(shared_hook).unwrap(),
+            "#!/usr/bin/env bash\n"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn git_hooks_preserve_foreign_code_and_avoid_redundant_backups() {
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-push");
+    let foreign = "#!/bin/sh\nread -r line\nprintf '%s\\n' \"$line\"\n";
+    fs::write(&hook, foreign).unwrap();
+
+    let first = install_git_hooks(repo.path());
+    assert!(first.success(), "{first:?}");
+    assert_eq!(first.backups.len(), 1);
+    assert_eq!(fs::read_to_string(&first.backups[0]).unwrap(), foreign);
+    let installed = fs::read_to_string(&hook).unwrap();
+    assert!(installed.starts_with("#!/bin/sh\n\n# >>> GOBBY HOOK START >>>\n"));
+    assert!(installed.ends_with("read -r line\nprintf '%s\\n' \"$line\"\n"));
+
+    let forced = install_git_hooks_with_options(repo.path(), true, false);
+    assert!(forced.success(), "{forced:?}");
+    assert_eq!(forced.installed, HOOK_NAMES);
+    assert!(forced.backups.is_empty());
+    assert!(!forced.precommit_installed);
+    assert_eq!(fs::read_to_string(&hook).unwrap(), installed);
+
+    let remove = uninstall_git_hooks(repo.path());
+    assert!(remove.success(), "{remove:?}");
+    assert_eq!(
+        fs::read_to_string(&hook).unwrap(),
+        "#!/bin/sh\n\nread -r line\nprintf '%s\\n' \"$line\"\n"
+    );
+    let second = uninstall_git_hooks(repo.path());
+    assert!(second.success(), "{second:?}");
+    assert!(second.removed.is_empty());
+    assert_eq!(second.not_found, HOOK_NAMES);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_hooks_replace_framework_wrapper_and_refresh_only_managed_section() {
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    let framework = "#!/bin/sh\n# File generated by pre-commit\nexec runner\n";
+    fs::write(&hook, framework).unwrap();
+
+    let first = install_git_hooks(repo.path());
+    assert!(first.success(), "{first:?}");
+    assert_eq!(fs::read_to_string(&first.backups[0]).unwrap(), framework);
+    let installed = fs::read_to_string(&hook).unwrap();
+    assert!(!installed.contains("exec runner"));
+
+    fs::write(
+        &hook,
+        "#!/bin/sh\n# before\n# >>> GOBBY HOOK START >>>\nstale\n# <<< GOBBY HOOK END <<<\n# after\n",
+    )
+    .unwrap();
+    assert_eq!(get_stale_git_hooks(repo.path()), ["pre-commit"]);
+    let refreshed = install_git_hooks(repo.path());
+    assert!(refreshed.success(), "{refreshed:?}");
+    assert_eq!(refreshed.installed, ["pre-commit"]);
+    assert!(get_stale_git_hooks(repo.path()).is_empty());
+    let text = fs::read_to_string(hook).unwrap();
+    assert!(text.starts_with("#!/bin/sh\n# before\n# >>> GOBBY HOOK START >>>\n"));
+    assert!(text.ends_with("# <<< GOBBY HOOK END <<<\n# after\n"));
+}
+
+#[test]
+fn git_hooks_report_io_errors_without_claiming_success() {
+    let repo = repo();
+    fs::create_dir_all(repo.path().join(".git/hooks/pre-push")).unwrap();
+    let result = install_git_hooks(repo.path());
+    assert!(!result.success(), "{result:?}");
+    assert_eq!(result.installed, ["pre-commit"]);
+    assert!(result.error.unwrap().contains("pre-push"));
+}
+
+#[test]
+fn git_hooks_render_native_reference_transaction_guard() {
+    let repo = repo();
+    let install = install_git_hooks(repo.path());
+    assert!(install.success(), "{install:?}");
+    let guard = fs::read_to_string(repo.path().join(".git/hooks/reference-transaction")).unwrap();
+    assert!(!guard.contains("python3"));
+    assert!(guard.contains("allow_direct_integration_commits"));
+    assert!(guard.contains("ghook"));
+    assert!(guard.contains("GOBBY_CHAINED"));
+}
+
+#[test]
+fn git_hooks_accept_a_user_owned_separate_git_directory() {
+    let checkout = temp_dir();
+    let separate = temp_dir();
+    fs::write(
+        checkout.path().join(".git"),
+        format!("gitdir: {}\n", separate.path().display()),
+    )
+    .unwrap();
+    let installed = install_git_hooks(checkout.path());
+    assert!(installed.success(), "{installed:?}");
+    assert_eq!(installed.installed, HOOK_NAMES);
+    assert!(separate.path().join("hooks/pre-commit").is_file());
+    #[cfg(unix)]
+    {
+        let removed = uninstall_git_hooks(checkout.path());
+        assert!(removed.success(), "{removed:?}");
+        assert_eq!(removed.removed, HOOK_NAMES);
+    }
+}
+
+#[test]
+fn git_hooks_refuse_a_linked_git_directory_missing_from_the_common_worktrees() {
+    let repo = repo();
+    let checkout = temp_dir();
+    let unrelated = self::repo();
+    let gitdir = repo.path().join(".git/worktrees/linked");
+    fs::create_dir_all(&gitdir).unwrap();
+    fs::write(
+        checkout.path().join(".git"),
+        format!("gitdir: {}\n", gitdir.display()),
+    )
+    .unwrap();
+    fs::write(
+        gitdir.join("gitdir"),
+        format!("{}\n", checkout.path().join(".git").display()),
+    )
+    .unwrap();
+    fs::write(
+        gitdir.join("commondir"),
+        format!("{}\n", unrelated.path().join(".git").display()),
+    )
+    .unwrap();
+    let report = install_git_hooks(checkout.path());
+    assert!(!report.success(), "{report:?}");
+    assert!(report.error.unwrap().contains("commondir"));
+    assert!(!unrelated.path().join(".git/hooks").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn git_hooks_refuse_a_symlinked_hooks_directory() {
+    use std::os::unix::fs::symlink;
+
+    let repo = repo();
+    let outside = temp_dir();
+    fs::write(outside.path().join("pre-commit"), "foreign\n").unwrap();
+    symlink(outside.path(), repo.path().join(".git/hooks")).unwrap();
+
+    assert!(
+        install_git_hooks(repo.path())
+            .error
+            .unwrap()
+            .contains("hooks")
+    );
+    assert!(
+        uninstall_git_hooks(repo.path())
+            .error
+            .unwrap()
+            .contains("hooks")
+    );
+    assert_eq!(
+        fs::read_to_string(outside.path().join("pre-commit")).unwrap(),
+        "foreign\n"
+    );
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_hooks_refuse_a_symlinked_hook_file() {
+    use std::os::unix::fs::symlink;
+
+    let repo = repo();
+    let outside = temp_dir();
+    let target = outside.path().join("script");
+    let content = "#!/bin/sh\n# >>> GOBBY HOOK START >>>\nstale\n# <<< GOBBY HOOK END <<<\n";
+    fs::write(&target, content).unwrap();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir(&hooks).unwrap();
+    symlink(&target, hooks.join("pre-commit")).unwrap();
+    assert!(
+        install_git_hooks(repo.path())
+            .error
+            .unwrap()
+            .contains("pre-commit")
+    );
+    assert!(
+        uninstall_git_hooks(repo.path())
+            .error
+            .unwrap()
+            .contains("pre-commit")
+    );
+    assert_eq!(fs::read_to_string(target).unwrap(), content);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_hooks_keep_the_original_when_the_previous_backup_is_symlinked() {
+    use std::os::unix::fs::symlink;
+
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    let outside = temp_dir();
+    let target = outside.path().join("script");
+    let content = "#!/bin/sh\necho foreign\n";
+    fs::write(&hook, content).unwrap();
+    fs::write(&target, content).unwrap();
+    symlink(&target, hooks.join("pre-commit.4000000000.backup")).unwrap();
+
+    let report = install_git_hooks(repo.path());
+    assert!(
+        report
+            .error
+            .unwrap()
+            .contains("pre-commit.4000000000.backup")
+    );
+    assert_eq!(fs::read_to_string(hook).unwrap(), content);
+    assert_eq!(fs::read_to_string(target).unwrap(), content);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn git_hooks_preserve_mac_file_flags_in_backups() {
+    use std::os::fd::AsRawFd;
+
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    fs::write(&hook, "#!/bin/sh\necho foreign\n").unwrap();
+    let source = fs::File::open(hook).unwrap();
+    // SAFETY: source remains open for this syscall, and UF_HIDDEN is a user-settable flag.
+    assert_eq!(
+        unsafe { libc::fchflags(source.as_raw_fd(), libc::UF_HIDDEN) },
+        0
+    );
+
+    let report = install_git_hooks(repo.path());
+    assert!(report.success(), "{report:?}");
+    let backup = fs::File::open(&report.backups[0]).unwrap();
+    let stat = rustix::fs::fstat(&backup).unwrap();
+    assert_ne!(stat.st_flags & libc::UF_HIDDEN, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn git_hooks_preserve_linux_extended_attributes_in_backups() {
+    use rustix::fs::{XattrFlags, fgetxattr, fsetxattr};
+
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    fs::write(&hook, "#!/bin/sh\necho foreign\n").unwrap();
+    let source = fs::File::open(hook).unwrap();
+    let value = b"backup metadata";
+    fsetxattr(&source, c"user.git-hook-test", value, XattrFlags::empty()).unwrap();
+
+    let report = install_git_hooks(repo.path());
+    assert!(report.success(), "{report:?}");
+    let backup = fs::File::open(&report.backups[0]).unwrap();
+    let mut actual = [0; 64];
+    let len = fgetxattr(&backup, c"user.git-hook-test", actual.as_mut_slice()).unwrap();
+    assert_eq!(&actual[..len], value);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_hooks_refuse_an_intermediate_symlink_in_a_git_pointer() {
+    use std::os::unix::fs::symlink;
+
+    let checkout = temp_dir();
+    let outside = temp_dir();
+    fs::create_dir(outside.path().join("metadata")).unwrap();
+    symlink(outside.path(), checkout.path().join("redirect")).unwrap();
+    fs::write(checkout.path().join(".git"), "gitdir: redirect/metadata\n").unwrap();
+
+    let report = install_git_hooks(checkout.path());
+    assert!(!report.success(), "{report:?}");
+    assert!(report.error.unwrap().contains("redirect"));
+    assert!(!outside.path().join("metadata/hooks").exists());
+}
+
+#[test]
+fn git_hooks_preserve_in_place_edits_after_reading_the_original() {
+    let repo = repo();
+    let repository = Repository::open(repo.path()).unwrap().unwrap();
+    let hooks = repository.hooks(true).unwrap().unwrap();
+    let name = "pre-commit";
+    let path = hooks.path.join(name);
+    fs::write(&path, "initial hook\n").unwrap();
+    let original = HookFile::read(&hooks, name.as_ref()).unwrap().unwrap();
+    fs::write(&path, "changed hook\n").unwrap();
+
+    let error = replace_hook(
+        &repository,
+        &hooks,
+        name,
+        Some(&original),
+        "new hook\n",
+        true,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains(name));
+    assert_eq!(fs::read_to_string(path).unwrap(), "changed hook\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn git_hooks_accept_an_operator_selected_checkout_alias() {
+    use std::os::unix::fs::symlink;
+
+    let repo = repo();
+    let selection = temp_dir();
+    let alias = selection.path().join("checkout");
+    symlink(repo.path(), &alias).unwrap();
+    let installed = install_git_hooks(&alias);
+    assert!(installed.success(), "{installed:?}");
+    assert!(repo.path().join(".git/hooks/pre-commit").is_file());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn git_hooks_accept_the_macos_system_tmp_alias_in_git_pointers() {
+    let checkout = temp_dir();
+    let separate = tempfile::tempdir_in("/private/tmp").unwrap();
+    let alias = Path::new("/tmp").join(separate.path().file_name().unwrap());
+    fs::write(
+        checkout.path().join(".git"),
+        format!("gitdir: {}\n", alias.display()),
+    )
+    .unwrap();
+    let installed = install_git_hooks(checkout.path());
+    assert!(installed.success(), "{installed:?}");
+    assert!(separate.path().join("hooks/pre-commit").is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn git_hooks_leave_a_windows_hook_unchanged_when_it_has_an_alternate_stream() {
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    let stream = hook_stream(&hook);
+    fs::write(&hook, "#!/bin/sh\necho foreign\n").unwrap();
+    fs::write(&stream, "attribute data\n").unwrap();
+
+    let report = install_git_hooks(repo.path());
+    assert!(report.error.unwrap().contains("pre-commit"));
+    assert_eq!(
+        fs::read_to_string(hook).unwrap(),
+        "#!/bin/sh\necho foreign\n"
+    );
+    assert_eq!(fs::read_to_string(stream).unwrap(), "attribute data\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn git_hooks_skip_an_unchanged_windows_hook_with_an_alternate_stream() {
+    let repo = repo();
+    let report = install_git_hooks(repo.path());
+    assert!(report.success(), "{report:?}");
+    let hook = repo.path().join(".git/hooks/pre-commit");
+    let stream = hook_stream(&hook);
+    let installed = fs::read(&hook).unwrap();
+    fs::write(&stream, "attribute data\n").unwrap();
+
+    let report = install_git_hooks(repo.path());
+    assert!(report.success(), "{report:?}");
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|name| name == "pre-commit (already installed)")
+    );
+    assert_eq!(fs::read(hook).unwrap(), installed);
+    assert_eq!(fs::read_to_string(stream).unwrap(), "attribute data\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn git_hooks_leave_a_windows_hook_with_an_alternate_stream_on_full_removal() {
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    let stream = hook_stream(&hook);
+    let managed = wrap_section("echo managed");
+    fs::write(&hook, &managed).unwrap();
+    fs::write(&stream, "attribute data\n").unwrap();
+
+    let report = uninstall_git_hooks(repo.path());
+    assert!(report.error.unwrap().contains("pre-commit"));
+    assert_eq!(fs::read_to_string(hook).unwrap(), managed);
+    assert_eq!(fs::read_to_string(stream).unwrap(), "attribute data\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn git_hooks_remove_a_fully_managed_windows_hook_with_only_its_main_stream() {
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    fs::write(&hook, wrap_section("echo managed")).unwrap();
+
+    let report = uninstall_git_hooks(repo.path());
+    assert!(report.success(), "{report:?}");
+    assert_eq!(report.removed, ["pre-commit"]);
+    assert!(!hook.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn git_hooks_refuse_changed_windows_hooks_until_conditional_rename_is_available() {
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    let original = "#!/bin/sh\necho existing hook\n";
+    fs::write(&hook, original).unwrap();
+
+    let report = install_git_hooks(repo.path());
+    let error = report.error.unwrap();
+    assert!(error.contains("pre-commit"));
+    assert!(error.contains("conditional rename"));
+    assert_eq!(fs::read_to_string(hook).unwrap(), original);
+    assert_eq!(fs::read_dir(hooks).unwrap().count(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn git_hooks_refuse_windows_uninstall_when_a_fresh_hook_would_leave_its_shebang() {
+    let repo = repo();
+    let install = install_git_hooks(repo.path());
+    assert!(install.success(), "{install:?}");
+    let hook = repo.path().join(".git/hooks/pre-commit");
+    let original = fs::read_to_string(&hook).unwrap();
+    assert_eq!(remove_sections(&original), "#!/usr/bin/env bash\n");
+
+    let report = uninstall_git_hooks(repo.path());
+    let error = report.error.unwrap();
+    assert!(error.contains("pre-commit"));
+    assert!(error.contains("conditional rename"));
+    assert!(report.removed.is_empty());
+    assert_eq!(fs::read_to_string(hook).unwrap(), original);
+}
+
+#[cfg(windows)]
+fn hook_stream(path: &Path) -> PathBuf {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":gobby-fixture");
+    stream.into()
+}

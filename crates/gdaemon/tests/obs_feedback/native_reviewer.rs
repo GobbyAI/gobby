@@ -1,6 +1,6 @@
 use gobby_agents::completion_wait::CompletionWaiter;
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::feedback_reviewer::{
+use gobby_daemon::review_launch::{
     BeforeDispatch, FeedbackLaunch, NativeFeedbackReviewer, ReviewerConfig, ReviewerSpawn,
     SpawnRefusal,
 };

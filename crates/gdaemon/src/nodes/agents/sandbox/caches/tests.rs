@@ -503,6 +503,24 @@ fn a_missing_build_root_is_refused_and_not_created() -> Result<()> {
 }
 
 #[test]
+fn a_fresh_gobby_home_gets_its_default_build_root() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let gobby_home = root.join("gobby");
+    let workspace = root.join("checkout");
+    fs::create_dir_all(&gobby_home)?;
+    fs::create_dir_all(&workspace)?;
+    let build_root = gobby_home.join("cache");
+    let inputs = inputs_with_build_root(&gobby_home, &build_root, &workspace);
+
+    let layout = run_layout(&inputs, &BTreeMap::new())?;
+
+    assert!(build_root.is_dir());
+    assert_eq!(layout.build_sandbox, build_root.join("sandbox"));
+    Ok(())
+}
+
+#[test]
 fn a_build_root_on_an_unmounted_volume_is_refused_without_creating_the_mount_point() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let gobby_home = dir.path().join("gobby");

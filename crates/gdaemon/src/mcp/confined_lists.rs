@@ -138,7 +138,21 @@ pub(super) fn is_confined<B>(request: &Request<B>) -> bool {
 pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
     let (parts, _body) = request.into_parts();
     let external = state.context.extension::<ExternalTools>();
-    let rows = match admitted(&parts, internal_rows(state), external.as_deref()).await {
+    let registry_source = state.context.serve_pool().and_then(|pool| {
+        state
+            .context
+            .extension::<super::external::ExternalBackend>()?;
+        Some(ExternalTools(Arc::new(
+            super::registry::inventory::RegistryTools(pool),
+        )))
+    });
+    let rows = match admitted(
+        &parts,
+        internal_rows(state),
+        external.as_deref().or(registry_source.as_ref()),
+    )
+    .await
+    {
         Ok(rows) => rows,
         Err(refusal) => return refusal.into_response(),
     };
@@ -253,7 +267,7 @@ fn select_rows(
         .collect()
 }
 
-fn parse_metrics_flag(input: &str) -> Result<bool, Value> {
+pub(super) fn parse_metrics_flag(input: &str) -> Result<bool, Value> {
     match input.to_ascii_lowercase().as_str() {
         "1" | "on" | "t" | "true" | "y" | "yes" => Ok(true),
         "0" | "off" | "f" | "false" | "n" | "no" => Ok(false),
@@ -273,7 +287,7 @@ struct ToolMetrics {
     avg_latency_ms: Option<f32>,
 }
 
-async fn enrich_metrics(
+pub(super) async fn enrich_metrics(
     state: &FrontDoorState,
     project: &str,
     listed: &mut BTreeMap<String, Vec<Value>>,

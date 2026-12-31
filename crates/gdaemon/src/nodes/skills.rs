@@ -415,7 +415,7 @@ async fn resolve_checkout(agents: Arc<NodeAgents>, scope: SkillsScope) -> Option
         .registered
         .lock()
         .await
-        .iter()
+        .keys()
         .find(|root| {
             CheckoutId::for_checkout(scope.project_id, root).as_ref() == Some(&scope.checkout_id)
         })

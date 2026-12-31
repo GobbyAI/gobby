@@ -335,12 +335,7 @@ impl MemoryFamily {
             }
             context
         };
-        let store = self.record_store().ok_or_else(|| ToolError::Failed {
-            code: gobby_core::domain_error::DomainErrorClass::Unavailable
-                .as_str()
-                .into(),
-            message: "Memory tools are not active".into(),
-        })?;
+        let store = self.mcp_record_store()?;
         mcp::mem2_tools::Mem2Tools::new(store.family_context().clone())
             .invoke("get_related_memories", context, arguments)
             .await
@@ -490,12 +485,7 @@ impl MemoryFamily {
         context: &ToolContext,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, ToolError> {
-        let store = self.record_store().ok_or_else(|| ToolError::Failed {
-            code: gobby_core::domain_error::DomainErrorClass::Unavailable
-                .as_str()
-                .into(),
-            message: "Memory tools are not active".into(),
-        })?;
+        let store = self.mcp_record_store()?;
         let has_verified_project = context
             .project_id
             .as_deref()
@@ -523,11 +513,7 @@ impl MemoryFamily {
         context: &ToolContext,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, ToolError> {
-        let unavailable = || ToolError::Failed {
-            code: "memory_unavailable".into(),
-            message: "Memory tools are unavailable".into(),
-        };
-        let store = self.record_store().ok_or_else(unavailable)?;
+        let store = self.mcp_record_store()?;
         let family = store.family_context();
         let binding = self.maintenance();
         let service = binding
@@ -537,11 +523,23 @@ impl MemoryFamily {
                 let service = graph::Maintenance::new(family)?;
                 Some(binding.get_or_init(|| service))
             })
-            .ok_or_else(unavailable)?;
+            .ok_or_else(|| ToolError::Failed {
+                code: "memory_unavailable".into(),
+                message: "Memory tools are unavailable".into(),
+            })?;
         mcp::mem2_tools::Mem2Tools::new(family.clone())
             .with_maintenance(Arc::clone(service))
             .invoke(tool, context, arguments)
             .await
+    }
+
+    fn mcp_record_store(&self) -> Result<&MemoryStore, ToolError> {
+        self.record_store().ok_or_else(|| ToolError::Failed {
+            code: gobby_core::domain_error::DomainErrorClass::Unavailable
+                .as_str()
+                .into(),
+            message: "Memory tools are not active".into(),
+        })
     }
 
     fn record_store(&self) -> Option<&MemoryStore> {

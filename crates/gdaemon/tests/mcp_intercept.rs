@@ -3027,6 +3027,117 @@ async fn a_panicking_tool_answers_the_error_code_pythons_classifier_gives_its_me
 }
 
 #[test]
+fn direct_mcp_discovery_calls_follow_the_family_selector() -> anyhow::Result<()> {
+    use crate::common::rest_fixture::Hub;
+    use crate::mcp_rest::discovery::discovery_vectors::{
+        LOCAL, POINT, Vectors, catalog, checkout, hit,
+    };
+    use gobby_core::bootstrap::RouteBackend;
+
+    let hub = Hub::start();
+    let project = checkout(CALLER_PROJECT)?;
+    hub.runtime.block_on(async {
+        catalog(&hub).await?;
+        let vectors = Vectors::new(vec![hit(POINT, LOCAL, "shared", "inspect", 0.81234)]).await?;
+        let (epoch, extensions) = vectors.context_parts(&hub).await?;
+        let gateway =
+            Gateway::with_context(&[], Some(Arc::clone(&hub.pool)), epoch, extensions).await;
+        assert!(gateway.ensure_entry(api_key_owner("key-1")));
+        let routes = BTreeMap::from([("mcp_discovery".to_owned(), RouteBackend::Native)]);
+        let active = gateway.door_with_routes(GatewayMount::Native, "key-1", None, &routes);
+        let dormant = gateway.door(GatewayMount::Native, "key-1");
+
+        // The input strings come from the stdio wrapper corpus. The replies
+        // come from the synthetic HTTP discovery fixture, with semantic mode
+        // chosen to exercise recommendations without a live model.
+        let recommendations = json!([{
+            "server": "shared", "tool": "inspect",
+            "reason": "Inspect a project", "similarity": 0.8123
+        }]);
+        let cases = [
+            (
+                "search_tools",
+                json!({"query": "create a task", "cwd": project.path()}),
+                json!({
+                    "success": true, "query": "create a task", "total_results": 1,
+                    "results": [{
+                        "tool_id": POINT, "server_name": "shared", "tool_name": "inspect",
+                        "description": "Inspect a project", "similarity": 0.8123
+                    }]
+                }),
+            ),
+            (
+                "recommend_tools",
+                json!({
+                    "task_description": "fix the login bug",
+                    "cwd": project.path(), "search_mode": "semantic"
+                }),
+                json!({
+                    "success": true, "task": "fix the login bug", "search_mode": "semantic",
+                    "recommendation": recommendations, "recommendations": recommendations,
+                    "total_results": 1
+                }),
+            ),
+            (
+                "search_tools",
+                json!({"query": 42, "cwd": project.path()}),
+                json!({"success": false, "error": "Required field: query"}),
+            ),
+            (
+                "recommend_tools",
+                json!({"task_description": 42, "cwd": project.path()}),
+                json!({"success": false, "error": "Required field: task_description"}),
+            ),
+        ];
+        for (id, (tool, arguments, payload)) in (2..).zip(cases) {
+            let probe = Probe::post(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}
+            }));
+            let answer = send(&active, &probe).await;
+            assert_eq!(answer.status, 200, "{tool} native case {id}");
+            assert_eq!(answer.headers, native_headers(), "{tool} native case {id}");
+            let data = answer
+                .body
+                .strip_prefix("event: message\r\ndata: ")
+                .and_then(|body| body.strip_suffix("\r\n\r\n"))
+                .expect("a single MCP message event");
+            let mut message: Value = serde_json::from_str(data)?;
+            let text = &mut message["result"]["content"][0]["text"];
+            *text = serde_json::from_str(text.as_str().expect("MCP text content"))?;
+            assert_eq!(
+                message,
+                json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {
+                        "content": [{"type": "text", "text": payload}],
+                        "isError": false,
+                        "structuredContent": payload
+                    }
+                }),
+                "{tool} native case {id}"
+            );
+            assert!(take(&gateway.relayed).is_empty(), "{tool} native case {id}");
+
+            let relayed = send(&dormant, &probe).await;
+            assert_eq!(relayed.status, 200, "{tool} proxy case {id}");
+            assert_eq!(relayed.body, probe.relayed(), "{tool} proxy case {id}");
+            assert_eq!(
+                take(&gateway.relayed),
+                vec![Relayed {
+                    method: Method::POST,
+                    target: "/mcp".into(),
+                    body: Bytes::copy_from_slice(&probe.body),
+                }],
+                "{tool} proxy case {id}"
+            );
+        }
+        assert_eq!(vectors.searches.lock().expect("observed searches").len(), 2);
+        Ok(())
+    })
+}
+
+#[test]
 fn discovery_fallback_is_scoped_and_runs_only_after_a_tool_failure() -> anyhow::Result<()> {
     use crate::common::rest_fixture::Hub;
     use crate::mcp_rest::discovery::discovery_vectors::{

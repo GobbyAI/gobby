@@ -10,11 +10,11 @@ holds pre-monorepo release history only.
 |---|---|---:|---|---|
 | `gobby-core` | n/a | `0.10.0` | `gobby-core-v0.10.0` | crates.io only |
 | `gobby-code` | `gcode` | `1.8.0` | `gcode-v1.8.0` | crates.io + GitHub binaries |
-| `gobby-daemon` | `gdaemon` | `0.4.0` | `gdaemon-v0.4.0` | crates.io + GitHub binaries |
+| `gobby-daemon` | `gdaemon` | `0.4.0` | `gdaemon-v0.4.0` | GitHub binaries and signed Unix node bundles |
 | `gobby-hooks` | `ghook` | `0.9.0` | `ghook-v0.9.0` | crates.io + GitHub binaries |
 | `gobby-terminal` | `gterm` | `0.1.0` | `gterm-v0.1.0` | crates.io + GitHub binaries (four Stage-0 triples) |
 | `gobby-client` | `gclient` | `0.1.0` | `gclient-v0.1.0` | crates.io + GitHub binaries (four Stage-0 triples) |
-| `gobby-mcp` | `gmcp` | `0.1.1` | `gmcp-v0.1.1` | crates.io + GitHub binaries (four Stage-0 triples) |
+| `gobby-mcp` | `gmcp` | `0.1.1` | `gmcp-v0.1.1` | crates.io + GitHub binaries (six targets) |
 
 ## Version Rules
 
@@ -33,45 +33,28 @@ holds pre-monorepo release history only.
 
 ## Merge Order
 
-Release prep lands on the active development branch first (currently `0.5.0`).
-After validation passes, push the branch, sync `main`, and merge it into
-`main` with:
-
-```text
-Merge 0.5.0 into main for release: gobby-core 0.10.0, gcode 1.8.0, gdaemon 0.4.0, ghook 0.9.0
-```
-
-Push `main` and wait for main CI to pass before tagging. Tags are lightweight
-and are pushed by the maintainer from the passing `main` HEAD.
+Release prep lands on `0.9.0`. The maintainer creates lightweight release tags
+from the promoted `0.9.0` commit after its CI passes. At POST-CLEAN, fast-forward
+`main` to the 1.0 commit.
 
 ## Tag Order
 
-When `gobby-core` changes, publish the upstream library before binaries that
-depend on it. Every binary crate resolves `gobby-core` from crates.io at publish
-time, so the new core version must be indexed first.
+Read the versions from the release commit's crate manifests. Verify each tag is
+absent and push each tag in its own invocation with `git push origin "refs/tags/$tag"`.
 
-```bash
-git tag gobby-core-v0.10.0
-git push origin gobby-core-v0.10.0
+1. If crates.io lacks the manifest version of `gobby-core`, push `gobby-core-v*`
+   and wait for the crates.io index to expose that version.
+2. Push `gcode-v*`, `ghook-v*` and `gmcp-v*`, each separately.
+3. Push `gterm-v*` and wait for the crates.io index to expose the exact version
+   declared by `gobby-client`.
+4. Push `gclient-v*`.
+5. After all five member releases have their signed assets on GitHub, push
+   `gdaemon-v*`. This workflow verifies the member assets and assembles the node
+   bundles.
 
-# Wait for crates.io to index gobby-core 0.10.0.
+Before the first tag, validate the crates.io packages locally with
+`cargo package --locked -p gobby-core -p gobby-terminal -p gobby-client -p gobby-code -p gobby-hooks -p gobby-mcp`.
 
-git tag gcode-v1.8.0
-git tag gdaemon-v0.4.0
-git tag ghook-v0.9.0
-
-# Push the tags ONE AT A TIME. GitHub Actions does not create push events for
-# any tag when more than three tags arrive in a single push, so a batched
-# `git push origin <tag> <tag> <tag> <tag> ...` silently triggers NO release
-# workflows. Push each tag in its own invocation:
-for tag in gcode-v1.8.0 gdaemon-v0.4.0 ghook-v0.9.0; do
-  git push origin "refs/tags/$tag"
-done
-```
-
-These versioned commands illustrate the manifest versions in the table; they
-are not an instruction to recreate existing release tags. Before publishing,
-verify each target tag is absent and select the intended release commit.
 If remote tags already exist without a workflow run, inspect their commits,
 release state, and published artifacts before choosing a maintainer recovery.
 Do not delete or move published tags as routine retry behavior.

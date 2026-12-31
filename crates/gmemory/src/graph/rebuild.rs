@@ -679,11 +679,17 @@ impl GraphRun {
             .iter()
             .map(|entity| entity.key.clone())
             .collect::<Vec<_>>();
-        let existing = writer::graph_operation(self.config.clone(), move |client| {
+        let existing = match writer::graph_operation(self.config.clone(), move |client| {
             writer::existing_relations(client, scope, &keys)
         })
         .await
-        .unwrap_or_default();
+        {
+            Ok(existing) => existing,
+            Err(error) => {
+                errors.push(format!("relation_cleanup:{error}"));
+                Vec::new()
+            }
+        };
         let mut outdated = Vec::new();
         if !existing.is_empty() {
             let names: HashMap<_, _> = entities

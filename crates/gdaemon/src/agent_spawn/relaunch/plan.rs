@@ -197,6 +197,7 @@ impl Plan {
             source_root: self.root.clone(),
             build_root: self.build_root.clone(),
             credential_authority_roots: self.credential_roots.clone(),
+            external_write_roots: dispatch::grant_roots(metadata.get("external_write_grant")),
             workspace: SpawnWorkspace {
                 mode: SpawnMode::Existing,
                 path: Some(self.cwd.clone()),

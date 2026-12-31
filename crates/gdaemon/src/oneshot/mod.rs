@@ -11,8 +11,10 @@
 //! hold the hub's address or row values.
 
 mod auth_credentials;
+pub mod build_sweep;
 pub mod content_sync;
 pub mod datastores;
+mod files_migrate;
 pub mod handoff_guard;
 pub mod hub_backup;
 pub mod managed_services;
@@ -23,16 +25,16 @@ pub mod postgres_backup;
 pub mod project_init;
 mod provider_hook_settings;
 pub mod secrets;
+mod srt_install;
 pub mod start_proof;
 pub mod status_read;
 pub mod stop_signal;
+mod tasks_backup;
 pub mod token_ledger;
 pub mod ui;
 
 use clap::Subcommand;
 use gobby_core::local_token::AGENT_API_TOKEN_ENV;
-
-use crate::logging;
 
 /// What `main` learned about its caller before it removed the inherited identity.
 ///
@@ -100,6 +102,12 @@ pub enum Oneshot {
     /// Back up or restore the hub database.
     #[command(hide = true)]
     PostgresBackup(postgres_backup::Options),
+    /// Write a machine-local task backup.
+    #[command(hide = true)]
+    TasksBackup(tasks_backup::Options),
+    /// Move leftover hub files into the provisioned files home.
+    #[command(hide = true)]
+    FilesMigrate,
     /// Inspect or modify the offline secret store.
     #[command(hide = true)]
     Secrets(secrets::Options),
@@ -109,9 +117,15 @@ pub enum Oneshot {
     /// Print the two effective settings used by the provider hook installer.
     #[command(hide = true)]
     ProviderHookSettings,
+    /// Verify the managed SRT installation and restage runner-only drift.
+    #[command(hide = true)]
+    SrtInstall,
     /// Back up every hub datastore, or restore one backup.
     #[command(hide = true)]
     HubBackup(hub_backup::Options),
+    /// Report or remove eligible Cargo build artifacts.
+    #[command(hide = true)]
+    BuildSweep(build_sweep::Options),
     /// Write an archive of this installation.
     #[command(hide = true)]
     Pack(pack::Options),
@@ -144,10 +158,14 @@ impl Oneshot {
             Self::ManagedServices(options) => managed_services::run(options, caller),
             Self::MemoryBackup(options) => memory_backup::run(options, caller),
             Self::PostgresBackup(options) => postgres_backup::run(options, caller),
+            Self::TasksBackup(options) => tasks_backup::run(options, caller),
+            Self::FilesMigrate => files_migrate::run(),
             Self::Secrets(options) => secrets::run(options),
             Self::Datastores(options) => datastores::run(options, caller),
             Self::ProviderHookSettings => provider_hook_settings::run(caller),
+            Self::SrtInstall => srt_install::run(caller),
             Self::HubBackup(options) => hub_backup::run(options, caller),
+            Self::BuildSweep(options) => build_sweep::run(options, caller),
             Self::Pack(options) => pack::run(options, caller),
             Self::Unpack(options) => pack::run_unpack(options, caller),
             Self::ContentSync(options) => content_sync::run(options, caller),
@@ -155,17 +173,4 @@ impl Oneshot {
             Self::Ui(options) => ui::run(options, caller),
         }
     }
-}
-
-/// The answer of a subcommand whose code has not landed.
-fn not_ported(name: &str, caller: Caller) -> i32 {
-    let token = if caller.agent_token_present() {
-        "present"
-    } else {
-        "absent"
-    };
-    logging::raw_stderr(&format!(
-        "gdaemon {name} is not ported yet (agent token {token})"
-    ));
-    1
 }

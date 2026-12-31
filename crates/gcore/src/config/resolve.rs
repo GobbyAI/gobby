@@ -8,6 +8,7 @@ const AI_DEFAULT_MAX_CONCURRENCY: u8 = 1;
 pub const INDEXING_EXTRA_EXCLUDES_KEY: &str = "indexing.extra_excludes";
 pub const INDEXING_RESPECT_GITIGNORE_KEY: &str = "indexing.respect_gitignore";
 const INDEXING_RESPECT_GITIGNORE_ENV: &str = "GOBBY_INDEXING_RESPECT_GITIGNORE";
+const GREP_STATEMENT_TIMEOUT_KEY: &str = "code_index.grep_statement_timeout_ms";
 
 /// Decode a config_store value from its stored representation.
 pub fn decode_config_value(raw: &str) -> Option<String> {
@@ -213,6 +214,7 @@ pub fn resolve_indexing_config(source: &mut impl ConfigSource) -> anyhow::Result
     Ok(IndexingConfig {
         respect_gitignore,
         extra_excludes,
+        grep_statement_timeout_ms: resolve_grep_statement_timeout(source),
     })
 }
 
@@ -223,7 +225,23 @@ pub fn resolve_indexing_config_from_source(
     Ok(IndexingConfig {
         respect_gitignore: resolve_config_bool(source, INDEXING_RESPECT_GITIGNORE_KEY, true),
         extra_excludes: resolve_config_string_list(source, INDEXING_EXTRA_EXCLUDES_KEY)?,
+        grep_statement_timeout_ms: resolve_grep_statement_timeout(source),
     })
+}
+
+fn resolve_grep_statement_timeout(source: &mut impl ConfigSource) -> i32 {
+    let default = IndexingConfig::DEFAULT_GREP_STATEMENT_TIMEOUT_MS;
+    let Some(value) = source.config_value(GREP_STATEMENT_TIMEOUT_KEY) else {
+        return default;
+    };
+    value
+        .parse::<i32>()
+        .ok()
+        .filter(|milliseconds| *milliseconds > 0)
+        .unwrap_or_else(|| {
+            tracing::warn!("invalid {GREP_STATEMENT_TIMEOUT_KEY}; using the default");
+            default
+        })
 }
 
 fn resolve_config_string_list(

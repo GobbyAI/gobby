@@ -256,6 +256,7 @@ pub(crate) async fn reset_tx(
     expansion_runs::append_log(
         tx,
         run.id,
+        "info",
         "Reset expansion output",
         json!({"deleted_task_ids": result.deleted_task_ids}),
     )

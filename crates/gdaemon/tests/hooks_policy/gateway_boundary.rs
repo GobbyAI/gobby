@@ -105,6 +105,103 @@ fn gateway_refuses_malformed_identity_and_an_expired_pass() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn gateway_task_reads_do_not_require_checkout_ownership() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_ownership_rule(
+        &hub,
+        "fixture-staged-ownership",
+        "foreign_staged_commit_conflict",
+    )?;
+    seed_ownership_rule(
+        &hub,
+        "fixture-dirty-ownership",
+        "foreign_dirty_edit_conflict",
+    )?;
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    for brief in [true, false] {
+        let call = CanonicalCall {
+            server: "gobby-tasks".to_owned(),
+            tool: "get_task".to_owned(),
+            arguments: Map::from_iter([
+                ("task_id".to_owned(), json!("#1")),
+                ("brief".to_owned(), json!(brief)),
+            ]),
+        };
+        let caller = CallContext::new(SESSION, Some(PROJECT.to_owned()));
+        let outcome = runtime.block_on(passes.gateway.before(&caller, &call));
+        assert!(
+            matches!(outcome, Ok(PolicyOutcome::Allow)),
+            "get_task with brief={brief} should pass the ownership rules: {outcome:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn hook_commit_requires_staged_ownership_evidence() -> Result<()> {
+    assert_missing_ownership_blocks(
+        "Bash",
+        json!({"command": "git commit -m fixture"}),
+        "fixture-staged-ownership",
+        "foreign_staged_commit_conflict",
+    )
+}
+
+#[test]
+fn hook_named_edit_requires_dirty_ownership_evidence() -> Result<()> {
+    assert_missing_ownership_blocks(
+        "Write",
+        json!({"file_path": "tracked.txt", "content": "replacement"}),
+        "fixture-dirty-ownership",
+        "foreign_dirty_edit_conflict",
+    )
+}
+
+fn seed_ownership_rule(hub: &Hub, name: &str, fact: &str) -> Result<()> {
+    seed_rule(
+        hub,
+        name,
+        10,
+        json!({"event": "before_tool", "when": fact,
+            "effects": [{"type": "block", "reason": format!("{{{{ {fact} }}}}")}]}),
+    )
+}
+
+fn assert_missing_ownership_blocks(name: &str, input: Value, rule: &str, fact: &str) -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "DELETE FROM project_checkouts WHERE machine_id = $1::text::uuid AND project_id = $2::text::uuid",
+        &[&HUB, &PROJECT],
+    )?;
+    seed_ownership_rule(&hub, rule, fact)?;
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let port = adapter_execution(context(
+        &hub,
+        &Arc::default(),
+        &Arc::default(),
+        passes.hook,
+    )?);
+    let mut payload = tool(name, &hub);
+    payload["tool_input"] = input;
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, payload).header(SESSION);
+    let outcome = super::run(&port, &delivery)?
+        .map_err(|error| anyhow!("the ownership policy was unavailable: {error:?}"))?;
+    let output = &outcome.response["hookSpecificOutput"];
+    assert_eq!(output["permissionDecision"], "deny", "{output}");
+    let reason = output["permissionDecisionReason"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(reason.contains(&format!("[{rule}]")), "{output}");
+    Ok(())
+}
+
 /// A rule pass that fails after the pass took its slot denies the call with one audit row under
 /// the caller's session.
 #[test]
