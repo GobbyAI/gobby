@@ -1,0 +1,258 @@
+"""Workers use one external MCP owner for discovery and dispatch."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from mcp.types import CallToolResult, TextContent
+
+from gobby.hooks.events import HookEvent, HookEventType, SessionSource
+from gobby.mcp_proxy.models import MCPServerConfig
+from gobby.mcp_proxy.server import GobbyDaemonTools
+from gobby.scheduler.executor import CronExecutor
+from gobby.servers.websocket.chat._lifecycle import ChatLifecycleMixin
+from gobby.storage.cron import CronJobStorage
+from gobby.storage.pipelines import LocalPipelineExecutionManager
+from gobby.storage.projects import GLOBAL_PROJECT_ID
+from gobby.storage.sessions import SessionManager
+from gobby.workflows.definitions import MCPStepConfig, PipelineDefinition, PipelineStep
+from gobby.workflows.pipeline.handlers import execute_mcp_step
+from gobby.workflows.pipeline_executor import PipelineExecutor
+
+if TYPE_CHECKING:
+    from gobby.storage.hub.protocol import HubDatabase
+
+SERVER = "synthetic-external"
+SERVER_ID = "a1347a27-fe02-458f-8256-c9ece842b3e2"
+SESSION_ID = "18687587-a02e-46d9-92db-fe1882733a65"
+TOOL = "mark"
+SCHEMA = {
+    "name": TOOL,
+    "inputSchema": {
+        "type": "object",
+        "properties": {"tag": {"type": "string"}},
+        "required": ["tag"],
+    },
+}
+
+
+def tagged_result(tag: str) -> CallToolResult:
+    return CallToolResult(content=[TextContent(type="text", text=tag)])
+
+
+@pytest.fixture
+def legacy_manager() -> MagicMock:
+    config = MCPServerConfig(
+        id=SERVER_ID, name=SERVER, project_id=GLOBAL_PROJECT_ID, url="https://example.test/mcp"
+    )
+    manager = MagicMock()
+    manager.project_id = GLOBAL_PROJECT_ID
+    manager.server_configs = [config]
+    manager._configs = {SERVER_ID: config}
+    manager.get_server_config.return_value = config
+    manager.get_tool_info = AsyncMock(return_value=SCHEMA)
+    manager.call_tool = AsyncMock(return_value=tagged_result("legacy"))
+    manager.session_manager = MagicMock(spec=SessionManager)
+    manager.session_manager.db = MagicMock()
+    manager.session_manager.resolve_session_reference.return_value = SESSION_ID
+    manager.session_manager.get.return_value = SimpleNamespace(
+        id=SESSION_ID, external_id="synthetic-session", project_id=GLOBAL_PROJECT_ID
+    )
+    return manager
+
+
+@pytest.fixture
+def proxy(legacy_manager: MagicMock) -> GobbyDaemonTools:
+    return GobbyDaemonTools(
+        legacy_manager,
+        daemon_port=0,
+        websocket_port=0,
+        start_time=0,
+        internal_manager=None,
+        db=None,
+        session_manager=legacy_manager.session_manager,
+    )
+
+
+@pytest.fixture
+def native_owner(proxy: GobbyDaemonTools, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    owner = MagicMock()
+    owner.get_tool_schema = AsyncMock(return_value={"success": True, "tool": SCHEMA})
+    owner.call_tool = AsyncMock(return_value=tagged_result("native"))
+    # The baseline ignores the installed owner. Observe which path actually runs.
+    monkeypatch.setattr(proxy.tool_proxy, "_native_external_owner", owner, raising=False)
+    return owner
+
+
+@pytest.fixture
+def step() -> PipelineStep:
+    return PipelineStep(
+        id="mark_external",
+        mcp=MCPStepConfig(server=SERVER, tool=TOOL, arguments={"tag": "request"}),
+    )
+
+
+def assert_native_call(owner: MagicMock, legacy: MagicMock, session_id: str) -> None:
+    legacy.get_tool_info.assert_not_awaited()
+    legacy.call_tool.assert_not_awaited()
+    owner.get_tool_schema.assert_awaited()
+    owner.call_tool.assert_awaited_once()
+    assert owner.call_tool.await_args.kwargs["server_id"] == SERVER_ID
+    assert owner.call_tool.await_args.kwargs["session_id"] == session_id
+    assert owner.call_tool.await_args.kwargs["project_id"] == GLOBAL_PROJECT_ID
+    assert owner.call_tool.await_args.kwargs["tool_name"] == TOOL
+    assert owner.call_tool.await_args.kwargs["arguments"] == {"tag": "request"}
+    assert all(
+        entry.kwargs["session_id"] == session_id
+        for entry in owner.get_tool_schema.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_web_chat_lifecycle_external_effect_uses_native_owner(
+    proxy: GobbyDaemonTools, legacy_manager: MagicMock, native_owner: MagicMock
+) -> None:
+    host = cast("ChatLifecycleMixin", SimpleNamespace(tool_proxy_getter=lambda: proxy.tool_proxy))
+    event = HookEvent(
+        event_type=HookEventType.BEFORE_TOOL,
+        session_id="synthetic-session",
+        source=SessionSource.CLAUDE,
+        timestamp=datetime.now(UTC),
+        data={},
+        project_id=GLOBAL_PROJECT_ID,
+        metadata={"_platform_session_id": SESSION_ID},
+    )
+    results = await ChatLifecycleMixin._dispatch_mcp_calls(
+        host,
+        [{"server": SERVER, "tool": TOOL, "arguments": {"tag": "request"}, "inject_result": True}],
+        event,
+    )
+    assert len(results) == 1
+    assert results[0]["success"] is True
+    assert results[0]["result"] == tagged_result("native")
+    assert_native_call(native_owner, legacy_manager, SESSION_ID)
+
+
+@pytest.mark.asyncio
+async def test_pipeline_external_step_prefetch_and_dispatch_use_native_owner(
+    proxy: GobbyDaemonTools,
+    legacy_manager: MagicMock,
+    native_owner: MagicMock,
+    step: PipelineStep,
+) -> None:
+    result = await execute_mcp_step(
+        step,
+        {"project_id": GLOBAL_PROJECT_ID, "session_id": SESSION_ID},
+        lambda: proxy,
+        legacy_manager.session_manager,
+    )
+    assert result == {"result": "native"}
+    assert_native_call(native_owner, legacy_manager, SESSION_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_cron_pipeline_uses_native_owner_under_its_own_session(
+    temp_db: HubDatabase,
+    proxy: GobbyDaemonTools,
+    legacy_manager: MagicMock,
+    native_owner: MagicMock,
+    step: PipelineStep,
+) -> None:
+    sessions = SessionManager(temp_db)
+    legacy_manager.session_manager = sessions
+    proxy._session_manager = sessions
+    pipeline = PipelineDefinition(name="synthetic-external-cron", steps=[step])
+    loader = MagicMock()
+    loader.load_pipeline = AsyncMock(return_value=pipeline)
+    executions = LocalPipelineExecutionManager(temp_db)
+    pipeline_executor = PipelineExecutor(
+        db=temp_db,
+        execution_manager=executions,
+        llm_service=AsyncMock(),
+        loader=loader,
+        session_manager=sessions,
+        tool_proxy_getter=lambda: proxy,
+    )
+    storage = CronJobStorage(temp_db)
+    cron = CronExecutor(storage=storage, pipeline_executor=pipeline_executor)
+    job = storage.create_job(
+        project_id=GLOBAL_PROJECT_ID,
+        name=pipeline.name,
+        schedule_type="cron",
+        action_type="pipeline",
+        action_config={"pipeline_name": pipeline.name},
+        cron_expr="0 * * * *",
+    )
+    run = storage.create_run(job.id)
+    assert run is not None
+
+    dispatched = await cron.execute(job, run)
+    await asyncio.gather(*cron._background_tasks)
+
+    assert dispatched.status == "dispatched"
+    assert dispatched.pipeline_execution_id is not None
+    execution = executions.get_execution(dispatched.pipeline_execution_id)
+    assert execution is not None
+    assert execution.session_id is not None
+    assert_native_call(native_owner, legacy_manager, execution.session_id)
+    completed = storage.get_run(run.id)
+    assert completed is not None
+    assert completed.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_native_external_owner_failure_never_falls_back(
+    proxy: GobbyDaemonTools, legacy_manager: MagicMock, native_owner: MagicMock
+) -> None:
+    native_owner.get_tool_schema.side_effect = ConnectionError("native owner unavailable")
+    native_owner.call_tool.side_effect = ConnectionError("native owner unavailable")
+
+    result = await proxy.tool_proxy.call_tool(SERVER, TOOL, {"tag": "request"}, SESSION_ID)
+
+    assert isinstance(result, dict)
+    assert result["success"] is False
+    assert "native owner unavailable" in result["error"]
+    legacy_manager.get_tool_info.assert_not_awaited()
+    legacy_manager.call_tool.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dormant_worker_still_uses_legacy_external_owner(
+    proxy: GobbyDaemonTools, legacy_manager: MagicMock
+) -> None:
+    result = await proxy.tool_proxy.call_tool(SERVER, TOOL, {"tag": "request"}, SESSION_ID)
+
+    assert result == tagged_result("legacy")
+    legacy_manager.get_tool_info.assert_awaited_once()
+    legacy_manager.call_tool.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_internal_tool_stays_on_worker_with_native_external_owner(
+    proxy: GobbyDaemonTools,
+    legacy_manager: MagicMock,
+    native_owner: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = MagicMock()
+    registry.get_schema.return_value = SCHEMA
+    registry.call = AsyncMock(return_value={"marker": "internal"})
+    manager = MagicMock()
+    manager.is_internal.return_value = True
+    manager.get_registry.return_value = registry
+    monkeypatch.setattr(proxy.tool_proxy, "_internal_manager", manager)
+
+    result = await proxy.tool_proxy.call_tool("synthetic-internal", TOOL, {"tag": "request"})
+
+    assert result == {"marker": "internal"}
+    registry.call.assert_awaited_once()
+    native_owner.get_tool_schema.assert_not_awaited()
+    native_owner.call_tool.assert_not_awaited()
+    legacy_manager.get_tool_info.assert_not_awaited()
+    legacy_manager.call_tool.assert_not_awaited()
