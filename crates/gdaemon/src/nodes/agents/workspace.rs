@@ -13,7 +13,12 @@ use gobby_core::checkout_admission::{self, removal::legacy_worktree_removed};
 #[cfg(unix)]
 use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
 use gobby_core::git_child::{GitExit, run_git};
-use std::{fs, path::Path, process::Stdio, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::process::Command;
 
 /// Resolves the workspace record a spawn asks for. `None` means `none` mode,
