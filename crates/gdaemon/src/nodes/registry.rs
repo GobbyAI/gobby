@@ -213,6 +213,7 @@ impl Drop for CommandReceiver {
 #[derive(Default)]
 pub struct Registry {
     slots: Mutex<HashMap<Uuid, Slot>>,
+    release_target_cache: release_target_cache::ReleaseTargetCache,
 }
 
 /// The last contract refusal for a machine awaiting an admitted channel.
@@ -257,6 +258,11 @@ pub enum PersistOutcome<T> {
 }
 
 impl Registry {
+    /// The release target cache shared by this hub's channel and machine views.
+    pub fn release_target_cache(&self) -> &release_target_cache::ReleaseTargetCache {
+        &self.release_target_cache
+    }
+
     pub fn register(
         &self,
         machine: Uuid,
