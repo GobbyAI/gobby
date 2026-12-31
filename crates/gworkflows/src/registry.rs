@@ -104,17 +104,21 @@ pub fn bind_export_home(context: &FamilyContext) {
 }
 
 /// Read the effective global declarations for a typed proxy hook handler.
-pub async fn global_proxy_hook_state(_pool: &Pool, _handler: &str) -> Result<Option<bool>, String> {
-    Ok(None)
+pub async fn global_proxy_hook_state(pool: &Pool, handler: &str) -> Result<Option<bool>, String> {
+    rules::mutations::global_proxy_hook_state(pool, handler)
+        .await
+        .map_err(rules::mutations::Failure::message)
 }
 
 /// Update effective global declarations for a typed proxy hook handler.
 pub async fn set_global_proxy_hook_state(
-    _pool: &Pool,
-    _handler: &str,
-    _enabled: bool,
+    pool: &Pool,
+    handler: &str,
+    enabled: bool,
 ) -> Result<bool, String> {
-    Ok(false)
+    rules::mutations::set_global_proxy_hook_state(pool, handler, enabled)
+        .await
+        .map_err(rules::mutations::Failure::message)
 }
 
 /// The rule registry's contribution to the production gateway: the rule tools, sharing

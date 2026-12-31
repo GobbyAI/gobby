@@ -144,6 +144,21 @@ fn a_failed_matching_rule_edit_rolls_back_the_group() {
                 .unwrap()
         );
         pool.transaction(None, async |txn| {
+            txn.execute("CREATE SEQUENCE fixture_first_proxy_update", &[])
+                .await?;
+            txn.execute(
+                "CREATE FUNCTION observe_first_fixture_update() RETURNS trigger LANGUAGE plpgsql \
+                 AS $$ BEGIN PERFORM nextval('fixture_first_proxy_update'); RETURN NEW; END; $$",
+                &[],
+            )
+            .await?;
+            txn.execute(
+                "CREATE TRIGGER fixture_observe_first_update AFTER UPDATE ON rule_definitions \
+                 FOR EACH ROW WHEN (OLD.name = 'fixture-global-on' AND OLD.enabled AND NOT NEW.enabled) \
+                 EXECUTE FUNCTION observe_first_fixture_update()",
+                &[],
+            )
+            .await?;
             txn.execute(
                 "ALTER TABLE rule_definitions ADD CONSTRAINT fixture_refuse_disable \
                  CHECK (name <> 'fixture-global-off' OR enabled)",
@@ -159,6 +174,17 @@ fn a_failed_matching_rule_edit_rolls_back_the_group() {
                 .await
                 .is_err()
         );
+        // Sequence increments survive rollback, proving the first update reached its AFTER trigger.
+        let earlier_update = pool
+            .transaction(None, async |txn| {
+                let row = txn
+                    .query_one("SELECT is_called FROM fixture_first_proxy_update", &[])
+                    .await?;
+                Ok::<bool, TransactionError>(row.get(0))
+            })
+            .await
+            .unwrap();
+        assert!(earlier_update, "the first row must update before the second row refuses");
         assert_eq!(
             rule_states(&pool).await.unwrap(),
             [

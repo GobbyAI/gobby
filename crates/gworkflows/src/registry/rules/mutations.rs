@@ -5,7 +5,7 @@ use axum::body::Body;
 use axum::extract::Path;
 use axum::http::{StatusCode as Status, request::Parts};
 use gobby_core::admission::{self, Admission, Caller, Refusal};
-use gobby_core::postgres_pool::TransactionError;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::workflow_export::ExportKind;
 use gobby_templates::rule_normalization::prepare_rule_definition_for_persist;
 use serde_json::{Map, Value, json};
@@ -17,7 +17,7 @@ use super::{
     Query, Refused, Reply, Route, admit_regexes, detail, internal_error, json_body, success,
     unprocessable,
 };
-use crate::definitions::RuleDefinitionBody;
+use crate::definitions::{EffectType, RuleDefinitionBody};
 
 pub(super) async fn serve(
     services: &RuleServices,
@@ -389,6 +389,69 @@ async fn write(
             Ok((updated, warnings))
         })
         .await
+}
+
+fn declares_global_proxy_hook(row: &RuleRow, handler: &str) -> bool {
+    row.project_id.is_none()
+        && row.body().is_ok_and(|body| {
+            RuleDefinitionBody::parse(&Value::Object(body)).is_ok_and(|rule| {
+                rule.effects.iter().any(|effect| {
+                    effect.effect_type == EffectType::ProxyHook
+                        && effect.handler.as_deref() == Some(handler)
+                })
+            })
+        })
+}
+
+pub(in crate::registry) async fn global_proxy_hook_state(
+    pool: &Pool,
+    handler: &str,
+) -> Result<Option<bool>, Failure> {
+    pool.transaction(None, async |txn| {
+        let rows = rule_store::list_live(txn, None, None, None).await?;
+        let mut selected = rows.iter().filter(|row| declares_global_proxy_hook(row, handler));
+        Ok(selected
+            .next()
+            .map(|first| first.enabled || selected.any(|row| row.enabled)))
+    })
+    .await
+}
+
+pub(in crate::registry) async fn set_global_proxy_hook_state(
+    pool: &Pool,
+    handler: &str,
+    enabled: bool,
+) -> Result<bool, Failure> {
+    pool.transaction(None, async |txn| {
+        let mut selected = rule_store::list_live(txn, None, None, None).await?;
+        selected.retain(|row| declares_global_proxy_hook(row, handler));
+        // Lock every row before updates acquire the shared rules revision row.
+        selected.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        for candidate in &mut selected {
+            let row = rule_store::lock_source_row(txn, &candidate.id, &candidate.source)
+                .await?
+                .ok_or_else(|| Failure::Missing(candidate.name.clone()))?;
+            if !declares_global_proxy_hook(&row, handler) {
+                return Err(Failure::Invalid(format!(
+                    "Rule '{}' changed during proxy hook selection",
+                    row.name
+                )));
+            }
+            *candidate = row;
+        }
+        let fields = RuleUpdate {
+            enabled: Some(enabled),
+            ..RuleUpdate::default()
+        };
+        for row in &selected {
+            if row.enabled != enabled {
+                check_edit(txn, row, &row.name, &fields).await?;
+                rule_store::update_locked(txn, &row.id, &fields).await?;
+            }
+        }
+        Ok(!selected.is_empty())
+    })
+    .await
 }
 
 async fn check_edit(
