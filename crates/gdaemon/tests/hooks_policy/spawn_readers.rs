@@ -127,9 +127,22 @@ fn native_spawn_reads_explicit_project_and_falls_back_to_parent() -> Result<()> 
     let unreadable = TempDir::new()?;
     std::fs::create_dir_all(unreadable.path().join(".gobby/project.json"))?;
     let project = PathBuf::from(&hub.project_dir);
-    let reason = format!("Rule enforced by Gobby: [{RULE}]\n{REASON}");
-    let mut outcomes = Vec::new();
-    for (name, path, parent, expected) in [
+    let rule = format!("Rule enforced by Gobby: [{RULE}]");
+    let denied = spawn_decision(
+        &port,
+        &hub,
+        SESSION,
+        EXTERNAL,
+        json!({"agent": "fixture-restricted", "parent_session_id": SESSION}),
+    )?;
+    assert_eq!(
+        denied,
+        (true, Some(format!("{rule}\n{REASON}"))),
+        "a genuine policy denial remains"
+    );
+    let repeated_reason = format!("{rule} (full reason shown earlier this turn — scroll up).");
+    let mut mismatches = Vec::new();
+    for (name, path, parent, expected_denial) in [
         (
             "explicit project with parent",
             project.as_path(),
@@ -158,24 +171,14 @@ fn native_spawn_reads_explicit_project_and_falls_back_to_parent() -> Result<()> 
             EXTERNAL,
             json!({"agent": "default", "project_path": path, "parent_session_id": parent}),
         )?;
-        outcomes.push((name, actual, (expected, expected.then(|| reason.clone()))));
+        let expected = (
+            expected_denial,
+            expected_denial.then_some(repeated_reason.as_str()),
+        );
+        if (actual.0, actual.1.as_deref()) != expected {
+            mismatches.push((name, actual, expected));
+        }
     }
-    let denied = spawn_decision(
-        &port,
-        &hub,
-        SESSION,
-        EXTERNAL,
-        json!({"agent": "fixture-restricted", "parent_session_id": SESSION}),
-    )?;
-    assert_eq!(
-        denied,
-        (true, Some(reason)),
-        "a genuine policy denial remains"
-    );
-    let mismatches: Vec<_> = outcomes
-        .iter()
-        .filter(|(_, actual, expected)| actual != expected)
-        .collect();
     assert!(
         mismatches.is_empty(),
         "spawn project decisions differ: {mismatches:?}"
