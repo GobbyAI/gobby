@@ -591,9 +591,7 @@ async fn held_git_layout_accepts_relative_worktree_extensions() -> anyhow::Resul
     )
 }
 
-#[tokio::test]
-async fn registered_partial_clone_preserves_promisor_config() -> anyhow::Result<()> {
-    let fixture = Fixture::new()?;
+fn blobless_clone(fixture: &Fixture) -> anyhow::Result<PathBuf> {
     let clone = fixture.home.join("blobless");
     let origin = format!("file://{}", fixture.source.display());
     git(
@@ -622,7 +620,13 @@ async fn registered_partial_clone_preserves_promisor_config() -> anyhow::Result<
             .lines()
             .any(|line| line == missing)
     );
+    Ok(clone)
+}
 
+#[tokio::test]
+async fn registered_partial_clone_preserves_promisor_config() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let clone = blobless_clone(&fixture)?;
     git(&clone, &["config", "filter.fixture.clean", "false"])?;
     let checkout = HeldCheckoutGit::open(&clone, File::open(&clone)?)?;
     let private = private_index_dir(&fixture.home)?;
@@ -646,6 +650,109 @@ async fn registered_partial_clone_preserves_promisor_config() -> anyhow::Result<
     }
     let settings = git(private.path(), &["config", "--file", config_name, "--list"])?;
     assert!(!String::from_utf8(settings)?.contains("filter.fixture.clean"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_partial_clone_preserves_protected_fetch_settings() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let clone = blobless_clone(&fixture)?;
+    let include = fixture.home.join("protected-fetch.cfg");
+    fs::write(
+        &include,
+        "[fetch]\n\tfsckObjects = true\n[transfer]\n\tfsckObjects = true\n\
+         [http]\n\textraHeader = first\n\textraHeader =\n\textraHeader = last\n",
+    )?;
+    git(
+        &clone,
+        &[
+            "config",
+            "include.path",
+            include.to_str().expect("fixture path"),
+        ],
+    )?;
+
+    let checkout = HeldCheckoutGit::open(&clone, File::open(&clone)?)?;
+    let private = private_index_dir(&fixture.home)?;
+    let config = private.path().join("effective-config");
+    checkout.write_effective_config(&config).await?;
+    let config_name = config.to_str().expect("fixture path");
+    for key in [
+        "fetch.fsckObjects",
+        "transfer.fsckObjects",
+        "http.extraHeader",
+    ] {
+        let expected = git(
+            &clone,
+            &["config", "--includes", "--null", "--get-all", key],
+        )?;
+        let actual = anyhow::Context::with_context(
+            git(
+                private.path(),
+                &["config", "--file", config_name, "--null", "--get-all", key],
+            ),
+            || format!("carry {key} from protected effective fetch config"),
+        )?;
+        assert_eq!(actual, expected, "{key}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_partial_clone_requires_trust_for_checkout_include() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let clone = blobless_clone(&fixture)?;
+    let nested = clone.join("fetch.cfg");
+    fs::write(&nested, "[core]\n\tsshCommand = false\n")?;
+    let outside = fixture.home.join("transitive.cfg");
+    git(
+        &clone,
+        &[
+            "config",
+            "--file",
+            outside.to_str().expect("fixture path"),
+            "include.path",
+            nested.to_str().expect("fixture path"),
+        ],
+    )?;
+    git(
+        &clone,
+        &[
+            "config",
+            "include.path",
+            outside.to_str().expect("fixture path"),
+        ],
+    )?;
+    assert_eq!(
+        git(
+            &clone,
+            &["config", "--includes", "--get", "core.sshCommand"]
+        )?,
+        b"false\n"
+    );
+
+    let checkout = HeldCheckoutGit::open(&clone, File::open(&clone)?)?;
+    let private = private_index_dir(&fixture.home)?;
+    let config = private.path().join("effective-config");
+    checkout.write_effective_config(&config).await?;
+    let settings = git(
+        private.path(),
+        &[
+            "config",
+            "--file",
+            config.to_str().expect("fixture path"),
+            "--name-only",
+            "--list",
+        ],
+    )?;
+    let settings = String::from_utf8(settings)?;
+    assert!(settings.lines().any(|line| line == "core.filemode"));
+    assert!(
+        !settings
+            .lines()
+            .any(|line| line.starts_with("remote.") || line == "core.sshcommand"),
+        "an unchecked fetch setting origin must leave the view local-only"
+    );
     Ok(())
 }
 
