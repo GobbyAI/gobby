@@ -4,13 +4,15 @@ use gobby_client::command::{
     operator::OperatorOutput,
     operator_dispatch::{self, OperatorContext},
 };
+use gobby_core::pid_file::{claim_pid_file, PidFileClaim, Role};
 use serde_json::{json, Value};
 use std::path::Path;
 
 const TOOLS: &str = "/api/mcp/gobby-workspaces/tools";
 
 fn context(home: &Path, url: &str) -> OperatorContext {
-    std::fs::write(home.join("bootstrap.yaml"), "api_key: fixture-token\n")
+    let bootstrap = json!({"api_key": "fixture-token", "files_home": home});
+    std::fs::write(home.join("bootstrap.yaml"), bootstrap.to_string())
         .expect("write fake bootstrap");
     OperatorContext {
         cwd: home.to_path_buf(),
@@ -21,6 +23,12 @@ fn context(home: &Path, url: &str) -> OperatorContext {
         session: None,
         daemon_url: Some(url.to_owned()),
     }
+}
+
+fn claim_fake_daemon(home: &Path) -> PidFileClaim {
+    claim_pid_file(&home.join("gobby.pid"), Role::Daemon)
+        .expect("claim fixture daemon PID file")
+        .expect("fixture daemon PID file available")
 }
 
 async fn assert_recorded(context: &OperatorContext, name: &str) {
@@ -78,6 +86,7 @@ async fn help_and_usage_match_frozen_pane_cases_without_requests() {
 async fn every_frozen_pane_refusal_preserves_its_tool_and_error() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_fake_daemon(home.path());
     let context = context(home.path(), daemon.url());
     let cases = [
         (
@@ -136,6 +145,7 @@ async fn every_frozen_pane_refusal_preserves_its_tool_and_error() {
 async fn split_above_swaps_only_the_new_pane_and_replaces_the_tab() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_fake_daemon(home.path());
     let context = context(home.path(), daemon.url());
     let pane = "6:1:2:3";
     enqueue(
@@ -192,6 +202,7 @@ async fn split_above_swaps_only_the_new_pane_and_replaces_the_tab() {
 async fn moving_left_uses_the_moved_pane_id_for_the_follow_up_swap() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_fake_daemon(home.path());
     let context = context(home.path(), daemon.url());
     enqueue(
         &daemon,
@@ -233,6 +244,7 @@ async fn pane_io_preserves_arguments_and_distinct_text_outcomes() {
 
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_fake_daemon(home.path());
     let context = context(home.path(), daemon.url());
     let cases: &[IoCase] = &[
         (
