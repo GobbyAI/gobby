@@ -241,6 +241,19 @@ fn held_git_view_reads_an_index_from_a_separate_git_directory() -> anyhow::Resul
 }
 
 #[test]
+fn held_git_view_reads_a_relative_linked_git_directory() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let metadata = fixture.worktree_metadata();
+    fs::write(
+        fixture.worktree.join(".git"),
+        b"gitdir: ../source/.git/worktrees/worktree\n",
+    )?;
+    assert_eq!(git(&fixture.worktree, &["ls-files"])?, b"tracked.txt\n");
+
+    assert_held_git_index(&fixture.worktree, &fs::read(metadata.join("index"))?)
+}
+
+#[test]
 fn held_git_view_preserves_an_active_worktree_config_override() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     let private = private_index_dir(&fixture.home)?;
