@@ -33,16 +33,25 @@ fn context(cwd: &Path) -> OperatorContext {
     }
 }
 
-fn authenticated_context(cwd: &Path, daemon: &MockDaemon) -> OperatorContext {
+fn authenticated_context(
+    cwd: &Path,
+    daemon: &MockDaemon,
+) -> (OperatorContext, gobby_core::pid_file::PidFileClaim) {
     let mut context = context(cwd);
     context.daemon_url = Some(daemon.url().to_owned());
     fs::create_dir(&context.gobby_home).expect("fixture home");
+    let claim = gobby_core::pid_file::claim_pid_file(
+        &context.gobby_home.join("gobby.pid"),
+        gobby_core::pid_file::Role::Daemon,
+    )
+    .expect("claim fixture daemon PID file")
+    .expect("fixture daemon PID file available");
     fs::write(
         context.gobby_home.join("bootstrap.yaml"),
         "api_key: operator\n",
     )
     .expect("fixture bootstrap");
-    context
+    (context, claim)
 }
 
 fn input_plan(cwd: &Path) -> String {
@@ -251,7 +260,7 @@ async fn standalone_db_replays_recorded_checkout_and_writes_manifest() {
     let cwd = root.path();
     fs::write(cwd.join("README.md"), "# E2E Test Project\n").expect("recorded checkout readme");
     let daemon = MockDaemon::start("operator").await;
-    let context = authenticated_context(cwd, &daemon);
+    let (context, _claim) = authenticated_context(cwd, &daemon);
     // cli_v2_tasks.sql, projected to coverage fields.
     let tasks = json!([
         {"reference":"#1","path":"1","state":"open","labels":[],"criteria":"","dependencies":[]},
@@ -340,7 +349,7 @@ async fn standalone_db_resolves_task_diff_from_local_commit() {
     let sha = fixture_git(cwd, &["rev-parse", "HEAD"]);
 
     let daemon = MockDaemon::start("operator").await;
-    let context = authenticated_context(cwd, &daemon);
+    let (context, _claim) = authenticated_context(cwd, &daemon);
     daemon.enqueue(
         "POST",
         SNAPSHOT,
@@ -384,7 +393,7 @@ async fn standalone_worktree_diff_unknown_task_exits_without_a_manifest() {
     let cwd = root.path();
     let hash = input_plan(cwd);
     let daemon = MockDaemon::start("operator").await;
-    let context = authenticated_context(cwd, &daemon);
+    let (context, _claim) = authenticated_context(cwd, &daemon);
     daemon.enqueue(
         "POST",
         SNAPSHOT,
@@ -425,7 +434,7 @@ async fn standalone_task_diff_without_commits_records_invalid_evidence() {
     let cwd = root.path();
     let hash = input_plan(cwd);
     let daemon = MockDaemon::start("operator").await;
-    let context = authenticated_context(cwd, &daemon);
+    let (context, _claim) = authenticated_context(cwd, &daemon);
     daemon.enqueue(
         "POST",
         SNAPSHOT,
