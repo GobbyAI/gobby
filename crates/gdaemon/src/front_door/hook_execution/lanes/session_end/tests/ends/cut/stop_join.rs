@@ -159,7 +159,7 @@ impl Queued {
             envelope: &self.envelope,
             hub: uuid(HUB),
             session: Some(uuid(SESSION)),
-            timeout: Duration::from_secs(5),
+            timeout: REPLAY_GUARD,
         };
         let replay = self.ingress.replay(replay, |delivery| {
             let door = Arc::clone(&lifetime.door);
