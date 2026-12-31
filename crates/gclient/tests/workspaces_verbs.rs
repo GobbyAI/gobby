@@ -1,6 +1,7 @@
 use super::mock_daemon::MockDaemon;
 use super::sessions_verbs::cli_golden::CliGolden;
 use gobby_client::command::operator_dispatch::{self, OperatorContext};
+use gobby_core::pid_file::{claim_pid_file, PidFileClaim, Role};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -22,6 +23,12 @@ fn context(home: &Path, url: &str) -> OperatorContext {
         session: None,
         daemon_url: Some(url.to_owned()),
     }
+}
+
+fn claim_fake_daemon(home: &Path) -> PidFileClaim {
+    claim_pid_file(&home.join("gobby.pid"), Role::Daemon)
+        .expect("claim fixture daemon PID file")
+        .expect("fixture daemon PID file available")
 }
 
 fn workspace(reference: u32, name: &str) -> Value {
@@ -68,6 +75,7 @@ async fn help_and_usage_match_the_frozen_workspace_cases_without_requests() {
 async fn request_and_reply_parity_covers_every_workspace_leaf() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_fake_daemon(home.path());
     let context = context(home.path(), daemon.url());
     let seeded = workspace(21, "synthetic-cli-workspace");
     let mut shown = seeded.clone();
@@ -143,6 +151,7 @@ async fn request_and_reply_parity_covers_every_workspace_leaf() {
 async fn ref_with_node_component_overrides_the_node_option() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_fake_daemon(home.path());
     let context = context(home.path(), daemon.url());
     for reference in ["21", "6:21"] {
         daemon.enqueue(
