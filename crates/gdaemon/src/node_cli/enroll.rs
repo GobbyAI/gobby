@@ -258,7 +258,7 @@ async fn revoke(
         .filter_map(|text| text.split(';').next()?.trim().split_once('='))
         .filter(|(name, _)| *name == SESSION_COOKIE)
         .map(|(_, value)| value)
-        .last()
+        .next_back()
         .context("hub login set no session cookie")?;
     let response = client
         .delete(hub.join(&format!("/api/auth/keys/{key_id}"))?)
