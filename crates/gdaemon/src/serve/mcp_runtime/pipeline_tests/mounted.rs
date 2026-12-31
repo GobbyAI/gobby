@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use gobby_agents::messaging::{Message as MailMessage, WakeDispatcher, WakeOutcome};
 use gobby_core::bootstrap::{DatastoreMode, FilesHomeView};
+use gobby_core::domain_error::DomainError;
 use gobby_core::family::lifecycle::SpawnKind;
 use gobby_core::hub_identity::{
     ensure_personal_project, ensure_system_session, require_sole_user, system_session_id,
@@ -13,6 +15,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use gobby_core::recovery_step::{RecoveryProgress, StepInput, StepOutput};
+use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_pipelines::executions::{CreateExecution, ExecutionStatus, ExecutionStore};
 use gobby_pipelines::executor::ExecError;
@@ -31,6 +34,7 @@ use super::{
     RouteBackend, activation_plan, install_mcp_runtime_with_pipeline_cut, parts,
 };
 use crate::completion_delivery::{DeliveryStop, hub_ports, serve_completion};
+use crate::front_door::hook_runtime::gateway_slot::GatewaySlot;
 use crate::hook_handlers::test_support::with_hook_database_on_prepared;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -50,6 +54,17 @@ mod terminal;
 
 const DEPLOYMENT: &str = "pipeline-mount-fixture";
 const NAME: &str = "fixture-mounted-pipeline";
+
+struct FixtureWake;
+
+impl WakeDispatcher for FixtureWake {
+    fn dispatch<'a>(
+        &'a self,
+        _: &'a [MailMessage],
+    ) -> BoxFut<'a, Result<Vec<WakeOutcome>, DomainError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
 
 struct Fixture {
     home: tempfile::TempDir,
@@ -138,11 +153,14 @@ impl Fixture {
         .with_machine(Some(self.machine.to_string()));
         parts.extensions.insert(tools);
         parts.extensions.insert(NativeToolsSlot::default());
+        parts.extensions.insert(GatewaySlot::default());
         parts.extensions.insert(self.broker.clone());
         parts.extensions.insert(lifecycle);
         parts.extensions.insert(ops.clone());
         parts.extensions.insert(ActivityPulse::default());
         parts.extensions.insert(StatusWorker(Arc::new(|_, _| {})));
+        let wakes: Arc<dyn WakeDispatcher> = Arc::new(FixtureWake);
+        parts.extensions.insert(wakes);
         parts
             .extensions
             .insert(TranscriptHost::new(Arc::clone(pool), home.to_path_buf()));

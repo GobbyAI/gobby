@@ -135,7 +135,7 @@ fn native_pipeline_run_delivers_events_to_the_shared_broker() {
                 command_environment: Vec::new(),
                 run_services: PipelineRunServices {
                     definitions: Arc::new(UnusedAgentPorts),
-                    terminal: Arc::new(UnusedAgentPorts),
+                    terminal: Arc::new(|_, _| Box::new(UnusedAgentPorts)),
                     delivery: Arc::new(UnusedAgentPorts),
                     sessions: Arc::new(|_| {}),
                     machine_id: MACHINE,

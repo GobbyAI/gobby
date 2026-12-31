@@ -12,11 +12,12 @@ use gobby_sessions::mutate::StatusSink;
 use uuid::Uuid;
 
 pub type TerminalSpawnHold = Arc<dyn Fn(Uuid) -> BoxFuture<'static, bool> + Send + Sync>;
+pub type PipelineRunTerminal = Arc<dyn Fn(Uuid, Uuid) -> Box<dyn RunTerminal> + Send + Sync>;
 
 /// Existing agent termination services consumed by pipeline cancellation.
 pub struct PipelineRunServices {
     pub definitions: Arc<dyn DefinitionSource>,
-    pub terminal: Arc<dyn RunTerminal>,
+    pub terminal: PipelineRunTerminal,
     pub delivery: Arc<dyn CompletionDelivery>,
     pub sessions: StatusSink,
     pub machine_id: Uuid,
@@ -119,32 +120,33 @@ impl RunHost for NativePipelineRunHost {
             if run.run.machine_id != services.machine_id {
                 return Err("Child agent run belongs to another machine".to_owned());
             }
-            let mut held = Vec::new();
             let terminal_id = run
                 .run
                 .terminal_id
                 .as_deref()
                 .map(Uuid::parse_str)
                 .transpose()
-                .map_err(|_| "Child agent run has an invalid terminal ID".to_owned())?;
-            if let Some(terminal) = terminal_id
-                && (services.terminal_spawn_held)(terminal).await
-            {
-                held.push(terminal);
-            }
+                .map_err(|_| "Child agent run has an invalid terminal ID".to_owned())?
+                .ok_or_else(|| "Child agent termination was refused".to_owned())?;
+            let held = if (services.terminal_spawn_held)(terminal_id).await {
+                std::slice::from_ref(&terminal_id)
+            } else {
+                &[]
+            };
             if !lease.is_current() {
                 lease.note_refused();
                 return Err("Pipeline runtime lease is no longer active".to_owned());
             }
+            let terminal = (services.terminal)(run.run.id, terminal_id);
             kill_run(
                 Execution {
                     pool: &self.pool,
                     definitions: services.definitions.as_ref(),
-                    terminal: services.terminal.as_ref(),
+                    terminal: terminal.as_ref(),
                     delivery: services.delivery.as_ref(),
                     sessions: &services.sessions,
                     machine_id: services.machine_id,
-                    held_terminals: &held,
+                    held_terminals: held,
                 },
                 None,
                 &run,

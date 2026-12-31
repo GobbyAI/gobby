@@ -936,7 +936,7 @@ async fn schema(
 
 /// The call entry's upstream leg on REST, which sends nothing: a REST call that is not
 /// Native goes through the Proxy backend.
-struct NoUpstream;
+pub(crate) struct NoUpstream;
 
 impl Upstream for NoUpstream {
     fn send<'a>(

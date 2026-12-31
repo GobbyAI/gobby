@@ -40,7 +40,7 @@ const PARENT_SESSION: &str = "parent_session_id";
 /// The Proxy backend: the resolving policy its calls pass, and the endpoint client.
 pub struct ProxyBackend {
     policy: Arc<dyn PreDispatch>,
-    client: CompatClient,
+    client: Arc<CompatClient>,
 }
 
 /// One call the backend sends.
@@ -106,7 +106,10 @@ pub struct Dispatched {
 impl ProxyBackend {
     /// A backend whose calls pass `policy` and are sent through `client`.
     pub fn new(policy: Arc<dyn PreDispatch>, client: CompatClient) -> Self {
-        Self { policy, client }
+        Self {
+            policy,
+            client: Arc::new(client),
+        }
     }
 
     /// The resolving policy every call the backend serves passes.
@@ -117,6 +120,10 @@ impl ProxyBackend {
     /// The endpoint client the backend sends through.
     pub fn client(&self) -> &CompatClient {
         &self.client
+    }
+
+    pub(crate) fn shared_client(&self) -> Arc<CompatClient> {
+        Arc::clone(&self.client)
     }
 
     /// Sends `call` to the endpoint once, when its decision carries a ticket, or undecided
