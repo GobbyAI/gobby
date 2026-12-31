@@ -176,7 +176,7 @@ async fn run_subcommand(
             Method::GET,
             &["memory", "dream", id],
             None,
-            DEADLINE,
+            Duration::from_secs(60),
         )
         .await?;
         require_success(&data, "memory dream status failed")?;
