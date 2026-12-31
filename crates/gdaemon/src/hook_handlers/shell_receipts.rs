@@ -721,7 +721,8 @@ async fn dirty_digests_until(
     let Ok(checkout) = gobby_core::git_checkout::Checkout::open(Path::new(&root)).await else {
         return Ok(None);
     };
-    let Ok((held, paths)) = checkout.dirty_paths().await else {
+    let timeout = shell_status_timeout(cutoff, Instant::now());
+    let Ok((held, paths)) = checkout.dirty_paths(timeout).await else {
         return Ok(None);
     };
     Ok(tokio::task::spawn_blocking(move || {
@@ -742,6 +743,11 @@ async fn dirty_digests_until(
         )
     })
     .await??)
+}
+
+#[cfg(unix)]
+fn shell_status_timeout(_cutoff: Option<Instant>, _now: Instant) -> Duration {
+    Duration::from_secs(30)
 }
 
 #[cfg(not(unix))]

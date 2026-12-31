@@ -27,6 +27,25 @@ use super::{
     store::{self, Begin, Binding, Digests, OwnedPath, Record, Store},
 };
 
+#[cfg(unix)]
+#[test]
+fn shell_status_timeout_respects_the_receipt_settlement_budget() {
+    let now = std::time::Instant::now();
+    let cap = std::time::Duration::from_secs(10);
+    let remaining = std::time::Duration::from_millis(350);
+
+    assert_eq!(super::shell_status_timeout(None, now), cap);
+    assert_eq!(super::shell_status_timeout(Some(now + cap * 2), now), cap);
+    assert_eq!(
+        super::shell_status_timeout(Some(now + remaining), now),
+        remaining,
+    );
+    assert_eq!(
+        super::shell_status_timeout(Some(now), now),
+        std::time::Duration::ZERO,
+    );
+}
+
 fn names(values: &[&str]) -> BTreeSet<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }

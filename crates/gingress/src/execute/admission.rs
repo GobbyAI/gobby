@@ -144,6 +144,16 @@ impl AdmissionRelease for AdmissionHandle {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct AdmissionCutoff;
+
+#[cfg(test)]
+impl AdmissionCutoff {
+    pub(super) fn holder_operation_and_age(&self) -> Option<(&'static str, u128)> {
+        None
+    }
+}
+
 impl SessionAdmission {
     /// Waits for the session's slot until `deadline`. A holder older than two timeouts is
     /// abandoned when a hook arrives or is woken, never at its abandon time, so a hook
@@ -158,6 +168,18 @@ impl SessionAdmission {
         timeout: Duration,
         deadline: Instant,
     ) -> Option<SessionSlot> {
+        self.acquire_for(session, timeout, deadline, "hook")
+            .await
+            .ok()
+    }
+
+    pub(super) async fn acquire_for(
+        self: &Arc<Self>,
+        session: &str,
+        timeout: Duration,
+        deadline: Instant,
+        _operation: &'static str,
+    ) -> Result<SessionSlot, AdmissionCutoff> {
         let key =
             uuid::Uuid::parse_str(session).map_or_else(|_| session.to_owned(), |id| id.to_string());
         let session = key.as_str();
@@ -172,7 +194,7 @@ impl SessionAdmission {
                 let generation = sessions.next_generation;
                 let now = Instant::now();
                 if now >= deadline {
-                    return None;
+                    return Err(AdmissionCutoff);
                 }
                 let entry = sessions.by_id.entry(session.to_owned()).or_default();
                 if let Some(holder) = &entry.holder
@@ -198,7 +220,7 @@ impl SessionAdmission {
                         abandon_at: now + timeout * ABANDON_TIMEOUTS,
                     });
                     sessions.next_generation += 1;
-                    return Some(SessionSlot {
+                    return Ok(SessionSlot {
                         admission: Arc::clone(self),
                         session: session.to_owned(),
                         generation,
@@ -217,7 +239,7 @@ impl SessionAdmission {
                 .await
                 .is_err()
             {
-                return None;
+                return Err(AdmissionCutoff);
             }
         }
     }
