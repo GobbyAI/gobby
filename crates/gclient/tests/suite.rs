@@ -35,6 +35,9 @@ mod config_verb;
 #[path = "feedback_verbs.rs"]
 mod feedback_verbs;
 
+#[path = "panes_verbs.rs"]
+mod panes_verbs;
+
 #[path = "skills_verbs.rs"]
 mod skills_verbs;
 
