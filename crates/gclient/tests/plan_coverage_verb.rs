@@ -377,3 +377,44 @@ async fn standalone_db_resolves_task_diff_from_local_commit() {
         Some(&json!({"project_id": PROJECT, "evidence": {"kind": "task-diff", "task_ref": "#1"}})),
     );
 }
+
+#[tokio::test]
+async fn standalone_worktree_diff_unknown_task_exits_without_a_manifest() {
+    let root = TempDir::new().expect("fixture directory");
+    let cwd = root.path();
+    let hash = input_plan(cwd);
+    let daemon = MockDaemon::start("operator").await;
+    let context = authenticated_context(cwd, &daemon);
+    daemon.enqueue(
+        "POST",
+        SNAPSHOT,
+        200,
+        json!({"success": true, "result": {"tasks": [], "evidence": {"error": "Task not found: #9"}}}),
+    );
+    let manifest = cwd.join("worktree-evidence.coverage.yaml");
+    let mut args = arguments(cwd, "plan", &hash, "db");
+    args.extend([
+        "--root-task".into(),
+        "#1".into(),
+        "--project-id".into(),
+        PROJECT.into(),
+        "--evidence".into(),
+        "worktree-diff:#9".into(),
+        "--manifest".into(),
+        manifest.display().to_string(),
+    ]);
+    let output = run(&args, &context).await;
+    assert_eq!(output.exit, 3, "{}", output.stderr);
+    assert!(output.stderr.contains("Task not found: #9"));
+    assert!(output.stdout.is_empty());
+    assert!(!manifest.exists());
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, SNAPSHOT);
+    assert_eq!(
+        requests[0].body.as_ref(),
+        Some(
+            &json!({"project_id": PROJECT, "evidence": {"kind": "worktree-diff", "task_ref": "#9"}})
+        ),
+    );
+}

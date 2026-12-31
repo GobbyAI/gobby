@@ -12288,3 +12288,9 @@ Follow-up: #27597.
 - **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
 - **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
 - The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.
+
+### Native standalone plan coverage (#26046, dormant)
+
+- Database coverage uses the read-only `gobby-plans:get_coverage_snapshot` tool and the native Plans project selector. Under ruling 50, admitted managed and hand-started callers can explicitly select a registered project through that selector. This differs from the migration 490 own-project tool policy. A project-confined browser is refused before the tool runs.
+- Native coverage refuses an unregistered project UUID through the same selector as the sibling Plans routes. Python filters task rows by UUID and can evaluate an empty task set for an unregistered project.
+- Matrix-file coverage runs locally. For database evidence, the daemon returns the selected task's metadata and the client runs Git locally. A worktree or clone must match the stored task artifact, selected project, and caller's machine.

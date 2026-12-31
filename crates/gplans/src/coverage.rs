@@ -1,29 +1,34 @@
 //! Evaluate coverage from a project's task tree and a parsed plan.
 
 mod artifact;
-#[cfg(unix)]
 mod manifest;
+mod matrix;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::LazyLock;
 
 use chrono::{SecondsFormat, Utc};
 use gobby_core::json::{Json, PYTHON, Style, dumps};
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::document::{PlanAcceptanceItem, PlanArtifactKind, PlanSectionDetail};
+use crate::document::{
+    PlanAcceptanceItem, PlanArtifactKind, PlanSection, PlanSectionDetail, PlanSectionDetails,
+};
 use crate::registry::PlanRecord;
-use crate::validation::PlanStructure;
+use crate::structure_errors::structural_errors;
+use crate::validation::{PlanStructure, parse_implementation_draft};
 
 use artifact::artifact_referenced;
+pub use manifest::{ManifestError, write_coverage_manifest};
 #[cfg(unix)]
-pub use manifest::{
-    ManifestError, publish_coverage, publish_coverage_from_checkout, remove_coverage,
-};
+pub use manifest::{publish_coverage, publish_coverage_from_checkout, remove_coverage};
+pub use matrix::{MatrixError, evaluate_coverage_matrix};
 
 static COVERS: LazyLock<Regex> = LazyLock::new(|| {
     let id = r"(?:\d+[a-z]?|[A-Z]+[0-9]+[a-z]?)(?:\.(?:\d+[a-z]?|[A-Z]+[0-9]+[a-z]?))*";
@@ -31,7 +36,7 @@ static COVERS: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid coverage label grammar")
 });
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct CoverageTask {
     reference: String,
     labels: Vec<String>,
@@ -121,8 +126,8 @@ fn normalize_task(reference: &str) -> String {
     }
 }
 
-fn scoped_tasks<'a>(tasks: &'a [CoverageTask], record: &PlanRecord) -> Vec<&'a CoverageTask> {
-    let root = normalize_task(&record.root_task_ref);
+fn scoped_tasks<'a>(tasks: &'a [CoverageTask], scope: &CoverageScope<'_>) -> Vec<&'a CoverageTask> {
+    let root = normalize_task(scope.root_task_ref);
     let key = root.trim_start_matches('#');
     let prefix = format!("{key}.");
     let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -155,7 +160,7 @@ fn scoped_tasks<'a>(tasks: &'a [CoverageTask], record: &PlanRecord) -> Vec<&'a C
                 || task.labels.iter().any(|label| {
                     COVERS
                         .captures(label)
-                        .is_some_and(|parts| parts[1] == record.plan_id)
+                        .is_some_and(|parts| parts[1] == *scope.plan_id)
                 })
         })
         .collect()
@@ -176,7 +181,63 @@ pub fn evaluate_coverage(
     record: &PlanRecord,
     tasks: &[CoverageTask],
 ) -> Value {
-    let scoped = scoped_tasks(tasks, record);
+    evaluate_database(
+        &plan.details.sections,
+        &plan.sections,
+        &CoverageScope {
+            plan_id: &record.plan_id,
+            plan_hash: record.plan_hash.as_deref(),
+            root_task_ref: &record.root_task_ref,
+            project_id: &record.project_id.to_string(),
+        },
+        tasks,
+    )
+}
+
+/// The plan identity and project scope shared by registry and standalone coverage.
+pub struct CoverageScope<'a> {
+    pub plan_id: &'a str,
+    pub plan_hash: Option<&'a str>,
+    pub root_task_ref: &'a str,
+    pub project_id: &'a str,
+}
+
+/// The draft plan data used by both coverage modes.
+pub struct CoveragePlan<'a> {
+    pub source_hash: String,
+    sections: Vec<PlanSection<'a>>,
+    details: PlanSectionDetails<'a>,
+}
+
+/// Parse coverage details in draft mode, which permits plans without deliverables.
+pub fn parse_coverage_plan<'a>(
+    path: &'a Path,
+    bytes: &'a [u8],
+) -> Result<CoveragePlan<'a>, String> {
+    let draft = parse_implementation_draft(path, bytes, None)
+        .map_err(|errors| structural_errors(path, &errors).join("\n"))?;
+    Ok(CoveragePlan {
+        source_hash: draft.source_hash,
+        sections: draft.sections,
+        details: draft.details,
+    })
+}
+
+pub fn evaluate_coverage_snapshot(
+    plan: &CoveragePlan<'_>,
+    scope: &CoverageScope<'_>,
+    tasks: &[CoverageTask],
+) -> Value {
+    evaluate_database(&plan.details.sections, &plan.sections, scope, tasks)
+}
+
+fn evaluate_database(
+    details: &[PlanSectionDetail<'_>],
+    sections: &[PlanSection<'_>],
+    scope: &CoverageScope<'_>,
+    tasks: &[CoverageTask],
+) -> Value {
+    let scoped = scoped_tasks(tasks, scope);
     let store: BTreeMap<&str, &CoverageTask> = tasks
         .iter()
         .map(|task| (task.reference.as_str(), task))
@@ -189,9 +250,7 @@ pub fn evaluate_coverage(
             .map(CoverageTask::hash_fields)
             .collect(),
     ));
-    let items: BTreeMap<_, _> = plan
-        .details
-        .sections
+    let items: BTreeMap<_, _> = details
         .iter()
         .map(|section| (section.section_id, acceptance(section)))
         .collect();
@@ -219,16 +278,12 @@ pub fn evaluate_coverage(
             continue;
         };
         let plan_id = parts.get(1).expect("plan capture").as_str();
-        if plan_id != record.plan_id {
+        if plan_id != scope.plan_id {
             continue;
         }
         let section = parts.get(2).expect("section capture").as_str();
         let item = parts.get(3).expect("item capture").as_str();
-        if !plan
-            .sections
-            .iter()
-            .any(|entry| entry.section_id == section)
-        {
+        if !sections.iter().any(|entry| entry.section_id == section) {
             invalid.push(invalid_label(
                 task,
                 section,
@@ -252,19 +307,19 @@ pub fn evaluate_coverage(
         }
     }
     let mut rows = Vec::new();
-    for section in &plan.details.sections {
+    for section in details {
         for item in &items[section.section_id] {
             let tasks = by_item
                 .get(&(section.section_id, item.item_id))
                 .map_or(&[][..], Vec::as_slice);
-            rows.push(evaluate_item(section, item, tasks, &store, record));
+            rows.push(evaluate_item(section, item, tasks, &store, scope));
         }
     }
     rows.extend(invalid);
     json!({
         "header": {
-            "plan_id": record.plan_id, "plan_hash": record.plan_hash,
-            "root_task_ref": record.root_task_ref, "project_id": record.project_id.to_string(),
+            "plan_id": scope.plan_id, "plan_hash": scope.plan_hash,
+            "root_task_ref": scope.root_task_ref, "project_id": scope.project_id,
             "generated_at": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             "task_tree_source": "db", "task_tree_source_hash": source,
             "evidence_summary": [], "evidence": []
@@ -323,7 +378,7 @@ fn evaluate_item(
     item: &PlanAcceptanceItem<'_>,
     covering: &[&CoverageTask],
     store: &BTreeMap<&str, &CoverageTask>,
-    record: &PlanRecord,
+    scope: &CoverageScope<'_>,
 ) -> Value {
     let mut covered = Vec::new();
     let mut invalid = Vec::new();
@@ -356,34 +411,38 @@ fn evaluate_item(
         leaves = invalid;
         ("invalid", None, String::new())
     } else if section.deferral.is_some() {
-        evaluate_deferral(section, store, record)
+        evaluate_deferral(section, store, scope)
     } else {
         ("missing", None, String::new())
     };
+    json!({
+        "section_id": section.section_id, "item_id": item.item_id,
+        "plan_node_hash": plan_node_hash(section, item), "status": status,
+        "leaves": leaves, "deferral_target": target, "detail": detail,
+    })
+}
+
+fn plan_node_hash(section: &PlanSectionDetail<'_>, item: &PlanAcceptanceItem<'_>) -> String {
     let artifact_kind = match item.artifact_kind {
         PlanArtifactKind::File => "file",
         PlanArtifactKind::Symbol => "symbol",
         PlanArtifactKind::Test => "test",
         PlanArtifactKind::Behavior => "behavior",
     };
-    let node = hash(&json!({
+    hash(&json!({
         "section_id": section.section_id, "item_id": item.item_id, "prose": item.prose,
         "artifact_kind": artifact_kind, "artifact_ref": item.artifact_ref,
-    }));
-    json!({
-        "section_id": section.section_id, "item_id": item.item_id, "plan_node_hash": node,
-        "status": status, "leaves": leaves, "deferral_target": target, "detail": detail,
-    })
+    }))
 }
 
 fn evaluate_deferral(
     section: &PlanSectionDetail<'_>,
     store: &BTreeMap<&str, &CoverageTask>,
-    record: &PlanRecord,
+    scope: &CoverageScope<'_>,
 ) -> (&'static str, Option<String>, String) {
     let deferral = section.deferral.as_ref().expect("a deferred section");
     let mut target = normalize_task(&deferral.task_ref);
-    let provenance = format!("deferred-from:{}:{}", record.plan_id, section.section_id);
+    let provenance = format!("deferred-from:{}:{}", scope.plan_id, section.section_id);
     let placeholder = !target.strip_prefix('#').is_some_and(|suffix| {
         !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
     });
@@ -418,7 +477,7 @@ fn evaluate_deferral(
     } else if deferral.reason.trim().is_empty() || deferral.owner.trim().is_empty() {
         Some("deferral reason and owner are required".into())
     } else {
-        let root = normalize_task(&record.root_task_ref);
+        let root = normalize_task(scope.root_task_ref);
         let reachable = dependency_closure(&root, store);
         let out_of_scope = format!("out-of-scope-for:{root}");
         let cited = task

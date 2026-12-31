@@ -1,13 +1,18 @@
 //! Managed coverage YAML identity, regeneration, and removal.
 
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::guarded_files::{FileError, PlanFolder};
-use crate::registry::PlanRecord;
+#[cfg(unix)]
+use crate::{
+    guarded_files::{FileError, PlanFolder},
+    registry::PlanRecord,
+};
 
 const COVERAGE: &str = "coverage";
 const AUDIT: &str = "coverage/.regenerate.log";
@@ -16,7 +21,10 @@ const OBLIGATION_FIELDS: &[&str] = &["status", "leaves", "deferral_target", "det
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestError {
     #[error(transparent)]
+    #[cfg(unix)]
     File(#[from] FileError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
     #[error("{0} is empty after sanitization")]
     EmptyComponent(&'static str),
     #[error("coverage manifest path already belongs to a different identity")]
@@ -30,14 +38,19 @@ pub enum ManifestError {
     Encoding(#[source] serde_yaml::Error),
 }
 
+#[cfg(unix)]
 fn path(record: &PlanRecord) -> Result<PathBuf, ManifestError> {
-    let project = component(&record.project_id.to_string(), "project_id")?;
-    let root = record
-        .root_task_ref
-        .strip_prefix('#')
-        .unwrap_or(&record.root_task_ref);
-    let root = component(root, "root_task_ref")?;
-    let plan = component(&record.plan_id, "plan_id")?;
+    manifest_path(
+        &record.project_id.to_string(),
+        &record.root_task_ref,
+        &record.plan_id,
+    )
+}
+
+fn manifest_path(project: &str, root: &str, plan: &str) -> Result<PathBuf, ManifestError> {
+    let project = component(project, "project_id")?;
+    let root = component(root.strip_prefix('#').unwrap_or(root), "root_task_ref")?;
+    let plan = component(plan, "plan_id")?;
     Ok(PathBuf::from(COVERAGE)
         .join(project)
         .join(root)
@@ -82,20 +95,30 @@ fn stored_manifest(bytes: Option<&[u8]>) -> Option<Value> {
     bytes.and_then(|bytes| serde_yaml::from_slice(bytes).ok())
 }
 
+#[cfg(unix)]
 fn identity_matches(old: &Value, record: &PlanRecord) -> Result<bool, ManifestError> {
-    let header = &old["header"];
-    let identity = ["project_id", "root_task_ref", "plan_id"]
+    matches_identity(
+        old,
+        [
+            &record.project_id.to_string(),
+            &record.root_task_ref,
+            &record.plan_id,
+        ],
+    )
+}
+
+fn identity(payload: &Value) -> Option<[&str; 3]> {
+    let header = &payload["header"];
+    let [project, root, plan] = ["project_id", "root_task_ref", "plan_id"]
         .map(|field| header[field].as_str().filter(|field| !field.is_empty()));
-    match identity {
-        [Some(project), Some(root), Some(plan)]
-            if project == record.project_id.to_string()
-                && root == record.root_task_ref
-                && plan == record.plan_id =>
-        {
-            Ok(true)
-        }
-        [Some(_), Some(_), Some(_)] => Err(ManifestError::ForeignIdentity),
-        _ => Ok(false),
+    Some([project?, root?, plan?])
+}
+
+fn matches_identity(value: &Value, expected: [&str; 3]) -> Result<bool, ManifestError> {
+    match identity(value) {
+        Some(actual) if actual == expected => Ok(true),
+        Some(_) => Err(ManifestError::ForeignIdentity),
+        None => Ok(false),
     }
 }
 
@@ -151,6 +174,7 @@ fn preserve_rows(payload: &mut Value, existing: &Value) {
 /// Publish an evaluated report under the plan guard. Recheck the input plan and any prior
 /// manifest immediately before replacing the YAML. Only `regenerate` replaces a manifest of
 /// another plan hash or without a readable identity, and carries stable rows over.
+#[cfg(unix)]
 pub fn publish_coverage(
     folder: &PlanFolder,
     plan: &Path,
@@ -170,6 +194,7 @@ pub fn publish_coverage(
 }
 
 /// Publish a managed manifest for a checkout-relative source.
+#[cfg(unix)]
 pub fn publish_coverage_from_checkout(
     folder: &PlanFolder,
     plan: &Path,
@@ -185,24 +210,7 @@ pub fn publish_coverage_from_checkout(
     let target = path(record)?;
     folder.refuse_case_aliases(&target)?;
     let previous = folder.optional(&target)?;
-    let existing = stored_manifest(previous.as_deref());
-    let audit = match existing.as_ref() {
-        Some(old) if identity_matches(old, record)? => {
-            let old_hash = old["header"]["plan_hash"].as_str().unwrap_or_default();
-            if regenerate {
-                preserve_rows(&mut payload, old);
-            } else if old_hash != new_hash {
-                return Err(ManifestError::HashCollision {
-                    existing: old_hash.to_owned(),
-                    new: new_hash.to_owned(),
-                });
-            }
-            (old_hash != new_hash).then_some(old_hash)
-        }
-        _ if previous.is_some() && !regenerate => return Err(ManifestError::ForeignIdentity),
-        _ => previous.as_ref().map(|_| "invalid-manifest"),
-    };
-    let rendered = serde_yaml::to_string(&payload).map_err(ManifestError::Encoding)?;
+    let (rendered, audit) = render_manifest(&mut payload, previous.as_deref(), regenerate)?;
     if let Some(previous_hash) = audit {
         let path = Path::new(AUDIT);
         let before = folder.optional(path)?;
@@ -233,7 +241,118 @@ pub fn publish_coverage_from_checkout(
     Ok(folder.absolute(&target))
 }
 
+fn render_manifest(
+    payload: &mut Value,
+    previous: Option<&[u8]>,
+    regenerate: bool,
+) -> Result<(String, Option<String>), ManifestError> {
+    let expected = identity(payload).ok_or(ManifestError::ForeignIdentity)?;
+    let new_hash = payload["header"]["plan_hash"].as_str().unwrap_or_default();
+    let existing = stored_manifest(previous);
+    let audit = match existing.as_ref() {
+        Some(old) if matches_identity(old, expected)? => {
+            let old_hash = old["header"]["plan_hash"].as_str().unwrap_or_default();
+            if !regenerate && old_hash != new_hash {
+                return Err(ManifestError::HashCollision {
+                    existing: old_hash.to_owned(),
+                    new: new_hash.to_owned(),
+                });
+            }
+            let audit = (old_hash != new_hash).then(|| old_hash.to_owned());
+            if regenerate {
+                preserve_rows(payload, old);
+            }
+            audit
+        }
+        _ if previous.is_some() && !regenerate => return Err(ManifestError::ForeignIdentity),
+        _ => previous.map(|_| "invalid-manifest".to_owned()),
+    };
+    let rendered = serde_yaml::to_string(payload).map_err(ManifestError::Encoding)?;
+    Ok((rendered, audit))
+}
+
+/// Publish a standalone coverage report from the operator's checkout.
+pub fn write_coverage_manifest(
+    cwd: &Path,
+    requested: Option<&Path>,
+    mut payload: Value,
+    regenerate: bool,
+) -> Result<PathBuf, ManifestError> {
+    let [project, root, plan] = ["project_id", "root_task_ref", "plan_id"].map(|field| {
+        payload["header"][field]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or(ManifestError::EmptyComponent(field))
+    });
+    let (project, root, plan) = (project?, root?, plan?);
+    let plans = cwd.join(".gobby").join("plans");
+    let output = match requested {
+        Some(path) => path.to_path_buf(),
+        None => plans.join(manifest_path(&project, &root, &plan)?),
+    };
+    let target = cwd.join(&output);
+    refuse_case_aliases(&target)?;
+    let previous = match fs::read(&target) {
+        Ok(previous) => Some(previous),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let (rendered, audit) = render_manifest(&mut payload, previous.as_deref(), regenerate)?;
+    if let Some(previous_hash) = audit {
+        let audit_path = plans.join(AUDIT);
+        if let Some(parent) = audit_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(audit_path)?;
+        writeln!(
+            log,
+            "{} {} {} {} {} -> {}",
+            Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            project.escape_default(),
+            root.escape_default(),
+            plan.escape_default(),
+            previous_hash.escape_default(),
+            payload["header"]["plan_hash"]
+                .as_str()
+                .unwrap_or_default()
+                .escape_default()
+        )?;
+    }
+    let parent = target.parent().unwrap_or(cwd);
+    fs::create_dir_all(parent)?;
+    let mut output_file = tempfile::NamedTempFile::new_in(parent)?;
+    output_file.write_all(rendered.as_bytes())?;
+    output_file.as_file().sync_all()?;
+    output_file.persist(&target).map_err(|error| error.error)?;
+    Ok(output)
+}
+
+fn refuse_case_aliases(path: &Path) -> Result<(), ManifestError> {
+    for path in path.ancestors() {
+        let Some((parent, name)) = path.parent().zip(path.file_name()) else {
+            continue;
+        };
+        let entries = match fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let sibling = entry?.file_name();
+            if sibling != name && sibling.eq_ignore_ascii_case(name) {
+                return Err(ManifestError::ForeignIdentity);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Remove the managed artifact if it still belongs to this plan.
+#[cfg(unix)]
 pub fn remove_coverage(folder: &PlanFolder, record: &PlanRecord) -> Result<(), ManifestError> {
     let target = path(record)?;
     let Some(content) = folder.optional(&target)? else {

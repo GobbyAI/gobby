@@ -105,6 +105,11 @@ fn plans_registry_publishes_the_recorded_tool_surface() -> Result<()> {
         assert_eq!(tool.read_only(), !WRITES.contains(&tool.name()));
         assert_eq!(tool.input_schema()["type"], "object");
     }
+    let snapshot = registry
+        .tool(SERVER, "get_coverage_snapshot")
+        .context("native standalone coverage tool")?;
+    assert!(snapshot.read_only());
+    assert_eq!(snapshot.input_schema()["type"], "object");
     let invalid = recording("create_plan_invalid_kind")?;
     assert_eq!(
         registry.tool(SERVER, "create_plan").unwrap().input_schema(),
