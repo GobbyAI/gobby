@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use super::*;
 use crate::front_door::hook_execution::UnboundCheckoutBackend;
 use crate::hook_definition_reads::hook_definition_reads;
@@ -15,8 +17,7 @@ use gobby_workflows::{
 };
 
 async fn next_edit(fixture: &Fixture, path: &str) -> anyhow::Result<HookResponse> {
-    let root = fixture.root()?;
-    let mut edit = event(
+    let edit = event(
         fixture,
         SessionSource::Claude,
         json!({
@@ -25,9 +26,19 @@ async fn next_edit(fixture: &Fixture, path: &str) -> anyhow::Result<HookResponse
             "tool_input": {"file_path": path}
         }),
     )?;
-    edit.event_type = HookEventType::BeforeTool;
-    edit.data
-        .insert("verification_execution_id".into(), json!("next-edit"));
+    evaluate_before_tool(fixture, edit, "next-edit").await
+}
+
+async fn evaluate_before_tool(
+    fixture: &Fixture,
+    mut event: HookEvent,
+    execution_id: &str,
+) -> anyhow::Result<HookResponse> {
+    let root = fixture.root()?;
+    event.event_type = HookEventType::BeforeTool;
+    event
+        .data
+        .insert("verification_execution_id".into(), json!(execution_id));
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let reads = HookFactReads::new(
         Arc::clone(&fixture.pool),
@@ -46,7 +57,7 @@ async fn next_edit(fixture: &Fixture, path: &str) -> anyhow::Result<HookResponse
     );
     let outcome = driver
         .evaluate(DriverInput {
-            event: &mut edit,
+            event: &mut event,
             supports_model_context: false,
             session_id: Some(OWNER),
             session_binding: Some(SessionBinding {
@@ -70,17 +81,14 @@ async fn next_edit(fixture: &Fixture, path: &str) -> anyhow::Result<HookResponse
             task_queries: None,
         })
         .await
-        .map_err(|error| anyhow::anyhow!("next Edit of {path} failed: {error:?}"))?;
+        .map_err(|error| anyhow::anyhow!("{execution_id} evaluation failed: {error:?}"))?;
     Ok(outcome.response)
 }
 
-async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>> {
-    let fixture = Fixture::new().await?;
-    let main_dir = tempfile::tempdir()?;
-    let main = main_dir.path().canonicalize()?;
+async fn register_linked_checkout(fixture: &Fixture, main: &Path) -> anyhow::Result<()> {
     let git = |args: &[&str]| -> anyhow::Result<()> {
         let status = Command::new("git")
-            .current_dir(&main)
+            .current_dir(main)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             // The fixture's task selection starts at epoch second 100.
@@ -139,6 +147,62 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
         .await?;
     drop(client);
     fixture.seed(OWNER, &bound_call(root)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cherry_pick_recovery_honors_common_excludes() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let main_dir = tempfile::tempdir()?;
+    let main = main_dir.path().canonicalize()?;
+    register_linked_checkout(&fixture, &main).await?;
+    fs::create_dir_all(main.join(".git/info"))?;
+    fs::write(main.join(".git/info/exclude"), b"/target\n")?;
+    std::os::unix::fs::symlink(&main, Path::new(fixture.root()?).join("target"))?;
+
+    let lanes = lanes(&fixture, None);
+    let mut failures = Vec::new();
+    for (state, expected) in [
+        ("ignored-only", HookDecision::Allow),
+        ("with-unowned", HookDecision::Block),
+    ] {
+        if expected == HookDecision::Block {
+            fixture.write("unowned.txt", "unattributed edit")?;
+        }
+        for flag in ["--continue", "--quit"] {
+            let command = format!("git cherry-pick {flag}");
+            let mut shell = event(&fixture, SessionSource::Claude, bash(&command))?;
+            shell.event_type = HookEventType::BeforeTool;
+            lanes
+                .tool_attribution(LOCAL)
+                .services
+                .normalize(EpochScope::Local, &mut shell)
+                .await
+                .map_err(|_| anyhow::anyhow!("normalization failed for {command}"))?;
+            let response =
+                evaluate_before_tool(&fixture, shell, &format!("{state}-{flag}")).await?;
+            let reason = response.reason.as_deref().unwrap_or_default();
+            if response.decision != expected
+                || (expected == HookDecision::Block
+                    && (!reason.contains("unowned.txt") || reason.contains("target")))
+            {
+                failures.push(format!(
+                    "{state} {command}: {:?} {reason}",
+                    response.decision
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>> {
+    let fixture = Fixture::new().await?;
+    let main_dir = tempfile::tempdir()?;
+    let main = main_dir.path().canonicalize()?;
+    register_linked_checkout(&fixture, &main).await?;
+    let root = fixture.root()?;
     fixture.write("peer.rs", "peer edit")?;
     fixture.write("unknown.rs", "unattributed edit")?;
     fixture
