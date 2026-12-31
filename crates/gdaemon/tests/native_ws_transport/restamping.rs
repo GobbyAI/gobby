@@ -569,7 +569,9 @@ async fn workspace_replies_are_older_than_events_published_while_they_were_read(
             .expect("workspace snapshot");
         assert_eq!(reply["snapshot"]["daemon_epoch"], epoch, "{kind}");
         assert!(
-            reply["snapshot"]["seq"].as_u64().expect("snapshot sequence")
+            reply["snapshot"]["seq"]
+                .as_u64()
+                .expect("snapshot sequence")
                 < event["seq"].as_u64().expect("event sequence"),
             "{kind} must not claim an event its rows lack"
         );
