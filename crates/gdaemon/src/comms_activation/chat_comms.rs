@@ -84,26 +84,22 @@ impl TelegramReplyVoice {
                 return false;
             }
         };
+        let mut metadata = Map::from_iter([
+            (
+                "platform_destination".into(),
+                Value::String(context.conversation_id.clone()),
+            ),
+            ("voice_note".into(), Value::Bool(true)),
+        ]);
+        if let Some(thread) = &context.message.platform_thread_id {
+            metadata.insert("thread_id".into(), Value::String(thread.clone()));
+        }
         let note = TelegramVoiceNote {
             caption,
             session,
             filename: "reply.ogg",
             content_type: "audio/ogg",
-            metadata: Map::from_iter([
-                (
-                    "platform_destination".into(),
-                    Value::String(context.conversation_id.clone()),
-                ),
-                (
-                    "thread_id".into(),
-                    context
-                        .message
-                        .platform_thread_id
-                        .clone()
-                        .map_or(Value::Null, Value::String),
-                ),
-                ("voice_note".into(), Value::Bool(true)),
-            ]),
+            metadata,
             bytes,
         };
         if self

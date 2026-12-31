@@ -162,9 +162,17 @@ fn text_reply(content: &str) -> Value {
 }
 
 fn voice_reply(thread: Option<&str>) -> Value {
+    let mut metadata = json!({"platform_destination": "-10042", "voice_note": true});
+    if let Some(thread) = thread {
+        metadata["thread_id"] = json!(thread);
+    }
     json!([
-        "voice", "Answer", REPLY_SESSION, "reply.ogg", "audio/ogg",
-        {"platform_destination": "-10042", "thread_id": thread, "voice_note": true},
+        "voice",
+        "Answer",
+        REPLY_SESSION,
+        "reply.ogg",
+        "audio/ogg",
+        metadata
     ])
 }
 

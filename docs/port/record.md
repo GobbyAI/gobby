@@ -9859,7 +9859,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - **Dormant spoken replies of terminal sessions (#27414, slice 2).** Tests: `5475b4b03c431a472d9f71f41041abaa6c33a023`. A turn's Stop flushes its transcript, then the shared speech object speaks the last text of the turn's completed assistant message, without holding up the Stop. The object keeps that text only while a listener with speech on hears the session. A new user message, a failed flush or the session's release drops it unspoken. Ending a session stops only its speech; stopping the daemon ends all of it.
 
   Difference from Python (owner rulings 6c5d0eaa and b50d97ef): Python speaks every assistant message as it streams, also those before a tool call. Rust speaks only the final reply. The speech object exists only when the Voice route is explicitly native, so nothing changes before its activation, and the `VoiceWsHost::resolve` condition above applies to these replies too.
-- **Accepted Python difference (Josh, Q32, #27624).** Rust sends Telegram spoken replies to the originating group topic and uses the chat destination when the admitted message has no topic. Python omits the topic from the voice attachment metadata (`src/gobby/communications/chat_backend.py:301–312`).
+- **Accepted Python difference (Josh, Q32, #27624).** Rust sends Telegram spoken replies to the originating group topic. For messages without an admitted topic, Rust omits the topic from voice attachment metadata as Python does (`src/gobby/communications/chat_backend.py:301–312`). A private reply with a conflicting attached topic follows Python's existing routing behavior.
 <!-- gport:end found:VOICE -->
 
 ### MCP-CRATE
