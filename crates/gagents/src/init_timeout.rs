@@ -229,8 +229,11 @@ pub async fn record_uninitialized_process(
             reason: Some(&run.error),
             result_prefix: None,
         };
-        let outcome = store_intent(tx, &intent).await?;
-        Ok(matches!(outcome, IntentOutcome::Recorded(_)))
+        let recorded = matches!(store_intent(tx, &intent).await?, IntentOutcome::Recorded(_));
+        if recorded {
+            bind_intent(tx, run.id).await?;
+        }
+        Ok(recorded)
     })
     .await
 }
