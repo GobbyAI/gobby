@@ -81,25 +81,38 @@ impl FramePublisher for NoPublisher {
     }
 }
 
-/// The two ways a daemon loses its write authority.
+/// The ways a daemon loses its write authority.
 #[derive(Clone, Copy, Debug)]
 enum LeaseLoss {
     Superseded,
     Revoked,
+    /// Revoked, then the same pool takes the next lease, as a daemon that is active again does.
+    Rebound,
+}
+
+const DEPLOYMENT: &str = "dream-runs-fixture";
+
+async fn supersede(url: String) {
+    tokio::task::spawn_blocking(move || {
+        connect_readwrite_without_grant(&url)
+            .expect("open private database")
+            .batch_execute("UPDATE deployment_runtime SET fencing_epoch = 2")
+            .expect("supersede the lease");
+    })
+    .await
+    .expect("join lease change");
 }
 
 impl LeaseLoss {
     async fn strike(self, pool: &Pool, url: String) {
         match self {
             Self::Revoked => pool.revoke_fence(),
-            Self::Superseded => tokio::task::spawn_blocking(move || {
-                connect_readwrite_without_grant(&url)
-                    .expect("open private database")
-                    .batch_execute("UPDATE deployment_runtime SET fencing_epoch = 2")
-                    .expect("supersede the lease");
-            })
-            .await
-            .expect("join lease change"),
+            Self::Superseded => supersede(url).await,
+            Self::Rebound => {
+                pool.revoke_fence();
+                supersede(url).await;
+                pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+            }
         }
     }
 }
@@ -322,7 +335,7 @@ impl Fixture {
                 },
             )
             .expect("build private pool")
-            .with_fence(WriteFence::new("dream-runs-fixture", 1)),
+            .with_fence(WriteFence::new(DEPLOYMENT, 1)),
         );
         let requests = Arc::new(Requests::default());
         let (base, server) = vector_server(Arc::clone(&pool), Arc::clone(&requests)).await;
@@ -662,6 +675,58 @@ async fn a_revert_after_its_lease_is_lost_changes_nothing_and_does_not_reconcile
         let stored = fixture.service.status(run.id).await.expect("read the run");
         assert_eq!(stored.expect("stored run").status, "completed", "{loss:?}");
     }
+}
+
+/// The front door and the scheduler run each call under the binding it was admitted with.
+#[tokio::test]
+async fn an_admitted_run_never_continues_under_the_next_lease() {
+    let fixture = Fixture::new("review", json!({})).await;
+    let strike = (
+        LeaseLoss::Rebound,
+        Arc::clone(&fixture.pool),
+        fixture.db.url().to_owned(),
+    );
+    *fixture.planner.loss.lock().expect("lock lease loss") = Some(strike);
+    let admitted = fixture.pool.capture_fence();
+
+    let run = admitted
+        .clone()
+        .scope(fixture.service.run(&project(false)))
+        .await;
+
+    assert!(run.is_err(), "{run:?}");
+    assert!(admitted.refused());
+    assert_eq!(fixture.related().len(), 1, "the planner answered");
+    assert!(!fixture.older_is_hidden().await);
+    assert!(fixture.requests.reconciles().is_empty());
+}
+
+#[tokio::test]
+async fn an_admitted_revert_never_continues_under_the_next_lease() {
+    let settings = json!({"memory.dream.reconcile_after_apply": false});
+    let fixture = Fixture::new("review", settings).await;
+    let run = fixture.service.run(&project(false)).await.expect("run");
+    assert!(fixture.older_is_hidden().await);
+    let admitted = fixture.pool.capture_fence();
+    LeaseLoss::Rebound
+        .strike(&fixture.pool, fixture.db.url().to_owned())
+        .await;
+
+    let reverted = admitted.clone().scope(fixture.service.revert(run.id)).await;
+
+    assert!(reverted.is_err(), "{reverted:?}");
+    assert!(admitted.refused());
+    assert!(fixture.older_is_hidden().await);
+    assert!(fixture.requests.reconciles().is_empty());
+
+    // The next lease is valid: a call admitted under it does the same work.
+    let current = fixture.pool.capture_fence();
+    let result = current
+        .scope(fixture.service.revert(run.id))
+        .await
+        .expect("revert under the next lease");
+    assert_eq!(result["restored"], 2, "{result}");
+    assert!(!fixture.older_is_hidden().await);
 }
 
 #[tokio::test]
