@@ -43,6 +43,7 @@ impl ChatRuntime {
             if !state.conversations.is_empty()
                 || !state.pending_turns.is_empty()
                 || !state.active_turns.is_empty()
+                || !state.web_chat_wakes.is_empty()
             {
                 return None;
             }

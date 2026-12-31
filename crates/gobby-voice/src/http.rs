@@ -208,7 +208,10 @@ fn invalid_status_query(query: &str) -> Option<Vec<Value>> {
     (!detail.is_empty()).then_some(detail)
 }
 
-fn configured_status(snapshot: Option<&VoiceStatusSnapshot>, values: &Map<String, Value>) -> Value {
+pub(crate) fn configured_status(
+    snapshot: Option<&VoiceStatusSnapshot>,
+    values: &Map<String, Value>,
+) -> Value {
     let switch = |key, fallback| values.get(key).and_then(Value::as_bool).unwrap_or(fallback);
     let label = |key, fallback| values.get(key).and_then(Value::as_str).unwrap_or(fallback);
     let enabled = switch("voice.enabled", snapshot.is_some_and(|s| s.enabled));
@@ -243,7 +246,7 @@ fn configured_status(snapshot: Option<&VoiceStatusSnapshot>, values: &Map<String
     })
 }
 
-fn speech_capabilities(available: bool) -> Value {
+pub(crate) fn speech_capabilities(available: bool) -> Value {
     json!({
         "supports_reference_audio": available,
         "supports_reference_text": available,

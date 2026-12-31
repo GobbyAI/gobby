@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
+use gobby_agents::messaging::acknowledge_in;
 use gobby_agents::messaging::mailbox::{Message, WakeDispatcher};
 use gobby_agents::messaging::wake::{LiveWake, WakeMethod};
 use gobby_core::domain_error::DomainError;
@@ -153,7 +154,7 @@ async fn web_chat_recheck_delivers_after_the_session_becomes_live() -> Result<()
     });
     let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch)
         .with_web_chat_recheck(web_chat_recheck_config());
-    replay.open(fence).await?;
+    replay.open(fence.clone()).await?;
     let row = notice(&hub, session).await?;
 
     let first = replay.dispatch(std::slice::from_ref(&row)).await?;
@@ -176,11 +177,53 @@ async fn web_chat_recheck_delivers_after_the_session_becomes_live() -> Result<()
         tokio::time::timeout(Duration::from_secs(3), attempts.recv()).await?,
         Some(true)
     );
+    let acknowledged = fence
+        .scope(hub.pool.transaction(None, async |tx| {
+            acknowledge_in(tx, session, &[row.id]).await
+        }))
+        .await?;
+    assert_eq!(acknowledged, [row.id]);
     assert!(
         tokio::time::timeout(Duration::from_millis(2300), attempts.recv())
             .await
             .is_err(),
-        "a successful web-chat wake must retire the timed retry"
+        "a provider-acknowledged wake must retire the timed retry"
+    );
+    replay.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_chat_recheck_requeues_an_accepted_but_unacknowledged_wake() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let session = id(40);
+    hub.session(session, "idle", 0, "web_chat", None).await?;
+    let (attempted, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let pool = Arc::clone(&hub.pool);
+    let dispatch: Arc<Dispatch> = Arc::new(move |recipient| {
+        let pool = Arc::clone(&pool);
+        let attempted = attempted.clone();
+        Box::pin(async move {
+            assert_eq!(recipient, session);
+            // A queued wake writes the ordinary dispatch stamp even if the turn
+            // retires before its provider acknowledges the mailbox context.
+            record_wake(&pool, recipient, Utc::now()).await;
+            attempted.send(()).map_err(DomainError::internal)?;
+            Ok(LiveWake::Delivered(WakeMethod::WebChat))
+        })
+    });
+    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch)
+        .with_web_chat_recheck(web_chat_recheck_config());
+    replay.open(fence).await?;
+    let row = notice(&hub, session).await?;
+
+    let first = replay.dispatch(std::slice::from_ref(&row)).await?;
+    assert!(first[0].delivered);
+    assert_eq!(attempts.try_recv(), Ok(()));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), attempts.recv()).await?,
+        Some(()),
+        "queue acceptance must leave an unacknowledged wake eligible for retry"
     );
     replay.close().await?;
     Ok(())

@@ -16,6 +16,7 @@ pub mod operator_reports;
 pub mod outbound;
 pub mod providers;
 pub mod telegram;
+pub(crate) mod telegram_speech;
 mod transcript;
 
 pub use operator_io::{OperatorIo, OperatorIoInputs};
@@ -233,6 +234,10 @@ impl CommsActivation {
                     machine_id,
                     config: config.clone(),
                 });
+                let backend = match &operator.telegram_reply_speech {
+                    Some(speech) => backend.with_telegram_speech(Arc::clone(speech), comms.clone()),
+                    None => backend,
+                };
                 let responder = Arc::new(CommunicationsResponder::new(
                     comms,
                     Arc::new(backend),

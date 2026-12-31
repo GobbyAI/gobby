@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::super::{AttributionBundle, LaneToolServices, Lanes};
-use crate::front_door::hook_execution::UnboundCheckoutBackend;
+use crate::front_door::hook_execution::node_checkout::NodeCheckout;
 use crate::front_door::hook_runtime::git_operation_ownership::{
     GitOperationOwnership, GitOperationScope, HubGitOperationHost,
 };
@@ -106,9 +106,11 @@ impl Lanes {
             };
             (cutoff, structured_claim_wait(&config.active_values))
         };
+        let checkout = NodeCheckout::current();
+        checkout.require_project(delivery.project);
         let edits = HookEditOwner::new(
             Arc::clone(pool),
-            || UnboundCheckoutBackend,
+            move || checkout.clone(),
             notify
                 .as_ref()
                 .map(|callback| callback as IndexNotification<'_>),
@@ -165,7 +167,8 @@ fn fact_reads(
     pool: &Arc<Pool>,
     hub: Uuid,
     delivery: ToolDelivery<'_>,
-) -> HookFactReads<UnboundCheckoutBackend> {
+) -> HookFactReads<NodeCheckout> {
+    let checkout = NodeCheckout::current();
     HookFactReads::new(
         Arc::clone(pool),
         delivery.scope,
@@ -173,14 +176,14 @@ fn fact_reads(
         delivery.session(),
         Some(hub),
         delivery.deadline,
-        || UnboundCheckoutBackend,
+        move || checkout.clone(),
     )
 }
 
 /// The Git operation host over `reads`, for the same session, machine and deadline.
 fn git_host<'r>(
     pool: &Arc<Pool>,
-    reads: &'r HookFactReads<UnboundCheckoutBackend>,
+    reads: &'r HookFactReads<NodeCheckout>,
     hub: Uuid,
     delivery: ToolDelivery<'_>,
 ) -> HubGitOperationHost<'r> {

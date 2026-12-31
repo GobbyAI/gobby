@@ -162,7 +162,7 @@ pub struct StoppedTerminal {
     pub captured: Option<String>,
 }
 
-/// Why a termination did not finish. Once the intent is stored, every failure keeps it.
+/// Why a termination did not finish.
 #[derive(Debug)]
 pub enum StopFailure {
     NotFound,
@@ -178,6 +178,8 @@ pub enum StopFailure {
     /// The run row was not held with time left to dispatch the stop inside
     /// [`STOP_CEILING`], so nothing was stopped and the intent stays.
     NotDispatched,
+    /// The recovery guard refused before dispatch. The watchdog may withdraw its own intent.
+    WatchdogIneligible,
     /// The host could not say whether the terminal is there.
     Presence(EffectFailure),
     /// The host failed to stop the terminal, or it outlived the stop.
@@ -258,6 +260,28 @@ pub(crate) async fn stop_recorded(
     admitted: Option<&Admitted>,
     bound: Option<&TerminalIncarnation>,
 ) -> Result<StoppedTerminal, StopFailure> {
+    stop_recorded_guarded(
+        pool,
+        terminal,
+        intent,
+        state,
+        admitted,
+        bound,
+        &mut async || true,
+    )
+    .await
+    .map(|(stopped, _)| stopped)
+}
+
+pub(crate) async fn stop_recorded_guarded(
+    pool: &Pool,
+    terminal: &dyn RunTerminal,
+    intent: &TerminationIntent<'_>,
+    state: CaptureState,
+    admitted: Option<&Admitted>,
+    bound: Option<&TerminalIncarnation>,
+    still_eligible: &mut impl AsyncFnMut() -> bool,
+) -> Result<(StoppedTerminal, bool), StopFailure> {
     let present = is_present(terminal, bound).await?;
     let has_result = state
         .result
@@ -275,6 +299,9 @@ pub(crate) async fn stop_recorded(
         };
         // The output of an attempt that was replaced meanwhile is not stored.
         is_present(terminal, bound).await?;
+        if !still_eligible().await {
+            return Err(StopFailure::WatchdogIneligible);
+        }
         // A capture stored earlier outlives a later failure to read the terminal. Python keeps
         // it only once the terminal is gone (`src/gobby/agents/capture.py`).
         if !failed || state.capture_id.is_none() {
@@ -294,13 +321,22 @@ pub(crate) async fn stop_recorded(
     }
     let Some(admitted) = admitted else {
         let effect = stop_if_present(terminal, bound).await?;
-        return Ok(StoppedTerminal { effect, captured });
+        return Ok((StoppedTerminal { effect, captured }, true));
     };
     // Presence is read before the run row is held, so a host that writes the run while it
     // answers cannot wait on this call's own lock; only an unconfirmed stop reads it again
     // inside the hold.
-    let effect = if is_present(terminal, bound).await? {
-        fenced_stop(pool, terminal, intent.run_id, admitted, bound).await?
+    let present = is_present(terminal, bound).await?;
+    let effect = if present {
+        fenced_stop(
+            pool,
+            terminal,
+            intent.run_id,
+            admitted,
+            bound,
+            still_eligible,
+        )
+        .await?
     } else if !stored
         && superseded(pool, intent.run_id, admitted)
             .await
@@ -311,7 +347,7 @@ pub(crate) async fn stop_recorded(
     } else {
         StopEffect::AlreadyAbsent
     };
-    Ok(StoppedTerminal { effect, captured })
+    Ok((StoppedTerminal { effect, captured }, present))
 }
 
 /// Stops an admitted run's present terminal while its run row is held, so no run write
@@ -328,6 +364,7 @@ async fn fenced_stop(
     run_id: Uuid,
     admitted: &Admitted,
     bound: Option<&TerminalIncarnation>,
+    still_eligible: &mut impl AsyncFnMut() -> bool,
 ) -> Result<StopEffect, StopFailure> {
     let ceiling = Instant::now() + STOP_CEILING;
     let release_by = ceiling - RELEASE_MARGIN;
@@ -352,6 +389,9 @@ async fn fenced_stop(
         .await?;
         if superseded_in(tx, run_id, admitted, true).await? {
             return Ok(Err(StopFailure::CaptureConflict));
+        }
+        if !still_eligible().await {
+            return Ok(Err(StopFailure::WatchdogIneligible));
         }
         let now = Instant::now();
         if now >= dispatch_by {
@@ -512,6 +552,29 @@ pub(crate) enum EndBinding<'a> {
     },
 }
 
+pub(crate) struct EndAdmission<'a> {
+    pub(crate) run: Option<&'a Admitted>,
+    pub(crate) binding: EndBinding<'a>,
+    pub(crate) classified_provider_error: bool,
+    pub(crate) check_eligibility: bool,
+}
+
+enum EndResult {
+    Missing,
+    Ineligible,
+    Stored(RunStatus, bool, StoredEnding),
+}
+
+impl EndResult {
+    fn into_stored(self) -> Result<(RunStatus, bool, StoredEnding), StopFailure> {
+        match self {
+            Self::Missing => Err(StopFailure::NotFound),
+            Self::Ineligible => Err(StopFailure::WatchdogIneligible),
+            Self::Stored(status, ended_here, stored) => Ok((status, ended_here, stored)),
+        }
+    }
+}
+
 /// [`end_admitted_run`], which with a terminal binding also leaves the run as it is once its terminal
 /// row is gone or holds another attempt than the one admitted.
 pub(crate) async fn end_bound_run(
@@ -526,17 +589,108 @@ pub(crate) async fn end_bound_run(
     let error = error_text(request.intent.reason, stopped.captured.as_deref());
     let (status, ended_here, stored) = pool
         .fenced_transaction(None, async |tx| {
-            end_run(tx, sessions, request, &error, composed, admitted, binding).await
+            end_run(
+                tx,
+                sessions,
+                request,
+                &error,
+                composed,
+                EndAdmission {
+                    run: admitted,
+                    binding,
+                    classified_provider_error: false,
+                    check_eligibility: false,
+                },
+                &mut async || true,
+            )
+            .await
         })
         .await
         .map_err(StopFailure::Ending)?
-        .ok_or(StopFailure::NotFound)?;
+        .into_stored()?;
     let ended = EndedRun {
         status,
         ended_here,
         effect: stopped.effect,
     };
     Ok((ended, stored))
+}
+
+/// [`end_admitted_run`] in the caller's transaction. `None` when the run is gone.
+pub(crate) async fn end_admitted_run_in(
+    tx: &Transaction<'_>,
+    sessions: StatusSink,
+    request: &RunTermination<'_>,
+    stopped: &StoppedTerminal,
+    composed: Option<&ComposedResult>,
+    admitted: Option<&Admitted>,
+) -> Result<Option<(EndedRun, StoredEnding)>, RunReadError> {
+    let error = error_text(request.intent.reason, stopped.captured.as_deref());
+    let admission = EndAdmission {
+        run: admitted,
+        binding: EndBinding::Run,
+        classified_provider_error: false,
+        check_eligibility: false,
+    };
+    let ended = end_run(
+        tx,
+        sessions,
+        request,
+        &error,
+        composed,
+        admission,
+        &mut async || true,
+    )
+    .await?;
+    Ok(match ended {
+        EndResult::Stored(status, ended_here, stored) => Some((
+            EndedRun {
+                status,
+                ended_here,
+                effect: stopped.effect,
+            },
+            stored,
+        )),
+        EndResult::Missing | EndResult::Ineligible => None,
+    })
+}
+
+/// Finish an admitted watchdog intent and recheck a terminal-less ending under the run lock.
+pub(crate) async fn end_watchdog_run(
+    pool: &Pool,
+    sessions: StatusSink,
+    request: &RunTermination<'_>,
+    stopped: &StoppedTerminal,
+    admission: EndAdmission<'_>,
+    still_eligible: &mut impl AsyncFnMut() -> bool,
+) -> Result<EndedRun, StopFailure> {
+    let captured = if admission.classified_provider_error {
+        None
+    } else {
+        stopped.captured.as_deref()
+    };
+    let error = error_text(request.intent.reason, captured);
+    let (status, ended_here, _) = pool
+        .fenced_transaction(None, async move |tx| {
+            end_run(
+                tx,
+                sessions,
+                request,
+                &error,
+                None,
+                admission,
+                still_eligible,
+            )
+            .await
+        })
+        .await
+        .map_err(StopFailure::Ending)?
+        .into_stored()?;
+    Ok(EndedRun {
+        status,
+        ended_here,
+        effect: stopped.effect,
+    })
 }
 
 /// The status the run ends with, whether this call stored it and the ended row's facts, or
@@ -547,9 +701,9 @@ async fn end_run(
     request: &RunTermination<'_>,
     error: &str,
     composed: Option<&ComposedResult>,
-    admitted: Option<&Admitted>,
-    binding: EndBinding<'_>,
-) -> Result<Option<(RunStatus, bool, StoredEnding)>, RunReadError> {
+    admission: EndAdmission<'_>,
+    still_eligible: &mut impl AsyncFnMut() -> bool,
+) -> Result<EndResult, RunReadError> {
     let intent = &request.intent;
     let Some(row) = tx
         .query_opt(
@@ -560,7 +714,7 @@ async fn end_run(
         )
         .await?
     else {
-        return Ok(None);
+        return Ok(EndResult::Missing);
     };
     let status = status_from_stored(row.get(0))?;
     let stored = StoredEnding {
@@ -570,10 +724,10 @@ async fn end_run(
         child_session_id: row.get(6),
     };
     if !matches!(status, RunStatus::Pending | RunStatus::Running) {
-        return Ok(Some((status, false, stored)));
+        return Ok(EndResult::Stored(status, false, stored));
     }
     let terminal_id: Option<Uuid> = row.get(1);
-    if let Some(admitted) = admitted {
+    if let Some(admitted) = admission.run {
         let started_at: Option<SystemTime> = row.get(7);
         let requested_at: Option<SystemTime> = row.get(8);
         if terminal_id != admitted.terminal_id
@@ -585,14 +739,14 @@ async fn end_run(
                 .requested_at
                 .is_some_and(|admitted| requested_at != admitted)
         {
-            return Ok(Some((status, false, stored)));
+            return Ok(EndResult::Stored(status, false, stored));
         }
     }
     let locked = match terminal_id {
         Some(terminal_id) => get_for_update(tx, terminal_id).await?,
         None => None,
     };
-    let expected = match binding {
+    let expected = match admission.binding {
         EndBinding::Run => None,
         EndBinding::Terminal(terminal) => Some(terminal),
         EndBinding::Sweep { terminal, .. } => terminal,
@@ -603,12 +757,21 @@ async fn end_run(
                 || terminal.attempt_generation != expected.attempt_generation
         })
     {
-        return Ok(Some((status, false, stored)));
+        return Ok(EndResult::Stored(status, false, stored));
+    }
+    if admission.check_eligibility && !still_eligible().await {
+        return Ok(EndResult::Ineligible);
     }
     let cancelled = intent.action == TerminalAction::Cancel;
     let (status, error, terminal_reason) = match intent.action {
         TerminalAction::Complete => (RunStatus::Success, None, request.terminal_reason),
-        TerminalAction::Fail => (RunStatus::Error, Some(error), None),
+        TerminalAction::Fail => (
+            RunStatus::Error,
+            Some(error),
+            request
+                .terminal_reason
+                .filter(|_| admission.classified_provider_error),
+        ),
         TerminalAction::Timeout => (RunStatus::Timeout, Some(error), None),
         TerminalAction::Cancel => (RunStatus::Cancelled, None, intent.reason),
     };
@@ -629,7 +792,7 @@ async fn end_run(
         composed,
     };
     store_ending(tx, sessions, &ending).await?;
-    if let EndBinding::Sweep { machine_id, .. } = binding
+    if let EndBinding::Sweep { machine_id, .. } = admission.binding
         && let Some(session_id) = stored.child_session_id
     {
         release_session_worktrees(tx, machine_id, intent.run_id, session_id).await?;
@@ -647,7 +810,7 @@ async fn end_run(
         terminal_reason: terminal_reason.map(str::to_owned),
         ..stored
     };
-    Ok(Some((status, true, stored)))
+    Ok(EndResult::Stored(status, true, stored))
 }
 
 /// The stored result with the closed task's details at its end, once.

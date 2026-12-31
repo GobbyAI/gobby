@@ -1,5 +1,6 @@
 //! Classify a native drain before admitting session and cron recovery.
 
+use crate::native_pools::ActiveLeasePool;
 use chrono::Utc;
 use gobby_core::{
     family::{FamilyContext, lifecycle::HookError},
@@ -15,40 +16,7 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Default)]
-pub(crate) struct HookRecoveryPool(std::sync::RwLock<Option<Arc<Pool>>>);
-
-impl HookRecoveryPool {
-    pub(crate) fn publish(&self, pool: Option<Arc<Pool>>) {
-        *self
-            .0
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = pool;
-    }
-
-    pub(crate) fn bind(self: &Arc<Self>, pool: Arc<Pool>) -> HookRecoveryPoolBinding {
-        self.publish(Some(pool));
-        HookRecoveryPoolBinding(Arc::clone(self))
-    }
-
-    fn get(&self) -> Option<Arc<Pool>> {
-        self.0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-}
-
-/// Owned by `ActiveServices` for the lifetime of the published recovery pool.
-pub(crate) struct HookRecoveryPoolBinding(Arc<HookRecoveryPool>);
-
-impl Drop for HookRecoveryPoolBinding {
-    fn drop(&mut self) {
-        self.0.publish(None);
-    }
-}
-
-pub(super) struct BarrierClassifier(pub(super) Arc<HookRecoveryPool>);
+pub(super) struct BarrierClassifier(pub(super) Arc<ActiveLeasePool>);
 
 #[cfg(test)]
 #[path = "classification/lease_pool_tests.rs"]

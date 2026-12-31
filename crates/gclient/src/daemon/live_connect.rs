@@ -213,16 +213,24 @@ impl Daemon for LiveDaemon {
         self.inner.rest.roster().await
     }
 
-    async fn projects(&self) -> Result<Vec<ProjectRow>, DaemonError> {
-        self.inner.rest.projects().await
+    async fn projects(&self, machine: Option<&str>) -> Result<Vec<ProjectRow>, DaemonError> {
+        self.inner.rest.projects(machine).await
     }
 
-    async fn source_status(&self, project: &str) -> Result<SourceStatus, DaemonError> {
-        self.inner.rest.source_status(project).await
+    async fn source_status(
+        &self,
+        project: &str,
+        machine: Option<&str>,
+    ) -> Result<SourceStatus, DaemonError> {
+        self.inner.rest.source_status(project, machine).await
     }
 
-    async fn worktrees(&self, project: &str) -> Result<Vec<WorktreeRow>, DaemonError> {
-        self.inner.rest.worktrees(project).await
+    async fn worktrees(
+        &self,
+        project: &str,
+        machine: Option<&str>,
+    ) -> Result<Vec<WorktreeRow>, DaemonError> {
+        self.inner.rest.worktrees(project, machine).await
     }
 
     async fn init_project(&self, path: &str) -> Result<ProjectRow, DaemonError> {

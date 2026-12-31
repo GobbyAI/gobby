@@ -70,6 +70,7 @@ pub struct WatchdogProviderError {
     pub kind: ProviderErrorKind,
     pub event: WatchdogEvent,
     reason: String,
+    structural_reason_len: usize,
 }
 
 impl WatchdogProviderError {
@@ -77,11 +78,18 @@ impl WatchdogProviderError {
     pub fn reason(&self) -> &str {
         &self.reason
     }
+
+    /// Provider classification and status, safe to store in durable recovery state.
+    pub fn structural_reason(&self) -> &str {
+        &self.reason[..self.structural_reason_len]
+    }
 }
 
 /// The information needed to judge whether the latest turn can be acted on.
 #[derive(Default)]
 pub struct WatchdogSnapshot {
+    verified: Option<(String, std::path::PathBuf)>,
+    verified_file: Option<((u64, u64), u64, std::time::SystemTime)>,
     started: Option<WatchdogEvent>,
     turn: Option<(WatchdogTurn, WatchdogEvent)>,
     latest_output: Option<usize>,
@@ -93,6 +101,13 @@ pub struct WatchdogSnapshot {
 }
 
 impl WatchdogSnapshot {
+    /// Whether this scan came from the verified reader for this provider and path.
+    pub fn verified_for(&self, source: &str, path: &Path) -> bool {
+        self.verified
+            .as_ref()
+            .is_some_and(|(provider, transcript)| provider == source && transcript == path)
+    }
+
     pub fn latest_turn(&self) -> Option<(WatchdogTurn, WatchdogEvent)> {
         self.turn
     }
@@ -168,6 +183,19 @@ impl WatchdogSnapshot {
         )
     }
 
+    /// Compare fresh provider evidence with the transcript version that selected the retry.
+    pub fn same_capacity_episode(&self, current: &Self) -> bool {
+        self.verified_file.is_some()
+            && self.verified == current.verified
+            && self.verified_file == current.verified_file
+            && self.conclusive_capacity()
+            && current.conclusive_capacity()
+            && self.latest_turn() == current.latest_turn()
+            && self.current_provider_error().map(|error| error.event)
+                == current.current_provider_error().map(|error| error.event)
+            && current.current_provider_error().is_some()
+    }
+
     fn observe(&mut self, provider: Source, line: usize, data: &Value) {
         let record = match providers::classify(provider, data) {
             Ok(Some(record)) => record,
@@ -202,11 +230,17 @@ impl WatchdogSnapshot {
             }
             self.tail.push_back((event, kind));
         }
-        if let Some((kind, reason)) = record.error {
+        if let Some((kind, mut reason)) = record.error {
+            let structural_reason_len = reason.len();
+            if !record.error_detail.is_empty() {
+                reason.push_str(": ");
+                reason.push_str(&record.error_detail);
+            }
             self.error = Some(WatchdogProviderError {
                 kind,
                 event,
                 reason,
+                structural_reason_len,
             });
         }
     }
@@ -264,13 +298,22 @@ fn read_watchdog_blocking(
     let mut file = cursor.open().ok()?;
     let opened = file.metadata().ok()?;
     cursor.check(&opened, cursor.offset()).ok()?;
-    let snapshot = scan(&mut file, provider, opened.len()).ok()?;
+    let mut snapshot = scan(&mut file, provider, opened.len()).ok()?;
     let current = TailCursor::at_eof(folders, source, Some(path)).ok()?;
     let fresh = current.open().ok()?.metadata().ok()?;
-    (file_identity(&fresh) == file_identity(&opened)
-        && fresh.len() == opened.len()
-        && fresh.modified().ok()? == opened.modified().ok()?)
-    .then_some(snapshot)
+    if file_identity(&fresh) != file_identity(&opened)
+        || fresh.len() != opened.len()
+        || fresh.modified().ok()? != opened.modified().ok()?
+    {
+        return None;
+    }
+    snapshot.verified = Some((source.to_owned(), path.to_path_buf()));
+    snapshot.verified_file = Some((
+        file_identity(&opened),
+        opened.len(),
+        opened.modified().ok()?,
+    ));
+    Some(snapshot)
 }
 
 fn scan(file: &mut File, provider: Source, length: u64) -> io::Result<WatchdogSnapshot> {

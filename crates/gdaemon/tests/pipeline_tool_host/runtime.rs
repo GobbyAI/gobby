@@ -22,6 +22,9 @@ use super::{FIRST, Fixture, Gateway, LauncherScope, PROJECT, SERVER, Shared, Too
 use crate::pipeline_completions::{Dispatcher, Wake};
 use crate::pipeline_wait_host::{MACHINE, OTHER_PROJECT, USER};
 
+#[path = "runtime/events.rs"]
+mod events;
+
 #[path = "runtime/memory_audit.rs"]
 mod memory_audit;
 #[path = "runtime/operator.rs"]

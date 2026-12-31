@@ -8,6 +8,7 @@ pub mod cron;
 pub mod cutover;
 pub mod daemon_probe;
 pub mod datastores;
+mod embeddings;
 mod feedback;
 pub mod gdaemon_exec;
 pub mod health;
@@ -51,6 +52,7 @@ mod ui;
 mod variables;
 mod verbs;
 pub(crate) mod wakes;
+mod workspaces;
 mod worktrees;
 
 use gobby_core::bootstrap::{read_files_home_view, DatastoreMode};

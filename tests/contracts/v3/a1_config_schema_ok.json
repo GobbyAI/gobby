@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:139aaa79957f183a9b366d63036f468106b040ba"
+    "head:1eb84debc8cf5c97dc6c0291d572a228c02d5125"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -1612,6 +1612,16 @@
           "default": true,
           "description": "Enable FalkorDB call/import graph"
         },
+        "code_index.grep_statement_timeout_ms": {
+          "type": "integer",
+          "namespace": "code_index",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": true,
+          "default": 10000,
+          "description": "PostgreSQL statement timeout in milliseconds for gcode grep"
+        },
         "code_index.maintenance_index_timeout_seconds": {
           "type": "integer",
           "namespace": "code_index",
@@ -1998,6 +2008,76 @@
           "machineExport": false,
           "default": ""
         },
+        "communications.outbound_attachment_limits.default": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 26214400,
+          "description": "Outbound attachment size limit in bytes for other platforms"
+        },
+        "communications.outbound_attachment_limits.discord": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 26214400,
+          "description": "Outbound attachment size limit in bytes for Discord"
+        },
+        "communications.outbound_attachment_limits.email": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 26214400,
+          "description": "Outbound attachment size limit in bytes for email"
+        },
+        "communications.outbound_attachment_limits.slack": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1073741824,
+          "description": "Outbound attachment size limit in bytes for Slack"
+        },
+        "communications.outbound_attachment_limits.sms": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5242880,
+          "description": "Outbound attachment size limit in bytes for SMS"
+        },
+        "communications.outbound_attachment_limits.teams": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 262144000,
+          "description": "Outbound attachment size limit in bytes for Teams"
+        },
+        "communications.outbound_attachment_limits.telegram": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 52428800,
+          "description": "Outbound attachment size limit in bytes for Telegram"
+        },
         "communications.retention_batch_limit": {
           "type": "integer",
           "namespace": "communications",
@@ -2282,6 +2362,19 @@
           "default": "auto",
           "description": "Blocking database worker count, or 'auto' for CPU sizing."
         },
+        "database_concurrency.native_pool_max_size": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "namespace": "database_concurrency",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": "auto",
+          "description": "Native serving pool maximum, or 'auto' for the rest of the native budget."
+        },
         "database_concurrency.native_pool_share": {
           "type": "integer",
           "namespace": "database_concurrency",
@@ -2290,7 +2383,7 @@
           "activation": "restart_required",
           "machineExport": false,
           "default": 2,
-          "description": "Maximum connections in each native PostgreSQL pool."
+          "description": "Ceiling for each native control pool and basis of the native budget."
         },
         "database_concurrency.pool_max_size": {
           "type": [
@@ -3203,6 +3296,36 @@
           "default": 30.0,
           "description": "Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. The hook client accepts at most 600 seconds in total. The limit AGY itself enforces changes only with the next gobby install."
         },
+        "hooks.hook_inbox_barrier_budget_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 5.0,
+          "description": "Seconds the native hook inbox barrier waits without progress."
+        },
+        "hooks.hook_inbox_barrier_hard_limit_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 60.0,
+          "description": "Maximum seconds the native hook inbox barrier waits even with progress."
+        },
+        "hooks.hook_inbox_barrier_poll_ms": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 50,
+          "description": "Milliseconds between native hook inbox barrier polls."
+        },
         "hooks.inline_mcp_credential_ttl_seconds": {
           "type": "integer",
           "namespace": "hooks",
@@ -3512,6 +3635,16 @@
           "machineExport": false,
           "default": 3,
           "description": "Deterministic KG failures allowed before a memory leaves the queue"
+        },
+        "logging.allow_audit_drain_margin_seconds": {
+          "type": "integer",
+          "namespace": "logging",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 3,
+          "description": "Extra seconds native shutdown waits beyond the rule allow audit deadline."
         },
         "logging.allow_audit_max_size_mb": {
           "type": "integer",
@@ -4438,6 +4571,16 @@
           "machineExport": false,
           "default": 10000,
           "description": "Maximum items to fetch when counting sessions/tasks for metrics. Set higher for large installs to avoid underreporting. Use 0 for unbounded (uses COUNT queries instead of list)."
+        },
+        "node.enrollment_max_response_bytes": {
+          "type": "integer",
+          "namespace": "node",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": true,
+          "default": 65536,
+          "description": "Maximum bytes accepted for a node enrollment response"
         },
         "node_checkouts.marker_max_bytes": {
           "type": "integer",
@@ -6917,6 +7060,26 @@
           "machineExport": false,
           "default": "~/.gobby/worktrees",
           "description": "Base directory for git worktrees (survives reboots, unlike /tmp)."
+        },
+        "gobby-daemon.node_release_manifest_max_bytes": {
+          "type": "integer",
+          "namespace": "gobby-daemon",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1048576,
+          "description": "Maximum bytes accepted for a node release manifest"
+        },
+        "node.service_command_timeout_seconds": {
+          "type": "integer",
+          "namespace": "node",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": true,
+          "default": 15,
+          "description": "Maximum seconds for one node setup service manager command"
         },
         "ai.generation.endpoints.{endpoint}.{field}": {
           "type": "object",

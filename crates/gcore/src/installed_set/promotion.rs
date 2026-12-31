@@ -1,5 +1,6 @@
 //! Preflight checks and release receipts for binary promotion.
 
+pub mod bundle;
 pub mod generations;
 pub mod release;
 pub mod restore;
