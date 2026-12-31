@@ -1,5 +1,7 @@
 use super::*;
 
+mod security;
+
 const THREAD: &str = "fixture-thread";
 const MESSAGE: &str = "fixture-message";
 const SUBMISSION: &str = "fixture-submission";
@@ -35,14 +37,30 @@ impl RecentTurn {
     }
 }
 
+// The real action error replaces this stand-in when the wire methods are implemented.
+#[allow(dead_code)]
+#[derive(Debug, thiserror::Error)]
+enum CodexThreadActionError {
+    #[error("{0}")]
+    Unavailable(&'static str),
+    #[error("Invalid Codex reply")]
+    InvalidReply,
+    #[error("Codex action outcome is unknown")]
+    UnknownOutcome,
+    #[error("Codex refused the action with code {code}")]
+    Refused { code: i64 },
+}
+
 impl CodexClient {
     async fn queue_add_text(
         &self,
         _thread_id: &str,
         _message_id: &str,
         _text: &str,
-    ) -> Result<QueuedSubmission, ClientError> {
-        Err(ClientError::Refused("Codex queue add is unavailable".into()))
+    ) -> Result<QueuedSubmission, CodexThreadActionError> {
+        Err(CodexThreadActionError::Unavailable(
+            "Codex queue add is unavailable",
+        ))
     }
 
     async fn queue_list(
@@ -50,25 +68,29 @@ impl CodexClient {
         _thread_id: &str,
         _cursor: Option<&str>,
         _limit: u32,
-    ) -> Result<QueuePage, ClientError> {
-        Err(ClientError::Refused("Codex queue list is unavailable".into()))
+    ) -> Result<QueuePage, CodexThreadActionError> {
+        Err(CodexThreadActionError::Unavailable(
+            "Codex queue list is unavailable",
+        ))
     }
 
     async fn queue_delete(
         &self,
         _thread_id: &str,
         _submission_id: &str,
-    ) -> Result<bool, ClientError> {
-        Err(ClientError::Refused("Codex queue delete is unavailable".into()))
+    ) -> Result<bool, CodexThreadActionError> {
+        Err(CodexThreadActionError::Unavailable(
+            "Codex queue delete is unavailable",
+        ))
     }
 
     async fn recent_turns(
         &self,
         _thread_id: &str,
         _limit: u32,
-    ) -> Result<Vec<RecentTurn>, ClientError> {
-        Err(ClientError::Refused(
-            "Codex full turn history is unavailable".into(),
+    ) -> Result<Vec<RecentTurn>, CodexThreadActionError> {
+        Err(CodexThreadActionError::Unavailable(
+            "Codex full turn history is unavailable",
         ))
     }
 }
