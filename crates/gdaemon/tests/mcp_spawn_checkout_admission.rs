@@ -75,7 +75,8 @@ fn cancelled_launch_keeps_checkout_until_its_dispatch_settles() -> Result<()> {
             let family = checkout.family(pool, None);
             let mut args = spawn_arguments();
             args["worktree_id"] = json!(checkout.id);
-            let (run, _) = held_launch(pool, registry, args, &launch.entered).await?;
+            let run = read_id(&call(registry, PARENT, args).await?, "run_id");
+            tokio::time::timeout(Duration::from_secs(5), launch.entered.notified()).await?;
 
             let conn = pool.get().await?;
             conn.execute(

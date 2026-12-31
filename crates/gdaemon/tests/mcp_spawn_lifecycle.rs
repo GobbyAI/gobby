@@ -33,25 +33,24 @@ async fn refused(capture: &gobby_core::postgres_pool::FenceCapture) -> Result<()
 
 #[test]
 fn a_stale_host_does_not_dispatch_an_admitted_background_launch() -> Result<()> {
-    let prepare = Arc::new(Pause::default());
-    let paused = FakeIo {
-        prepare_pause: Some(Arc::clone(&prepare)),
-        ..FakeIo::default()
-    };
-    fixture_with_binding(paused, async |pool, registry, io, binding, _| {
+    fixture_with_binding(FakeIo::default(), async |pool, registry, io, binding, _| {
         let mut args = spawn_arguments();
         args["task_id"] = json!(TASK);
         let capture = pool.capture_fence();
-        let (run, old_child) = capture
+        let answer = capture
             .clone()
-            .scope(held_launch(pool, registry, args.clone(), &prepare.entered))
+            .scope(call(registry, PARENT, args.clone()))
             .await?;
+        assert_eq!(answer["status"], "starting");
+        let run = read_id(&answer, "run_id");
+        let old_child = read_id(&answer, "child_session_id");
+        // The fixture runs on one thread. The starting reply follows enqueueing
+        // without yielding, so the fence can be revoked before dispatch is polled.
         assert_eq!(io.hub.load(Ordering::SeqCst), 0);
         binding.send_replace(None);
         pool.revoke_fence();
         store_epoch(pool, 2).await?;
         pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
-        prepare.release.notify_one();
         refused(&capture).await?;
         assert_eq!(run_status(pool, run).await?, "pending");
         assert_eq!(io.hub.load(Ordering::SeqCst), 0);
@@ -105,7 +104,10 @@ fn a_lease_keeps_an_uncertain_login_and_retries_proven_absence_after_restart() -
             let mut args = spawn_arguments();
             args["task_id"] = json!(TASK);
             args["cleanup_isolation_on_failure"] = json!(true);
-            let (run, child) = held_launch(pool, registry, args.clone(), &launch.entered).await?;
+            let first = call(registry, PARENT, args.clone()).await?;
+            let run = read_id(&first, "run_id");
+            let child = read_id(&first, "child_session_id");
+            notified(&launch.entered).await?;
 
             let home = tempfile::tempdir()?;
             let issuer = Arc::new(managed_credentials_for_home(
@@ -957,7 +959,9 @@ fn a_cancelled_run_after_launch_compensates_without_transferring_the_task() -> R
             let mut args = spawn_arguments();
             args["task_id"] = json!(TASK);
             args["cleanup_isolation_on_failure"] = json!(true);
-            let (run, _) = held_launch(pool, registry, args, &launch.entered).await?;
+            let answer = call(registry, PARENT, args).await?;
+            let run = read_id(&answer, "run_id");
+            notified(&launch.entered).await?;
             let terminal: Uuid = pool
                 .get()
                 .await?
@@ -998,7 +1002,9 @@ fn unconfirmed_stop_keeps_owned_isolation_available_for_recovery() -> Result<()>
             let mut args = spawn_arguments();
             args["task_id"] = json!(TASK);
             args["cleanup_isolation_on_failure"] = json!(true);
-            let (run, _) = held_launch(pool, registry, args, &launch.entered).await?;
+            let answer = call(registry, PARENT, args).await?;
+            let run = read_id(&answer, "run_id");
+            notified(&launch.entered).await?;
             let terminal: Uuid = pool
                 .get()
                 .await?
@@ -1073,7 +1079,9 @@ fn a_claim_and_a_spawn_start_use_the_same_task_first_lock_order() -> Result<()> 
         async |pool, registry, _| {
             let mut args = spawn_arguments();
             args["task_id"] = json!(TASK);
-            let (run, child) = held_launch(pool, registry, args, &launch.entered).await?;
+            let answer = call(registry, PARENT, args).await?;
+            let run = read_id(&answer, "run_id");
+            notified(&launch.entered).await?;
             let observer = pool.get().await?;
             pool.transaction(None, async |tx| {
                 let pid: i32 = tx
@@ -1110,7 +1118,10 @@ fn a_claim_and_a_spawn_start_use_the_same_task_first_lock_order() -> Result<()> 
             .await?;
             drop(observer);
             wait_for_status(pool, run, "running").await?;
-            assert_eq!(task_owner(pool).await?, child);
+            assert_eq!(
+                task_owner(pool).await?,
+                read_id(&answer, "child_session_id")
+            );
             assert_eq!(receipt_count(pool, run).await?, 1);
             Ok(())
         },
@@ -1146,7 +1157,8 @@ fn cancelled_prepare_retires(succeeds: bool) -> Result<usize> {
         binding.send_replace(Some(Arc::new(host)));
         let mut args = spawn_arguments();
         args["cleanup_isolation_on_failure"] = json!(true);
-        let (run, _) = held_launch(pool, registry, args, &prepare.entered).await?;
+        let run = read_id(&call(registry, PARENT, args).await?, "run_id");
+        notified(&prepare.entered).await?;
         end_prepared_run(pool, run).await?;
         let mut control = spawn_arguments();
         control["machine"] = json!(NODE);
@@ -1421,16 +1433,8 @@ fn recovered_live_spawn_claim(claim: bool, moved_claim: bool) -> Result<bool> {
             args["claim"] = json!(claim);
             let answer = call(registry, PARENT, args).await?;
             let run = read_id(&answer, "run_id");
+            let child = read_id(&answer, "child_session_id");
             wait_for_phase(pool, run, "uncertain").await?;
-            let child: Uuid = pool
-                .get()
-                .await?
-                .query_one(
-                    "SELECT child_session_id FROM agent_runs WHERE id = $1",
-                    &[&run],
-                )
-                .await?
-                .try_get(0)?;
             if moved_claim {
                 pool.get()
                     .await?
@@ -1519,6 +1523,7 @@ fn unresolved_launches_do_not_starve_the_ninth_attempt() -> Result<()> {
             let mut attempts = Vec::new();
             for _ in 0..9 {
                 let answer = call(registry, PARENT, spawn_arguments()).await?;
+                assert_eq!(answer["success"], true);
                 let run = read_id(&answer, "run_id");
                 wait_for_phase(pool, run, "uncertain").await?;
                 attempts.push(run);
@@ -1564,7 +1569,7 @@ async fn native_phase(pool: &Pool, run: Uuid) -> Result<Option<String>> {
         .get(0))
 }
 
-async fn wait_for_phase(pool: &Pool, run: Uuid, phase: &str) -> Result<()> {
+pub(super) async fn wait_for_phase(pool: &Pool, run: Uuid, phase: &str) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if native_phase(pool, run).await?.as_deref() == Some(phase) {

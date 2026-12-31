@@ -157,9 +157,11 @@ fn claim_after_transition(state: State) -> Result<(Option<Uuid>, Option<Uuid>, S
         },
         async |pool, registry, io| {
             State::InProgress.persist(pool).await?;
-            let mut args = spawn_arguments();
-            args["task_id"] = json!(TASK);
-            let (run, child) = held_launch(pool, registry, args, &launch.entered).await?;
+            let answer = spawn_task(registry).await?;
+            assert_eq!(answer["success"], true);
+            let run = read_id(&answer, "run_id");
+            let child = read_id(&answer, "child_session_id");
+            tokio::time::timeout(Duration::from_secs(3), launch.entered.notified()).await?;
             assert_eq!(settled_claim(pool, run).await?.1, Some(child));
             state.persist(pool).await?;
             launch.release.notify_one();

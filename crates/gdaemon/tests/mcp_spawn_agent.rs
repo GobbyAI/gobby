@@ -547,39 +547,6 @@ async fn call(registry: &ToolRegistry, caller: &str, args: Value) -> Result<Valu
         .await?)
 }
 
-/// Starts a spawn on this machine whose launch is held at `reached`, and gives its run and child.
-/// The caller stops waiting there; the launch goes on without it.
-async fn held_launch(
-    pool: &Pool,
-    registry: &ToolRegistry,
-    args: Value,
-    reached: &tokio::sync::Notify,
-) -> Result<(Uuid, Uuid)> {
-    let limit = Duration::from_secs(10);
-    {
-        let mut pending = Box::pin(call(registry, PARENT, args));
-        tokio::select! {
-            held = tokio::time::timeout(limit, reached.notified()) => held?,
-            answer = &mut pending => {
-                let answer = answer?;
-                anyhow::ensure!(answer["success"] == true, "fixture spawn: {answer}");
-                tokio::time::timeout(limit, reached.notified()).await?;
-            }
-        }
-    }
-    let row = pool
-        .get()
-        .await?
-        .query_one(
-            "SELECT id, child_session_id FROM agent_runs
-             WHERE resume_metadata_json ? 'native_spawn_phase'
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-            &[],
-        )
-        .await?;
-    Ok((row.try_get(0)?, row.try_get(1)?))
-}
-
 #[tokio::test]
 async fn spawn_agent_refuses_an_absent_host_without_connecting_to_a_hub() -> Result<()> {
     let pool = super::lazy_pool();

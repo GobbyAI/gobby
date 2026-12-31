@@ -26,6 +26,12 @@ impl Write for Log {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Seat {
+    Unplaced,
+    Placed,
+}
+
 struct Failed {
     run: Uuid,
     answer: Value,
@@ -36,8 +42,17 @@ struct Failed {
 }
 
 impl Failed {
-    /// Python's answer for a launch that did not start (`_execution.py`, `_finalize_spawn`).
-    fn assert_answer(&self, error: &str) {
+    /// Python answers a spawn without a placement before its launch (`_implementation.py`,
+    /// `start_background`), so the failure is only in the run and the log.
+    fn assert_starting(&self, error: &str) {
+        assert_eq!(self.answer["success"], true, "{}", self.answer);
+        assert_eq!(self.answer["status"], "starting", "{}", self.answer);
+        assert_eq!(self.stored, error);
+    }
+
+    /// Python waits for the launch of a placed spawn (`_placement.py`, `run_placed_spawn`) and
+    /// answers its failure (`_execution.py`, `finalize_executed_spawn`).
+    fn assert_answered(&self, error: &str) {
         assert_eq!(
             self.answer,
             json!({
@@ -57,9 +72,25 @@ impl Failed {
             assert!(!text.contains(SECRET), "{text}");
         }
     }
+
+    fn assert_preparation_logged(&self) {
+        let run = self.run.to_string();
+        let line = self
+            .log
+            .lines()
+            .find(|line| line.contains(&run) && line.contains("Agent launch preparation failed"))
+            .expect("the daemon log names the failed preparation");
+        for part in [
+            "prepare_failed",
+            "/synthetic/path is missing",
+            "password=<redacted>",
+        ] {
+            assert!(line.contains(part), "{line}");
+        }
+    }
 }
 
-fn failed(io: FakeIo) -> Result<Failed> {
+fn failed(seat: Seat, io: FakeIo) -> Result<Failed> {
     let log = Log::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -68,8 +99,20 @@ fn failed(io: FakeIo) -> Result<Failed> {
         .with_writer(move || writer.clone())
         .finish();
     let _capture = tracing::subscriber::set_default(subscriber);
-    fixture_with_binding(io, async |pool, registry, _, binding, _| {
-        let answer = call(registry, PARENT, spawn_arguments()).await?;
+    fixture_with_binding(FakeIo::default(), async |pool, registry, _, binding, _| {
+        let started = call(registry, PARENT, spawn_arguments()).await?;
+        wait_for_status(pool, read_id(&started, "run_id"), "running").await?;
+        let reasoning = started["reasoning"].clone();
+        anyhow::ensure!(reasoning.is_object(), "a started spawn names its reasoning");
+
+        let io = Arc::new(io);
+        let args = if seat == Seat::Placed {
+            codex_prompt::placed_spawn(pool, binding, &io).await?
+        } else {
+            binding.send_replace(Some(test_host(pool, &io)?));
+            spawn_arguments()
+        };
+        let answer = call(registry, PARENT, args).await?;
         let run = read_id(&answer, "run_id");
         wait_for_status(pool, run, "error").await?;
         let stored = pool
@@ -79,11 +122,6 @@ fn failed(io: FakeIo) -> Result<Failed> {
             .await?
             .try_get(0)?;
         let log = String::from_utf8(log.0.lock().unwrap().clone())?;
-
-        let started = Arc::new(FakeIo::default());
-        binding.send_replace(Some(test_host(pool, &started)?));
-        let reasoning = call(registry, PARENT, spawn_arguments()).await?["reasoning"].clone();
-        anyhow::ensure!(reasoning.is_object(), "a started spawn names its reasoning");
         Ok(Failed {
             run,
             answer,
@@ -94,70 +132,89 @@ fn failed(io: FakeIo) -> Result<Failed> {
     })
 }
 
-#[test]
-fn a_refused_launch_is_answered_with_its_reason() -> Result<()> {
-    let refused = failed(FakeIo {
+fn refusal_with_a_secret() -> FakeIo {
+    FakeIo {
         hub_refuses: true,
         refusal_text: Some(format!(
             "Synthetic refusal: {FIXTURE_PROMPT} password={SECRET}"
         )),
         ..FakeIo::default()
-    })?;
+    }
+}
+
+fn failed_preparation() -> FakeIo {
+    FakeIo {
+        prepare_refuses: true,
+        ..FakeIo::default()
+    }
+}
+
+#[test]
+fn a_refused_launch_keeps_its_reason_in_the_run() -> Result<()> {
+    let refused = failed(Seat::Unplaced, refusal_with_a_secret())?;
     refused.assert_no_secret();
-    refused.assert_answer("Synthetic refusal: [redacted prompt] password=<redacted>");
+    refused.assert_starting("Synthetic refusal: [redacted prompt] password=<redacted>");
+    Ok(())
+}
+
+#[test]
+fn a_refused_placed_launch_is_answered_with_its_reason() -> Result<()> {
+    let refused = failed(Seat::Placed, refusal_with_a_secret())?;
+    refused.assert_no_secret();
+    refused.assert_answered("Synthetic refusal: [redacted prompt] password=<redacted>");
     Ok(())
 }
 
 #[test]
 fn a_long_refusal_is_bounded() -> Result<()> {
-    let refused = failed(FakeIo {
-        hub_refuses: true,
-        refusal_text: Some(format!("Synthetic refusal: {}", "x".repeat(4 * LIMIT))),
-        ..FakeIo::default()
-    })?;
+    let refused = failed(
+        Seat::Unplaced,
+        FakeIo {
+            hub_refuses: true,
+            refusal_text: Some(format!("Synthetic refusal: {}", "x".repeat(4 * LIMIT))),
+            ..FakeIo::default()
+        },
+    )?;
     assert!(refused.stored.starts_with("Synthetic refusal: xxx"));
     assert!(refused.stored.chars().count() <= LIMIT);
-    refused.assert_answer(&refused.stored);
+    refused.assert_starting(&refused.stored);
     Ok(())
 }
 
 #[test]
 fn a_refusal_without_a_reason_keeps_the_fixed_text() -> Result<()> {
-    let refused = failed(FakeIo {
-        hub_refuses: true,
-        refusal_text: Some(String::new()),
-        ..FakeIo::default()
-    })?;
-    refused.assert_answer(NOT_STARTED);
+    let refused = failed(
+        Seat::Unplaced,
+        FakeIo {
+            hub_refuses: true,
+            refusal_text: Some(String::new()),
+            ..FakeIo::default()
+        },
+    )?;
+    refused.assert_starting(NOT_STARTED);
     Ok(())
 }
 
 #[test]
 fn a_failed_preparation_names_its_reason_and_logs_the_detail() -> Result<()> {
-    let refused = failed(FakeIo {
-        prepare_refuses: true,
-        ..FakeIo::default()
-    })?;
+    let refused = failed(Seat::Unplaced, failed_preparation())?;
     refused.assert_no_secret();
-    refused.assert_answer("Agent launch preparation failed: prepare_failed");
-    let run = refused.run.to_string();
-    let line = refused
-        .log
-        .lines()
-        .find(|line| line.contains(&run) && line.contains("Agent launch preparation failed"))
-        .expect("the daemon log names the failed preparation");
-    for part in [
-        "prepare_failed",
-        "/synthetic/path is missing",
-        "password=<redacted>",
-    ] {
-        assert!(line.contains(part), "{line}");
-    }
+    refused.assert_starting("Agent launch preparation failed: prepare_failed");
+    refused.assert_preparation_logged();
     Ok(())
 }
 
 #[test]
-fn a_lost_launch_reply_is_answered_as_in_doubt() -> Result<()> {
+fn a_failed_placed_preparation_is_answered_with_its_reason() -> Result<()> {
+    let refused = failed(Seat::Placed, failed_preparation())?;
+    refused.assert_no_secret();
+    refused.assert_answered("Agent launch preparation failed: prepare_failed");
+    refused.assert_preparation_logged();
+    Ok(())
+}
+
+#[test]
+fn a_lost_launch_reply_keeps_the_run_pending() -> Result<()> {
     fixture(
         FakeIo {
             lost_hub_replies: 1,
@@ -165,9 +222,10 @@ fn a_lost_launch_reply_is_answered_as_in_doubt() -> Result<()> {
         },
         async |pool, registry, io| {
             let answer = call(registry, PARENT, spawn_arguments()).await?;
-            assert_eq!(answer["success"], false, "{answer}");
-            assert_eq!(answer["error_code"], "spawn_in_doubt");
+            assert_eq!(answer["success"], true, "{answer}");
+            assert_eq!(answer["status"], "starting", "{answer}");
             let run = read_id(&answer, "run_id");
+            lifecycle::wait_for_phase(pool, run, "uncertain").await?;
             wait_for_status(pool, run, "pending").await?;
             assert_eq!(io.hub.load(Ordering::SeqCst), 1);
             Ok(())

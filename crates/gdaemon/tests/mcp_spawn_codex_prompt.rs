@@ -443,36 +443,79 @@ fn a_refused_enter_fails_the_run() -> Result<()> {
     })
 }
 
+/// Installs a host on `io` that can place a pane, and gives the arguments of a placed spawn.
+pub(super) async fn placed_spawn(
+    pool: &Arc<Pool>,
+    binding: &TestSpawnBinding,
+    io: &Arc<FakeIo>,
+) -> Result<Value> {
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+            "INSERT INTO workspaces (id, machine_id, ref, name)
+             VALUES ('{WORKSPACE}', '{MACHINE}', 0, 'placed-spawn')"
+        ))
+        .await?;
+    let occupancy = SpawnOccupancy::default();
+    occupancy.initialize(&[])?;
+    let host = SpawnHost::new(
+        Arc::clone(pool),
+        MACHINE.parse()?,
+        io.clone(),
+        Duration::from_millis(50),
+    )?
+    .with_occupancy(Some(Arc::new(occupancy)));
+    binding.send_replace(Some(Arc::new(host)));
+    let mut args = spawn_arguments();
+    args["placement"] = json!({"tab": {"workspace": WORKSPACE}});
+    Ok(args)
+}
+
+/// Starts a spawn whose launch is held at `reached`, and gives its run. A placed spawn answers
+/// only after its launch, so the caller stops waiting there; the launch goes on without it.
+async fn held_launch(
+    pool: &Pool,
+    registry: &ToolRegistry,
+    args: Value,
+    reached: &tokio::sync::Notify,
+) -> Result<Uuid> {
+    let limit = Duration::from_secs(10);
+    {
+        let mut pending = Box::pin(call(registry, PARENT, args));
+        tokio::select! {
+            held = tokio::time::timeout(limit, reached.notified()) => held?,
+            answer = &mut pending => {
+                let answer = answer?;
+                anyhow::ensure!(answer["success"] == true, "fixture spawn: {answer}");
+                tokio::time::timeout(limit, reached.notified()).await?;
+            }
+        }
+    }
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT id FROM agent_runs
+             WHERE resume_metadata_json ? 'native_spawn_phase'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            &[],
+        )
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
 #[test]
 fn a_refused_prompt_fails_the_run_and_releases_its_placed_pane() -> Result<()> {
     fixture_with_binding(FakeIo::default(), async |pool, registry, _, binding, _| {
-        pool.get()
-            .await?
-            .batch_execute(&format!(
-                "INSERT INTO workspaces (id, machine_id, ref, name)
-                 VALUES ('{WORKSPACE}', '{MACHINE}', 0, 'codex-prompt')"
-            ))
-            .await?;
         let launch = Arc::new(Pause::default());
         let mut io = Pane::io(Keyboard::Delivers);
         io.launch_pause = Some(Arc::clone(&launch));
         let io = Arc::new(io);
         let pane = pane(&io);
         pane.open(pool);
-        let occupancy = SpawnOccupancy::default();
-        occupancy.initialize(&[])?;
-        let host = SpawnHost::new(
-            Arc::clone(pool),
-            MACHINE.parse()?,
-            io.clone(),
-            Duration::from_millis(50),
-        )?
-        .with_occupancy(Some(Arc::new(occupancy)));
-        binding.send_replace(Some(Arc::new(host)));
-        let mut args = spawn_arguments();
-        args["placement"] = json!({"tab": {"workspace": WORKSPACE}});
+        let args = placed_spawn(pool, binding, &io).await?;
         // Only a live terminal takes its pane, so it is live before the launch answers.
-        let (run, _) = held_launch(pool, registry, args, &launch.entered).await?;
+        let run = held_launch(pool, registry, args, &launch.entered).await?;
         promote_terminal(pool, run).await?;
         launch.release.notify_one();
         wait_for_status(pool, run, "running").await?;
