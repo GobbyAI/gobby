@@ -10,6 +10,8 @@ use uuid::Uuid;
 use super::{Checkout, Error, no_active};
 use crate::merge::{MergeResolver, repository::Repository, resolution};
 
+mod continuation;
+
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Checkout {
@@ -26,33 +28,66 @@ impl Checkout {
         }
         // A disconnected caller cannot cancel a Git update or its restoration.
         tokio::spawn(async move {
+            let pending = pool.read_snapshot(async |tx| -> Result<bool, Error> {
+                self.check(tx, false).await?;
+                let row = tx.query_one(
+                    "SELECT EXISTS (SELECT FROM merge_resolutions WHERE worktree_id=$1 AND status='pending')",
+                    &[&id],
+                ).await?;
+                Ok(row.try_get(0)?)
+            }).await?;
+            if !pending {
+                return Ok(no_active(abort));
+            }
+            let repo = Repository::open(&root, GIT_TIMEOUT).await.map_err(|_| Error::Refused)?;
             let changed = AtomicBool::new(false);
-            let result = fence.clone().scope(pool.fenced_transaction(None, async |tx| {
+            let git = GitOperation { checkout: &self, pool: &pool, repo: &repo, changed: &changed };
+            let prepared = fence.clone().scope(pool.fenced_transaction(None, async |tx| {
                 let branch = self.check(tx, true).await?;
                 let row = tx.query_opt(
                     "SELECT id,source_branch,target_branch,tier_used,git_operation FROM merge_resolutions
                      WHERE worktree_id=$1 AND status='pending' ORDER BY created_at DESC,id LIMIT 1 FOR UPDATE",
                     &[&id],
                 ).await?;
-                let Some(row) = row else { return Ok(no_active(abort)); };
+                let Some(row) = row else { return Ok(continuation::Finish::Done(no_active(abort))); };
                 let resolution: Uuid = row.try_get(0)?;
                 let source: String = row.try_get(1)?;
                 let target: String = row.try_get(2)?;
                 let tier: Option<String> = row.try_get(3)?;
                 let operation: Option<Value> = row.try_get(4)?;
-                if operation.is_some() {
-                    return Ok(failure("Continue this merge using its owning agent session"));
+                if let Some(operation) = operation {
+                    return git.prepare_continuation(tx, resolution, operation, branch.as_deref(), abort).await;
                 }
-                let repo = Repository::open(&root, GIT_TIMEOUT).await.map_err(|_| Error::Refused)?;
-                let git = GitOperation { checkout: &self, pool: &pool, repo: &repo, changed: &changed };
+                if repo.marker("MERGE_HEAD").await.map_err(|_| Error::Refused)? {
+                    let operation = git.snapshot_legacy_merge(tx, resolution, &source, &target, branch.as_deref(), abort).await?;
+                    return git.prepare_continuation(tx, resolution, operation, branch.as_deref(), abort).await;
+                }
                 let result = if abort {
-                    git.abort(tx, resolution, &source, &target, branch.as_deref()).await?
+                    delete_resolution(tx, resolution).await?
                 } else {
-                    git.apply(tx, resolution, &source, &target, tier.as_deref(), branch.as_deref()).await?
+                    git.apply_direct(tx, resolution, &source, &target, tier.as_deref(), branch.as_deref()).await?
                 };
                 repo.current().map_err(|_| Error::Unsettled)?;
-                Ok(result)
+                Ok(continuation::Finish::Done(result))
             })).await;
+            let prepared = match prepared {
+                Ok(continuation::Finish::Pending { resolution, operation })
+                    if operation["phase"] == continuation::STAGING => fence.clone().scope(
+                        pool.fenced_transaction(None, async |tx| {
+                            git.stage_continuation(tx, resolution, &operation).await
+                        })
+                    ).await,
+                ready => ready,
+            };
+            let result = match prepared {
+                Ok(continuation::Finish::Done(result)) => Ok(result),
+                Ok(continuation::Finish::Pending { resolution, operation }) => fence.clone().scope(
+                    pool.fenced_transaction(None, async |tx| {
+                        git.complete_continuation(tx, resolution, &operation, abort).await
+                    })
+                ).await,
+                Err(error) => Err(error),
+            };
             if changed.load(Ordering::Relaxed)
                 && (result.is_err() || !fence.is_current_for(&pool))
             {
@@ -179,6 +214,7 @@ impl GitOperation<'_> {
 
     async fn before_change(&self, tx: &Transaction<'_>) -> Result<(), Error> {
         self.checkout.check(tx, true).await?;
+        self.repo.current().map_err(|_| Error::Refused)?;
         if !FenceCapture::current_for(self.pool)
             .is_some_and(|capture| capture.is_current_for(self.pool))
         {
@@ -188,38 +224,7 @@ impl GitOperation<'_> {
         Ok(())
     }
 
-    async fn abort(
-        &self,
-        tx: &Transaction<'_>,
-        id: Uuid,
-        source: &str,
-        target: &str,
-        branch: Option<&str>,
-    ) -> Result<Value, Error> {
-        let repo = self.repo;
-        if repo
-            .marker("MERGE_HEAD")
-            .await
-            .map_err(|_| Error::Refused)?
-        {
-            verify_active(repo, source, target, branch).await?;
-            let head = repo.oid("HEAD").await.map_err(|_| Error::Refused)?;
-            self.change(tx, &["merge", "--abort"]).await?;
-            if repo.oid("HEAD").await.map_err(|_| Error::Unsettled)? != head {
-                return Err(Error::Unsettled);
-            }
-            repo.no_operation().await.map_err(|_| Error::Unsettled)?;
-        }
-        tx.execute("DELETE FROM merge_conflicts WHERE resolution_id=$1", &[&id])
-            .await?;
-        tx.execute("DELETE FROM merge_resolutions WHERE id=$1", &[&id])
-            .await?;
-        Ok(
-            json!({"resolution_id": id, "result": {"success": true, "message": "Merge aborted successfully", "resolution_id": id}}),
-        )
-    }
-
-    async fn apply(
+    async fn apply_direct(
         &self,
         tx: &Transaction<'_>,
         id: Uuid,
@@ -229,12 +234,11 @@ impl GitOperation<'_> {
         branch: Option<&str>,
     ) -> Result<Value, Error> {
         let rows = tx.query(
-            "SELECT file_path,status,resolved_content FROM merge_conflicts WHERE resolution_id=$1
-             ORDER BY file_path,id FOR UPDATE",
+            "SELECT status FROM merge_conflicts WHERE resolution_id=$1 FOR UPDATE",
             &[&id],
         ).await?;
         let unresolved = rows.iter().try_fold(0, |count, row| {
-            row.try_get::<_, &str>(1)
+            row.try_get::<_, &str>(0)
                 .map(|status| count + usize::from(status != "resolved"))
         })?;
         if unresolved != 0 {
@@ -242,102 +246,24 @@ impl GitOperation<'_> {
                 json!({"cli_error": format!("Error: {unresolved} unresolved conflict(s). Resolve them before applying.")}),
             );
         }
-        let repo = self.repo;
-        let active = repo
-            .marker("MERGE_HEAD")
-            .await
-            .map_err(|_| Error::Refused)?;
-        let mut files = Vec::new();
-        let (commit, strategy) = if active {
-            let (head, incoming) = verify_active(repo, source, target, branch).await?;
-            let mut replacements = Vec::new();
-            for row in rows {
-                let file: String = row.try_get(0)?;
-                let Some(content) = row.try_get::<_, Option<String>>(2)? else {
-                    return Ok(failure(&format!(
-                        "Conflict for {file} has no resolved_content; resolve it before applying"
-                    )));
-                };
-                if !resolution::valid_content(&content) {
-                    return Ok(failure(&format!(
-                        "Cannot apply {file}: Resolved content contains Git conflict markers"
-                    )));
-                }
-                let before = repo.read_file(&file).await.map_err(|_| Error::Refused)?;
-                replacements.push((file, before, content));
-            }
-            let staged = repo
-                .text(&[
-                    "diff",
-                    "--cached",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-renames",
-                    "--name-only",
-                    "-z",
-                    "AUTO_MERGE",
-                    "--",
-                ])
-                .await
-                .map_err(|_| Error::Refused)?;
-            if staged
-                .split_terminator('\0')
-                .any(|path| !replacements.iter().any(|(file, _, _)| file == path))
-            {
-                return Ok(failure(
-                    "The active merge contains staged changes outside the recorded conflicts",
-                ));
-            }
-            for (file, before, content) in replacements {
-                self.before_change(tx).await?;
-                repo.replace_conflict(&file, &before, &content)
-                    .await
-                    .map_err(|_| Error::Unsettled)?;
-                self.change(tx, &["add", "--", &file]).await?;
-                files.push(file);
-            }
-            self.change(
-                tx,
-                &[
-                    "commit",
-                    "--no-edit",
-                    "--no-verify",
-                    "--no-gpg-sign",
-                    "--cleanup=verbatim",
-                ],
-            )
-            .await?;
-            let commit = repo.oid("HEAD").await.map_err(|_| Error::Unsettled)?;
-            let parents = repo
-                .text(&["rev-list", "--parents", "-1", &commit])
-                .await
-                .map_err(|_| Error::Unsettled)?;
-            if parents != format!("{commit} {head} {incoming}") {
-                return Err(Error::Unsettled);
-            }
-            (commit, None)
-        } else {
-            if !rows.is_empty() {
-                return Ok(failure(
-                    "Cannot apply resolved conflicts: git has no MERGE_HEAD for this resolution",
-                ));
-            }
-            match self.direct(tx, source, target, tier, branch).await? {
-                Ok((commit, strategy)) => (commit, Some(strategy)),
-                Err(reply) => return Ok(reply),
-            }
+        if !rows.is_empty() {
+            return Ok(failure(
+                "Cannot apply resolved conflicts: git has no MERGE_HEAD for this resolution",
+            ));
+        }
+        let (commit, strategy) = match self.direct(tx, source, target, tier, branch).await? {
+            Ok(outcome) => outcome,
+            Err(reply) => return Ok(reply),
         };
         let row = tx.query_one(
             "UPDATE merge_resolutions r SET status='resolved',tier_used=COALESCE(NULLIF(tier_used,''),'manual'),updated_at=now()
              WHERE id=$1 RETURNING to_jsonb(r)-'git_operation'",
             &[&id],
         ).await?;
-        let mut result = json!({"success": true, "resolution": row.try_get::<_, Value>(0)?,
-            "message": "Merge completed successfully", "files_merged": files,
-            "merge_sha": commit, "commit_sha": commit, "direct_merge": !active});
-        if let Some(strategy) = strategy {
-            result["merge_strategy"] = json!(strategy);
-        }
+        let result = json!({"success": true, "resolution": row.try_get::<_, Value>(0)?,
+            "message": "Merge completed successfully", "files_merged": [],
+            "merge_sha": commit, "commit_sha": commit, "direct_merge": true,
+            "merge_strategy": strategy});
         Ok(json!({"resolution_id": id, "result": result}))
     }
 
@@ -509,4 +435,11 @@ fn json_id(value: &Value, key: &str) -> Result<Uuid, Error> {
 
 fn failure(error: &str) -> Value {
     json!({"result": {"success": false, "error": error}})
+}
+
+async fn delete_resolution(tx: &Transaction<'_>, id: Uuid) -> Result<Value, Error> {
+    tx.execute("DELETE FROM merge_conflicts WHERE resolution_id=$1", &[&id]).await?;
+    tx.execute("DELETE FROM merge_resolutions WHERE id=$1", &[&id]).await?;
+    Ok(json!({"resolution_id": id, "result": {"success": true,
+        "message": "Merge aborted successfully", "resolution_id": id}}))
 }

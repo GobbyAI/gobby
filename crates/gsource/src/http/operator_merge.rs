@@ -122,7 +122,8 @@ pub(super) async fn serve(
         #[cfg(unix)]
         Err(operator::Error::Unsettled) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"detail": "Merge checkout outcome could not be confirmed"}),
+            json!({"detail": "Merge checkout outcome needs reconciliation. Retry the same command.",
+                "state": "reconciliation_required"}),
         ),
         Err(_) => unavailable(),
     }
