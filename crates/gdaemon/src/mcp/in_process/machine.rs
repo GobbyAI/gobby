@@ -1,9 +1,10 @@
 //! `gobby-hub:get_machine_id`, served by the daemon from its own home.
 
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
-use gobby_core::machine::{MachineIdError, read_machine_id_from_home};
+use gobby_core::machine::MachineIdError;
 use gobby_core::mcp::{ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_tasks::mcp::HUB_DESCRIPTION;
 use serde_json::{Value, json};
@@ -35,15 +36,35 @@ impl ToolFamily for MachineIdTool {
     }
 }
 
-/// Reads the ID, refusing anything a read could wait on or that could fill memory.
+/// Reads the ID as `gobby_core::machine` does, from one opened file that neither waits on a pipe
+/// nor reads past the bound, whatever replaces it meanwhile.
 fn read(home: &Path) -> Result<String, MachineIdError> {
     const MAX_BYTES: u64 = 4096;
-    if let Ok(found) = std::fs::metadata(home.join("machine_id"))
-        && !(found.is_file() && found.len() <= MAX_BYTES)
-    {
-        return Err(MachineIdError::Read(io::ErrorKind::InvalidData.into()));
+    let refused = || MachineIdError::Read(io::ErrorKind::InvalidData.into());
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options
+        .open(home.join("machine_id"))
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => MachineIdError::Missing,
+            _ => MachineIdError::Read(error),
+        })?;
+    if !file.metadata().map_err(MachineIdError::Read)?.is_file() {
+        return Err(refused());
     }
-    read_machine_id_from_home(home)
+    let mut text = String::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(MachineIdError::Read)?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err(refused());
+    }
+    match text.trim() {
+        "" => Err(MachineIdError::Empty),
+        id => Ok(id.to_owned()),
+    }
 }
 
 /// Python would create an absent file; the daemon never starts without one, so its absence is
