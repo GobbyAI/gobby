@@ -1,7 +1,12 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gobby_chat::caller_turn::{CallerTurn, CallerTurnEnd};
 use gobby_chat::ws_heartbeat::LiveConversation;
+use gobby_chat::ws_turn::wake::WebChatWakeAdmission;
+use gobby_core::postgres_pool::{FenceCapture, Pool, PoolSettings};
+use gobby_core::write_fence::WriteFence;
+use gobby_test_support::hub_guard::database_url_for_tests;
 
 use super::*;
 
@@ -326,4 +331,113 @@ async fn web_chat_wake_cleans_up_the_prepared_provider_after_target_replacement(
             .session_id,
         DELETED_SESSION
     );
+}
+
+#[tokio::test]
+async fn queued_web_chat_wake_rechecks_the_mailbox_before_preparing() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    register(&runtime, SHARED, SESSION);
+    let (socket, socket_frames) = peer(1, PROJECT, Some(SESSION));
+    bind(&runtime, &socket, SHARED).await;
+    dispatch(&runtime, &socket, turn("user-turn", STAGED_STREAM)).await;
+    tokio::time::timeout(WAIT, host.started.notified())
+        .await
+        .expect("user stream started");
+
+    let pending = Arc::new(AtomicBool::new(true));
+    let checked = Arc::new(Notify::new());
+    let still_pending = Arc::new({
+        let pending = pending.clone();
+        let checked = checked.clone();
+        move || -> BoxFut<'static, bool> {
+            let pending = pending.clone();
+            let checked = checked.clone();
+            Box::pin(async move {
+                let pending = pending.load(Ordering::SeqCst);
+                checked.notify_one();
+                pending
+            })
+        }
+    });
+    assert!(runtime.queue_web_chat_wake_with_admission(
+        target(SHARED, SESSION),
+        WebChatWakeAdmission {
+            fence: None,
+            still_pending,
+        },
+    ));
+
+    pending.store(false, Ordering::SeqCst);
+    host.resume_recipients.notify_one();
+    socket_frames.wait_for_done().await;
+    tokio::time::timeout(WAIT, checked.notified())
+        .await
+        .expect("mailbox checked after the user turn");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), host.started.notified())
+            .await
+            .is_err(),
+        "a drained wake must not start a hidden turn"
+    );
+    assert_eq!(
+        *host.events.lock().expect("events"),
+        [Event::Prepared("user-turn".into())]
+    );
+}
+
+#[tokio::test]
+async fn queued_web_chat_wake_keeps_its_fence_across_the_mailbox_check() -> anyhow::Result<()> {
+    let pool = Arc::new(
+        Pool::build(
+            &database_url_for_tests()?,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-chat-wake-test".into(),
+                acquire_timeout: WAIT,
+            },
+        )?
+        .with_fence(WriteFence::new("chat-wake-test", 1)),
+    );
+    let fence = pool.capture_fence();
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    register(&runtime, SHARED, SESSION);
+    let (checked, observed) = tokio::sync::oneshot::channel();
+    let checked = Mutex::new(Some(checked));
+    let still_pending = Arc::new({
+        let original = fence.clone();
+        move || -> BoxFut<'static, bool> {
+            let checked = checked.lock().expect("check receipt").take();
+            let pool = pool.clone();
+            let original = original.clone();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                let inherited = FenceCapture::current_for(&pool)
+                    .is_some_and(|capture| capture.same_authority(&original));
+                pool.rebind_fence(WriteFence::new("chat-wake-test", 2));
+                if let Some(checked) = checked {
+                    let _ = checked.send(inherited);
+                }
+                true
+            })
+        }
+    });
+    assert!(runtime.queue_web_chat_wake_with_admission(
+        target(SHARED, SESSION),
+        WebChatWakeAdmission {
+            fence: Some(fence),
+            still_pending,
+        },
+    ));
+
+    assert!(tokio::time::timeout(WAIT, observed).await??);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), host.started.notified())
+            .await
+            .is_err(),
+        "a replacement fence must prevent the queued provider preparation"
+    );
+    assert!(host.events.lock().expect("events").is_empty());
+    Ok(())
 }

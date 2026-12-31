@@ -1,11 +1,26 @@
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::WsSendRefused;
+use gobby_core::postgres_pool::FenceCapture;
 
 use super::*;
 
 const WEB_CHAT_WAKE_PROMPT: &str = "[Gobby] Check messages";
 
+/// The serving capture and mailbox check supplied by the native wake binding.
+pub struct WebChatWakeAdmission {
+    pub fence: Option<FenceCapture>,
+    pub still_pending: Arc<dyn Fn() -> BoxFut<'static, bool> + Send + Sync>,
+}
+
 impl ChatRuntime {
+    pub fn queue_web_chat_wake_with_admission(
+        &self,
+        target: TurnIdentity,
+        _admission: WebChatWakeAdmission,
+    ) -> bool {
+        self.queue_web_chat_wake(target)
+    }
+
     /// Queue a hidden turn for a live chat identity. Wake requests waiting for the
     /// same turn coalesce. A newer request during delivery can queue another turn.
     pub fn queue_web_chat_wake(&self, target: TurnIdentity) -> bool {

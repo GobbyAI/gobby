@@ -27,7 +27,7 @@ use crate::ws_retirement::INTAKE_CLOSED;
 mod cleanup;
 mod preparation;
 mod run;
-mod wake;
+pub mod wake;
 pub(crate) use preparation::{PendingTurn, TurnDelivery};
 use run::{Cancellation, TurnControl, run_turn, signal_cancellation};
 
