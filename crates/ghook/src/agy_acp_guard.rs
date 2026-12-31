@@ -73,9 +73,19 @@ fn connect(endpoint: &Path) -> io::Result<impl Read + Write> {
 
 #[cfg(windows)]
 fn connect(endpoint: &Path) -> io::Result<impl Read + Write> {
+    use std::os::windows::fs::OpenOptionsExt;
+    if !endpoint
+        .to_str()
+        .and_then(|name| name.strip_prefix(r"\\.\pipe\gobby-agy-receipt-"))
+        .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+    {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        // An unexpected named pipe server cannot impersonate this client.
+        .security_qos_flags(0)
         .open(endpoint)
 }
 

@@ -18,6 +18,8 @@ use crate::ws_config::ChatMode;
 use crate::ws_reconnect::ReconnectPlan;
 use crate::ws_turn::{TurnChunk, TurnCompletion, TurnOutput, TurnRequest, TurnUsage};
 
+pub(super) const AGY_REWRITE_RETRY: &str = "Retry rewritten command";
+
 #[derive(Default)]
 pub(super) struct ToolObservations {
     grok: bool,
@@ -444,7 +446,7 @@ pub(super) async fn stream(
                     let safe = prompt.redact_diagnostic(&command) == command;
                     let error = if safe {
                         format!(
-                            "Gobby refused the original command. Submit the rewritten command as a new request: {}",
+                            "Gobby refused the original command. Proposed command: {}. Send \"{AGY_REWRITE_RETRY}\" to request a fresh policy decision.",
                             json!(command)
                         )
                     } else {

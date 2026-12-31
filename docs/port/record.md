@@ -12402,8 +12402,9 @@ cancel notification alone does not prove the command ended.
 
 An ACP permission response selects an option. A policy rewrite therefore
 rejects the original shell request and exposes the proposed command for a fresh
-request. Gobby scopes that guidance to the same session and drops it on
-retirement. A later request receives its own policy decision. Grok likewise
+request. A reply of `Retry rewritten command` opts in to guidance on the next
+prompt in the same session. Any other prompt or retirement drops it. The new
+tool request receives its own policy decision. Grok likewise
 refuses replaced parameters over ACP. The managed guard lives in launch-scoped
 settings. The installed settings and approval store are outside this change.
 

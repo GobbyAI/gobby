@@ -21,6 +21,14 @@ struct Receipt {
     args: Map<String, Value>,
 }
 
+struct HookFields<'a> {
+    root: Option<&'a str>,
+    conversation: &'a str,
+    id: &'a str,
+    name: &'a str,
+    args: &'a Map<String, Value>,
+}
+
 /// Discards pending and consumed receipts when the prompt ends or is cancelled.
 pub struct AgyReceiptTurn(Arc<AgyReceipts>);
 
@@ -52,14 +60,24 @@ impl AgyReceipts {
 
     /// Register a hook request in the active scope. A second registration invalidates the ID.
     pub fn register(&self, receipt: &Value) -> bool {
-        let Some((root, conversation, id, name, args)) = hook_fields(receipt) else {
+        let Some(HookFields {
+            root,
+            conversation,
+            id,
+            name,
+            args,
+        }) = hook_fields(receipt)
+        else {
             return false;
         };
         let mut active = self.active();
-        let Some(turn) = active.as_mut().filter(|turn| turn.session_id == root) else {
+        let Some(turn) = active
+            .as_mut()
+            .filter(|turn| root.is_none_or(|root| turn.session_id == root))
+        else {
             return false;
         };
-        let id = if root == conversation {
+        let id = if turn.session_id == conversation {
             id.to_owned()
         } else {
             format!("{conversation}:{id}")
@@ -116,22 +134,25 @@ fn nonblank(value: &Value) -> Option<&str> {
     value.as_str().filter(|value| !value.trim().is_empty())
 }
 
-fn hook_fields(receipt: &Value) -> Option<(&str, &str, &str, &str, &Map<String, Value>)> {
+fn hook_fields(receipt: &Value) -> Option<HookFields<'_>> {
     if receipt["hookEventName"] != "PreToolUse" {
         return None;
     }
-    let root = nonblank(&receipt["rootConversationId"])?;
+    let root = match receipt.get("rootConversationId") {
+        None | Some(Value::Null) => None,
+        Some(root) => Some(nonblank(root)?),
+    };
     let conversation = nonblank(&receipt["conversationId"])?;
     let call = &receipt["toolCall"];
     let id = nonblank(&call["id"])?;
     if conversation.contains(':') || id.contains(':') {
         return None;
     }
-    Some((
+    Some(HookFields {
         root,
         conversation,
         id,
-        nonblank(&call["name"])?,
-        call["args"].as_object()?,
-    ))
+        name: nonblank(&call["name"])?,
+        args: call["args"].as_object()?,
+    })
 }

@@ -587,7 +587,13 @@ impl ProviderHost for ConfiguredAcpHost {
             let guidance = rewrite_guidance
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+                .take()
+                .filter(|_| {
+                    request
+                        .content
+                        .trim()
+                        .eq_ignore_ascii_case(output::AGY_REWRITE_RETRY)
+                });
             let input = output::prompt_input(request, &first_prompt, guidance.as_deref());
             let tools = output::ToolObservations::new(&self.config.name);
             let permission = tools.permission(callbacks.clone(), request.request_id.clone());

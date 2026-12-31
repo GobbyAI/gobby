@@ -69,7 +69,14 @@ async fn agy_child_tool_receipt_binds_conversation_and_call_id_and_is_consumed_o
         .begin_turn("session-1")
         .expect("trusted test session");
     let args = json!({"CommandLine": "touch fixture-marker"});
-    assert!(receipts.register(&hook_receipt("child-session", "call_shell", args.clone())));
+    let mut receipt = hook_receipt("child-session", "call_shell", args.clone());
+    receipt["rootConversationId"] = json!("another-session");
+    assert!(!receipts.register(&receipt));
+    receipt
+        .as_object_mut()
+        .unwrap()
+        .remove("rootConversationId");
+    assert!(receipts.register(&receipt));
     let (policy, evaluated) = counted_policy();
     let outcomes = scoped_permission_dialogue_for(
         "agy",
