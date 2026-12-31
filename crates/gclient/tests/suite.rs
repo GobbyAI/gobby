@@ -71,6 +71,9 @@ mod v1b_ui_verbs;
 #[path = "sessions_verbs.rs"]
 mod sessions_verbs;
 
+#[path = "agents_verbs.rs"]
+mod agents_verbs;
+
 #[path = "sessions_dirty_paths.rs"]
 mod sessions_dirty_paths;
 
