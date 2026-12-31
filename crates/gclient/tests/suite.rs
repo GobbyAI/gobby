@@ -50,6 +50,9 @@ mod feedback_verbs;
 #[path = "skills_verbs.rs"]
 mod skills_verbs;
 
+#[path = "memory_dream_verbs.rs"]
+mod memory_dream_verbs;
+
 #[path = "memory_record_verbs.rs"]
 mod memory_record_verbs;
 

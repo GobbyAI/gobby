@@ -12,6 +12,7 @@ use super::option_suggestion::no_such_option;
 use super::CommandError;
 
 mod backup;
+mod dream;
 mod graph_counts;
 mod local_backup;
 mod records;
@@ -106,6 +107,10 @@ async fn execute(
     }
 
     match args.next() {
+        Some("dream") => {
+            let tail = &arguments[arguments.len() - args.len()..];
+            Ok(dream::run(tail, client).await)
+        }
         Some("graph-counts") => graph_counts::run(args, cwd, client).await,
         Some(command @ ("list" | "show")) => {
             let tail = &arguments[arguments.len() - args.len()..];
