@@ -276,7 +276,7 @@ async fn root_config_routes_health_to_the_selected_daemon() {
         &format!("daemon_url: {}\n", default.url()),
     );
     gobby.write_bootstrap(
-        "selection.yaml",
+        "state/selection.yaml",
         &format!("daemon_url: {}\n", selected.url()),
     );
     default.enqueue("GET", "/api/health", 200, json!({"status": "degraded"}));
@@ -287,7 +287,7 @@ async fn root_config_routes_health_to_the_selected_daemon() {
         (1, "Gobby daemon: degraded\n".into(), String::new())
     );
     assert_eq!(
-        gobby.run(&["--config=selection.yaml", "health"]),
+        gobby.run(&["--config=state/selection.yaml", "health"]),
         (
             0,
             "Gobby daemon: healthy (daemon API)\n".into(),
@@ -422,4 +422,50 @@ fn root_config_reaches_read_only_daemon_children() {
         assert_eq!((exit, stderr.as_str()), (0, ""), "{verb}: {stderr}");
         assert!(stdout.contains(&format!("{label}yes\n")), "{stdout}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn root_config_reaches_install_settings_before_writing_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let gobby = Gobby::new();
+    gobby.write_bootstrap("state/bootstrap.yaml", "daemon_port: 12345\n");
+    gobby.write_bootstrap("state/selection.yaml", "daemon_port: 23456\n");
+    let bin = gobby.home.path().join("state/bin");
+    std::fs::create_dir(&bin).expect("create the managed fixture bin directory");
+    let daemon = bin.join("gdaemon");
+    std::fs::write(
+        &daemon,
+        "#!/bin/sh\n\
+         [ \"$#\" -eq 1 ] && [ \"$1\" = provider-hook-settings ] || exit 97\n\
+         /bin/cat \"${GOBBY_BOOTSTRAP_PATH:-$GOBBY_HOME/bootstrap.yaml}\" >&2\n\
+         exit 1\n",
+    )
+    .expect("write the refusing one-shot fixture");
+    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700))
+        .expect("make the one-shot fixture executable");
+    let env = [("GOBBY_NATIVE_BIN_DIR", bin.to_str().expect("fixture path"))];
+
+    for (args, port) in [
+        (&["install", "codex", "--no-interactive"][..], 12345),
+        (
+            &[
+                "--config",
+                "state/selection.yaml",
+                "install",
+                "codex",
+                "--no-interactive",
+            ],
+            23456,
+        ),
+    ] {
+        let (exit, stdout, stderr) = gobby.run_with_env(args, &env);
+        assert_eq!((exit, stdout.as_str()), (1, ""), "{args:?}");
+        assert_eq!(
+            stderr,
+            format!("daemon_port: {port}\nError: Could not load provider hook settings.\n")
+        );
+    }
+    assert!(!gobby.home.path().join(".codex").exists());
 }

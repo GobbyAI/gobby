@@ -6185,6 +6185,9 @@ completion message applies to the provider hook component.
 #### Debt not to port
 
 <!-- gport:kept debt:S3-NAME -->
+
+- **Root `--config` selects one bootstrap for every native operator verb (#27701, Q55).** Josh approved this on 2026-12-31 via Telegram ("55. Yes", relayed by gobby#23332 in `fb62d8e4`). Python start, cutover, restart preflight, and install can read the default bootstrap for part of the command. Python workspaces, panes, and nodes resolve their daemon and credential without the selected path. Python can also substitute a sibling `bootstrap.yaml` for an explicitly named file (`src/gobby/config/bootstrap.py:142–155`, `src/gobby/utils/daemon_url.py:144–153`). Rust uses the named path literally for runtime configuration, including when a sibling exists. Endpoint environment overrides retain precedence. Account-based operator admission, daemon state, installed binaries, and the standalone `gclient` viewer keep their existing home resolution.
+
 <!-- gport:end debt:S3-NAME -->
 
 ### CP-PREDELETE-REVIEW: Checkpoint review: retiring Python from the live daemon
