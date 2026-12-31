@@ -201,6 +201,8 @@ impl PostgresBackup {
             cancel,
             #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             None,
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            None,
         )
         .await
     }
@@ -211,11 +213,23 @@ impl PostgresBackup {
         output: Option<&Path>,
         cancel: &CancelSignal,
         #[cfg(any(target_os = "linux", target_vendor = "apple"))] claim: Option<&HomeClaim>,
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))] captured_database_url: Option<
+            &str,
+        >,
     ) -> Result<Backup, String> {
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         let home = self.checked_home(claim)?;
         #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         let home = self.home.as_path();
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        let target = if let Some(database_url) = captured_database_url {
+            let claim =
+                claim.ok_or("A maintenance claim is required for the captured bootstrap")?;
+            self.explicit_target(claim, database_url).await?
+        } else {
+            self.target_at(home).await?
+        };
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         let target = self.target_at(home).await?;
         let limit = self.dump_limit()?;
         let docker = self.docker()?;

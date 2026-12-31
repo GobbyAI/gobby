@@ -100,7 +100,7 @@ async fn borrowed_errors(home: &Path, claim: &HomeClaim) -> (Option<String>, Opt
     let cancel = CancelSignal::new();
 
     let backup = postgres
-        .backup_with_claim(&UnreachableDatabase, None, &cancel, Some(claim))
+        .backup_with_claim(&UnreachableDatabase, None, &cancel, Some(claim), None)
         .await;
     let restore = postgres
         .restore_with_claim(

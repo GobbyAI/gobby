@@ -29,6 +29,8 @@ mod post_exit;
 #[cfg(unix)]
 pub(super) use post_exit::stop_service_after_daemon_exit;
 #[cfg(unix)]
+pub(super) mod selection;
+#[cfg(unix)]
 mod stop_client;
 #[cfg(unix)]
 mod systemd;
@@ -353,6 +355,7 @@ const UNIT_HOME: &str = "Could not verify that the service unit uses this Gobby 
 struct UnitSnapshot {
     text: String,
     pid_file: PathBuf,
+    bootstrap: PathBuf,
 }
 
 #[cfg(unix)]
@@ -364,8 +367,14 @@ fn check_unit(
     let Some(text) = unit_text::read_unit(unit)? else {
         return Ok(None);
     };
-    let pid_file = unit_text::configured_home(backend, &text)?.pid_file(paths)?;
-    Ok(Some(UnitSnapshot { text, pid_file }))
+    let home = unit_text::configured_home(backend, &text)?;
+    let pid_file = home.pid_file(paths)?;
+    let bootstrap = home.bootstrap_path(&pid_file);
+    Ok(Some(UnitSnapshot {
+        text,
+        pid_file,
+        bootstrap,
+    }))
 }
 
 #[cfg(unix)]
@@ -376,21 +385,8 @@ fn check_loaded(
     initial: Option<&str>,
     manager: &mut Manager<'_>,
 ) -> io::Result<Option<PathBuf>> {
-    let unchanged = || {
-        let current = check_unit(backend, unit, paths)?;
-        if current.as_ref().map(|unit| unit.text.as_str()) == initial {
-            Ok(())
-        } else {
-            Err(io::Error::other(UNIT_HOME))
-        }
-    };
-    unchanged()?;
-    let loaded = backend
-        .loaded_home(manager)?
-        .map(|home| home.pid_file(paths))
-        .transpose()?;
-    unchanged()?;
-    Ok(loaded)
+    selection::loaded(backend, unit, paths, initial, manager)
+        .map(|loaded| loaded.map(|route| route.pid_file))
 }
 
 #[cfg(unix)]
@@ -759,14 +755,7 @@ fn install_message(backend: Backend, unit: &Path, paths: &ServicePaths) -> Strin
 
 /// Check for the installed unit without contacting the service manager.
 #[cfg(unix)]
-pub(super) fn installed_for_start(context: &OperatorContext) -> io::Result<bool> {
-    let Some(backend) = Backend::host() else {
-        return Ok(false);
-    };
-    let paths = ServicePaths::host(context).ok_or_else(|| io::Error::other("Missing home"))?;
-    paths.unit(backend).try_exists()
-}
-
+pub(super) use selection::installed_for_start;
 /// Start an installed unit after the caller's lifecycle admission.
 pub async fn service_start(context: &OperatorContext) -> std::io::Result<()> {
     service_control(context, Control::Start, None).await
@@ -934,6 +923,9 @@ fn control_with_identity(
     let existing = check_unit(backend, &unit, paths)
         .map_err(|_| io::Error::other(UNIT_HOME))?
         .ok_or(io::ErrorKind::NotFound)?;
+    if operation == Control::Start {
+        selection::require_selected(paths, &existing.bootstrap)?;
+    }
     let pid = existing.pid_file;
     if operation == Control::Stop {
         match recover_stop_with(&pid, backend, || backend.stop_settled(&mut manager))? {
@@ -952,10 +944,14 @@ fn control_with_identity(
         };
         io::Error::new(io::ErrorKind::WouldBlock, reason)
     })?;
-    let loaded = check_loaded(backend, &unit, paths, Some(&existing.text), &mut manager)
+    let loaded = selection::loaded(backend, &unit, paths, Some(&existing.text), &mut manager)
         .map_err(|_| io::Error::other(UNIT_HOME))?;
     if operation != Control::Stop {
-        match_start_path(loaded.as_deref(), &pid).map_err(io::Error::other)?;
+        match_start_path(loaded.as_ref().map(|route| route.pid_file.as_path()), &pid)
+            .map_err(io::Error::other)?;
+    }
+    if let Some(route) = loaded.as_ref().filter(|_| operation == Control::Start) {
+        selection::require_selected(paths, &route.bootstrap)?;
     }
     if operation != Control::Start {
         stop_with_hold(

@@ -1307,8 +1307,12 @@ fn verbose_install_reports_that_logging_follows_configuration() -> io::Result<()
     Ok(())
 }
 
-#[test]
-fn a_service_restart_leaves_a_different_config_to_the_direct_launcher() -> io::Result<()> {
+#[tokio::test]
+async fn a_service_restart_leaves_a_different_config_to_the_direct_launcher() -> io::Result<()> {
+    use super::selection::{checked_direct_restart, RestartRoute};
+    use crate::command::restart::host::dispatch_stop_start;
+    use crate::command::stop;
+
     let mut fixture = Fixture::new()?;
     for backend in [Backend::Launchd, Backend::Systemd] {
         fixture.paths.config_path = None;
@@ -1316,7 +1320,7 @@ fn a_service_restart_leaves_a_different_config_to_the_direct_launcher() -> io::R
         let unit = fixture.paths.unit(backend);
         let original = fs::read(&unit)?;
         let selected = fixture.paths.home.join("alternate bootstrap.yaml");
-        fixture.paths.config_path = Some(selected);
+        fixture.paths.config_path = Some(selected.clone());
 
         let mut manager_calls = 0;
         let guarded = control_with(
@@ -1335,27 +1339,80 @@ fn a_service_restart_leaves_a_different_config_to_the_direct_launcher() -> io::R
         );
         assert_eq!(manager_calls, 0);
 
-        let mut stopped = false;
-        control_with(
-            Control::Stop,
-            &fixture.paths,
-            backend,
-            |_, args| {
-                if args
-                    .iter()
-                    .any(|arg| matches!(arg.to_str(), Some("stop" | "bootout")))
-                {
-                    stopped = true;
-                    assert_eq!(
-                        probe_daemon_lock(&fixture.paths.pid_file())?,
-                        ProbeState::Transitioning
-                    );
+        let initial = std::str::from_utf8(&original).expect("rendered unit is UTF-8");
+        let route =
+            checked_direct_restart(backend, &fixture.paths, &unit, initial, &mut |_, args| {
+                if matches!(backend, Backend::Launchd) {
+                    return Ok(loaded_launchd_job(&fixture.paths, args));
                 }
-                Ok(unloaded_job(args).unwrap_or_else(|| manager_output(0)))
+                let mut output = manager_output(0);
+                match args[1].to_str() {
+                    Some("show") => {
+                        output.stdout = b"LoadState=loaded\nEnvironment=\n".to_vec();
+                    }
+                    Some("is-active") => {}
+                    _ => panic!("unexpected status call: {args:?}"),
+                }
+                Ok(output)
+            })?;
+        let RestartRoute::Direct { incumbent } = route else {
+            panic!("expected direct restart");
+        };
+        let mut context = fixture.context.clone();
+        context.config_path = Some(selected.clone());
+        let settled = std::cell::Cell::new(false);
+        let started = std::cell::Cell::new(false);
+        let mut report = OperatorOutput::default();
+        dispatch_stop_start(
+            &context,
+            incumbent,
+            stop::Options {
+                restart: true,
+                ..Default::default()
             },
-            |_| false,
-        )?;
-        assert!(stopped);
+            false,
+            &mut report,
+            async |context, options| {
+                assert_eq!(
+                    context.bootstrap_path().as_ref(),
+                    fixture.paths.gobby_home.join("bootstrap.yaml")
+                );
+                assert!(options.checked_only && options.restart);
+                let mut stopped = false;
+                control_with(
+                    Control::Stop,
+                    &fixture.paths,
+                    backend,
+                    |_, args| {
+                        if args
+                            .iter()
+                            .any(|arg| matches!(arg.to_str(), Some("stop" | "bootout")))
+                        {
+                            stopped = true;
+                            assert_eq!(
+                                probe_daemon_lock(&fixture.paths.pid_file())?,
+                                ProbeState::Transitioning
+                            );
+                        }
+                        Ok(unloaded_job(args).unwrap_or_else(|| manager_output(0)))
+                    },
+                    |_| false,
+                )
+                .expect("fake manager settled the stop");
+                assert!(stopped);
+                settled.set(true);
+                OperatorOutput::default()
+            },
+            async |_, context, after_own_stop| {
+                assert!(settled.get() && after_own_stop);
+                assert_eq!(context.bootstrap_path().as_ref(), selected);
+                started.set(true);
+                OperatorOutput::default()
+            },
+        )
+        .await;
+        assert_eq!(report.exit, 0);
+        assert!(started.get());
         assert_eq!(
             probe_daemon_lock(&fixture.paths.pid_file())?,
             ProbeState::Absent

@@ -250,6 +250,16 @@ fn dependencies(context: &OperatorContext) -> Vec<String> {
 }
 
 #[cfg(unix)]
+pub(super) fn service_is_test_protected() -> bool {
+    std::env::var_os("GOBBY_TEST_PROTECT").is_some_and(|value| {
+        !matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+#[cfg(unix)]
 async fn launch_on_host(
     daemon: &Path,
     context: &OperatorContext,
@@ -257,13 +267,13 @@ async fn launch_on_host(
     verbose: bool,
     output: &mut OperatorOutput,
 ) -> Result<(), String> {
-    let protected = std::env::var_os("GOBBY_TEST_PROTECT").is_some_and(|value| {
-        !matches!(
-            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "no" | "off"
-        )
-    });
-    if !protected && service::installed_for_start(context).map_err(|error| error.to_string())? {
+    use service::selection::StartRoute;
+    let route = if service_is_test_protected() {
+        StartRoute::Direct
+    } else {
+        service::installed_for_start(context).map_err(|error| error.to_string())?
+    };
+    if matches!(route, StartRoute::Service) {
         let _ = writeln!(output.stdout, "Starting via OS service manager...");
         service::service_start(context)
             .await
@@ -289,6 +299,15 @@ async fn launch_on_host(
             identity.pid
         );
     } else {
+        if matches!(route, StartRoute::DifferentConfig) {
+            let bootstrap = context.bootstrap_path();
+            let path =
+                super::operator::escape_terminal_text(&bootstrap.to_string_lossy()).into_owned();
+            let _ = writeln!(
+                output.stdout,
+                "Starting directly with {path}. The installed service keeps its own configuration."
+            );
+        }
         let _ = writeln!(output.stdout, "Starting Gobby daemon...");
         let pid = direct::launch(
             daemon,

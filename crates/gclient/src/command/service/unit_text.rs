@@ -154,6 +154,7 @@ pub(super) struct UnitHome {
     home: Option<String>,
     gobby_home: Option<String>,
     nonce_file: Option<String>,
+    bootstrap: Option<String>,
 }
 
 impl UnitHome {
@@ -162,6 +163,7 @@ impl UnitHome {
             "HOME" => &mut self.home,
             "GOBBY_HOME" => &mut self.gobby_home,
             SERVICE_NONCE_ENV => &mut self.nonce_file,
+            BOOTSTRAP_PATH_ENV => &mut self.bootstrap,
             _ => return Ok(()),
         };
         if !Path::new(&value).is_absolute() || value.chars().any(char::is_control) || slot.is_some()
@@ -172,22 +174,32 @@ impl UnitHome {
         Ok(())
     }
 
-    pub(super) fn pid_file(self, paths: &ServicePaths) -> io::Result<PathBuf> {
-        let configured = self.gobby_home.map(PathBuf::from).unwrap_or_else(|| {
-            self.home
-                .as_deref()
-                .map_or(paths.home.as_path(), Path::new)
-                .join(".gobby")
-        });
+    pub(super) fn bootstrap_path(&self, pid_file: &Path) -> PathBuf {
+        self.bootstrap
+            .as_ref()
+            .map_or_else(|| pid_file.with_file_name("bootstrap.yaml"), PathBuf::from)
+    }
+
+    pub(super) fn pid_file(&self, paths: &ServicePaths) -> io::Result<PathBuf> {
+        let configured = self
+            .gobby_home
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                self.home
+                    .as_deref()
+                    .map_or(paths.home.as_path(), Path::new)
+                    .join(".gobby")
+            });
         let resolve =
             |path: &Path| gobby_core::deployment::resolve_links(path).map_err(|_| invalid_value());
         if !paths.gobby_home.is_absolute() || resolve(&configured)? != resolve(&paths.gobby_home)? {
             return Err(invalid_value());
         }
-        let Some(nonce) = self.nonce_file else {
+        let Some(nonce) = &self.nonce_file else {
             return Ok(configured.join("gobby.pid"));
         };
-        let nonce = Path::new(&nonce);
+        let nonce = Path::new(nonce);
         let parent = nonce.parent().ok_or_else(invalid_value)?;
         if nonce.file_name() != Some(OsStr::new("gobby.pid.service-nonce"))
             || resolve(parent)? != resolve(&configured)?
@@ -200,7 +212,10 @@ impl UnitHome {
 }
 
 pub(super) fn is_home_setting(key: &str) -> bool {
-    matches!(key, "HOME" | "GOBBY_HOME" | SERVICE_NONCE_ENV)
+    matches!(
+        key,
+        "HOME" | "GOBBY_HOME" | SERVICE_NONCE_ENV | BOOTSTRAP_PATH_ENV
+    )
 }
 
 pub(super) fn read_unit(path: &Path) -> io::Result<Option<String>> {

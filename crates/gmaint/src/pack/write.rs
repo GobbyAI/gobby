@@ -1,12 +1,16 @@
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::{ffi::OsStringExt, fs::PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
 use flate2::{Compression, write::GzEncoder};
+use gobby_core::bootstrap::{
+    bootstrap_path_in, parse_files_home_view, parse_hub_database_bootstrap,
+    postgres_database_url_from_bootstrap,
+};
 use gobby_core::child::CancelSignal;
 use rustix::{
     fd::OwnedFd,
@@ -23,6 +27,101 @@ use crate::postgres_backup::{DUMP_NAME, Database, METADATA_NAME, PostgresBackup,
 use super::{ArchiveError, Locations, require_claim};
 
 type Writer = Builder<GzEncoder<File>>;
+
+/// The file contents used for both the dump destination and the packaged bootstrap.
+pub struct PackBootstrap {
+    contents: Option<String>,
+    files_home: PathBuf,
+    database_url: Option<String>,
+}
+
+impl PackBootstrap {
+    pub fn capture(home: &Path, selected: Option<&Path>) -> Result<Self, ArchiveError> {
+        let default;
+        let path = if let Some(path) = selected {
+            path
+        } else {
+            default = bootstrap_path_in(home);
+            &default
+        };
+        let contents = match read_bootstrap(path) {
+            Ok(contents) => Some(contents),
+            Err(ArchiveError::Io(error))
+                if selected.is_none() && error.kind() == io::ErrorKind::NotFound =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let (files_home, database_url) = match &contents {
+            Some(contents) => {
+                let files = parse_files_home_view(contents).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid bootstrap files configuration",
+                    )
+                })?;
+                let bootstrap = parse_hub_database_bootstrap(contents).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid bootstrap database configuration",
+                    )
+                })?;
+                (
+                    files.files_home,
+                    bootstrap
+                        .as_ref()
+                        .and_then(postgres_database_url_from_bootstrap),
+                )
+            }
+            None => (None, None),
+        };
+        Ok(Self {
+            contents,
+            files_home: files_home.unwrap_or_else(|| home.join("files")),
+            database_url,
+        })
+    }
+
+    pub fn files_home(&self) -> &Path {
+        &self.files_home
+    }
+
+    pub fn database_url(&self) -> Option<&str> {
+        self.database_url.as_deref()
+    }
+
+    pub fn archived_size(&self) -> Option<u64> {
+        self.contents.as_ref().map(|contents| contents.len() as u64)
+    }
+}
+
+fn read_bootstrap(path: &Path) -> Result<String, ArchiveError> {
+    let (parent, name) = path
+        .parent()
+        .zip(path.file_name())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let directory: OwnedFd = gobby_core::held_directory::open(parent)?.into();
+    let status =
+        fs::statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(status.st_mode) != FileType::RegularFile {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bootstrap must be a regular file",
+        )
+        .into());
+    }
+    let file = open_unchanged(&directory, name, &status)?;
+    let mut contents = String::new();
+    (&file)
+        .take((status.st_size as u64).saturating_add(1))
+        .read_to_string(&mut contents)?;
+    if state(&fs::fstat(&file)?) != state(&status) || contents.len() as u64 != status.st_size as u64
+    {
+        return Err(FilesArchiveError::Changed.into());
+    }
+    Ok(contents)
+}
 
 /// A private archive staged beside the output. Publishing consumes the writer.
 pub struct PackArchive<'a> {
@@ -66,22 +165,20 @@ impl<'a> PackArchive<'a> {
     }
 
     /// Archive the selected runtime file under the portable bootstrap entry.
-    pub fn append_bootstrap(&mut self, path: &Path) -> Result<(), ArchiveError> {
+    pub fn append_bootstrap(&mut self, bootstrap: &PackBootstrap) -> Result<bool, ArchiveError> {
         require_claim(self.claim.gobby_home(), self.claim)?;
+        let Some(contents) = &bootstrap.contents else {
+            return Ok(false);
+        };
         let mut writer = self.writer.take().ok_or(ArchiveError::FailedStage)?;
-        let (parent, name) = path
-            .parent()
-            .zip(path.file_name())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let directory: OwnedFd = gobby_core::held_directory::open(parent)?.into();
-        let archive_name = Path::new("gobby/bootstrap.yaml");
-        let status = fs::statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(status.st_mode) != FileType::RegularFile {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
-        }
-        append_regular(&mut writer, &directory, name, archive_name, &status)?;
+        append_private(
+            &mut writer,
+            Path::new("gobby/bootstrap.yaml"),
+            contents.len() as u64,
+            contents.as_bytes(),
+        )?;
         self.writer = Some(writer);
-        Ok(())
+        Ok(true)
     }
 
     /// Add the held project state, if present when the pack was staged.
@@ -117,10 +214,14 @@ impl<'a> PackArchive<'a> {
     pub async fn append_postgres(
         &mut self,
         postgres: &PostgresBackup,
+        bootstrap: &PackBootstrap,
         database: &impl Database,
         cancel: &CancelSignal,
     ) -> Result<(), ArchiveError> {
         require_claim(self.claim.gobby_home(), self.claim)?;
+        let database_url = bootstrap.database_url().ok_or_else(|| {
+            ArchiveError::Postgres("PostgreSQL bootstrap DSN is not configured".into())
+        })?;
         let mut writer = self.writer.take().ok_or(ArchiveError::FailedStage)?;
         let stage = tempfile::Builder::new()
             .prefix("gobby-pack-backup-")
@@ -132,6 +233,7 @@ impl<'a> PackArchive<'a> {
                 Some(&stage.path().join("postgres")),
                 cancel,
                 Some(self.claim),
+                Some(database_url),
             )
             .await
             .map_err(ArchiveError::Postgres)?;
@@ -271,6 +373,16 @@ fn append_regular(
     archive_name: &Path,
     status: &Stat,
 ) -> Result<(), ArchiveError> {
+    // Each name gets regular file data even when two source names share an inode.
+    let mut file = open_unchanged(directory, name, status)?;
+    writer.append_file(archive_name, &mut file)?;
+    if state(&fs::fstat(&file)?) != state(status) {
+        return Err(FilesArchiveError::Changed.into());
+    }
+    Ok(())
+}
+
+fn open_unchanged(directory: &OwnedFd, name: &OsStr, status: &Stat) -> Result<File, ArchiveError> {
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     let fd = fs::openat(directory, name, flags, Mode::empty())?;
     let opened = fs::fstat(&fd)?;
@@ -279,13 +391,7 @@ fn append_regular(
     {
         return Err(FilesArchiveError::Changed.into());
     }
-    // Each name gets regular file data even when two source names share an inode.
-    let mut file = File::from(fd);
-    writer.append_file(archive_name, &mut file)?;
-    if state(&fs::fstat(&file)?) != state(status) {
-        return Err(FilesArchiveError::Changed.into());
-    }
-    Ok(())
+    Ok(File::from(fd))
 }
 
 fn append_directory(
