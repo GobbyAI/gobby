@@ -1,5 +1,5 @@
-//! The sweep for hosts without the Unix descriptor calls. It uses only `std`, so these
-//! rows run on every host.
+//! The sweep for hosts without the Unix descriptor calls. It reaches files through a held
+//! folder that every host has, so these rows run on every host.
 
 use std::fs::{self, File, FileTimes};
 use std::io;
@@ -106,5 +106,114 @@ fn a_missing_storage_directory_is_not_created() -> io::Result<()> {
 
     assert_eq!(storage.sweep(500, &[])?, 0);
     assert!(!storage.path.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn link_directory(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+/// A junction, which needs no privilege.
+#[cfg(windows)]
+fn link_directory(target: &Path, link: &Path) -> io::Result<()> {
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, target])
+        .output()?;
+    if made.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("mklink failed: {made:?}")))
+    }
+}
+
+/// A link in the place of the storage directory never turns another directory into the one
+/// that is swept.
+#[test]
+fn a_linked_storage_directory_is_not_swept() -> io::Result<()> {
+    let storage = Storage::new()?;
+    let outside = tempfile::tempdir()?;
+    let kept = storage.aged("kept.txt")?;
+    fs::rename(&kept, outside.path().join("kept.txt"))?;
+    fs::remove_dir(&storage.path)?;
+    link_directory(outside.path(), &storage.path)?;
+
+    assert_eq!(storage.sweep(500, &[])?, 0);
+    assert!(
+        outside.path().join("kept.txt").exists(),
+        "a file outside the managed directory survives"
+    );
+    Ok(())
+}
+
+/// A linked entry stays, and so does the file it leads to, as in the Unix sweep.
+#[cfg(unix)]
+#[test]
+fn a_linked_file_and_its_target_stay() -> io::Result<()> {
+    let storage = Storage::new()?;
+    let outside = tempfile::tempdir()?;
+    let target = outside.path().join("target.txt");
+    fs::rename(storage.aged("target.txt")?, &target)?;
+    let link = storage.path.join("link.txt");
+    std::os::unix::fs::symlink(&target, &link)?;
+
+    assert_eq!(storage.sweep(500, &[])?, 0);
+    assert!(target.exists());
+    assert!(link.symlink_metadata().is_ok());
+    Ok(())
+}
+
+/// Python's `Path.unlink` refuses a read-only file on Windows, and that ends its pass.
+#[cfg(windows)]
+#[test]
+fn a_read_only_file_is_refused_and_stays() -> io::Result<()> {
+    let storage = Storage::new()?;
+    let path = storage.aged("read-only.txt")?;
+    let writable = fs::metadata(&path)?.permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&path, read_only)?;
+
+    let refused = storage.sweep(500, &[]);
+    let kept = path.exists();
+    fs::set_permissions(&path, writable)?;
+    assert_eq!(
+        refused.map_err(|error| error.kind()),
+        Err(io::ErrorKind::PermissionDenied)
+    );
+    assert!(kept, "the read-only file survives");
+    Ok(())
+}
+
+/// Every spelling that Windows resolves to the stored file keeps it.
+#[cfg(windows)]
+#[test]
+fn windows_spellings_of_a_reference_keep_the_file() -> io::Result<()> {
+    let storage = Storage::new()?;
+    let normal = storage.aged("normal.txt")?;
+    let verbatim = storage.aged("verbatim.txt")?;
+    let cased = storage.aged("cased.txt")?;
+    let slashed = storage.aged("slashed.txt")?;
+    let orphan = storage.aged("orphan.txt")?;
+    let verbatim_spelling = fs::canonicalize(&verbatim)?;
+    assert!(verbatim_spelling.to_string_lossy().starts_with(r"\\?\"));
+    let cased_spelling = PathBuf::from(cased.to_string_lossy().to_uppercase());
+    let slashed_spelling = PathBuf::from(slashed.to_string_lossy().replace('\\', "/"));
+
+    let removed = storage.sweep(
+        500,
+        &[
+            &normal,
+            &verbatim_spelling,
+            &cased_spelling,
+            &slashed_spelling,
+        ],
+    )?;
+    assert_eq!(removed, 1);
+    assert!(!orphan.exists());
+    for kept in [normal, verbatim, cased, slashed] {
+        assert!(kept.exists(), "{} survives", kept.display());
+    }
     Ok(())
 }
