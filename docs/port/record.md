@@ -12291,3 +12291,7 @@ Follow-up: #27597.
 ### #26048 Embeddings switch HTTP responses
 
 - The native client renders 3xx response bodies like Python, without following redirects. HTTP errors start at status 400. The native client limits error bodies to 16 KiB, reports overflow separately from empty detail, and redacts the sent operator credential before rendering error details.
+
+### #26048 Local operator listener proof
+
+- Every verb using the default native operator client checks who owns the local daemon listener before sending credentials, including when a wildcard address resolves to loopback. If the check fails on a listening port, the client reports `Cannot verify the local Gobby daemon listener` and refuses the request. Python sends the request without this check.

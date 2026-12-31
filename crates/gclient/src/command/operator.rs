@@ -154,7 +154,7 @@ impl OperatorClient {
         gobby_home: &Path,
     ) -> Result<Self, CommandError> {
         let base_url = Self::parse_daemon_url(base_url)?;
-        if LocalOperatorListener::loopback_ip(&base_url).is_some() {
+        if LocalOperatorListener::local_listener_ip(&base_url).is_some() {
             return Self::with_local_listener(base_url, gobby_home);
         }
         let token = gobby_core::local_token::read_api_key_for(gobby_home).ok();

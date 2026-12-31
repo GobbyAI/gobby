@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::io::ErrorKind;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -88,22 +88,24 @@ impl LocalOperatorListener {
     }
 
     pub(super) fn loopback_address(url: &mut reqwest::Url) -> Result<SocketAddr, CommandError> {
-        if matches!(url.host_str(), Some("localhost" | "localhost.")) {
-            url.set_host(Some("127.0.0.1"))
-                .map_err(|_| Self::refusal())?;
-        }
-        let ip = Self::loopback_ip(url).ok_or_else(Self::refusal)?;
+        let ip = Self::local_listener_ip(url).ok_or_else(Self::refusal)?;
+        url.set_ip_host(ip).map_err(|_| Self::refusal())?;
         let port = url.port_or_known_default().ok_or_else(Self::refusal)?;
         Ok(SocketAddr::new(ip, port))
     }
 
-    pub(super) fn loopback_ip(url: &reqwest::Url) -> Option<IpAddr> {
+    pub(super) fn local_listener_ip(url: &reqwest::Url) -> Option<IpAddr> {
         let host = url.host_str()?;
         if matches!(host, "localhost" | "localhost.") {
-            return Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            return Some(Ipv4Addr::LOCALHOST.into());
         }
         let ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok()?;
-        ip.to_canonical().is_loopback().then_some(ip)
+        match ip.to_canonical() {
+            IpAddr::V4(address) if address.is_unspecified() => Some(Ipv4Addr::LOCALHOST.into()),
+            IpAddr::V6(address) if address.is_unspecified() => Some(Ipv6Addr::LOCALHOST.into()),
+            address if address.is_loopback() => Some(ip),
+            _ => None,
+        }
     }
 }
 
