@@ -39,8 +39,18 @@ pub async fn cancel_over_http(
         kill: true,
         stop: true,
         idle_reason: None,
+        provider: None,
     };
-    let outcome = execute(execution, Some(reach), Some(processes), None, run, request).await?;
+    let outcome = execute(
+        execution,
+        Some(reach),
+        Some(processes),
+        None,
+        run,
+        request,
+        &mut async || true,
+    )
+    .await?;
     let (confirmed, result) = match outcome {
         Err(refusal) => (false, refusal.answer(run.id)),
         Ok(stopped) => {
