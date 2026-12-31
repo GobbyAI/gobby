@@ -101,14 +101,14 @@ impl ActiveServices {
         let mut terminal_turn_authority = None;
         if let Some(url) = &bootstrap.database_url {
             let machine = gobby_core::machine::read_machine_id_from_home(home)?;
-            let share = crate::native_pools::lease_pool_share(families.ctx.budget());
             let pools = crate::native_pools::build_set(
                 url,
                 mode == SupervisorMode::Owner,
                 fence.as_ref(),
-                share,
+                crate::native_pools::control_pool_caps(families.ctx.budget()),
+                families.ctx.serve_pool().as_ref(),
             )?;
-            let active = Arc::new(pools.active);
+            let active = pools.active;
             if fence.is_some()
                 && let Some(workerless) =
                     families.ctx.extension::<crate::active_config::Workerless>()
@@ -404,7 +404,7 @@ async fn start_terminal_host(
     active: &Pool,
     home: &Path,
     (machine, native_routes): (&str, &NativeRoutes),
-    (writes, authority): (Pool, Pool),
+    (writes, authority): (Arc<Pool>, Arc<Pool>),
     token: TokenSlot,
     ctx: &FamilyContext,
 ) -> Result<Option<StartedTerminalHost>> {
@@ -430,7 +430,7 @@ async fn start_terminal_host(
     let family = family.with_composer_saver(Arc::clone(&composer.saver));
     let family = family.with_write_route(
         &options,
-        Arc::new(writes),
+        writes,
         token,
         machine.parse()?,
         Arc::new(terminal_effects::NodeRuntime(nodes)),

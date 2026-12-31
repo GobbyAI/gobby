@@ -42,8 +42,6 @@
 mod captures;
 #[path = "common/hub.rs"]
 mod hub;
-#[path = "attachments/stored_start.rs"]
-mod stored_start;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -53,7 +51,7 @@ use std::time::Duration;
 use gobby_comms::attachments::tools::AttachmentTools;
 use gobby_comms::attachments::{
     BindingComms, BindingError, BindingSession, ConversationAttachment, ConversationBindings,
-    RawBinding, Refusal, TELEGRAM_AGENT_TARGETS, TranscriptPoint,
+    RawBinding, Refusal, TELEGRAM_AGENT_TARGETS,
 };
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::store::{self, StoreError};
@@ -246,7 +244,6 @@ impl BindingComms for Fake {
         channel_id: Uuid,
         conversation_id: &'a str,
         session_id: Option<Uuid>,
-        _start: Option<TranscriptPoint>,
         retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
@@ -293,20 +290,13 @@ impl BindingComms for Fake {
         })
     }
 
-    fn transcript_point<'a>(
-        &'a self,
-        transcript_path: &'a str,
-    ) -> BoxFut<'a, Option<TranscriptPoint>> {
+    fn transcript_offset<'a>(&'a self, transcript_path: &'a str) -> BoxFut<'a, u64> {
         Box::pin(async move {
-            let offset = lock(&self.world)
+            let size = lock(&self.world)
                 .transcript_sizes
                 .get(transcript_path)
-                .copied()?;
-            Some(TranscriptPoint {
-                device: 1,
-                inode: 2,
-                offset,
-            })
+                .copied();
+            size.unwrap_or(0)
         })
     }
 }
@@ -367,12 +357,6 @@ impl Harness {
             .get(TELEGRAM_AGENT_TARGETS)
             .cloned()
             .unwrap_or(Value::Null)
-    }
-
-    fn start_offset(&self, session_id: Uuid) -> Option<u64> {
-        self.bindings
-            .attachment_start(session_id)
-            .map(|start| start.offset)
     }
 
     async fn live(&self, conversation_id: &str) -> Option<Uuid> {
@@ -1257,7 +1241,7 @@ async fn cancel_failure_rolls_back_managed_target_mutations() {
     );
     assert_eq!(harness.live("dm:42").await, None);
     assert_eq!(harness.stored_targets(), before);
-    assert_eq!(harness.start_offset(HOLDER), None);
+    assert_eq!(harness.bindings.attachment_mirror_offset(HOLDER), 0);
     assert_eq!(
         harness.calls(),
         vec![set_target("dm:42", Some(HOLDER), &[HOLDER])]
@@ -1398,7 +1382,7 @@ async fn drop_at_gate_then_check(harness: &Harness, gate: &Gate) {
         raw_keys(&harness.bindings),
         BTreeSet::from([("dm:42".to_owned(), HOLDER, true)])
     );
-    assert_eq!(harness.start_offset(HOLDER), Some(1234));
+    assert_eq!(harness.bindings.attachment_mirror_offset(HOLDER), 1234);
     assert_eq!(
         harness.calls(),
         vec![set_target("dm:42", Some(HOLDER), &[HOLDER])]
@@ -1481,7 +1465,7 @@ async fn new_holder_records_mirror_offset_and_cancels_once() {
         .insert(TRANSCRIPT.to_owned(), 1234);
 
     harness.attach("dm:42", HOLDER).await;
-    assert_eq!(harness.start_offset(HOLDER), Some(1234));
+    assert_eq!(harness.bindings.attachment_mirror_offset(HOLDER), 1234);
     assert_eq!(
         harness.calls(),
         vec![set_target("dm:42", Some(HOLDER), &[HOLDER])]
@@ -1493,7 +1477,7 @@ async fn new_holder_records_mirror_offset_and_cancels_once() {
         .transcript_sizes
         .insert(TRANSCRIPT.to_owned(), 9999);
     harness.attach("dm:42", HOLDER).await;
-    assert_eq!(harness.start_offset(HOLDER), Some(1234));
+    assert_eq!(harness.bindings.attachment_mirror_offset(HOLDER), 1234);
     assert_eq!(
         harness.calls(),
         vec![
@@ -1501,7 +1485,7 @@ async fn new_holder_records_mirror_offset_and_cancels_once() {
             set_target("dm:42", Some(HOLDER), &[]),
         ]
     );
-    assert_eq!(harness.start_offset(OTHER), None);
+    assert_eq!(harness.bindings.attachment_mirror_offset(OTHER), 0);
 }
 
 #[tokio::test]
@@ -1809,8 +1793,7 @@ async fn stored_targets_keep_python_shape() -> anyhow::Result<()> {
             .map(|channel| channel.map(|channel| Value::Object(channel.config_json)))
     };
 
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:99", Some(HOLDER), None, &[])
-        .await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:99", Some(HOLDER), &[]).await?;
     assert_eq!(
         read().await?,
         Some(json!({
@@ -1818,9 +1801,8 @@ async fn stored_targets_keep_python_shape() -> anyhow::Result<()> {
             "telegram_agent_targets": {"dm:99": HOLDER.to_string()},
         }))
     );
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "topic:5:6", Some(LANE), None, &[])
-        .await?;
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:99", None, None, &[]).await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "topic:5:6", Some(LANE), &[]).await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:99", None, &[]).await?;
     assert_eq!(
         read().await?,
         Some(json!({
@@ -1828,7 +1810,7 @@ async fn stored_targets_keep_python_shape() -> anyhow::Result<()> {
             "telegram_agent_targets": {"topic:5:6": LANE.to_string()},
         }))
     );
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "topic:5:6", None, None, &[]).await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "topic:5:6", None, &[]).await?;
     assert_eq!(
         read().await?,
         Some(json!({
@@ -1881,24 +1863,22 @@ async fn target_writes_leave_other_config_keys_byte_equal() -> anyhow::Result<()
     let (before, targets) = read().await?;
     assert_eq!(targets, None);
 
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:42", Some(HOLDER), None, &[])
-        .await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:42", Some(HOLDER), &[]).await?;
     let (after_set, targets) = read().await?;
     assert_eq!(after_set, before, "set leaves the other keys byte-equal");
     assert_eq!(targets, Some(json!({"dm:42": HOLDER.to_string()})));
 
     let hostile = "dm:1'}, \"webhook_secret\": \"x";
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, hostile, Some(HOLDER), None, &[])
-        .await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, hostile, Some(HOLDER), &[]).await?;
     let (after_hostile, targets) = read().await?;
     assert_eq!(after_hostile, before, "a quoted key is data, not SQL");
     assert_eq!(
         targets,
         Some(json!({"dm:42": HOLDER.to_string(), hostile: HOLDER.to_string()}))
     );
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, hostile, None, None, &[]).await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, hostile, None, &[]).await?;
 
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:42", None, None, &[]).await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:42", None, &[]).await?;
     let (after_clear, targets) = read().await?;
     assert_eq!(
         after_clear, before,

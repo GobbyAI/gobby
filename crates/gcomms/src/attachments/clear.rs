@@ -80,7 +80,6 @@ async fn clear(
                 key.channel_id,
                 &key.conversation_id,
                 None,
-                None,
                 &[expected_session_id],
             )
             .await

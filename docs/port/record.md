@@ -9547,6 +9547,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 ### CP-WAVE2-CUT
 
 <!-- gport:kept found:CP-WAVE2-CUT -->
+- **Native Sessions periodic pool (#27657).** Active-family admission currently keeps the Sessions periodic constructors dormant. Before enabling the cut, route `crates/gdaemon/src/sessions_jobs.rs::fenced_pool` callers through the shared native active pool for that lease. Verify that expiry and transcript processing reuse that pool, preserve the write fence, and fit the configured native budget together with the other active consumers. The constructor currently builds a separate active pool per step (`sessions_jobs.rs:108–116`, excerpt `38c1b8f3f95328478e86c6dedcb8ed87617b538247ce1cc4352cdfb9d428f33b`).
 - **Checkout expiry activation (#27410, #27470).** Switch expanded native landing marks and guarded native hourly checkout expiry on together. The native `land_commit` production binder must use the same ownership decision as the hourly isolation row. Require the ordered admission and Git race proofs, an ownership-off landing that leaves eligible rows without a due date, and switched-on end-to-end live descendant cwd witnesses for due worktrees and clones before the cut. The current clone slot counts candidates. A direct clone effect test covers the guard until the end-to-end clone path is enabled.
 <!-- gport:end found:CP-WAVE2-CUT -->
 
@@ -10312,6 +10313,7 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 ### CP-WAVE3-CUT
 
 <!-- gport:kept found:CP-WAVE3-CUT -->
+- **Native Chat attachment pool (#27657).** Active-family admission currently keeps the Chat attachment sweep dormant. Before enabling the cut, pass the lease's shared native active pool into `crates/gdaemon/src/periodic/natives/chat_attachment.rs::sweep`. Verify that the sweep preserves the write fence and adds no separate native pool (`chat_attachment.rs:30–42`, excerpt `0d476641abd635a126a2dd392a17e0d86fe872c15024fd4e7a80f1b2c1a4ce27`).
 <!-- gport:end found:CP-WAVE3-CUT -->
 
 ### HOOK-1
@@ -11514,10 +11516,6 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   2. A new or changed channel whose secret name would overwrite another channel's secret is refused with 409, for every caller. Python overwrites it silently.
   3. A token stored as plain text stays masked in answers. Python shows it.
   4. Approval by reaction is not ported. In Python nothing writes `approval_context`, so it never ran.
-- **Activation condition of #27264: restart position of transcript replies.** It goes live only in the cut in which the native owner holds every writer of a chat's target: attach, switch, clear, the settings update and the communications tool that calls `update_channel`. Legacy writers still in flight must have ended. If one writer stays with Python in that cut, it is decided first.
-- **Known limits of transcript replies across a restart (#27264).**
-  1. A turn that a completion confirmed and that began before its chat was attached can get other message ids after a restart. At worst one message arrives twice.
-  2. When a target's session cannot be read while the daemon restores its targets, that is not tried again before the next restart or attachment. The replies wait until then, and none goes to a wrong chat.
 <!-- gport:end found:COMMS-2 -->
 
 ### MCP-FLIP
@@ -12291,15 +12289,18 @@ Native memory reads over REST still depend on Python for verified Session caller
 ### #27530 Exhaustion decision (B1)
 
 - B1 has no production caller. Before binding one, prove run, focus, composer and turn eligibility at the point Complete, Fail or Reprompt takes effect, including the gap before fenced capture.
-- Keep MCP step and run-task context separate from exhaustion session claims. Verify that idle completion works without a terminal and that parked or ended runs are refused.
+- When eligibility changes after capture, withdraw only this attempt's exact undispatched termination intent under the run lock and deployment fence. Preserve prior, replaced, dispatched or uncertain intents. If the daemon exits between recording and withdrawal, reconciliation still owns that intent. A failed withdrawal is an error, not a clean refusal.
+- Keep MCP step and run-task context separate from exhaustion session claims. Prove idle completion without a terminal at the canonical run/session fence. This differs from the Python idle check, which skips runs without a terminal (`src/gobby/agents/idle_check_handler.py:451-458`). Parked or ended runs must refuse ordinary idle recovery.
+- Before activating native `idle-agents`, port the remote-node pane checks under #27256, which owns the agent-monitor cutover. Python includes runs on other machines using the pane facts their nodes report (`src/gobby/agents/idle_check_handler.py:142-143,445-449`).
 
 ### #27530 Transcript watchdog provider recovery (B2)
 
-- The dormant Rust recovery passes fixed `provider_error` or `provider_quota_exhausted` reasons to the existing termination owner. The native error uses the fixed reason where Python records `<Provider> provider error: <reason>`. Before activation, persist the classified `terminal_reason` on failed runs so Python and run listings can read it. The current Fail arm in `crates/gagents/src/capture.rs:611` drops that field.
+- The dormant Rust caller supplies a fixed classified `<Provider> provider error: <reason>` and persists `provider_error` or `provider_quota_exhausted` on the failed run. The watchdog shares the existing capture and termination owners. The scheduler slot remains unbound.
 - Prove that the run, turn, composer and focus remain eligible through fenced capture and every terminal dispatch, including after the reasoning settle delay. Verify parked-run quota handling against Python and refuse future-dated quota evidence.
 - Bind standalone composer-wait attention to the observed error fingerprint. Show that an operator draft receives no input, that the waiting item appears, and that a delivered retry or superseding transcript clears the matching item.
-- Prove that a provider transcript is available only once its native run is Running. If startup failures can reach the watchdog while a run is Pending, port that case through the shared finish fence before activation.
-- Let spawned capacity exhaustion finish a run whose retry budget is already spent while a draft or unknown composer is held. Require a clean composer for reprompting and preserve all operator input.
+- Native launch can start a provider before the run settles to Running. A terminal provider error on a Pending run requires verified startup-attempt identity, current terminal/session binding, and fixed classification at the shared finish fence. Pending runs stay outside generic retries.
+- Let spawned capacity exhaustion finish a run whose retry budget is already spent while a draft or unknown composer is held, without sending input. By Josh's December 29, 2026 ruling at 7:25 PM Central, an eligible spawned non-interactive reprompt uses #27592's guarded wipe-and-submit owner once that change lands. Hand-started and interactive reprompts keep draft protection.
+- Twelfth-train row for #27530, written against #27592 `63c9f917d4`. Start with a bound managed CLI, no open turn or wait, no human focus, and a tracked opaque composer. Apply one watchdog capacity retry through the native spawned submit owner and expect one wipe followed by one prompt and Enter. In the refusal control, after an uncertain Enter, change the input revision between retry guard approval and native writer admission. Expect no further bytes or acknowledged retry, a retained uncertain-submit latch, and no watchdog success deadline. Repeat with a hand-started or interactive seat holding a draft and expect no wipe or submit. Run this row on the named twelfth-train tip.
 - Before live use, verify that the classified error text includes the provider name and that `terminal_reason` persists alongside it.
 
 ### #27566 Native WebSocket queue budget
@@ -12486,3 +12487,22 @@ Owed before the sweep is active on Windows: its Windows tests, and either proof 
 - **Chosen difference from Python** (Josh, December 31, 2026, about 8:59 AM Central, over Telegram, answer to Q49): "Open the workspace". `gobby` without arguments opens the terminal workspace, as `gclient` does. Python prints the command's help and exits 2.
 - Both names run the same startup, also in a pipe, a script or a workspace pane. A caller without a terminal therefore gets what `gclient` does there, and no longer the help.
 - Only an empty command line opens the workspace. `gobby --help` and `gobby --version` answer as in Python, and `gobby --` or `gobby --config PATH` without a command stays a usage error.
+
+### #27620 Native stop, kill, cancel and self end of an agent run (dormant)
+
+- `crates/gagents/src/termination_execution.rs` and `self_end.rs` with their submodules port the stop, the kill, the HTTP cancel and an agent's own ending. `crates/gdaemon/src/run_cleanup/parked.rs` ports the reap of runs that a daemon stop parked. No production caller is bound.
+- **Runs on another machine, differences from Python:**
+  - A failed stop answers the node's code in both the error and the code field. The node's message is dropped.
+  - HUP, INT and QUIT are refused before anything is sent.
+  - A run that is finished and whose terminal has exited answers its stored ending. Nothing is sent.
+  - A stop, kill or cancel of another run stores no intent before the node is asked. A stop that fails or conflicts writes nothing.
+- **Own ending on another machine:** the complete intent is stored before the node is asked, as in Python. When the node does not stop the run, the run stays active with that intent, and the agent can ask again. A node's exit event that ends the run first stands, and the call answers `already_terminal`.
+- **Signals, differences from Python:** a signal goes to the process group, as in Python, except in the daemon's own group, where it reaches only the process. A process of another user reads as "does not match", where Python says "No permission".
+- **HTTP cancel, differences from Python:** a run whose process could not be stopped is not cancelled, and nothing is stored. Python cancels a local run even then. A finished run on another machine answers that it has already ended. A finished local run still answers from its process, as in Python.
+- **Reap:** the stored payload always has the key `dirty_paths`, with null as its value. The waiters of a parked run are told once, from the reap. Python's kill also delivers an existing ending for a parked run and with `stop=false`. The terminal of a reaped run closes at the next `run_recovery` pass. Waiters whose hand-off was refused get the stored ending at the next daemon start, as in Python.
+- **Activation conditions (#26041):**
+  - Nothing binds the reap before `run_recovery` and `CompletionSubscriberRecovery` are active.
+  - The request boundary passes `Bound(None)` for a bound caller without a user, and `Unbound` only for an unbound or break-glass caller.
+  - The callers of the reap use 24 hours and 100 runs.
+  - The daemon drains `SelfEndJobs` before it retires its write fence. The deadline covers the grace between SIGTERM and SIGKILL and the node command: a stop by process stores no intent, so work cut off after its signal can leave the run active.
+  - The HTTP cancel route always passes a `Reach` with the request's own user, never none.
