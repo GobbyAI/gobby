@@ -485,4 +485,64 @@ async fn earlier_session_folders<Q: SessionQueries + ?Sized>(
         written,
         json!({"project_id": PROJECT, "name": "lookup-home"})
     );
+
+    for invalid in ["null", "{"] {
+        std::fs::write(&receipt, invalid).expect("invalid receipt");
+        assert_eq!(
+            reads.predecessor_folder_readable(SESSION, &earlier).await,
+            Ok(false),
+            "an existing receipt holding {invalid} proves no owner"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&receipt).expect("the receipt"),
+            invalid,
+            "an existing receipt is never replaced"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = |path: &Path, bits: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits))
+                .expect("fixture permissions");
+        };
+        let receipts = receipt.parent().expect("receipt folder");
+        let role = anchor.join(ROLE);
+
+        own(PROJECT);
+        mode(&receipt, 0o000);
+        let unread = reads.predecessor_folder_readable(SESSION, &earlier).await;
+        mode(&receipt, 0o600);
+        assert_eq!(
+            unread,
+            Err(HelperError::Seam),
+            "a failed receipt read is an error"
+        );
+
+        std::fs::create_dir_all(&role).expect("role folder");
+        mode(&role, 0o000);
+        let history = reads
+            .predecessor_folder_readable(SESSION, &folder(&format!("{ROLE}/history")))
+            .await;
+        mode(&role, 0o700);
+        assert_eq!(
+            history,
+            Err(HelperError::Seam),
+            "a failed history metadata read is an error"
+        );
+
+        std::fs::remove_dir_all(&anchor).expect("project folder removed");
+        std::fs::remove_file(&receipt).expect("receipt removed");
+        mode(receipts, 0o500);
+        let unwritten = reads.predecessor_folder_readable(SESSION, &earlier).await;
+        mode(receipts, 0o700);
+        assert_eq!(
+            unwritten,
+            Err(HelperError::Seam),
+            "a failed receipt write is an error"
+        );
+        assert!(!receipt.exists(), "a failed write leaves no receipt");
+    }
 }

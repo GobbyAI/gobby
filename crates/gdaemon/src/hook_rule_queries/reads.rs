@@ -201,7 +201,11 @@ pub(super) async fn predecessor_folder_readable(
         return Ok(false);
     }
     if name == "history" {
-        return Ok(!path.is_symlink());
+        return match std::fs::symlink_metadata(&path) {
+            Ok(found) => Ok(!found.is_symlink()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(seam(error)),
+        };
     }
     let earlier = name
         .strip_prefix("session-")

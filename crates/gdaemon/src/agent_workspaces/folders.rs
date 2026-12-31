@@ -27,7 +27,10 @@ pub(crate) struct FolderBinding<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FolderRefusal {
+    /// A file operation failed.
     Unavailable,
+    /// The hub read an entry that cannot be a workspace folder or receipt.
+    Invalid,
     Changed,
     Conflict,
     Stale,
@@ -39,7 +42,7 @@ impl FolderRefusal {
     }
 }
 
-use FolderRefusal::{Conflict, Stale, Unavailable};
+use FolderRefusal::{Conflict, Invalid, Stale, Unavailable};
 type FolderResult<T> = Result<T, FolderRefusal>;
 
 enum Folders<'a> {
@@ -86,7 +89,12 @@ impl Folders<'_> {
 
     fn directory_exists(&self, path: &Path) -> FolderResult<bool> {
         match self {
-            Self::Hub => directory_exists(path).map_err(|_| Unavailable),
+            Self::Hub => match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_dir() => Ok(true),
+                Ok(_) => Err(Invalid),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+                Err(_) => Err(Unavailable),
+            },
             Self::Node { .. } => Ok(self.node_dir(path, false)?.is_some()),
         }
     }
@@ -97,6 +105,7 @@ impl Folders<'_> {
                 Ok(metadata) if metadata.is_file() => {
                     fs::read(path).map(Some).map_err(|_| Unavailable)
                 }
+                Ok(metadata) if metadata.is_symlink() => Err(Invalid),
                 Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
                 _ => Err(Unavailable),
             },
@@ -254,12 +263,9 @@ fn leaf(path: &Path) -> FolderResult<&OsStr> {
 }
 
 pub(super) fn directory_exists(path: &Path) -> Result<bool, WorkspaceUnavailable> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(true),
-        Ok(_) => Err(unavailable()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(unavailable()),
-    }
+    Folders::Hub
+        .directory_exists(path)
+        .map_err(|_| unavailable())
 }
 
 pub(super) fn prepare_hub_project(
@@ -279,22 +285,8 @@ pub(super) fn hub_project_anchor(
 ) -> Result<Option<PathBuf>, WorkspaceUnavailable> {
     match prepare_project(&Folders::Hub, root, project_id, name) {
         Ok((project, _)) => Ok(Some(project)),
-        Err(Conflict) => Ok(None),
-        Err(_) => {
-            let git = root.join(format!("{name}.git"));
-            let marker = git.join("workspace-project.json");
-            let refused = [root, &root.join(name), &git]
-                .into_iter()
-                .any(|path| fs::symlink_metadata(path).is_ok_and(|found| !found.is_dir()))
-                || marker.is_symlink()
-                || fs::read(&marker)
-                    .is_ok_and(|bytes| serde_json::from_slice::<Value>(&bytes).is_err());
-            if refused {
-                Ok(None)
-            } else {
-                Err(unavailable())
-            }
-        }
+        Err(Conflict | Invalid) => Ok(None),
+        Err(_) => Err(unavailable()),
     }
 }
 
@@ -325,12 +317,16 @@ fn check_project(
     fs.directory_exists(git)?;
     let marker = git.join("workspace-project.json");
     let expected = json!({"project_id": project_id.to_string(), "name": name});
-    let recorded = fs.read(&marker)?.map_or(Ok(Value::Null), |bytes| {
-        serde_json::from_slice::<Value>(&bytes).map_err(|_| Unavailable)
-    })?;
-    if recorded.is_null() && !project_exists {
-        Ok(Some(expected))
-    } else if recorded == expected {
+    // Only a missing receipt may be written. One that holds JSON `null` exists and stays.
+    let Some(bytes) = fs.read(&marker)? else {
+        return if project_exists {
+            Err(Conflict)
+        } else {
+            Ok(Some(expected))
+        };
+    };
+    let recorded: Value = serde_json::from_slice(&bytes).map_err(|_| Invalid)?;
+    if recorded == expected {
         Ok(None)
     } else {
         Err(Conflict)
