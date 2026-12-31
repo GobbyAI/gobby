@@ -6,17 +6,17 @@ use gobby_agents::node_cancel::{CallerUser, NodeAnswer, NodeCancel, NodeSignal, 
 use super::*;
 
 /// The hub's own machine. The seeded run is on [`MACHINE`].
-const HUB: Uuid = Uuid::from_u128(7);
+pub(super) const HUB: Uuid = Uuid::from_u128(7);
 /// The user who owns [`MACHINE`].
-const OWNER: Uuid = Uuid::from_u128(0x5000_0000_0000_0000_0000_0000_0000_0001);
-const OUTSIDER: Uuid = Uuid::from_u128(0x5000_0000_0000_0000_0000_0000_0000_0002);
+pub(super) const OWNER: Uuid = Uuid::from_u128(0x5000_0000_0000_0000_0000_0000_0000_0001);
+pub(super) const OUTSIDER: Uuid = Uuid::from_u128(0x5000_0000_0000_0000_0000_0000_0000_0002);
 /// Fails while another transaction holds the run or its terminal.
 pub(super) const LOCK_PROBE: &str = "SELECT 1 FROM agent_runs LEFT JOIN terminals
     ON terminals.id = agent_runs.terminal_id FOR UPDATE OF agent_runs NOWAIT;
     SELECT 1 FROM terminals FOR UPDATE NOWAIT;";
 
 /// A node that records what it is sent and gives one answer.
-struct FakeNode {
+pub(super) struct FakeNode {
     url: String,
     answer: NodeAnswer,
     /// What another connection does while the node works.
@@ -25,7 +25,7 @@ struct FakeNode {
 }
 
 impl FakeNode {
-    fn new(fixture: &Fixture, answer: NodeAnswer) -> Self {
+    pub(super) fn new(fixture: &Fixture, answer: NodeAnswer) -> Self {
         Self {
             url: fixture.database.url().to_owned(),
             answer,
@@ -41,7 +41,7 @@ impl FakeNode {
         }
     }
 
-    fn sent(&self) -> Vec<NodeStop> {
+    pub(super) fn sent(&self) -> Vec<NodeStop> {
         self.sent.lock().expect("node recorder").clone()
     }
 
@@ -77,7 +77,7 @@ impl NodeCancel for FakeNode {
     }
 }
 
-fn command(signal: NodeSignal, close_terminal: bool) -> NodeStop {
+pub(super) fn command(signal: NodeSignal, close_terminal: bool) -> NodeStop {
     NodeStop {
         machine_id: MACHINE,
         run_id: RUN,

@@ -32,8 +32,11 @@ use crate::termination_authority::{caller_may_terminate_in, not_owned_refusal};
 use crate::termination_requests::{AdmittedKill, KillSignal, KillStatus};
 use crate::watchdog_recovery::Failure as WatchdogFailure;
 
+mod http_cancel;
 mod process;
 mod remote;
+
+pub use http_cancel::{HttpCancel, cancel_over_http};
 
 /// The reason a cancelled run stores, as Python's tools record it.
 const USER_CANCELLED: &str = "user_cancelled";
