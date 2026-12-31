@@ -15,6 +15,8 @@ mod grant_glob;
 mod grok_home;
 #[cfg(unix)]
 mod monitor;
+#[cfg(unix)]
+pub(crate) use monitor::started::MONITORS;
 mod operator_account;
 mod paths;
 #[cfg(unix)]
