@@ -1,6 +1,9 @@
 //! Reconciliation of a stored wake on one checked Codex thread.
 
-#![allow(dead_code, reason = "Dormant until the checked P4 adapter is connected")]
+#![allow(
+    dead_code,
+    reason = "Dormant until the checked P4 adapter is connected"
+)]
 
 use std::collections::HashSet;
 use std::future::Future;

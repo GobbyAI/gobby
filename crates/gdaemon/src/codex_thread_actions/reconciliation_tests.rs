@@ -10,7 +10,10 @@ const MESSAGE: &str = "recorded-message";
 const SUBMISSION: &str = "recorded-submission";
 
 enum Step {
-    Queue(Option<&'static str>, Result<QueuePage, CodexThreadActionError>),
+    Queue(
+        Option<&'static str>,
+        Result<QueuePage, CodexThreadActionError>,
+    ),
     Turns(Result<Vec<RecentTurn>, CodexThreadActionError>),
     Delete(&'static str, Result<bool, CodexThreadActionError>),
 }
@@ -69,7 +72,10 @@ async fn witness(steps: Vec<Step>, expected: Reconciliation) {
     let mut port = CheckedFixture(steps.into());
     let outcome = reconcile_wake(&mut port, MESSAGE).await;
     assert_eq!(outcome, expected, "reconciliation outcome");
-    assert!(port.0.is_empty(), "reconciliation skipped required evidence");
+    assert!(
+        port.0.is_empty(),
+        "reconciliation skipped required evidence"
+    );
 }
 
 #[tokio::test]
