@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use gobby_core::installed_set::{native_bin_name, SET_MEMBERS};
+use gobby_core::installed_set::promotion::signing::CodesignIdentity;
+use gobby_core::installed_set::promotion::swap::SwapReport;
+use gobby_core::installed_set::{native_bin_name, Identity, SET_MEMBERS};
 use gobby_core::version_pins::{ManagedBinaryPin, MANAGED_BIN_VERSION_PINS};
 
 // Until S3-NAME, the Homebrew wrapper still supplies the Python-era helper list.
@@ -65,6 +67,35 @@ pub(super) fn plan_native_install(
 
 fn binary_pin(name: &str) -> Option<&'static ManagedBinaryPin> {
     MANAGED_BIN_VERSION_PINS.iter().find(|pin| pin.name == name)
+}
+
+pub(super) struct WorkspaceCandidate<'a> {
+    pub name: &'static str,
+    pub path: &'a Path,
+    pub source_identity: &'a str,
+}
+
+pub(super) struct PromotionTarget<'a> {
+    pub bin_dir: &'a Path,
+    pub hold_token: Option<&'a str>,
+    pub signing_identity: Option<&'a CodesignIdentity>,
+}
+
+pub(super) fn promote_workspace_install(
+    _target: &PromotionTarget<'_>,
+    _root: &Path,
+    _expected: &Identity,
+    _candidates: &[WorkspaceCandidate<'_>],
+) -> Result<SwapReport, String> {
+    Err("workspace installer promotion is unavailable".to_owned())
+}
+
+pub(super) fn promote_workspace_companion(
+    _target: &PromotionTarget<'_>,
+    _root: &Path,
+    _candidate: &WorkspaceCandidate<'_>,
+) -> Result<SwapReport, String> {
+    Err("workspace companion promotion is unavailable".to_owned())
 }
 
 #[derive(Debug, PartialEq, Eq)]
