@@ -298,7 +298,7 @@ fn run_daemon_action(
     {
         return Err(CommandError {
             code: 1,
-            message: workspaces::NODE_REFUSAL.to_owned(),
+            message: "workspace and pane verbs do not run on a node yet; they would act on the hub host's panes. Gobby task #20202 (remote terminal attach) brings them to nodes.".to_owned(),
         });
     }
     let url = match daemon_url {
