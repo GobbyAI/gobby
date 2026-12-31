@@ -42,7 +42,12 @@ async fn merge_operator_claims_only_admit_api_keys_and_break_glass() -> Result<(
                 true,
             ),
             (Caller::BreakGlass, true),
-            (Caller::Browser { user_id: OWNER.into() }, false),
+            (
+                Caller::Browser {
+                    user_id: OWNER.into(),
+                },
+                false,
+            ),
             (Caller::Agent(agent_claims()), false),
         ] {
             let mut request = Request::builder()
@@ -91,7 +96,12 @@ fn request(method: Method, path: &str, query: &[(&str, &str)], body: Value) -> R
 async fn ok_json(response: Response<Body>) -> Result<Value> {
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 16_384).await?;
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -105,21 +115,37 @@ fn merge_operator_start_inserts_or_reuses_without_running_git() -> Result<()> {
                 .current_dir(&root)
                 .args(args)
                 .output()?;
-            anyhow::ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             Ok(output.stdout)
         };
         git(&["init", "-b", "main"])?;
         std::fs::write(root.join("tracked"), "original\n")?;
         git(&["add", "tracked"])?;
-        git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
-            "-c", "commit.gpgsign=false", "commit", "-m", "fixture"])?;
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "fixture",
+        ])?;
         let head = git(&["rev-parse", "HEAD"])?;
         let index = std::fs::read(root.join(".git/index"))?;
         seed_project(&pool, PROJECT, "merge-start", false).await?;
         let worktree = seed_worktree(&pool, &root, PROJECT).await?;
         arm_checkout_fence(&pool).await?;
         let (addr, mut proxy) = stub_backend().await?;
-        let door = native_door(started_family(pool.clone()).await?, source_state(addr, OWNER)?);
+        let door = native_door(
+            started_family(pool.clone()).await?,
+            source_state(addr, OWNER)?,
+        );
         let payload = json!({
             "project_id": PROJECT, "cwd": root, "source_branch": "absent-topic",
             "target_branch": "main", "strategy": "human",
@@ -136,10 +162,14 @@ fn merge_operator_start_inserts_or_reuses_without_running_git() -> Result<()> {
         let wrong_checkout = request(Method::POST, START, &[], wrong_checkout)?;
         let response = door.handle(wrong_checkout, PEER, false).await;
         assert!(response.status().is_client_error());
-        let row = pool.get().await?.query_one(
-            "SELECT count(*), count(git_operation) FROM merge_resolutions WHERE worktree_id=$1",
-            &[&worktree],
-        ).await?;
+        let row = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT count(*), count(git_operation) FROM merge_resolutions WHERE worktree_id=$1",
+                &[&worktree],
+            )
+            .await?;
         assert_eq!(row.get::<_, i64>(0), 1);
         assert_eq!(row.get::<_, i64>(1), 0);
         assert_eq!(git(&["rev-parse", "HEAD"])?, head);
@@ -183,7 +213,8 @@ fn merge_operator_pending_order_and_file_selection_stay_in_current_checkout() ->
                 "INSERT INTO merge_conflicts (id,resolution_id,file_path,created_at)
                  VALUES ($1,$2,$3,now()+make_interval(secs => $4::integer))",
                 &[&conflict, &resolution, &path, &rank],
-            ).await?;
+            )
+            .await?;
             resolutions.push(resolution.to_string());
             conflicts.push(conflict.to_string());
         }
@@ -191,21 +222,42 @@ fn merge_operator_pending_order_and_file_selection_stay_in_current_checkout() ->
         let (addr, mut proxy) = stub_backend().await?;
         let door = native_door(started_family(pool).await?, source_state(addr, OWNER)?);
         let cwd = root.join("nested");
-        let query = [("project_id", PROJECT), ("cwd", cwd.to_str().expect("fixture path"))];
+        let query = [
+            ("project_id", PROJECT),
+            ("cwd", cwd.to_str().expect("fixture path")),
+        ];
         let get = request(Method::GET, PENDING, &query, Value::Null)?;
         let pending = ok_json(door.handle(get, PEER, false).await).await?;
         let rows = pending["resolutions"].as_array().expect("pending rows");
-        let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().expect("resolution id")).collect();
-        assert_eq!(ids, [resolutions[2].as_str(), resolutions[1].as_str(), resolutions[0].as_str()]);
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|row| row["id"].as_str().expect("resolution id"))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                resolutions[2].as_str(),
+                resolutions[1].as_str(),
+                resolutions[0].as_str()
+            ]
+        );
         assert_eq!(rows[1]["conflicts"][0]["id"], conflicts[1]);
 
-        let resolve = request(Method::POST, RESOLVE, &[], json!({
-            "project_id": PROJECT, "cwd": cwd, "file_path": "same.txt", "strategy": "human",
-        }))?;
+        let resolve = request(
+            Method::POST,
+            RESOLVE,
+            &[],
+            json!({
+                "project_id": PROJECT, "cwd": cwd, "file_path": "same.txt", "strategy": "human",
+            }),
+        )?;
         let selected = ok_json(door.handle(resolve, PEER, false).await).await?;
         assert_eq!(selected["conflict"]["id"], conflicts[1]);
         assert_eq!(selected["conflict"]["status"], "pending");
-        assert!(proxy.try_recv().is_err(), "merge operator reached the worker");
+        assert!(
+            proxy.try_recv().is_err(),
+            "merge operator reached the worker"
+        );
         Ok(())
     })
 }
