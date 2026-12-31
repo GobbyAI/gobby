@@ -803,7 +803,7 @@ fn memory_backup_upload_rejects_input_above_the_configured_limit() {
 
 #[test]
 fn memory_backup_upload_refuses_agents_and_browsers_before_reading_the_body() {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
 
     use gobby_daemon::front_door::admission::cookie::token_hash;
@@ -824,9 +824,13 @@ fn memory_backup_upload_refuses_agents_and_browsers_before_reading_the_body() {
     );
     let (origin, _, _, _, _) = daemon.replay_target();
     let authority = origin.strip_prefix("http://").expect("local HTTP fixture");
-    for headers in [
-        agent.headers(),
-        vec![("cookie", format!("gobby_session={browser}"))],
+    for (headers, expected_status, expected_reason) in [
+        (agent.headers(), "401", "route_not_permitted"),
+        (
+            vec![("cookie", format!("gobby_session={browser}"))],
+            "403",
+            "Memory restore upload requires operator API credentials",
+        ),
     ] {
         let mut stream = TcpStream::connect(authority).expect("connect to the fixture hub");
         stream
@@ -835,7 +839,7 @@ fn memory_backup_upload_refuses_agents_and_browsers_before_reading_the_body() {
         write!(
             stream,
             "POST {RESTORE_UPLOAD} HTTP/1.1\r\nHost: {authority}\r\n\
-             Content-Type: application/x-ndjson\r\nContent-Length: 100\r\n"
+             Content-Type: application/x-ndjson\r\nContent-Length: 100\r\nConnection: close\r\n"
         )
         .expect("write request headers");
         for (name, value) in headers {
@@ -845,10 +849,19 @@ fn memory_backup_upload_refuses_agents_and_browsers_before_reading_the_body() {
             .write_all(b"\r\n")
             .expect("end headers without a body");
         let mut status = String::new();
-        BufReader::new(stream)
+        let mut response = BufReader::new(stream);
+        response
             .read_line(&mut status)
             .expect("refusal arrives before the body is sent");
-        assert!(status.starts_with("HTTP/1.1 403 "), "{status:?}");
+        assert!(
+            status.starts_with(&format!("HTTP/1.1 {expected_status} ")),
+            "{status:?}"
+        );
+        let mut details = String::new();
+        response
+            .read_to_string(&mut details)
+            .expect("read the refusal without sending a request body");
+        assert!(details.contains(expected_reason), "{details:?}");
     }
     daemon.teardown();
 }
