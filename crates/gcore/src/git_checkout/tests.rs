@@ -260,8 +260,8 @@ fn held_git_view_reads_a_relative_linked_git_directory() -> anyhow::Result<()> {
     assert_held_git_index(&fixture.worktree, &fs::read(metadata.join("index"))?)
 }
 
-#[test]
-fn held_git_view_preserves_an_active_worktree_config_override() -> anyhow::Result<()> {
+#[tokio::test]
+async fn held_git_view_preserves_an_active_worktree_config_override() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     let private = private_index_dir(&fixture.home)?;
     append(
@@ -280,11 +280,11 @@ fn held_git_view_preserves_an_active_worktree_config_override() -> anyhow::Resul
     assert_eq!(effective, b"true\n");
 
     let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
-    assert_private_filemode(&checkout, private.path(), &effective)
+    assert_private_filemode(&checkout, private.path(), &effective).await
 }
 
-#[test]
-fn held_git_view_uses_common_config_without_the_worktree_extension() -> anyhow::Result<()> {
+#[tokio::test]
+async fn held_git_view_uses_common_config_without_the_worktree_extension() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     let private = private_index_dir(&fixture.home)?;
     git(
@@ -299,11 +299,11 @@ fn held_git_view_uses_common_config_without_the_worktree_extension() -> anyhow::
     assert_eq!(effective, b"false\n");
 
     let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
-    assert_private_filemode(&checkout, private.path(), &effective)
+    assert_private_filemode(&checkout, private.path(), &effective).await
 }
 
-#[test]
-fn held_git_view_accepts_git_boolean_spellings_in_worktree_config() -> anyhow::Result<()> {
+#[tokio::test]
+async fn held_git_view_accepts_git_boolean_spellings_in_worktree_config() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     git(
         &fixture.source,
@@ -338,59 +338,63 @@ fn held_git_view_accepts_git_boolean_spellings_in_worktree_config() -> anyhow::R
         let private = private_index_dir(&fixture.home)?;
         let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
         anyhow::Context::with_context(
-            assert_private_filemode(&checkout, private.path(), &effective),
+            assert_private_filemode(&checkout, private.path(), &effective).await,
             || format!("snapshot config for {setting}"),
         )?;
     }
     Ok(())
 }
 
-fn assert_private_filemode(
+async fn assert_private_filemode(
     checkout: &HeldCheckoutGit,
     directory: &Path,
     expected: &[u8],
 ) -> anyhow::Result<()> {
-    assert_eq!(private_filemode(checkout, directory, None)?, expected);
+    assert_eq!(private_filemode(checkout, directory, None).await?, expected);
     Ok(())
 }
 
-#[test]
-fn held_git_view_reads_relative_config_include() -> anyhow::Result<()> {
-    assert_eq!(filemode_with_include("include", "carried.conf")?, b"true\n");
-    Ok(())
-}
-
-#[test]
-fn held_git_view_reads_gitdir_config_include() -> anyhow::Result<()> {
+#[tokio::test]
+async fn held_git_view_reads_relative_config_include() -> anyhow::Result<()> {
     assert_eq!(
-        filemode_with_include(
-            r#"includeIf "gitdir:**/worktrees/worktree""#,
-            "carried.conf"
-        )?,
-        b"true\n",
-    );
-    Ok(())
-}
-
-#[test]
-fn held_git_view_reads_branch_config_include() -> anyhow::Result<()> {
-    assert_eq!(
-        filemode_with_include(r#"includeIf "onbranch:feature""#, "carried.conf")?,
-        b"true\n",
-    );
-    Ok(())
-}
-
-#[test]
-fn held_git_view_reads_home_relative_config_include() -> anyhow::Result<()> {
-    assert_eq!(
-        filemode_with_include("include", "~/carried.conf")?,
+        filemode_with_include("include", "carried.conf").await?,
         b"true\n"
     );
     Ok(())
 }
 
-fn filemode_with_include(section: &str, include_path: &str) -> anyhow::Result<Vec<u8>> {
+#[tokio::test]
+async fn held_git_view_reads_gitdir_config_include() -> anyhow::Result<()> {
+    assert_eq!(
+        filemode_with_include(
+            r#"includeIf "gitdir:**/worktrees/worktree""#,
+            "carried.conf"
+        )
+        .await?,
+        b"true\n",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_git_view_reads_branch_config_include() -> anyhow::Result<()> {
+    assert_eq!(
+        filemode_with_include(r#"includeIf "onbranch:feature""#, "carried.conf").await?,
+        b"true\n",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_git_view_reads_home_relative_config_include() -> anyhow::Result<()> {
+    assert_eq!(
+        filemode_with_include("include", "~/carried.conf").await?,
+        b"true\n"
+    );
+    Ok(())
+}
+
+async fn filemode_with_include(section: &str, include_path: &str) -> anyhow::Result<Vec<u8>> {
     let fixture = Fixture::new()?;
     git(
         &fixture.source,
@@ -426,15 +430,22 @@ fn filemode_with_include(section: &str, include_path: &str) -> anyhow::Result<Ve
 
     let private = private_index_dir(&fixture.home)?;
     let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
-    private_filemode(&checkout, private.path(), Some(&fixture.home))
+    private_filemode(&checkout, private.path(), Some(&fixture.home)).await
 }
 
-fn private_filemode(
+async fn private_filemode(
     checkout: &HeldCheckoutGit,
     directory: &Path,
     home: Option<&Path>,
 ) -> anyhow::Result<Vec<u8>> {
-    checkout.write_effective_config(&directory.join("effective-config"), home)?;
+    let config = directory.join("effective-config");
+    if let Some(home) = home {
+        checkout
+            .write_effective_config_after_layout(&config, Some(home), || Ok(()))
+            .await?;
+    } else {
+        checkout.write_effective_config(&config).await?;
+    }
     git(
         directory,
         &[
@@ -447,8 +458,8 @@ fn private_filemode(
     )
 }
 
-#[test]
-fn held_git_layout_accepts_a_quoted_repository_format_version() -> anyhow::Result<()> {
+#[tokio::test]
+async fn held_git_layout_accepts_a_quoted_repository_format_version() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     append(
         &fixture.source.join(".git/config"),
@@ -469,7 +480,7 @@ fn held_git_layout_accepts_a_quoted_repository_format_version() -> anyhow::Resul
     let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
     let private = private_index_dir(&fixture.home)?;
     let destination = private.path().join("effective-config");
-    checkout.write_effective_config(&destination, None)?;
+    checkout.write_effective_config(&destination).await?;
     assert_eq!(
         git(
             private.path(),
@@ -486,8 +497,8 @@ fn held_git_layout_accepts_a_quoted_repository_format_version() -> anyhow::Resul
     Ok(())
 }
 
-#[test]
-fn held_git_layout_accepts_a_bracket_in_a_quoted_subsection() -> anyhow::Result<()> {
+#[tokio::test]
+async fn held_git_layout_accepts_a_bracket_in_a_quoted_subsection() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     git(
         &fixture.source,
@@ -507,33 +518,35 @@ fn held_git_layout_accepts_a_bracket_in_a_quoted_subsection() -> anyhow::Result<
     let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
     let private = private_index_dir(&fixture.home)?;
     assert_eq!(
-        private_filemode(&checkout, private.path(), None)?,
+        private_filemode(&checkout, private.path(), None).await?,
         b"true\n"
     );
     Ok(())
 }
 
-#[test]
-fn held_git_layout_refuses_when_common_config_changes_between_reads() -> anyhow::Result<()> {
+#[tokio::test]
+async fn held_git_layout_refuses_when_common_config_changes_between_reads() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
     let private = private_index_dir(&fixture.home)?;
     let destination = private.path().join("effective-config");
     let common_config = fixture.source.join(".git/config");
-    let result = checkout.write_effective_config_after_layout(&destination, None, || {
-        let mut replacement = fs::read(&common_config)?;
-        replacement.extend_from_slice(b"\n[core]\n\tfilemode = false\n");
-        let temporary = common_config.with_extension("replacement");
-        fs::write(&temporary, replacement)?;
-        fs::rename(&temporary, &common_config)
-    });
+    let result = checkout
+        .write_effective_config_after_layout(&destination, None, || {
+            let mut replacement = fs::read(&common_config)?;
+            replacement.extend_from_slice(b"\n[core]\n\tfilemode = false\n");
+            let temporary = common_config.with_extension("replacement");
+            fs::write(&temporary, replacement)?;
+            fs::rename(&temporary, &common_config)
+        })
+        .await;
     assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
     assert!(!destination.exists());
     Ok(())
 }
 
-#[test]
-fn held_git_layout_refuses_an_unknown_version_one_extension() -> anyhow::Result<()> {
+#[tokio::test]
+async fn held_git_layout_refuses_an_unknown_version_one_extension() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     append(
         &fixture.source.join(".git/config"),
@@ -542,7 +555,7 @@ fn held_git_layout_refuses_an_unknown_version_one_extension() -> anyhow::Result<
     let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
     let private = private_index_dir(&fixture.home)?;
     let destination = private.path().join("effective-config");
-    let result = checkout.write_effective_config(&destination, None);
+    let result = checkout.write_effective_config(&destination).await;
     assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
     assert!(!destination.exists());
     Ok(())

@@ -11663,6 +11663,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### S4-HOOKS
 
 <!-- gport:kept found:S4-HOOKS -->
+- #26062 holds the registered checkout root and Git metadata resolved at admission. If the `.git` pointer changes before launch, the current operation fails. A fresh admission resolves the checkout again. Python starts Git in the checkout, and Git resolves the pointer on each invocation.
 <!-- gport:end found:S4-HOOKS -->
 
 ### S4-ATTACH
