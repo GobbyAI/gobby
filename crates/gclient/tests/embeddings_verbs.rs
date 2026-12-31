@@ -3,24 +3,29 @@
 use crate::config_verb::{assert_exit, text, OperatorProgram};
 use crate::mock_daemon::MockDaemon;
 use crate::sessions_verbs::cli_golden::CliGolden;
-use serde_json::json;
+use serde_json::{json, Value};
 
 const TOKEN: &str = "embeddings-fixture-operator";
 const SWITCH_START: &str = "/api/embeddings/switch/start";
 
-async fn replay_without_http(case: &str) {
+async fn run_golden_without_http(case: &str) -> (CliGolden, std::process::Output) {
     let golden = CliGolden::load(case).expect("recorded embeddings CLI case");
     let args: Vec<_> = golden.invocation.argv.iter().map(String::as_str).collect();
     let daemon = MockDaemon::start(TOKEN).await;
     let output = OperatorProgram::new()
         .run(daemon.url(), Some(TOKEN), &args)
         .await;
+    assert_eq!(daemon.http_request_count(), 0);
+    (golden, output)
+}
+
+async fn replay_without_http(case: &str) {
+    let (golden, output) = run_golden_without_http(case).await;
     golden.assert_output(
         output.status.code().expect("command exit code"),
         text(&output.stdout),
         text(&output.stderr),
     );
-    assert_eq!(daemon.http_request_count(), 0);
 }
 
 #[tokio::test]
@@ -38,7 +43,27 @@ async fn unknown_options_match_recordings() {
 
 #[tokio::test]
 async fn catalog_matches_recording_without_http() {
-    replay_without_http("cli_v4_embeddings_catalog_catalog").await;
+    let (golden, output) = run_golden_without_http("cli_v4_embeddings_catalog_catalog").await;
+    let catalog: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../gai/contracts/embedding_catalog.v1.json"
+    )))
+    .expect("read the native catalog fixture");
+    let entries = catalog["summary"].as_array().expect("catalog entries");
+    let mut stdout = text(&output.stdout).to_owned();
+    for (index, entry) in entries.iter().enumerate() {
+        let hash = entry["gguf_sha256"].as_str().expect("catalog digest");
+        let token = format!("@sha:{}@", index + 1);
+        stdout = stdout.replace(
+            &format!("\"gguf_sha256\": \"{hash}\""),
+            &format!("\"gguf_sha256\": \"{token}\""),
+        );
+    }
+    golden.assert_output(
+        output.status.code().expect("command exit code"),
+        &stdout,
+        text(&output.stderr),
+    );
 }
 
 #[tokio::test]
