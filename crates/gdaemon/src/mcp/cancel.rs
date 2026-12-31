@@ -451,6 +451,7 @@ impl CallEntry {
                     call.scope,
                     call.call_id,
                     GatewayCall {
+                        break_glass: None,
                         context,
                         caller,
                         canonical,
@@ -657,6 +658,7 @@ impl CallEntry {
                     scope,
                     call_id,
                     GatewayCall {
+                        break_glass: None,
                         context,
                         caller,
                         canonical,

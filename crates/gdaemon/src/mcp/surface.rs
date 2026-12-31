@@ -158,6 +158,9 @@ impl RouteFamily<FrontDoorState> for GatewaySurface {
     fn default_backend(&self) -> RouteBackend {
         RouteBackend::Native
     }
+    fn websocket(&self, state: &FrontDoorState) -> gobby_core::family::websocket::WsFamilyPorts {
+        super::ws_call::ToolCallWs::ports(&state.context)
+    }
     /// The `/mcp` and cancel rows, the REST rows, then the templates rows.
     fn route_claims(&self) -> &'static [RouteClaim] {
         static CLAIMS: OnceLock<Vec<RouteClaim>> = OnceLock::new();

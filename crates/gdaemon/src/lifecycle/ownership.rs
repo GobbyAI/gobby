@@ -59,6 +59,14 @@ const PENDING_INTERACTION: &[OwnerKey] = &[
 
 /// Production claims are contributed by the cuts that transfer ownership.
 pub const OWNER_TABLE: &[OwnerRow] = &[
+    OwnerRow {
+        keys: &[
+            OwnerKey::Start(StartEntry::McpConnections),
+            OwnerKey::PeriodicStep("mcp-oauth-keepalive"),
+        ],
+        family: "mcp-operations",
+        cut: crate::mcp::runtime::external_owner,
+    },
     // The terminal-host cut activates the native monitor once the worker retires it.
     OwnerRow {
         keys: &[crate::session_liveness::OWNER],

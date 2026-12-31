@@ -513,7 +513,8 @@ where
             policy_worker(),
             mcp::serve_compat_client(target, Arc::clone(&auth), form),
         ));
-        extensions.insert(mcp::runtime::attach_external(tools, &extensions));
+        let tools = mcp::runtime::attach_external(tools, &mut extensions);
+        extensions.insert(tools);
         extensions.insert(crate::front_door::sessions::status_worker(
             supervisor.exchange_watch(),
         ));
@@ -815,6 +816,14 @@ where
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
         )
         .with_admission(admission.clone());
+        let native_ws = match started.as_ref() {
+            Ok(started) if mcp::runtime::external_owner(&started.ctx) => {
+                native_ws.with_leg_free(crate::websocket::transport::Settings::from_epoch(
+                    &started.ctx.config_epoch(),
+                )?)
+            }
+            _ => native_ws,
+        };
         let retire = tokio::spawn({
             let native_ws = native_ws.clone();
             let backend = state.backend.clone();
