@@ -406,6 +406,19 @@ fn every_door_answers_a_recorded_call_as_python() {
     assert_eq!(foreign, Vec::<Vec<String>>::new());
 }
 
+#[test]
+fn native_rest_path_rejects_a_slash_name_without_relaying() {
+    let rig = Rig::start();
+    let before = rig.executions();
+    let relays = rig.fixture.log.relays();
+
+    let (status, body) = rig.call("rest_path", ODD, &json!({}));
+
+    assert_eq!(rig.fixture.log.relays(), relays, "response: {status} {body}");
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(rig.executions(), before);
+}
+
 /// An integer beyond 64 bits reaches the caller as its exact text through every door.
 #[test]
 fn every_door_keeps_a_large_integer_exact() {
