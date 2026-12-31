@@ -6,12 +6,16 @@
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::session_credential::SessionCredential;
+use gobby_daemon::run_terminal::{GtermRunHost, RunHost};
 use gobby_test_support::credentials::write_capability_signing_key;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::common::gw2_harness::{
     GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, RECORDING_SERVER, RECORDING_TOOL,
@@ -32,10 +36,12 @@ const LAUNCHED: Duration = Duration::from_secs(120);
 
 /// Reads its token from the grant the launch names and calls the recording tool twice. `curl`
 /// takes the token on standard input, so no argument list holds it. Each answer is written
-/// under another name first, so a reader never sees half of one.
+/// under another name first, so a reader never sees half of one. The first line marks the start
+/// with the script's own path and its working folder.
 fn stand_in() -> String {
     format!(
         r#"#!/bin/sh
+printf '%s\n' "$0" "$PWD" > started
 token=$(/usr/bin/sed -n 's/.*"managed_api_token":"\([^"]*\)".*/\1/p' \
   "$GOBBY_MANAGED_EXECUTION_BOOTSTRAP")
 call() {{
@@ -71,12 +77,18 @@ fn programs() -> tempfile::TempDir {
     dir
 }
 
-/// The HTTP status and the body of the stand-in's call `name`.
-fn answer(project: &Path, name: &str) -> (u16, Value) {
+/// The HTTP status and the body of the stand-in's call `name`. `silence` says what is known about
+/// the launched CLI when no answer comes.
+fn answer(project: &Path, name: &str, silence: impl Fn() -> String) -> (u16, Value) {
     let status = poll_fixture(Instant::now() + LAUNCHED, || {
         fs::read_to_string(project.join(format!("{name}.status"))).ok()
     })
-    .unwrap_or_else(|| panic!("the spawned CLI got no answer to its {name} call"));
+    .unwrap_or_else(|| {
+        panic!(
+            "the spawned CLI got no answer to its {name} call\n{}",
+            silence()
+        )
+    });
     let body = fs::read_to_string(project.join(format!("{name}.body"))).unwrap_or_default();
     (
         status.parse().expect("an HTTP status"),
@@ -115,6 +127,153 @@ fn masked(answer: &Value) -> Value {
         Value::Array(items) => items.iter().map(masked).collect(),
         other => other.clone(),
     }
+}
+
+/// `text`, unless it could show a credential. A pane wraps a token over two rows, so the check
+/// reads the text without its whitespace.
+fn checked(text: &str, tokens: &[String]) -> String {
+    let joined: String = text.split_whitespace().collect();
+    let shows = tokens
+        .iter()
+        .map(String::as_str)
+        .chain(["gobby-agent-v1.", "Bearer"])
+        .any(|secret| joined.contains(secret));
+    if shows {
+        "withheld".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Every regular file below `dir`.
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => found.extend(files(&entry.path())),
+            Ok(kind) if kind.is_file() => found.push(entry.path()),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// What a sandbox refused: the program, the operation and its target of each record.
+fn refusals(log: &str) -> Vec<String> {
+    let mut found: Vec<String> = log
+        .lines()
+        .filter_map(|record| {
+            let record: Value = serde_json::from_str(record).ok()?;
+            let line = record["line"].as_str()?;
+            let (program, refused) = line.split_once(" deny(")?;
+            let program = program.split_whitespace().last()?.split('(').next()?;
+            let (_, refused) = refused.split_once(") ")?;
+            Some(format!("{program} {}", refused.lines().next()?))
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// The text of the pane `host_terminal_id`, also after its child ended.
+fn pane_text(daemon: &GatewayHarness, host_terminal_id: &str) -> Result<String, String> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let settings = PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-own-token".into(),
+            acquire_timeout: Duration::from_secs(10),
+        };
+        let pool = Pool::build(daemon.database_url(), settings).map_err(|_| "no pool")?;
+        let machine = Uuid::parse_str(SEED_MACHINE_ID).map_err(|error| error.to_string())?;
+        let host = GtermRunHost::new(Arc::new(pool), daemon.gobby_home(), machine);
+        let mut control = host.open().await.map_err(|error| format!("{error:?}"))?;
+        let mut last = String::new();
+        // The daemon can be reading the same pane.
+        for _ in 0..20 {
+            match control
+                .snapshot(host_terminal_id, "text", 16_384, 100)
+                .await
+            {
+                Ok(screen) => return Ok(screen.text),
+                Err(error) => last = format!("{error:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(last)
+    })
+}
+
+/// What tells a launched CLI that never ran from one that could not write or still waits. It
+/// holds no grant, environment or process arguments.
+fn silence(daemon: &GatewayHarness, parent: &SessionCredential, run: &str) -> String {
+    let home = daemon.gobby_home();
+    let project = home.with_file_name("project");
+    let managed = files(&home.join("runtime/managed-executions"));
+    let mut tokens: Vec<String> = managed
+        .iter()
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter_map(|grant| grant["managed_api_token"].as_str().map(str::to_owned))
+        .collect();
+    let granted = !tokens.is_empty();
+    tokens.push(parent.token.clone());
+
+    let mut names: Vec<String> = fs::read_dir(&project)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let started = fs::read_to_string(project.join("started")).map_or_else(
+        |_| "no start marker".to_owned(),
+        |text| checked(&text, &tokens),
+    );
+    let exits: Vec<String> = fs::read_to_string(home.join("logs/daemon.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("Terminal exited"))
+        .filter_map(|line| line.split("exit_code=").nth(1)?.split_whitespace().next())
+        .map(str::to_owned)
+        .collect();
+    let refused: Vec<String> = managed
+        .iter()
+        .filter(|path| path.ends_with("logs/violations.jsonl"))
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .flat_map(|log| refusals(&log))
+        .collect();
+    let refused = checked(&format!("{refused:?}"), &tokens);
+
+    let rows = daemon.query(
+        "SELECT r.status::text, r.error, t.state::text, t.locator ->> 'host_terminal_id'
+         FROM agent_runs r LEFT JOIN terminals t ON t.agent_run_id = r.id
+         WHERE r.id = $1::text::uuid",
+        &[&run],
+    );
+    let state: Vec<[Option<String>; 3]> = rows
+        .iter()
+        .map(|row| {
+            let error: Option<String> = row.get(1);
+            let error = error.map(|error| checked(&error, &tokens));
+            [row.get(0), error, row.get(2)]
+        })
+        .collect();
+    let host_terminal: Option<String> = rows.first().and_then(|row| row.get(3));
+    let pane = match host_terminal {
+        _ if !granted => "withheld: no grant was read".to_owned(),
+        None => "the run has no host pane".to_owned(),
+        Some(id) => match pane_text(daemon, &id) {
+            Ok(text) => checked(&text, &tokens),
+            Err(error) => format!("unreadable: {}", checked(&error, &tokens)),
+        },
+    };
+    format!(
+        "run status, run error, terminal state: {state:?}\nterminal exit codes: {exits:?}\n\
+         project files: {names:?}\nstand-in path and folder: {started}\n\
+         sandbox refusals: {refused}\npane:\n{pane}"
+    )
 }
 
 /// A standalone daemon with native spawn, the recording server and one agent definition.
@@ -254,9 +413,10 @@ fn a_spawned_session_calls_a_tool_with_its_own_token() {
     );
     assert_eq!(bystander[0].get::<_, String>(0), "active");
     assert_eq!(bystander[0].get::<_, String>(1), SEED_PROJECT_ID);
-    let (status, _) = answer(&project, "foreign");
+    let silence = || silence(&daemon, &parent, &run);
+    let (status, _) = answer(&project, "foreign", silence);
     assert_eq!(status, 401, "the token was admitted as another session");
-    assert_completed(&answer(&project, "own"), OWN);
+    assert_completed(&answer(&project, "own", silence), OWN);
     assert_eq!(daemon.recorded_calls(), [json!({"payload": OWN})]);
 
     // Python ran no spawn tool, so the grant the stand-in read came from the native spawn.
