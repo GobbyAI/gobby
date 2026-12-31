@@ -1,7 +1,18 @@
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use gobby_core::installed_set::promotion::release::native::{
+    admit_workspace_binary_release, AdmissionRequest,
+};
+use gobby_core::installed_set::promotion::release::workspace::workspace_source_identity;
 use gobby_core::installed_set::promotion::signing::CodesignIdentity;
-use gobby_core::installed_set::promotion::swap::SwapReport;
+use gobby_core::installed_set::promotion::stage::{
+    stage_component_candidate, ComponentStageRequest,
+};
+use gobby_core::installed_set::promotion::stamps::workspace_bin_dir;
+use gobby_core::installed_set::promotion::swap::{
+    swap_staged_component, ComponentSwapRequest, SwapReport,
+};
 use gobby_core::installed_set::{native_bin_name, Identity, SET_MEMBERS};
 use gobby_core::version_pins::{ManagedBinaryPin, MANAGED_BIN_VERSION_PINS};
 
@@ -91,11 +102,59 @@ pub(super) fn promote_workspace_install(
 }
 
 pub(super) fn promote_workspace_companion(
-    _target: &PromotionTarget<'_>,
-    _root: &Path,
-    _candidate: &WorkspaceCandidate<'_>,
+    target: &PromotionTarget<'_>,
+    root: &Path,
+    candidate: &WorkspaceCandidate<'_>,
 ) -> Result<SwapReport, String> {
-    Err("workspace companion promotion is unavailable".to_owned())
+    let name = candidate.name;
+    if SET_MEMBERS.contains(&name) || !NATIVE_HELPERS.contains(&name) {
+        return Err(format!("{name} is not a workspace companion"));
+    }
+    let bin_dir = workspace_bin_dir(target.bin_dir)
+        .map_err(|error| format!("refusing to promote {name}: {error}"))?;
+    require_current_workspace_source(root, candidate)?;
+    let receipt = admit_workspace_binary_release(
+        root,
+        AdmissionRequest {
+            name,
+            candidate: candidate.path,
+            bin_dir: &bin_dir,
+            workspace: true,
+            source_identity: Some(candidate.source_identity),
+            hold_token: target.hold_token,
+            now: SystemTime::now(),
+        },
+    )?;
+    let staged = stage_component_candidate(
+        ComponentStageRequest {
+            member: name,
+            source: candidate.path,
+            bin_dir: &bin_dir,
+            identity: &receipt,
+        },
+        target.signing_identity,
+    )?;
+    require_current_workspace_source(root, candidate)?;
+    Ok(swap_staged_component(ComponentSwapRequest {
+        bin_dir: &bin_dir,
+        staged: &staged,
+        hold_token: target.hold_token,
+        source_commit: None,
+    }))
+}
+
+fn require_current_workspace_source(
+    root: &Path,
+    candidate: &WorkspaceCandidate<'_>,
+) -> Result<(), String> {
+    if workspace_source_identity(root, candidate.name)? == candidate.source_identity {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}: workspace source changed since the build began; rebuild it",
+            candidate.name
+        ))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
