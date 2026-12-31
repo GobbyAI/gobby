@@ -10,9 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::ensure;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode};
+use gobby_core::admission::{Admission, Caller};
 use gobby_tasks::mcp::commit_link_candidate_fragments;
 use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use serde_json::json;
+use tower_service::Service;
 
 use super::*;
 
@@ -536,6 +540,120 @@ fn auto_link_commits_keeps_the_project_scan_to_the_operator() -> Result<()> {
         assert_eq!(links(&client, &case).await?, Some(json!(["7457a78350ca"])));
         Ok(())
     })
+}
+
+async fn operator_commit_request(
+    url: &str,
+    project: &str,
+    verb: &str,
+    admission: Admission,
+    body: String,
+) -> Result<(StatusCode, String)> {
+    let pool = std::sync::Arc::new(gobby_core::postgres_pool::Pool::build(
+        url,
+        gobby_core::postgres_pool::PoolSettings {
+            max_size: 2,
+            application_name: "tasks-operator-commit-test".into(),
+            acquire_timeout: std::time::Duration::from_secs(2),
+        },
+    )?);
+    let mut router = gobby_tasks::operator_list::router::<()>(pool);
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/operator/tasks/commit/{verb}"))
+        .header("x-gobby-project-id", project)
+        .extension(admission)
+        .body(Body::from(body))?;
+    std::future::poll_fn(|cx| Service::<Request<Body>>::poll_ready(&mut router, cx)).await?;
+    let response = router.call(request).await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
+    Ok((status, String::from_utf8(bytes.to_vec())?))
+}
+
+fn operator_commit_api_key() -> Admission {
+    Admission::Admitted(Caller::ApiKey {
+        user_id: "fixture-user".into(),
+        machine_id: MACHINE.into(),
+        key_id: "fixture-key".into(),
+    })
+}
+
+#[test]
+fn operator_commit_auto_scans_the_selected_project() -> Result<()> {
+    let case = auto_link_ok();
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("autolink")?;
+        seed(&client, &case, &checkout.0).await?;
+        let (status, body) = operator_commit_request(
+            &url,
+            case.project,
+            "auto",
+            operator_commit_api_key(),
+            "{}".into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: Value = serde_json::from_str(&body)?;
+        assert_eq!(body["total_linked"], 1);
+        assert_eq!(body["linked_tasks"], json!({"#1": ["7457a78350ca"]}));
+        assert_eq!(links(&client, &case).await?, Some(json!(["7457a78350ca"])));
+        Ok(())
+    })
+}
+
+#[test]
+fn operator_commit_unlink_audits_operator_and_reason() -> Result<()> {
+    let case = recorded!(
+        "tasks_mcp_unlink_commit_ok",
+        "164dfaaf-d7da-5e70-8831-a5677bfad414"
+    );
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("candidate")?;
+        seed(&client, &case, &checkout.0).await?;
+        let task = task_id(&client, &case).await?;
+        let (status, body) = operator_commit_request(
+            &url,
+            case.project,
+            "unlink",
+            operator_commit_api_key(),
+            json!({"task_id": task, "commit_sha": CANDIDATE, "reason": "Moved"}).to_string(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: Value = serde_json::from_str(&body)?;
+        assert_eq!(body["commits"], json!([]));
+        assert_eq!(links(&client, &case).await?, Some(json!([])));
+        assert_eq!(
+            audit(&client, &case).await?,
+            [[
+                "commit:linked",
+                "commit:unlinked",
+                "Unlinked 427e27558468: Moved",
+                "operator"
+            ]]
+        );
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn operator_commit_routes_refuse_browser_before_decoding_or_querying() -> Result<()> {
+    for verb in ["auto", "unlink"] {
+        let (status, body) = operator_commit_request(
+            UNREACHABLE,
+            "invalid-project",
+            verb,
+            Admission::Admitted(Caller::Browser {
+                user_id: "fixture-user".into(),
+            }),
+            "not JSON".into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{verb}: {body}");
+        assert!(body.contains("route_not_permitted"), "{verb}: {body}");
+    }
+    Ok(())
 }
 
 fn outside_refusal() -> Value {

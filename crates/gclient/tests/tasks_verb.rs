@@ -976,6 +976,87 @@ async fn task_commit_list_replays_missing_reference() {
     assert_eq!(requests, 1);
 }
 
+const COMMIT_LINK: &str = "/api/mcp/gobby-tasks/tools/link_commit";
+const COMMIT_AUTO: &str = "/api/operator/tasks/commit/auto";
+const COMMIT_UNLINK: &str = "/api/operator/tasks/commit/unlink";
+const RECORDED_COMMIT: &str = "26ef6873dd35f86efbc5cd66a5849f88ba4f2d73";
+
+#[tokio::test]
+async fn task_commit_auto_replays_project_scan_without_mentions() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_commit_auto_no_mentions",
+        &[(
+            COMMIT_AUTO,
+            json!({}),
+            json!({"linked_tasks": {}, "total_linked": 0, "skipped": 0, "skipped_refs": {}}),
+        )],
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn task_commit_auto_replays_unknown_option_without_request() {
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_commit_auto_unknown_option", &[], &[]).await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn task_commit_link_replays_linked_commit() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_commit_link_head",
+        &[(
+            COMMIT_LINK,
+            json!({"task_id": NO_COMMITS, "commit_sha": RECORDED_COMMIT}),
+            json!({"task_id": NO_COMMITS, "commits": [RECORDED_COMMIT], "declared_candidate": null}),
+        )],
+        &[(NO_COMMITS, "@uuid:1@")],
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn task_commit_link_replays_unresolved_commit() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_commit_link_unresolved_sha",
+        &[(
+            COMMIT_LINK,
+            json!({"task_id": NO_COMMITS, "commit_sha": "deadbeef"}),
+            json!({"error": "Invalid or unresolved commit SHA: deadbeef"}),
+        )],
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn task_commit_unlink_replays_linked_commit() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_commit_unlink_linked",
+        &[(
+            COMMIT_UNLINK,
+            json!({"task_id": ONE_COMMIT, "commit_sha": RECORDED_COMMIT, "reason": "Moved"}),
+            json!({"task_id": ONE_COMMIT, "commits": [], "unlinked": RECORDED_COMMIT}),
+        )],
+        &[(ONE_COMMIT, "@uuid:1@"), (RECORDED_COMMIT, "@sha:1@")],
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn task_commit_unlink_replays_missing_reason_without_request() {
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_commit_unlink_missing_reason", &[], &[]).await,
+        0
+    );
+}
+
 #[tokio::test]
 async fn task_dep_cycles_reports_server_status_without_backend_body() {
     let daemon = MockDaemon::start("operator").await;
