@@ -159,12 +159,13 @@ fn summary(out: &mut String, value: &Value) {
 }
 
 fn actions(out: &mut String, plan: &Value) {
-    if plan["dry_run"] == true {
-        if let Some(rows) = plan["actions"].as_array() {
-            out.push_str("Proposed actions:\n");
-            for action in rows.iter().filter(|action| action.is_object()) {
-                let _ = writeln!(out, "{}", document(action));
-            }
+    if let Some(rows) = plan["actions"]
+        .as_array()
+        .filter(|_| plan["dry_run"] == true)
+    {
+        out.push_str("Proposed actions:\n");
+        for action in rows.iter().filter(|action| action.is_object()) {
+            let _ = writeln!(out, "{}", document(action));
         }
     }
 }

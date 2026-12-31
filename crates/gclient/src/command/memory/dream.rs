@@ -77,13 +77,13 @@ async fn execute(
         .transpose()?
         .unwrap_or_default();
     let memory_type = args.value("--memory-type");
-    if let Some(kind) = memory_type {
-        if !matches!(kind, "fact" | "preference" | "pattern" | "context") {
-            return Err(GROUP.usage_error(&format!(
-                "Invalid value for '--memory-type': '{}' is not one of 'fact', 'preference', 'pattern', 'context'.",
-                escape_terminal_text(kind)
-            )));
-        }
+    if let Some(kind) =
+        memory_type.filter(|kind| !matches!(*kind, "fact" | "preference" | "pattern" | "context"))
+    {
+        return Err(GROUP.usage_error(&format!(
+            "Invalid value for '--memory-type': '{}' is not one of 'fact', 'preference', 'pattern', 'context'.",
+            escape_terminal_text(kind)
+        )));
     }
     if let Some((command, tail)) = subcommand.split_first() {
         return run_subcommand(command, tail, client).await;
@@ -132,15 +132,12 @@ fn parse_timeout(value: &str) -> Result<Duration, OperatorOutput> {
             escape_terminal_text(value)
         ))
     })?;
-    Duration::try_from_secs_f64(seconds)
-        .ok()
-        .filter(|duration| Instant::now().checked_add(*duration).is_some())
-        .ok_or_else(|| {
-            GROUP.usage_error(&format!(
-                "Invalid value for '--timeout': {} is not in the range x>=0.0.",
-                escape_terminal_text(value)
-            ))
-        })
+    Duration::try_from_secs_f64(seconds).map_err(|_| {
+        GROUP.usage_error(&format!(
+            "Invalid value for '--timeout': {} is not in the range x>=0.0.",
+            escape_terminal_text(value)
+        ))
+    })
 }
 
 async fn run_subcommand(
@@ -258,6 +255,7 @@ async fn watch(
             DEADLINE,
         )
         .await?;
+        require_success(&data, "memory dream status failed")?;
         let run = &data["run"];
         let checkpoint = &run["checkpoint"];
         if checkpoint.is_object() && *checkpoint != last {
