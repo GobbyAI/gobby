@@ -10,6 +10,8 @@ use gobby_agents::unhealthy::process::{AgentProcess, ProcessIdentity, ProcessTab
 use super::stops::LOCK_PROBE;
 use super::*;
 
+#[path = "http_cancels.rs"]
+mod http_cancels;
 #[path = "parked_kills.rs"]
 mod parked_kills;
 
