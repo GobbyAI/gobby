@@ -94,6 +94,14 @@ impl TelegramReplyVoice {
                     "platform_destination".into(),
                     Value::String(context.conversation_id.clone()),
                 ),
+                (
+                    "thread_id".into(),
+                    context
+                        .message
+                        .platform_thread_id
+                        .clone()
+                        .map_or(Value::Null, Value::String),
+                ),
                 ("voice_note".into(), Value::Bool(true)),
             ]),
             bytes,
