@@ -2,7 +2,14 @@
 //! in `src/gobby/agents/kill.py`, and the signal bound to that answer.
 
 use gobby_core::process_identity::table::{self, EnvironmentMatch};
+#[cfg(unix)]
+use rustix::io::Errno;
+#[cfg(unix)]
+use rustix::process::{Pid, Signal, getpgid, getpgrp, kill_process, kill_process_group};
 use uuid::Uuid;
+
+use crate::run_process::{RunProcesses, SignalOutcome};
+use crate::termination_requests::KillSignal;
 
 /// The process a run recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +84,26 @@ fn identity(pid: u32, process: &AgentProcess<'_>, started: f64) -> ProcessIdenti
     }
 }
 
+/// Whether a signal must not go to `group` as a whole: this daemon is in it, or it is init's,
+/// which `kill` reads as every process.
+#[cfg(unix)]
+fn alone(group: Pid) -> bool {
+    group == getpgrp() || group == Pid::INIT
+}
+
+#[cfg(unix)]
+impl From<KillSignal> for Signal {
+    fn from(signal: KillSignal) -> Self {
+        match signal {
+            KillSignal::Term => Self::TERM,
+            KillSignal::Kill => Self::KILL,
+            KillSignal::Int => Self::INT,
+            KillSignal::Hup => Self::HUP,
+            KillSignal::Quit => Self::QUIT,
+        }
+    }
+}
+
 /// This machine's process table.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemProcesses;
@@ -119,5 +146,79 @@ impl ProcessTable for SystemProcesses {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn signal(&self, _process: &AgentProcess<'_>, _started: f64, _force: bool) -> bool {
         false
+    }
+}
+
+impl RunProcesses for SystemProcesses {
+    fn naming(&self, session: Uuid) -> Vec<i32> {
+        let named = format!("session-id {session}");
+        let pids = table::process_ids().unwrap_or_default();
+        pids.into_iter()
+            .filter_map(|pid| i32::try_from(pid).ok())
+            .filter(|pid| {
+                run_pid(*pid)
+                    .and_then(table::cmdline)
+                    .is_some_and(|arguments| arguments.join(" ").contains(&named))
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn group(&self, pid: i32) -> Option<i32> {
+        run_pid(pid)?;
+        let group = getpgid(Pid::from_raw(pid)).ok()?;
+        (!alone(group)).then_some(group.as_raw_nonzero().get())
+    }
+
+    #[cfg(not(unix))]
+    fn group(&self, _pid: i32) -> Option<i32> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn signal_group(
+        &self,
+        process: &AgentProcess<'_>,
+        started: f64,
+        signal: KillSignal,
+    ) -> SignalOutcome {
+        let Some(pid) = run_pid(process.pid).and_then(|_| Pid::from_raw(process.pid)) else {
+            return SignalOutcome::Unproven;
+        };
+        let group = getpgid(Some(pid));
+        // The start time binds the group just read to this process.
+        match self.inspect(process) {
+            ProcessIdentity::Matched { started: holding } if holding == started => {}
+            ProcessIdentity::Exited => return SignalOutcome::Gone,
+            _ => return SignalOutcome::Unproven,
+        }
+        let sent = group.and_then(|group| {
+            if alone(group) {
+                kill_process(pid, signal.into())
+            } else {
+                kill_process_group(group, signal.into())
+            }
+        });
+        match sent {
+            Ok(()) => SignalOutcome::Sent,
+            Err(Errno::SRCH) => SignalOutcome::Gone,
+            // macOS answers EPERM for a group whose last process has just exited.
+            Err(Errno::PERM) if self.inspect(process) == ProcessIdentity::Exited => {
+                SignalOutcome::Gone
+            }
+            Err(Errno::PERM) => SignalOutcome::Denied,
+            Err(_) => SignalOutcome::Unproven,
+        }
+    }
+
+    /// As [`ProcessTable::signal`], nothing is sent here.
+    #[cfg(not(unix))]
+    fn signal_group(
+        &self,
+        _process: &AgentProcess<'_>,
+        _started: f64,
+        _signal: KillSignal,
+    ) -> SignalOutcome {
+        SignalOutcome::Unproven
     }
 }
