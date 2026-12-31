@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::Value;
 use tokio_postgres::{Error, GenericClient, Row};
 use uuid::Uuid;
@@ -298,16 +299,27 @@ pub async fn latest_landed_tip(
 ) -> Result<Option<String>, Error> {
     // json.dumps(branch): the prefilter only narrows; the decoded facts decide.
     let needle = gobby_core::json::quote(branch, true);
-    let rows = client
-        .query(
-            "SELECT c.body FROM task_comments c JOIN tasks t ON t.id = c.task_id
-             WHERE t.project_id = $1 AND c.author_type = 'close_receipt'
-               AND strpos(c.body, $2) > 0
-             ORDER BY c.created_at DESC, c.id DESC",
-            &[&project, &needle],
-        )
-        .await?;
-    for row in &rows {
+    let rows = client.query(LANDING_RECEIPTS, &[&project, &needle]).await?;
+    landed_tip_from_rows(&rows, branch)
+}
+
+/// Read the authoritative landing tip within an existing read snapshot.
+pub async fn latest_landed_tip_in(
+    tx: &Transaction<'_>,
+    project: Uuid,
+    branch: &str,
+) -> Result<Option<String>, TransactionError> {
+    let needle = gobby_core::json::quote(branch, true);
+    let rows = tx.query(LANDING_RECEIPTS, &[&project, &needle]).await?;
+    Ok(landed_tip_from_rows(&rows, branch)?)
+}
+
+const LANDING_RECEIPTS: &str = "SELECT c.body FROM task_comments c JOIN tasks t ON t.id = c.task_id
+    WHERE t.project_id = $1 AND c.author_type = 'close_receipt' AND strpos(c.body, $2) > 0
+    ORDER BY c.created_at DESC, c.id DESC";
+
+fn landed_tip_from_rows(rows: &[Row], branch: &str) -> Result<Option<String>, Error> {
+    for row in rows {
         let body: String = row.try_get(0)?;
         if let Some(tip) = landed_tip(&body, branch) {
             return Ok(Some(tip));

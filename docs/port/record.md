@@ -12504,3 +12504,10 @@ Owed before the sweep is active on Windows: its Windows tests, and either proof 
 ### Native dependency writes (#26046, dormant)
 
 For distinct tasks, native `gobby tasks dep add --type` rejects unknown types with exit 1 and lists `blocks`, `related`, and `discovered-from`. Python accepts arbitrary type strings at the CLI. Josh accepted this difference on December 30, 2026 (Q31). Both commands check for a self-dependency after resolving both operands and before validating or writing the dependency type.
+
+### Native standalone plan coverage (#26046, dormant)
+
+- Database coverage uses the read-only `gobby-plans:get_coverage_snapshot` tool and the native Plans project selector. Under ruling 50, admitted managed and hand-started callers can explicitly select a registered project through that selector. This differs from the migration 490 own-project tool policy. A project-confined browser is refused before the tool runs.
+- Native coverage refuses an unregistered project UUID through the same selector as the sibling Plans routes. Python filters task rows by UUID and can evaluate an empty task set for an unregistered project.
+- If the daemon is unreachable, native database coverage exits 3 with `Error: daemon request failed`. Python reads the hub directly and also uses exit 3 for invalid coverage.
+- Matrix-file coverage runs locally and checks project scope before attempting to read task evidence. For database evidence, the requested task must belong to the selected project. The daemon returns the artifact path only when the stored checkout ID and path match a worktree or clone on the caller's machine. The checkout can have been reassigned in the meantime. The client runs Git locally.
