@@ -184,7 +184,7 @@ async fn cherry_pick_recovery_honors_common_excludes() -> anyhow::Result<()> {
             let reason = response.reason.as_deref().unwrap_or_default();
             if response.decision != expected
                 || (expected == HookDecision::Block
-                    && (!reason.contains("unowned.txt") || reason.contains("target")))
+                    && (!reason.contains("- unowned.txt ") || reason.contains("- target ")))
             {
                 failures.push(format!(
                     "{state} {command}: {:?} {reason}",
