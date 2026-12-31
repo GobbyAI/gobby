@@ -226,7 +226,7 @@ fn an_unreadable_file_is_skipped() -> io::Result<()> {
 
     let storage = Storage::new()?;
     let unreadable = storage.aged("unreadable.txt")?;
-    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0))?;
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))?;
     let orphan = storage.aged("orphan.txt")?;
 
     assert_eq!(storage.sweep(500, &[])?, 1);
