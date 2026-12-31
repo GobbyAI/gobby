@@ -1232,13 +1232,23 @@ async fn permission_prefers_allow_once_and_cancels_without_authorization_or_opti
 }
 
 async fn scoped_permission_dialogue(params: Vec<Value>, callback: PreToolCallback) -> Vec<Value> {
+    scoped_permission_dialogue_for("grok", params, callback).await
+}
+
+async fn scoped_permission_dialogue_for(
+    cli_name: &str,
+    params: Vec<Value>,
+    callback: PreToolCallback,
+) -> Vec<Value> {
     let fixture = Fixture::new("grok_handshake_prompt");
     let requests: Vec<_> = (401..)
         .zip(params)
         .map(|(id, params)| (id, "session/request_permission", params))
         .collect();
     with_requests(&fixture, &requests);
-    let mut client = AcpClient::start(fixture.options(), AcpCallbacks::default())
+    let mut options = fixture.options();
+    options.cli_name = cli_name.into();
+    let mut client = AcpClient::start(options, AcpCallbacks::default())
         .await
         .expect("start local ACP fixture");
     let mut turn = client
@@ -1783,5 +1793,84 @@ async fn filesystem_refuses_case_variant_git_on_mac_and_windows() {
             .as_str()
             .unwrap()
             .contains(".git")
+    );
+}
+
+fn agy_scoped_permission_request(id: &str, name: &str, input: Value) -> Value {
+    json!({
+        "sessionId": "session-1",
+        "toolCall": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "name": name,
+            "kind": "execute",
+            "status": "pending",
+            "title": "Fixture operation",
+            "args": input,
+            "rawInput": input,
+        },
+        "options": [
+            {"kind": "allow_once", "optionId": "allow"},
+            {"kind": "reject_once", "optionId": "reject"},
+        ],
+    })
+}
+
+#[tokio::test]
+async fn agy_recorded_shell_permission_uses_the_command_line_as_policy_input() {
+    let params = agy_scoped_permission_request(
+        "child-session:call_shell",
+        "run_command",
+        json!({"CommandLine": "touch fixture-marker", "WaitMsBeforeAsync": 100,
+               "toolSummary": "Create a marker"}),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::clone(&calls);
+    let callback: PreToolCallback = Arc::new(move |request| {
+        recorded.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            assert_eq!(
+                request.tool_use_id.as_deref(),
+                Some("child-session:call_shell")
+            );
+            assert_eq!(request.tool_input["command"], "touch fixture-marker");
+            Ok(Some(PreToolDecision::Allow {
+                private_payload: None,
+            }))
+        })
+    });
+    let outcomes = scoped_permission_dialogue_for("agy", vec![params], callback).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        outcomes,
+        [json!({"outcome": "selected", "optionId": "allow"})]
+    );
+}
+
+#[tokio::test]
+async fn agy_recorded_mcp_permission_can_be_explicitly_denied() {
+    let params = agy_scoped_permission_request(
+        "call_mcp",
+        "call_mcp_tool",
+        json!({"ServerName": "fixture-server", "ToolName": "fixture-tool",
+               "Arguments": {"value": "fixture"}}),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::clone(&calls);
+    let callback: PreToolCallback = Arc::new(move |request| {
+        recorded.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            assert_eq!(request.tool_use_id.as_deref(), Some("call_mcp"));
+            assert_eq!(request.tool_input["server_name"], "fixture-server");
+            assert_eq!(request.tool_input["tool_name"], "fixture-tool");
+            assert_eq!(request.tool_input["arguments"], json!({"value": "fixture"}));
+            Ok(Some(PreToolDecision::Deny { reason: None }))
+        })
+    });
+    let outcomes = scoped_permission_dialogue_for("agy", vec![params], callback).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        outcomes,
+        [json!({"outcome": "selected", "optionId": "reject"})]
     );
 }
