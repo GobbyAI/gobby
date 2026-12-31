@@ -170,7 +170,7 @@ async fn ref_with_node_component_overrides_the_node_option() {
 }
 
 #[tokio::test]
-async fn remote_node_cannot_send_a_workspace_delete() {
+async fn workspace_verbs_refuse_remote_and_unreadable_bootstrap_before_requests() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
     let context = context(home.path(), daemon.url());
@@ -180,12 +180,32 @@ async fn remote_node_cannot_send_a_workspace_delete() {
     )
     .expect("write remote bootstrap fixture");
     assert_recorded(&context, "delete_unknown_option").await;
-    let args = ["workspaces", "delete", "9:21", "--node", "foreign-node"].map(str::to_owned);
-    let output = operator_dispatch::run(&args, &context).await;
-    assert_eq!(output.exit, 1);
+    let cases: &[&[&str]] = &[
+        &["workspaces", "list"],
+        &["workspaces", "show", "9:21"],
+        &["workspaces", "create", "Demo"],
+        &["workspaces", "delete", "9:21", "--node", "foreign-node"],
+        &["workspaces", "rebalance-tab", "9:21:1", "--rows", "24"],
+    ];
+    for case in cases {
+        let args: Vec<_> = case.iter().map(|arg| (*arg).to_owned()).collect();
+        let output = operator_dispatch::run(&args, &context).await;
+        assert_eq!(output.exit, 1, "{case:?}");
+        assert!(output.stdout.is_empty(), "{case:?}");
+        assert!(output.stderr.contains(
+            "workspace and pane verbs do not run on a node; they would act on the hub host's panes"
+        ), "{case:?}: {}", output.stderr);
+    }
+
+    let broken_home = tempfile::tempdir().expect("temporary home for unreadable bootstrap");
+    std::fs::create_dir(broken_home.path().join("bootstrap.yaml"))
+        .expect("directory in place of bootstrap");
+    let mut broken_context = context;
+    broken_context.gobby_home = broken_home.path().to_path_buf();
+    let args = ["workspaces", "delete", "21"].map(str::to_owned);
+    let output = operator_dispatch::run(&args, &broken_context).await;
+    assert_eq!(output.exit, 3);
     assert!(output.stdout.is_empty());
-    assert!(output
-        .stderr
-        .contains("workspace and pane verbs do not run on a node yet"));
+    assert!(output.stderr.contains("cannot read bootstrap"));
     assert!(daemon.requests().is_empty());
 }
