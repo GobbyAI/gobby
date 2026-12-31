@@ -857,15 +857,13 @@ mod leg_free {
         assert_eq!(read_json(&mut client).await, changed);
     }
 
-    async fn pipeline_socket(native: &NativeWs, caller: Caller) -> (Client, JoinHandle<()>) {
+    async fn pipeline_socket(
+        native: &NativeWs,
+        caller: Caller,
+        entry: EntryMode,
+    ) -> (Client, JoinHandle<()>) {
         let (mut client, io) = pair().await;
-        let socket = drive_as(
-            native,
-            io,
-            WsFamilyPorts::default(),
-            caller,
-            EntryMode::Browser,
-        );
+        let socket = drive_as(native, io, WsFamilyPorts::default(), caller, entry);
         welcome(&mut client).await;
         (client, socket)
     }
@@ -909,22 +907,11 @@ mod leg_free {
             Caller::Browser {
                 user_id: "fixture-user".into(),
             },
+            EntryMode::Browser,
         )
         .await;
-        let (mut agent, _agent) = pipeline_socket(
-            &native,
-            Caller::Agent(AgentClaims {
-                kind: "session".into(),
-                session_id: "fixture-session".into(),
-                project_id: "fixture-project".into(),
-                machine_id: "fixture-machine".into(),
-                agent_run_id: None,
-                managed_execution_id: None,
-                iat: 0,
-                exp: i64::MAX,
-            }),
-        )
-        .await;
+        let (mut key_client, _key_socket) =
+            pipeline_socket(&native, api_key(), EntryMode::Direct).await;
         let host = PipelineEventHost::new(broker);
         let corpus: Value = serde_json::from_str(include_str!(
             "../../../../tests/contracts/pipeline_execution/webhooks.json"
@@ -935,8 +922,8 @@ mod leg_free {
         // Before subscription both verified connections stay quiet and responsive.
         emit_pipeline_frame(&host, &frames[0]).await;
         pong(&mut browser).await;
-        pong(&mut agent).await;
-        for (client, subscription) in [(&mut browser, "pipeline_event"), (&mut agent, "*")] {
+        pong(&mut key_client).await;
+        for (client, subscription) in [(&mut browser, "pipeline_event"), (&mut key_client, "*")] {
             let request = json!({"type": "subscribe", "events": [subscription]});
             send(client, Message::text(request.to_string())).await;
             assert_eq!(
@@ -947,7 +934,7 @@ mod leg_free {
         for frame in frames {
             emit_pipeline_frame(&host, frame).await;
             assert_pipeline_frame(&mut browser, frame).await;
-            assert_pipeline_frame(&mut agent, frame).await;
+            assert_pipeline_frame(&mut key_client, frame).await;
         }
         for (execution_id, project) in [(2, "fixture-project"), (3, "another-project")] {
             let frame = json!({
@@ -957,7 +944,7 @@ mod leg_free {
             });
             emit_pipeline_frame(&host, &frame).await;
             assert_pipeline_frame(&mut browser, &frame).await;
-            assert_pipeline_frame(&mut agent, &frame).await;
+            assert_pipeline_frame(&mut key_client, &frame).await;
         }
     }
 
@@ -979,6 +966,7 @@ mod leg_free {
                 run_id: None,
                 expires_at: i64::MAX,
             }),
+            EntryMode::Browser,
         )
         .await;
         let host = PipelineEventHost::new(broker.clone());
