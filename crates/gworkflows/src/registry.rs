@@ -104,10 +104,7 @@ pub fn bind_export_home(context: &FamilyContext) {
 }
 
 /// Read the effective global declarations for a typed proxy hook handler.
-pub async fn global_proxy_hook_state(
-    _pool: &Pool,
-    _handler: &str,
-) -> Result<Option<bool>, String> {
+pub async fn global_proxy_hook_state(_pool: &Pool, _handler: &str) -> Result<Option<bool>, String> {
     Ok(None)
 }
 

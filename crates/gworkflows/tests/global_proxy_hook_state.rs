@@ -23,7 +23,13 @@ async fn seed(pool: &Pool) -> Result<(), TransactionError> {
     let rows = [
         ("fixture-global-on", "installed", None, true, &matching),
         ("fixture-global-off", "custom", None, false, &matching),
-        ("fixture-project-on", "project", Some(PROJECT), true, &matching),
+        (
+            "fixture-project-on",
+            "project",
+            Some(PROJECT),
+            true,
+            &matching,
+        ),
         ("fixture-unrelated", "installed", None, true, &unrelated),
     ];
     pool.transaction(None, async |txn| {
@@ -55,7 +61,10 @@ async fn rule_states(pool: &Pool) -> Result<Vec<(String, bool, bool)>, Transacti
                 &[],
             )
             .await?;
-        Ok(rows.iter().map(|row| (row.get(0), row.get(1), row.get(2))).collect())
+        Ok(rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect())
     })
     .await
 }
@@ -65,10 +74,22 @@ fn global_proxy_toggle_updates_only_changed_matching_declarations() {
     let database = migrated_database().expect("disposable migrated database");
     let pool = fixture_pool(database.url());
     fixture_runtime().block_on(async {
-        seed(&pool).await.expect("seed global and project declarations");
-        assert_eq!(global_proxy_hook_state(&pool, HANDLER).await.unwrap(), Some(true));
-        assert!(set_global_proxy_hook_state(&pool, HANDLER, false).await.unwrap());
-        assert_eq!(global_proxy_hook_state(&pool, HANDLER).await.unwrap(), Some(false));
+        seed(&pool)
+            .await
+            .expect("seed global and project declarations");
+        assert_eq!(
+            global_proxy_hook_state(&pool, HANDLER).await.unwrap(),
+            Some(true)
+        );
+        assert!(
+            set_global_proxy_hook_state(&pool, HANDLER, false)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            global_proxy_hook_state(&pool, HANDLER).await.unwrap(),
+            Some(false)
+        );
         assert_eq!(
             rule_states(&pool).await.unwrap(),
             [
@@ -78,7 +99,11 @@ fn global_proxy_toggle_updates_only_changed_matching_declarations() {
                 ("fixture-unrelated".to_owned(), true, false),
             ]
         );
-        assert!(set_global_proxy_hook_state(&pool, HANDLER, true).await.unwrap());
+        assert!(
+            set_global_proxy_hook_state(&pool, HANDLER, true)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             rule_states(&pool).await.unwrap(),
             [
@@ -97,7 +122,11 @@ fn missing_global_proxy_handler_is_distinct_from_disabled() {
     let pool = fixture_pool(database.url());
     fixture_runtime().block_on(async {
         assert_eq!(global_proxy_hook_state(&pool, HANDLER).await.unwrap(), None);
-        assert!(!set_global_proxy_hook_state(&pool, HANDLER, false).await.unwrap());
+        assert!(
+            !set_global_proxy_hook_state(&pool, HANDLER, false)
+                .await
+                .unwrap()
+        );
     });
 }
 
@@ -106,8 +135,14 @@ fn a_failed_matching_rule_edit_rolls_back_the_group() {
     let database = migrated_database().expect("disposable migrated database");
     let pool = fixture_pool(database.url());
     fixture_runtime().block_on(async {
-        seed(&pool).await.expect("seed global and project declarations");
-        assert!(set_global_proxy_hook_state(&pool, HANDLER, true).await.unwrap());
+        seed(&pool)
+            .await
+            .expect("seed global and project declarations");
+        assert!(
+            set_global_proxy_hook_state(&pool, HANDLER, true)
+                .await
+                .unwrap()
+        );
         pool.transaction(None, async |txn| {
             txn.execute(
                 "ALTER TABLE rule_definitions ADD CONSTRAINT fixture_refuse_disable \
@@ -119,7 +154,11 @@ fn a_failed_matching_rule_edit_rolls_back_the_group() {
         })
         .await
         .expect("inject isolated validation failure on the second row");
-        assert!(set_global_proxy_hook_state(&pool, HANDLER, false).await.is_err());
+        assert!(
+            set_global_proxy_hook_state(&pool, HANDLER, false)
+                .await
+                .is_err()
+        );
         assert_eq!(
             rule_states(&pool).await.unwrap(),
             [
