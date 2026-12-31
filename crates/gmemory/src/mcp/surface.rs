@@ -1,6 +1,7 @@
 //! Rule-driven memory surfacing: Python's `surface_memories` (memory_surface.py:107-176).
 //!
 //! Verified callers surface for an explicitly named session, using that session's stored project.
+//! Managed agents can name sessions within their verified project.
 //! A daemon-owned pipeline step can name only its run session within its run project.
 //! Unresolvable sessions, refusals and faults return an empty index before any search or
 //! surfaced statistic changes. A fault is logged by its class alone. Only a known trigger is
@@ -11,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gobby_core::mcp::ToolContext;
+use gobby_core::mcp::{ToolCaller, ToolContext};
 use icu_casemap::CaseMapper;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -138,7 +139,9 @@ async fn surface(
     let Some((Some(project), last_assistant)) = row else {
         return Ok(None);
     };
-    if scope.confined
+    let project_bound =
+        scope.session_exact || matches!(context.caller.as_ref(), Some(ToolCaller::Agent { .. }));
+    if project_bound
         && scope
             .current_project
             .is_none_or(|id| id.to_string() != project)
