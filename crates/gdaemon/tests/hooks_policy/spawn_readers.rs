@@ -37,6 +37,7 @@ fn spawn_policy(hub: &Hub) -> Result<AdapterExecutionPort> {
                     "name": name,
                     "description": "A hook test definition",
                     "prompts": {"agent": "A hook test prompt"},
+                    "workflows": {"rule_selectors": {"include": ["tag:default"]}},
                     "capabilities": capabilities,
                     "spawner_capabilities": spawners,
                 }),
