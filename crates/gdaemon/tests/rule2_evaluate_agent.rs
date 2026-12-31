@@ -942,16 +942,31 @@ async fn native_inventory_keeps_healthy_servers_after_one_discovery_fails() -> R
 async fn native_inventory_keeps_cached_and_internal_tools_after_the_deadline() -> Result<()> {
     let fixture =
         Fixture::open_with_external_inventory_timeout(std::time::Duration::from_secs(4)).await?;
+    assert_known_inventory_after_stalled_peer(&fixture).await
+}
+
+#[cfg(feature = "mcp-fixture")]
+#[tokio::test]
+async fn native_inventory_keeps_known_tools_when_outer_deadline_expires_first() -> Result<()> {
+    let fixture = Fixture::open_with_external_inventory_budgets(
+        std::time::Duration::from_secs(4),
+        std::time::Duration::from_secs(30),
+    )
+    .await?;
+    assert_known_inventory_after_stalled_peer(&fixture).await
+}
+
+async fn assert_known_inventory_after_stalled_peer(fixture: &Fixture) -> Result<()> {
     let cached = ExternalInventory::serve(Some("known")).await?;
     cached
-        .register(&fixture, "synthetic-cached", CALLER_PROJECT)
+        .register(fixture, "synthetic-cached", CALLER_PROJECT)
         .await?;
-    seed_inventory_gates(&fixture, &["synthetic-cached:known"]).await?;
-    assert!(inventory_findings(&evaluate_inventory(&fixture).await?)?.is_empty());
+    seed_inventory_gates(fixture, &["synthetic-cached:known"]).await?;
+    assert!(inventory_findings(&evaluate_inventory(fixture).await?)?.is_empty());
 
     let stalled = ExternalInventory::serve_with_stall(None, true).await?;
     stalled
-        .register(&fixture, "synthetic-a-stalled", CALLER_PROJECT)
+        .register(fixture, "synthetic-a-stalled", CALLER_PROJECT)
         .await?;
     fixture.pool.get().await?.execute(
         "UPDATE agent_definitions SET definition_json = jsonb_set(definition_json, '{blocked_mcp_tools}', $2::jsonb)
@@ -959,12 +974,12 @@ async fn native_inventory_keeps_cached_and_internal_tools_after_the_deadline() -
         &[&NO_STEPS, &json!(["synthetic-a-stalled:known", "synthetic-cached:known", format!("{SERVER}:{TOOL}")])],
     ).await?;
 
-    let result = evaluate_inventory(&fixture).await?;
+    let result = evaluate_inventory(fixture).await?;
+    assert_eq!((stalled.lists(), cached.lists()), (1, 1));
     assert_eq!(
         inventory_findings(&result)?,
         [("UNKNOWN_MCP_TOOL", "synthetic-a-stalled:known")]
     );
-    assert_eq!((stalled.lists(), cached.lists()), (1, 1));
     stalled.assert_no_dispatch();
     cached.assert_no_dispatch();
     Ok(())

@@ -210,7 +210,7 @@ impl Fixture {
     pub async fn open_with_agent_inventory(
         inventory: Option<Arc<dyn AgentMcpInventoryReader>>,
     ) -> Result<Self> {
-        Self::open_with_inventory_mode(inventory, None).await
+        Self::open_with_inventory_mode(inventory, None, std::convert::identity).await
     }
 
     pub async fn open_with_external_inventory() -> Result<Self> {
@@ -218,12 +218,24 @@ impl Fixture {
     }
 
     pub async fn open_with_external_inventory_timeout(timeout: Duration) -> Result<Self> {
-        Self::open_with_inventory_mode(None, Some(timeout)).await
+        Self::open_with_inventory_mode(None, Some(timeout), std::convert::identity).await
+    }
+
+    #[cfg(feature = "mcp-fixture")]
+    pub async fn open_with_external_inventory_budgets(
+        timeout: Duration,
+        discovery_budget: Duration,
+    ) -> Result<Self> {
+        Self::open_with_inventory_mode(None, Some(timeout), |backend| {
+            backend.with_inventory_fixture_budget(discovery_budget)
+        })
+        .await
     }
 
     async fn open_with_inventory_mode(
         inventory: Option<Arc<dyn AgentMcpInventoryReader>>,
         external_inventory: Option<Duration>,
+        configure_external: impl FnOnce(ExternalBackend) -> ExternalBackend,
     ) -> Result<Self> {
         let run = tokio::task::spawn_blocking(fixture_database::ready_database)
             .await?
@@ -299,12 +311,12 @@ impl Fixture {
         let mut services = Extensions::new();
         let inventory_owner = if external_inventory.is_some() {
             let owner = crate::ag4_checkouts_fence::arm(&run, &pool).await?;
-            let backend = ExternalBackend::new(
+            let backend = configure_external(ExternalBackend::new(
                 Arc::clone(&pool),
                 &export_home,
                 Default::default(),
                 Arc::new(InventoryPolicy),
-            );
+            ));
             backend.bind_config(config.clone());
             services.insert(backend);
             Some(owner)

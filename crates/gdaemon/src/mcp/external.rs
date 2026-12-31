@@ -78,6 +78,8 @@ pub struct ExternalBackend {
     /// Servers whose last preparation lacked a secret or an authorization.
     unconfigured: Mutex<HashMap<Uuid, Vec<String>>>,
     empty_inventory: Mutex<HashMap<Uuid, String>>,
+    #[cfg(feature = "mcp-fixture")]
+    inventory_fixture_budget: Option<Duration>,
 }
 
 pub(super) struct Attempt {
@@ -164,7 +166,16 @@ impl ExternalBackend {
             seen: Mutex::default(),
             unconfigured: Mutex::default(),
             empty_inventory: Mutex::default(),
+            #[cfg(feature = "mcp-fixture")]
+            inventory_fixture_budget: None,
         }
+    }
+
+    /// Gives fixture discovery a budget independent of the caller deadline.
+    #[cfg(feature = "mcp-fixture")]
+    pub fn with_inventory_fixture_budget(mut self, budget: Duration) -> Self {
+        self.inventory_fixture_budget = Some(budget);
+        self
     }
 
     /// Supplies the configuration stream for native tool and background callers.
@@ -366,6 +377,8 @@ impl ExternalBackend {
         budget: Duration,
     ) -> anyhow::Result<ToolChanges> {
         let expected = ServerIdentity::from(row);
+        #[cfg(feature = "mcp-fixture")]
+        let budget = self.inventory_fixture_budget.unwrap_or(budget);
         self.refresh_selected(project, &row.name, budget, false, Some(&expected))
             .await
     }
