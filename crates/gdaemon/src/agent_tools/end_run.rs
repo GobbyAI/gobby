@@ -103,7 +103,7 @@ async fn end(
         let held = held_terminals(owners.as_ref(), terminal_id.as_slice()).await;
         let facts = facts::collect(&pool, &ports.handles, &run).await;
         let execution = SelfEnd {
-            pool: pool.as_ref().clone(),
+            pool: Arc::clone(&pool),
             terminal: Arc::new(
                 ports
                     .terminals

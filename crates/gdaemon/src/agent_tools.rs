@@ -24,7 +24,6 @@ use crate::websocket::broker::BroadcastBroker;
 
 mod assignment;
 mod attachment_facts;
-pub(crate) use attachment_facts::MailboxFacts;
 pub(crate) mod attachment_wakes;
 mod attachments;
 pub(crate) mod checkpoint;

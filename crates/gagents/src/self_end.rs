@@ -51,7 +51,7 @@ const CHANGED: &str = "agent run changed before its termination was recorded";
 
 /// What ending the caller's run needs from the daemon.
 pub struct SelfEnd {
-    pub pool: Pool,
+    pub pool: Arc<Pool>,
     pub terminal: Arc<dyn RunTerminal>,
     pub delivery: Arc<dyn CompletionDelivery>,
     pub claims: Arc<dyn ClaimRelease>,

@@ -67,7 +67,7 @@ fn end_on(
             admission_closed: false,
         });
         let execution = SelfEnd {
-            pool,
+            pool: Arc::new(pool),
             terminal: terminal.clone(),
             delivery: tail.clone(),
             claims: tail.clone(),
@@ -360,7 +360,7 @@ fn a_cancelled_call_still_ends_the_run() {
             admission_closed: false,
         });
         let execution = SelfEnd {
-            pool,
+            pool: Arc::new(pool),
             terminal: terminal.clone(),
             delivery: tail.clone(),
             claims: tail.clone(),
