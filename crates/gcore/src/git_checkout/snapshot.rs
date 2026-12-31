@@ -70,9 +70,33 @@ impl HeldCheckoutGit {
         Ok(file)
     }
 
-    #[cfg(test)]
-    pub(super) fn copy_index(&self, _destination: &Path) -> io::Result<bool> {
-        Ok(false)
+    /// Copy the held index into a fresh path in the caller's private directory.
+    /// Return `false` for an absent index without creating a destination.
+    pub fn copy_index(&self, destination: &Path) -> io::Result<bool> {
+        let Some(source) = self.open_index()? else {
+            return Ok(false);
+        };
+        let metadata = source.metadata()?;
+        if metadata.len() > INDEX_CAP {
+            return Err(refused());
+        }
+        let modified = metadata.modified()?;
+        let directory = destination.parent().ok_or_else(refused)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        let copied = io::copy(&mut (&source).take(INDEX_CAP + 1), temporary.as_file_mut())?;
+        if copied > INDEX_CAP
+            || copied != metadata.len()
+            || source.metadata()?.modified()? != modified
+        {
+            return Err(refused());
+        }
+        temporary
+            .as_file()
+            .set_times(FileTimes::new().set_modified(modified))?;
+        temporary
+            .persist_noclobber(destination)
+            .map_err(io::Error::from)?;
+        Ok(true)
     }
 
     fn confirm(&self) -> io::Result<()> {
