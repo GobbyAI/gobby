@@ -107,7 +107,8 @@ impl Daemon {
             tools: handles.tools.clone(),
             activation: Arc::new(UnboundActivation),
         });
-        let lifetime = Lifetime::over_extensions(fixture, hold, handles, None, extensions)?;
+        let lifetime =
+            Lifetime::over_extensions(fixture, hold, handles, None, extensions, REPLAY_GUARD)?;
         #[cfg(unix)]
         let lifetime = Lifetime {
             replay_worker: Some(worker),

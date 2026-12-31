@@ -14,6 +14,7 @@ use super::super::super::live_message;
 use super::super::decision::seed_step;
 use super::super::sweep::hook_delivery;
 use super::*;
+use crate::hook_inbox_drain::BARRIER_BUDGET;
 use crate::lifecycle::worker_exchange::ExchangeDriver;
 use crate::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
 use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
@@ -76,7 +77,12 @@ async fn queued_lifetime(
     bind_replay_pane(fixture).await?;
     let (handles, processor, driver) = lifetime_parts(fixture, hangs, reserve).await?;
     let hold = hangs.count.then_some(Hold::Count);
-    let lifetime = dead_replay_lifetime(fixture, hold, handles, processor)?;
+    let budget = if hangs.flush || hangs.count {
+        BARRIER_BUDGET
+    } else {
+        REPLAY_GUARD
+    };
+    let lifetime = dead_replay_lifetime(fixture, hold, handles, processor, budget)?;
     Ok((lifetime, driver))
 }
 
