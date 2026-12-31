@@ -317,16 +317,15 @@ fn check_project(
     fs.directory_exists(git)?;
     let marker = git.join("workspace-project.json");
     let expected = json!({"project_id": project_id.to_string(), "name": name});
-    // Only a missing receipt may be written. One that holds JSON `null` exists and stays.
-    let Some(bytes) = fs.read(&marker)? else {
-        return if project_exists {
-            Err(Conflict)
-        } else {
-            Ok(Some(expected))
-        };
+    // A receipt that holds JSON `null` names no owner and counts as missing, as in Python. The
+    // caller's workspace lock keeps a valid receipt from being written between this and the save.
+    let recorded = match fs.read(&marker)? {
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| Invalid)?,
+        None => Value::Null,
     };
-    let recorded: Value = serde_json::from_slice(&bytes).map_err(|_| Invalid)?;
-    if recorded == expected {
+    if recorded.is_null() && !project_exists {
+        Ok(Some(expected))
+    } else if recorded == expected {
         Ok(None)
     } else {
         Err(Conflict)

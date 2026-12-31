@@ -486,19 +486,27 @@ async fn earlier_session_folders<Q: SessionQueries + ?Sized>(
         json!({"project_id": PROJECT, "name": "lookup-home"})
     );
 
-    for invalid in ["null", "{"] {
-        std::fs::write(&receipt, invalid).expect("invalid receipt");
-        assert_eq!(
-            reads.predecessor_folder_readable(SESSION, &earlier).await,
-            Ok(false),
-            "an existing receipt holding {invalid} proves no owner"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&receipt).expect("the receipt"),
-            invalid,
-            "an existing receipt is never replaced"
-        );
-    }
+    std::fs::write(&receipt, "{").expect("broken receipt");
+    assert_eq!(
+        reads.predecessor_folder_readable(SESSION, &earlier).await,
+        Ok(false),
+        "a broken receipt proves no owner"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&receipt).expect("the receipt"),
+        "{",
+        "a broken receipt is never replaced"
+    );
+    std::fs::write(&receipt, "null").expect("empty receipt");
+    assert_eq!(
+        reads.predecessor_folder_readable(SESSION, &earlier).await,
+        Ok(true),
+        "a null receipt names no owner and counts as missing"
+    );
+    let replaced: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receipt).expect("the claim's receipt"))
+            .expect("a JSON receipt");
+    assert_eq!(replaced, written);
 
     #[cfg(unix)]
     {
