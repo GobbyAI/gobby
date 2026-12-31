@@ -381,6 +381,8 @@ fn wait_for_connected(harness: &GatewayHarness, prefix: &str, connected: bool) {
     .unwrap_or_else(|| panic!("no add answered connected={connected} after {added} adds"));
 }
 
+#[path = "mcp_gw2_native/managed_gmcp.rs"]
+mod managed_gmcp;
 #[path = "mcp_gw2_native_deadline.rs"]
 mod native_deadline;
 #[path = "mcp_gw2_native_external_cut.rs"]
@@ -1169,7 +1171,7 @@ fn assert_related_memory_dispatch_project(
     harness: &GatewayHarness,
     session: &str,
     headers: &[(&'static str, String)],
-) {
+) -> (u16, Value) {
     let (status, seeded) = harness.get(&format!("/api/sessions/{session}"));
     assert_eq!(status, 200, "seeded caller: {seeded}");
     let verified_project = seeded["session"]["project_id"]
@@ -1211,13 +1213,13 @@ fn assert_related_memory_dispatch_project(
             .any(|record| { record["event"] == "internal_call" && record["tool_name"] == RELATED }),
         "the native witness must dispatch in Rust"
     );
-    assert_eq!(status, 200, "related memory lookup: {answer}");
     assert!(
         answer
             .to_string()
             .contains(&format!("Memory {missing} not found")),
         "the scoped read reached the nonexistent reference: {answer}"
     );
+    (status, answer)
 }
 
 #[test]
@@ -1229,7 +1231,9 @@ fn related_memory_dispatch_keeps_a_session_bearers_project() {
         ("x-gobby-caller-project-id", caller.project_id.clone()),
         ("x-gobby-session-id", caller.session_id.clone()),
     ];
-    assert_related_memory_dispatch_project(&harness, &caller.session_id, &headers);
+    let (status, answer) =
+        assert_related_memory_dispatch_project(&harness, &caller.session_id, &headers);
+    assert_eq!(status, 200, "related memory lookup: {answer}");
     harness.teardown();
 }
 
@@ -1237,7 +1241,9 @@ fn related_memory_dispatch_keeps_a_session_bearers_project() {
 fn related_memory_dispatch_keeps_an_agent_bearers_project() {
     let harness = related_memory_harness();
     let caller = harness.agent_session(SEED_PROJECT_ID);
-    assert_related_memory_dispatch_project(&harness, &caller.session_id, &caller.headers());
+    let (status, answer) =
+        assert_related_memory_dispatch_project(&harness, &caller.session_id, &caller.headers());
+    assert_eq!(status, 200, "related memory lookup: {answer}");
     harness.teardown();
 }
 

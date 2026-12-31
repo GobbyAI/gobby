@@ -9,7 +9,7 @@ and the compatibility endpoint's dispatch project, and appends one JSON line per
 
 - ``{"event": "op", "phase", "resolve", "server_name", "tool_name"}`` when the op is invoked;
 - ``{"event": "op_reply", "phase", "decision", "server_name", "tool_name",
-  "dispatch_project_id", "ticketed"}`` when it answers;
+  "effective_session_id", "dispatch_project_id", "ticketed"}`` when it answers;
 - ``{"event": "pass", "in_op"}`` when a before-tool pass runs, with ``in_op`` true only for a
   pass the op itself runs, so any other pass (for example one Python's own ``/mcp`` or the
   compatibility endpoint runs) is visible as ``in_op`` false;
@@ -284,6 +284,7 @@ def install(home: Path) -> None:
                 "decision": reply.get("decision"),
                 "server_name": reply.get("server_name"),
                 "tool_name": reply.get("tool_name"),
+                "effective_session_id": reply.get("effective_session_id"),
                 "dispatch_project_id": reply.get("dispatch_project_id"),
                 "ticketed": "ticket" in reply,
             },

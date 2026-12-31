@@ -956,6 +956,14 @@ pub struct AgentSession {
 }
 
 impl AgentSession {
+    pub fn bind_stdio(&self, command: &mut Command) {
+        command
+            .env("GOBBY_AGENT_RUN_ID", &self.run_id)
+            .env("GOBBY_SESSION_ID", &self.session_id)
+            .env("GOBBY_PROJECT_ID", &self.project_id)
+            .env(gobby_core::local_token::AGENT_API_TOKEN_ENV, &self.token);
+    }
+
     /// The headers the agent's pane sends: its token, project, session and owning run.
     pub fn headers(&self) -> Vec<(&'static str, String)> {
         vec![

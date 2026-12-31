@@ -85,11 +85,23 @@ class TestFinders:
             cwd_config.touch()
             assert _find_mcp_config() == str(cwd_config)
 
-    def test_build_gobby_mcp_entry(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_claude_and_codex_web_chat_select_the_managed_gmcp(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setenv("GOBBY_HOME", str(tmp_path / "gobby-home"))
         gmcp = str(tmp_path / "gobby-home" / "bin" / native_bin_name("gmcp"))
 
-        assert _build_gobby_mcp_entry() == {"command": gmcp, "args": []}
+        claude_entry = _build_gobby_mcp_entry()
+        assert claude_entry == {"command": gmcp, "args": []}
+
+        codex_config = tomllib.loads("\n".join(build_codex_web_chat_mcp_overrides()))
+        assert codex_config["mcp_servers"]["gobby"] == {
+            **claude_entry,
+            "enabled": True,
+            "required": True,
+            "startup_timeout_sec": 120,
+            "tool_timeout_sec": 360,
+        }
 
 
 class TestHookResponseConverters:
