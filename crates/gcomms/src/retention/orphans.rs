@@ -234,3 +234,6 @@ fn unlink_if_present(dir: &File, name: &CStr, flags: AtFlags) -> io::Result<bool
         Err(error) => Err(error.into()),
     }
 }
+
+#[cfg(test)]
+mod tests;
