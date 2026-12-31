@@ -12,6 +12,7 @@ use gobby_comms::adapter::{ChannelAdapter, InboundDelivery};
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::runtime::ActiveChannels;
 use gobby_core::hub_identity::{system_session_external_id, system_session_id};
+use gobby_daemon::comms_activation::OperatorIoInputs;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -45,8 +46,19 @@ pub(super) async fn chatting_with_adapters(
     chat: Arc<ChatRuntime>,
     adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
 ) -> Result<Native> {
+    let inputs = OperatorIoInputs {
+        chat_backend: Some(chat),
+        ..Default::default()
+    };
+    chatting_with_inputs(inputs, adapters).await
+}
+
+pub(super) async fn chatting_with_inputs(
+    inputs: OperatorIoInputs,
+    adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
+) -> Result<Native> {
     let create = Map::from_iter([("communications.auto_create_sessions".into(), json!(true))]);
-    let native = Native::with_chat_adapters(create, Some(chat), adapters).await?;
+    let native = Native::with_inputs(create, inputs, adapters).await?;
     let machine = native.rig.machine;
     let client = native.rig.pool.get().await?;
     client

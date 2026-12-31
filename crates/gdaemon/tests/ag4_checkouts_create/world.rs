@@ -11,7 +11,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request};
 use gobby_agents::CheckoutsFamily;
 use gobby_agents::checkout_tools::families;
-use gobby_agents::effects::CreateEffects;
+use gobby_agents::effects::{CreateEffects, IsolationMetadata};
 use gobby_agents::mcp::{VerifiedCurrentSession, call_with_session};
 use gobby_core::admission::{Admission, Caller};
 use gobby_core::domain_error::DomainError;
@@ -148,6 +148,7 @@ pub(super) struct PinPause {
 pub(super) enum MarkerChange {
     Rotate(tokio_postgres::Client),
     Replace(Arc<Pool>),
+    RequireSourceUnlocked,
 }
 
 impl CreateEffects for Recorder {
@@ -157,6 +158,7 @@ impl CreateEffects for Recorder {
         source_root: &Path,
         checkout: &Path,
         base_commit: &str,
+        _metadata: IsolationMetadata,
     ) -> BoxFut<'_, Result<(), String>> {
         self.calls
             .lock()
@@ -169,6 +171,7 @@ impl CreateEffects for Recorder {
             });
         let result = self.marker.apply(checkout);
         let change = self.at_marker.lock().unwrap().take();
+        let source = source_root.to_path_buf();
         Box::pin(async move {
             match change {
                 Some(MarkerChange::Rotate(owner)) => crate::ag4_checkouts_fence::rotate(&owner)
@@ -184,6 +187,17 @@ impl CreateEffects for Recorder {
                         .await
                         .unwrap();
                     assert_eq!(changed, 1);
+                }
+                Some(MarkerChange::RequireSourceUnlocked) => {
+                    tokio::task::spawn_blocking(move || {
+                        use gobby_core::project_metadata;
+
+                        project_metadata::lock(&source, std::time::Duration::ZERO)
+                            .map(drop)
+                            .map_err(|error| format!("source metadata lock: {error:?}"))
+                    })
+                    .await
+                    .expect("source metadata lock probe")?;
                 }
                 None => {}
             }

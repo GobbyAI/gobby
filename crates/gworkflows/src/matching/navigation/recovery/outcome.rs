@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::normalize::path_scope::{current_project_root, current_tool_cwd};
 use crate::normalize::pyre::{py_isdigit, py_splitlines, py_strip};
 use crate::normalize::segments::truthy;
+use crate::normalize::words::rtk_git;
 use crate::normalize::{ShellDialect, scan_shell_command};
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 
@@ -186,19 +187,22 @@ fn output_is_gcode_only(data: &Map<String, Value>) -> bool {
     {
         return false;
     }
-    parsed.segments.iter().all(|part| match part.split_first() {
-        None => true,
-        Some((name, args)) => match name.as_str() {
-            "gcode" => true,
-            "git" => args.first().is_some_and(|arg| arg == "status"),
-            "head" | "tail" => args.iter().all(|arg| {
-                let count = arg.trim_start_matches('+');
-                arg.starts_with('-') || (!count.is_empty() && count.chars().all(py_isdigit))
-            }),
-            "echo" => args.iter().all(|arg| !arg.contains(['{', '\\', '$', '`'])),
-            _ => false,
-        },
-    })
+    parsed
+        .segments
+        .iter()
+        .all(|part| match rtk_git(part).unwrap_or(part).split_first() {
+            None => true,
+            Some((name, args)) => match name.as_str() {
+                "gcode" => true,
+                "git" => args.first().is_some_and(|arg| arg == "status"),
+                "head" | "tail" => args.iter().all(|arg| {
+                    let count = arg.trim_start_matches('+');
+                    arg.starts_with('-') || (!count.is_empty() && count.chars().all(py_isdigit))
+                }),
+                "echo" => args.iter().all(|arg| !arg.contains(['{', '\\', '$', '`'])),
+                _ => false,
+            },
+        })
 }
 
 fn outage_roots<B: NodeCheckoutBackend>(

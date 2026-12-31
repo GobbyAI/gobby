@@ -6,6 +6,7 @@
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use chrono::{DateTime, Utc};
 use gobby_core::write_fence::WriteFence;
 use gobby_ingress::sessions::seat_search::Seat;
 use gobby_terminals::control::{ControlError, Inventory, Snapshot};
@@ -20,9 +21,14 @@ use crate::logging::{LogSettings, routed_layer};
 use crate::run_terminal::{RunHost, RunHostControl};
 use crate::wake_host::TurnProbe;
 
+#[path = "linked_submit_tests.rs"]
+mod linked_submit;
+
 const DEPLOYMENT: &str = "window-code-deployment";
 const OLD: Uuid = HOLDER;
 const HOST_PID: u32 = 10;
+/// The time of the prompt that a code answers, in seconds.
+const SUBMITTED: i64 = 1_700_000_000;
 const SLOT: &str = "slot-1";
 const SECOND_SLOT: &str = "slot-2";
 /// Text beside a code. No log or error may repeat it.
@@ -226,7 +232,13 @@ fn owner(session: Uuid) -> CodeOwner {
         thread: thread.into(),
         session,
         host_pid: HOST_PID,
+        submitted_at: submitted_at(),
     }
+}
+
+/// When the prompt was raised that a code answers.
+fn submitted_at() -> DateTime<Utc> {
+    DateTime::from_timestamp(SUBMITTED, 0).expect("a time")
 }
 
 fn new_linker(
@@ -407,7 +419,7 @@ fn with_setup(
 
 /// Everything logged on this thread, at every level.
 #[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Logs(Arc<Mutex<Vec<u8>>>);
 
 impl io::Write for Logs {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -421,7 +433,7 @@ impl io::Write for Logs {
 }
 
 impl Logs {
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+    pub(super) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
         let logs = Self::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -432,7 +444,7 @@ impl Logs {
         (logs, tracing::subscriber::set_default(subscriber))
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().expect("logs")).into_owned()
     }
 }
@@ -1148,3 +1160,6 @@ fn daemon_log_records_both_outcomes_of_a_code() -> anyhow::Result<()> {
         Ok(())
     })
 }
+
+#[path = "../session_liveness/codex_shared/joined_tests.rs"]
+mod joined_liveness;

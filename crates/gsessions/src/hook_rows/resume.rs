@@ -164,6 +164,27 @@ impl HookRows<'_> {
                     ],
                 )
                 .await?;
+                let pane_cleared = current.terminal_context.as_ref().is_some_and(|stored| {
+                    let decoded = stored
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok());
+                    let stored = decoded.as_ref().unwrap_or(stored);
+                    ["gobby_terminal_id", "gobby_pane_ref"]
+                        .into_iter()
+                        .any(|key| stored.get(key).is_some() && context.get(key).is_none())
+                });
+                if pane_cleared {
+                    let session_id = resume.session_id;
+                    tx.after_commit(Box::new(move || {
+                        tracing::info!(
+                            target: "gobby.sessions",
+                            %session_id,
+                            reason = %"native_resume_context_replaced",
+                            "session pane context cleared"
+                        );
+                        Ok(())
+                    }));
+                }
                 self.updated_status_row(tx, &current, Some("active"), now)
                     .await
             })

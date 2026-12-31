@@ -63,11 +63,16 @@ impl RouteFamily<FrontDoorState> for TerminalFamily {
     }
     fn claims(&self, parts: &Parts) -> bool {
         let path = parts.uri.path();
-        parts.method == Method::GET
-            && (path == "/api/terminals"
-                || path
-                    .strip_prefix("/api/terminals/")
-                    .is_some_and(|id| !id.is_empty() && !id.contains('/')))
+        match path {
+            "/api/terminals" => parts.method == Method::GET,
+            terminal_inventory::RESET_WAKES_PATH => parts.method == Method::POST,
+            _ => {
+                matches!(parts.method, Method::GET | Method::PATCH)
+                    && path
+                        .strip_prefix("/api/terminals/")
+                        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+            }
+        }
     }
     fn websocket(&self, state: &FrontDoorState) -> WsFamilyPorts {
         TerminalWs::ports(Arc::clone(&state.context))

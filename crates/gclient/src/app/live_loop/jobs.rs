@@ -51,6 +51,7 @@ pub enum JobKey {
     /// A pane writer's outcomes; the tag id is the write's `client_write_seq`.
     Write(PaneId),
     Respond,
+    WakeControl,
     /// A layout op; ops are not coalesced, so every outcome applies.
     Op,
     /// The read that opens a placed terminal no pane shows; one per terminal.
@@ -83,6 +84,7 @@ pub enum OpIntent {
 
 #[derive(Debug)]
 pub enum JobResult {
+    WakeControl(super::wake_controls::WakeOutcome),
     ProjectAttached(super::project_navigation::ProjectAttachment),
     WorktreeRemoved(super::project_operations::WorktreeRemoval),
     WorkspaceOp {

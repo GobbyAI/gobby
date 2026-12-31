@@ -5,7 +5,7 @@ from math import ceil
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictInt, field_validator
 
 from gobby.paths import get_gobby_home
 
@@ -80,6 +80,11 @@ class LoggingSettings(BaseModel):
     allow_audit_shutdown_timeout_seconds: float = Field(
         default=2.0,
         description="Hard deadline for draining queued rule allow audit lines",
+    )
+    allow_audit_drain_margin_seconds: StrictInt = Field(
+        default=3,
+        ge=0,
+        description="Extra seconds native shutdown waits beyond the rule allow audit deadline.",
     )
 
     @field_validator(

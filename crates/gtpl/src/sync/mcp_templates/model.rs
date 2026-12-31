@@ -245,7 +245,7 @@ impl Template {
         &self,
         values: &TextMap,
         existing: &HashSet<String>,
-    ) -> Result<(Config, TextMap), String> {
+    ) -> Result<(Config, TextMap, Vec<String>), String> {
         let unknown: Vec<_> = values
             .keys()
             .filter(|key| {
@@ -278,6 +278,7 @@ impl Template {
         }
         let required_by_when = self.validate_values(&resolved)?;
         let mut config = self.config.clone();
+        let mut missing_secrets = Vec::new();
         for param in &self.params {
             let Some(value) = resolved.get(&param.name) else {
                 continue;
@@ -290,11 +291,11 @@ impl Template {
                         param.name
                     ));
                 }
-                if !param.required
-                    && !required_by_when.contains(param.name.as_str())
-                    && !existing.contains(&reference)
-                {
-                    continue;
+                if !existing.contains(&reference) {
+                    if !param.required && !required_by_when.contains(param.name.as_str()) {
+                        continue;
+                    }
+                    missing_secrets.push(reference);
                 }
             }
             if let Some(key) = param.env.as_ref().filter(|key| !key.is_empty()) {
@@ -306,7 +307,7 @@ impl Template {
             }
         }
         config.validate()?;
-        Ok((config, resolved))
+        Ok((config, resolved, missing_secrets))
     }
 
     fn validate_values<'a>(&'a self, values: &TextMap) -> Result<HashSet<&'a str>, String> {

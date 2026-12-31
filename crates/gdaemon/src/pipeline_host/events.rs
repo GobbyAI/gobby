@@ -6,7 +6,7 @@ use crate::websocket::broker::{Batch, BroadcastBroker};
 
 /// Publishes Python-compatible frames through the supplied broker.
 ///
-/// Composition must bind the project and authorized human audience before activation.
+/// The shared broker applies the WebSocket subscriber rules.
 pub struct PipelineEventHost {
     broker: BroadcastBroker,
 }

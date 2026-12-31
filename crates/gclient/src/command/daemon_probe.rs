@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 use std::io::ErrorKind;
-use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gobby_core::pid_file::{read_checked_daemon, CheckedDaemonIdentity};
@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio::time::{sleep_until, Instant};
 
 use super::operator::{escape_terminal_text, probe::Probe, OperatorClient};
+use super::stop::checked_identity;
 use super::CommandError;
 
 pub(super) const HEALTH_PATH: &[&str] = &["api", "health"];
@@ -48,15 +49,29 @@ pub(super) struct LocalOperatorListener {
     pub(super) pid_file: PathBuf,
 }
 
+pub(super) enum LocalListenerError {
+    Refused,
+    Unverified,
+}
+
+impl From<LocalListenerError> for CommandError {
+    fn from(error: LocalListenerError) -> Self {
+        match error {
+            LocalListenerError::Refused => Self::connection("daemon request failed"),
+            LocalListenerError::Unverified => LocalOperatorListener::refusal(),
+        }
+    }
+}
+
 impl LocalOperatorListener {
-    pub(super) async fn verify(&self) -> Result<(), CommandError> {
+    pub(super) async fn verify(&self) -> Result<(), LocalListenerError> {
         if let Some(identity) = self.checked_identity().await {
             match listener_owner(identity.pid, self.address.port()).await {
                 Ok(ListenerOwner::Daemon) if self.checked_identity().await == Some(identity) => {
                     return Ok(());
                 }
                 Ok(ListenerOwner::Unobserved) => {}
-                _ => return Err(Self::refusal()),
+                _ => return Err(LocalListenerError::Unverified),
             }
         }
         // The process table can omit an unreadable owner. A TCP refusal is the only
@@ -67,9 +82,9 @@ impl LocalOperatorListener {
         )
         .await;
         if matches!(connection, Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused) {
-            return Err(CommandError::connection("daemon request failed"));
+            return Err(LocalListenerError::Refused);
         }
-        Err(Self::refusal())
+        Err(LocalListenerError::Unverified)
     }
 
     async fn checked_identity(&self) -> Option<CheckedDaemonIdentity> {
@@ -88,20 +103,48 @@ impl LocalOperatorListener {
     }
 
     pub(super) fn loopback_address(url: &mut reqwest::Url) -> Result<SocketAddr, CommandError> {
-        if url.host_str() == Some("localhost") {
-            url.set_host(Some("127.0.0.1"))
-                .map_err(|_| Self::refusal())?;
-        }
-        let host = url.host_str().ok_or_else(Self::refusal)?;
-        let ip = host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .map_err(|_| Self::refusal())?;
-        if !ip.to_canonical().is_loopback() {
-            return Err(Self::refusal());
-        }
+        let ip = Self::local_listener_ip(url).ok_or_else(Self::refusal)?;
+        url.set_ip_host(ip).map_err(|_| Self::refusal())?;
         let port = url.port_or_known_default().ok_or_else(Self::refusal)?;
         Ok(SocketAddr::new(ip, port))
+    }
+
+    pub(super) fn local_listener_ip(url: &reqwest::Url) -> Option<IpAddr> {
+        let host = url.host_str()?;
+        if matches!(host, "localhost" | "localhost.") {
+            return Some(Ipv4Addr::LOCALHOST.into());
+        }
+        let ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok()?;
+        match ip.to_canonical() {
+            IpAddr::V4(address) if address.is_unspecified() => Some(Ipv4Addr::LOCALHOST.into()),
+            IpAddr::V6(address) if address.is_unspecified() => Some(Ipv6Addr::LOCALHOST.into()),
+            address if address.is_loopback() => Some(ip),
+            _ => None,
+        }
+    }
+}
+
+/// The singleton's daemon, once it is also proved to be the only listener on its port.
+pub(super) async fn serving_daemon(
+    pid_file: &Path,
+    port: u16,
+) -> Result<Option<CheckedDaemonIdentity>, String> {
+    let Some(identity) = checked_identity(pid_file.to_owned()).await? else {
+        return Ok(None);
+    };
+    match listener_owner(identity.pid, port).await {
+        // The PID can be reused during the inspection, so the identity must still be the same.
+        Ok(ListenerOwner::Daemon) => match checked_identity(pid_file.to_owned()).await? {
+            Some(current) if current == identity => Ok(Some(identity)),
+            Some(_) => Err("the daemon identity changed during the listener check".into()),
+            None => Ok(None),
+        },
+        Ok(ListenerOwner::Unobserved) => Ok(None),
+        Ok(ListenerOwner::Foreign) => Err(format!(
+            "the listener on port {port} does not belong exclusively to daemon PID {}",
+            identity.pid
+        )),
+        Err(_) => Err("could not inspect the daemon's listener".into()),
     }
 }
 

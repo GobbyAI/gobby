@@ -118,6 +118,28 @@ fn credential_roots_deny_the_signing_key_its_staging_and_the_session_store() {
 }
 
 #[test]
+fn sensitive_path_contract_distinguishes_globs_and_read_root_exceptions() {
+    for (relative, permitted) in [
+        ("ordinary-*-path", true),
+        ("session-*", false),
+        ("session-credentials/child", true),
+        ("grants/child", false),
+    ] {
+        let gobby = Path::new(GOBBY);
+        let grant = text(&gobby.join(relative));
+        let result = assert_sensitive_path_contract(
+            &[std::slice::from_ref(&grant)],
+            gobby,
+            Path::new(SEAT_HOME),
+            &BTreeMap::new(),
+            &[],
+            None,
+        );
+        assert_eq!(result.is_ok(), permitted, "{grant}: {result:?}");
+    }
+}
+
+#[test]
 fn read_and_write_denies_cover_the_signing_key_and_session_store() {
     let home = Path::new(SEAT_HOME);
     let reads = sensitive_roots(Path::new(GOBBY), home, &BTreeMap::new(), &[], None);

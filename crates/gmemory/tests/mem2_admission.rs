@@ -291,6 +291,50 @@ fn native_serve_claims_only_post_for_invalidate() {
 }
 
 #[tokio::test]
+async fn backfill_routes_only_to_native_operator_maintenance() {
+    let path = "/api/memories/backfill-unscoped-lessons";
+    let native = MemoryFamily::serve_records(true);
+    let proxy = MemoryFamily::serve_records(false);
+    let native: &dyn RouteFamily<()> = &native;
+    let proxy: &dyn RouteFamily<()> = &proxy;
+    for method in [Method::POST, Method::GET, Method::PUT, Method::DELETE] {
+        let (parts, _) = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(!proxy.claims(&parts));
+        assert_eq!(native.claims(&parts), method == Method::POST, "{method}");
+    }
+
+    let router = native.router();
+    let malformed = format!("{path}?project_id=not-a-uuid");
+    for (caller, status, code) in [
+        (None, StatusCode::UNAUTHORIZED, "missing_auth"),
+        (
+            Some(agent_caller()),
+            StatusCode::UNAUTHORIZED,
+            "route_not_permitted",
+        ),
+        (
+            Some(confined_browser()),
+            StatusCode::FORBIDDEN,
+            "browser_authority_refused",
+        ),
+        (
+            Some(Admission::Admitted(Caller::BreakGlass)),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "memory_unavailable",
+        ),
+    ] {
+        let (actual, body) = send(&router, Method::POST, &malformed, caller).await;
+        assert_eq!(actual, status, "{code}: {body}");
+        assert_eq!(body["code"], code);
+    }
+}
+
+#[tokio::test]
 async fn native_serve_invalidate_checks_operator_before_readiness() {
     let family = MemoryFamily::serve_records(true);
     let family: &dyn RouteFamily<()> = &family;
@@ -719,8 +763,8 @@ mod managed_browser_reads_as_python {
         }
     }
 
-    /// Holds a started rebuild running until the holder rolls back.
-    const LOCK: &str = "BEGIN; LOCK TABLE memories IN ACCESS EXCLUSIVE MODE";
+    /// Lets rebuild preflight read while holding the worker's pending update until rollback.
+    const LOCK: &str = "BEGIN; LOCK TABLE memories IN SHARE MODE";
 
     /// Starts a rebuild for `selector` as the operator.
     async fn start_job(router: &Router, selector: Option<&str>) -> String {
@@ -1698,18 +1742,32 @@ mod internal_errors_are_safe_and_waived {
 
     async fn failed_graph_rebuild(case_name: &str, background: bool) -> Result<(), String> {
         let case = waiver(case_name);
+        let sentinel = case["sentinel"].as_str().expect("sentinel");
         let db = database().await;
-        let graph =
-            FailingGraph::start(case["sentinel"].as_str().expect("sentinel").to_owned()).await;
+        let graph = FailingGraph::start(sentinel.to_owned()).await;
         let context = context(&db, graph.settings.clone());
         seed_rebuild_prompts(&context).await;
-        fail_select(
-            &db,
-            &context,
-            ReadSource::Memories,
-            case["sentinel"].as_str().expect("sentinel"),
-        )
-        .await;
+        if background {
+            managed_browser_reads_as_python::seed_memories(&context).await;
+            assert!(
+                sentinel
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+            );
+            // Fail the reserved job's pending update after preflight has read the memories.
+            fixture_ddl(
+                &db,
+                format!(
+                    "CREATE FUNCTION fixture_graph_pending_error() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN RAISE EXCEPTION '{sentinel}'; END; $$;
+                     CREATE TRIGGER fixture_graph_pending_error BEFORE UPDATE OF graph_processed
+                     ON memories FOR EACH ROW EXECUTE FUNCTION fixture_graph_pending_error();"
+                ),
+            )
+            .await;
+        } else {
+            fail_select(&db, &context, ReadSource::Memories, sentinel).await;
+        }
         let router = maintenance_fixture(&context);
         let path = format!("{REBUILD}?background={background}");
         let (status, body) = request(

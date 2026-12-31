@@ -1,6 +1,6 @@
 [package]
 name = "gobby-terminal"
-version = "0.1.63"
+version = "0.1.65"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -36,6 +36,7 @@ regex = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "signal"] }
 tracing = "0.1.44"
 unicode-width = "0.2"
@@ -44,9 +45,11 @@ unicode-width = "0.2"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process"], optional = true }
 interprocess = "2.4.2"
 regex = "1"
+rustix = { version = "1", features = ["process", "fs"] }
 signal-hook = { version = "0.3", optional = true }
+tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 yaml_serde = "0.10.4"
 
 [target.'cfg(windows)'.dependencies]

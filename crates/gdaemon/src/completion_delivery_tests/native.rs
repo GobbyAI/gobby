@@ -306,7 +306,7 @@ fn oracle(case_id: &str) -> Value {
 }
 
 #[tokio::test]
-async fn native_delivery_registers_each_start_and_holds_queued_sessions() -> Result<()> {
+async fn native_delivery_wakes_queued_sessions_and_refuses_an_unreadable_one() -> Result<()> {
     let hub = Hub::new().await?;
     hub.run(RUN, MACHINE, "success", None, &[FIRST, SECOND])
         .await?;
@@ -347,7 +347,35 @@ async fn native_delivery_registers_each_start_and_holds_queued_sessions() -> Res
         .await;
     assert_eq!(result, Ok(StepOutput::Done));
     assert_eq!(hub.notices(RUN).await?.len(), 2);
-    assert_eq!(hub.wakes.sessions(), [SECOND]);
+    // The dispatcher decides whether a queued session is idle; delivery wakes it like any other.
+    assert_eq!(hub.wakes.sessions(), [FIRST, SECOND]);
+
+    // An unreadable ID could name any session, so nobody is woken and every row stays owed.
+    let owed = Uuid::new_v4();
+    hub.run(owed, MACHINE, "success", None, &[FIRST, SECOND])
+        .await?;
+    let unreadable = BarrierOutcome {
+        queued_session_ids: vec![FIRST.to_string(), "not-a-session".to_owned()],
+        ..barrier.clone()
+    };
+    let result = step
+        .step
+        .run(
+            &ctx,
+            StepInput {
+                spawn: SpawnKind::Respawn,
+                restart_horizon_ms: 0,
+                drain: None,
+                outcome: Some(&unreadable),
+                barrier: None,
+                barrier_complete: Some(true),
+            },
+        )
+        .await;
+    assert!(result.is_err(), "an unreadable ID became {result:?}");
+    assert!(hub.notices(owed).await?.is_empty());
+    assert_eq!(hub.subscribers(owed).await?.len(), 2);
+    assert_eq!(hub.wakes.sessions(), [FIRST, SECOND]);
     Ok(())
 }
 
@@ -496,7 +524,7 @@ async fn native_delivery_recovers_after_a_locked_run_times_out() -> Result<()> {
 
     let delivery = hub.delivery();
     let deadline = Instant::now() + Duration::from_millis(750);
-    assert!(delivery.recover_before(&[], deadline).await.is_err());
+    assert!(delivery.recover_before(deadline).await.is_err());
     assert!(Instant::now() >= deadline);
     assert_eq!(hub.subscribers(RUN).await?, [FIRST]);
     assert!(hub.notices(RUN).await?.is_empty());

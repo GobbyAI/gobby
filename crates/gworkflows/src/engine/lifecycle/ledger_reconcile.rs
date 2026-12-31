@@ -83,7 +83,8 @@ pub(super) async fn reconcile(
 /// `git_activity_detected` (ledger_reconcile.py:51-58): a git invocation that is not a stash
 /// and did not fail, or else a successful commit link. A malformed commit-link input raises in
 /// Python outside the observer guard.
-fn git_activity_detected(event: &HookEvent) -> Result<bool, DriverError> {
+/// Whether an after-tool delivery needs to inspect the checkout for clean ledger paths.
+pub fn git_activity_detected(event: &HookEvent) -> Result<bool, DriverError> {
     let command = shell_command(&event.data);
     if git_invocations(command).next().is_none() {
         return commit_link_succeeded(event).map_err(|_| DriverError::InputUnavailable);

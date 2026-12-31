@@ -21,6 +21,8 @@ use crate::periodic::natives::NativeContext;
 use crate::periodic::unhealthy_agents::step;
 use crate::run_cleanup::{self, RunCleanup};
 
+mod parked;
+
 pub(super) const OTHER_RUN: &str = "5e5d0000-0000-4000-8000-0000000000b1";
 const OTHER_TASK: &str = "5e5d0000-0000-4000-8000-0000000000b2";
 
@@ -384,8 +386,10 @@ impl Runner {
             .join("run/sandbox")
             .join(run)
             .join("assets/settings.json");
+        // On macOS `/bin/sh` starts another shell in its place, and its arguments cannot be
+        // read during that exec.
         Ok(Self(
-            Command::new("/bin/sh")
+            Command::new("/bin/bash")
                 .args(["-c", "read _; exit 0", "runner.mjs"])
                 .arg(settings)
                 .stdin(Stdio::piped())

@@ -72,6 +72,8 @@ use crate::{
     },
 };
 
+const CHANGED_WHILE_BUILDING: &str = "Changed while the switch was building";
+
 async fn composed_context(pool: Arc<Pool>, home: &Path, extensions: Extensions) -> FamilyContext {
     let routes = BTreeMap::from([("memory".to_owned(), RouteBackend::Native)]);
     compose_with_routes(pool, home, extensions, ConfigEpoch::unpublished(), &routes).await
@@ -630,6 +632,28 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
             fixture.data.lock().unwrap().aliases.is_empty(),
             "held build must not flip aliases"
         );
+        // The held write carries the old description; only the replay sees this one.
+        pool.fenced_transaction(None, async |transaction| {
+            let changed = transaction
+                .execute(
+                    "UPDATE tools SET description = $1 WHERE id = $2",
+                    &[&CHANGED_WHILE_BUILDING, &rows.tool],
+                )
+                .await?;
+            assert_eq!(changed, 1);
+            EmbeddingGenerationState::new(Arc::clone(&pool))
+                .append_change(
+                    transaction,
+                    ProjectionSourceKind::Tool,
+                    &rows.tool.to_string(),
+                    false,
+                )
+                .await
+                .expect("record the tool changed while building");
+            Ok::<_, TransactionError>(())
+        })
+        .await
+        .unwrap();
         // Publish an unrelated configuration write while the service still uses its
         // startup epoch. The active store inputs and incumbent binding stay equal.
         let logging_level = json!("debug");
@@ -689,10 +713,13 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
         assert!(!memories.contains_key(&fenced_memory.to_string()));
         assert_eq!(vector.aliases["tool_embeddings"], tool_collection);
         let tools = &vector.collections[&tool_collection].points;
-        assert!(
-            tools
-                .values()
-                .any(|point| point["payload"]["source_id"] == json!(rows.tool))
+        let changed = tools
+            .values()
+            .find(|point| point["payload"]["source_id"] == json!(rows.tool))
+            .expect("the switched collection has the external tool");
+        assert_eq!(
+            changed["payload"]["description"],
+            json!(CHANGED_WHILE_BUILDING)
         );
         assert!(
             !tools

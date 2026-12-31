@@ -18,6 +18,7 @@ fn issue(codes: &WindowCodes, thread: &str) -> Arc<IssuedCode> {
         thread: thread.into(),
         session: Uuid::from_u128(1),
         host_pid: 10,
+        submitted_at: Utc::now(),
     };
     let code = codes.issue(owner, &WindowLimits::default());
     code.expect("a code for the thread")

@@ -479,6 +479,10 @@ fn a_refusal_before_the_successor_writes_nothing() -> Result<()> {
                 "resume_unsupported_provider:synthetic-provider",
             ),
             (
+                json!({"provider": "codex", "provider_native_session_id": null}),
+                "provider_native_session_id_missing",
+            ),
+            (
                 json!({"cwd": null, "workspace_path": null}),
                 "resume_metadata_incomplete",
             ),

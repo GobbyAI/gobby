@@ -15,6 +15,8 @@ mod grant_glob;
 mod grok_home;
 #[cfg(unix)]
 mod monitor;
+#[cfg(unix)]
+pub use monitor::snapshot as monitor_snapshot;
 mod operator_account;
 mod paths;
 #[cfg(unix)]
@@ -23,6 +25,8 @@ mod prewarm;
 mod ps_shim;
 #[cfg(unix)]
 pub mod reaper;
+#[cfg(unix)]
+pub mod run_temp;
 #[cfg(unix)]
 pub mod runner_reap;
 pub mod runtime;

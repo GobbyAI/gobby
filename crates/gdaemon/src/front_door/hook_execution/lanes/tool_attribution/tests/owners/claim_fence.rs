@@ -392,8 +392,11 @@ impl ShellWriteLedger for &RefusingLedger {
         &self,
         txn: &Transaction<'_>,
         checkout: ShellCheckout<'_>,
+        locked_claims: Option<&BTreeSet<String>>,
     ) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
-        LaneShellLedger.claimed_paths(txn, checkout).await
+        LaneShellLedger
+            .claimed_paths(txn, checkout, locked_claims)
+            .await
     }
 
     async fn held_paths(
@@ -484,8 +487,11 @@ impl ShellWriteLedger for &SpentOnce {
         &self,
         txn: &Transaction<'_>,
         checkout: ShellCheckout<'_>,
+        locked_claims: Option<&BTreeSet<String>>,
     ) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
-        LaneShellLedger.claimed_paths(txn, checkout).await
+        LaneShellLedger
+            .claimed_paths(txn, checkout, locked_claims)
+            .await
     }
 
     async fn held_paths(

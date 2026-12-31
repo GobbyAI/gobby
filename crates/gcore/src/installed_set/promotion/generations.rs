@@ -108,11 +108,23 @@ fn refusal_reason(
     {
         return Ok(None);
     }
+    let display = |name: &str| {
+        let value = field(name).unwrap_or("None");
+        let mut line = String::with_capacity(value.len());
+        for character in value.chars() {
+            if character.is_control() {
+                line.extend(character.escape_debug());
+            } else {
+                line.push(character);
+            }
+        }
+        line
+    };
     Ok(Some(format!(
         "the generation store is held by task {} in session {} until {}; pass its hold token",
-        field("task_id").unwrap_or("None"),
-        field("session_id").unwrap_or("None"),
-        field("expires_at").unwrap_or("None"),
+        display("task_id"),
+        display("session_id"),
+        display("expires_at"),
     )))
 }
 

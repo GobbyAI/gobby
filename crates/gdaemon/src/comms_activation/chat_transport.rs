@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::chat_backend::{ChatComms, is_private};
+use super::chat_comms::TelegramReplyVoice;
 
 /// What a group or topic gets in place of an error's own text, unless its code names a kind of
 /// provider failure.
@@ -49,6 +50,7 @@ pub(super) fn reply_metadata(
 
 /// The frame sink of one turn.
 pub struct ChatReplyTransport {
+    telegram_voice: Option<Arc<TelegramReplyVoice>>,
     comms: Arc<dyn ChatComms>,
     context: ResponderContext,
     turn: Mutex<Turn>,
@@ -140,10 +142,16 @@ impl ChatReplyTransport {
             answered: false,
         });
         Self {
+            telegram_voice: None,
             comms,
             context,
             turn,
         }
+    }
+
+    pub(super) fn with_telegram_voice(mut self, voice: Option<Arc<TelegramReplyVoice>>) -> Self {
+        self.telegram_voice = voice;
+        self
     }
 
     /// Ends the turn from this side: nothing more is sent for it.
@@ -169,7 +177,21 @@ impl ChatReplyTransport {
         let telegram = self.context.channel.channel_type == "telegram";
         let text = match end {
             End::Reply(_) if telegram && self.mirrored(session_id).await? => return Ok(()),
-            End::Reply(text) => text,
+            End::Reply(text) => {
+                if telegram
+                    && self
+                        .context
+                        .responder_config
+                        .get("tts_enabled")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    && let Some(voice) = &self.telegram_voice
+                    && voice.try_send(&self.context, &text, session_id).await
+                {
+                    return Ok(());
+                }
+                text
+            }
             End::Error { text, kind } => {
                 let shown = kind.unwrap_or(GROUP_ERROR);
                 if py_strip(&text).is_empty() {

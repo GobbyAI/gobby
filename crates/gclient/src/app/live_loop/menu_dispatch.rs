@@ -38,6 +38,14 @@ pub async fn apply_live_menu_action(
     action: MenuAction,
 ) -> Result<bool, FrameError> {
     match action {
+        MenuAction::SetPaneNoWakes {
+            pane,
+            terminal,
+            no_wakes,
+        } => {
+            super::wake_controls::set(workspace, outcomes, pane, terminal, no_wakes);
+        }
+        MenuAction::ResetPaneWakes => super::wake_controls::reset(workspace, outcomes),
         MenuAction::NewGrid { rows, cols } => {
             super::arrange::create_grid(workspace, chrome, outcomes, rows, cols);
         }

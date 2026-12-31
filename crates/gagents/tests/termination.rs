@@ -2146,6 +2146,7 @@ struct FakeTerminal {
     hook: Option<(&'static str, Hook)>,
     /// The deadline each stop was given.
     deadlines: Mutex<Vec<Duration>>,
+    stop_gate: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
 }
 
 fn host_failure() -> EffectFailure {
@@ -2179,6 +2180,7 @@ impl FakeTerminal {
             calls: Mutex::new(Vec::new()),
             hook: None,
             deadlines: Mutex::new(Vec::new()),
+            stop_gate: None,
         }
     }
 
@@ -2319,6 +2321,10 @@ impl RunTerminal for FakeTerminal {
             self.begin("stop");
             if other {
                 return Ok(Held::OtherAttempt);
+            }
+            if let Some((entered, release)) = &self.stop_gate {
+                entered.notify_one();
+                release.notified().await;
             }
             match self.stop {
                 StopReply::Kills => {

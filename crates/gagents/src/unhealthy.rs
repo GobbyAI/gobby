@@ -733,6 +733,7 @@ pub const fn failure_kind(failure: &StopFailure) -> &'static str {
         StopFailure::Storage(_) => "the run could not be read or changed",
         StopFailure::CaptureConflict => "the run changed before its stop",
         StopFailure::NotDispatched => "the run stayed locked, so no stop was sent",
+        StopFailure::WatchdogIneligible => "the run ceased to be eligible for recovery",
         StopFailure::Presence(_) => "the host did not say whether the terminal is there",
         StopFailure::Stop(_) => "the terminal did not stop",
         StopFailure::StopUncertain => "the outcome of the stop is unknown",

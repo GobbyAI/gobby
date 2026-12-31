@@ -87,7 +87,7 @@ pub(crate) fn graph_read_request(method: &Method, path: &str) -> bool {
 }
 
 /// The first segments of the other memory routes under the prefix.
-const LITERALS: [&str; 7] = [
+const LITERALS: [&str; 8] = [
     "graph",
     "search",
     "stats",
@@ -95,6 +95,7 @@ const LITERALS: [&str; 7] = [
     "invalidate",
     "embeddings",
     "crossrefs",
+    "backfill-unscoped-lessons",
 ];
 
 pub(crate) fn router<S: Clone + Send + Sync + 'static>(

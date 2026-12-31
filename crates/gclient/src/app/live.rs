@@ -26,6 +26,7 @@ impl Workspace<LiveDaemon> {
             attach: AttachTarget::default(),
             attention: AttentionState::empty(),
             local_machine: String::new(),
+            project_scope: None,
             sidebar_rows: SidebarRows::default(),
             sidebar: SidebarModel::default(),
             git_refreshed_at: Instant::now(),
