@@ -2,6 +2,7 @@
 #![cfg(any(target_os = "linux", target_vendor = "apple"))]
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -10,14 +11,19 @@ use anyhow::{Context, Result};
 use gobby_core::pid_file::{Role, claim_pid_file};
 use serde_json::Value;
 
-fn run(home: &Path) -> Result<Output> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_gdaemon"))
+fn command(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gdaemon"));
+    command
         .arg("files-migrate")
         .current_dir(home)
         .env_clear()
         .env("HOME", home)
-        .env("GOBBY_HOME", home)
-        .output()?)
+        .env("GOBBY_HOME", home);
+    command
+}
+
+fn run(home: &Path) -> Result<Output> {
+    Ok(command(home).output()?)
 }
 
 fn configure(home: &Path, yaml: &str) -> Result<()> {
@@ -86,7 +92,9 @@ fn migration_moves_the_legacy_profile_but_keeps_the_legacy_wiki() -> Result<()> 
     fs::write(&profile, b"legacy profile")?;
     fs::write(&wiki, b"legacy wiki")?;
 
-    let output = run(&home)?;
+    let output = command(&home)
+        .env("GOBBY_AGENT_RUN_ID", "fixture-seat")
+        .output()?;
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -121,12 +129,22 @@ fn migration_refuses_remote_mode_and_an_occupied_singleton_in_python_order() -> 
     assert!(remote.stdout.is_empty());
     assert_eq!(remote.stderr, b"Error: files migrate is hub-local only\n");
 
+    configure(&home, "datastore_mode: local\n")?;
+    let invalid = run(&home)?;
+    assert_eq!(invalid.status.code(), Some(1));
+    assert_eq!(
+        invalid.stderr,
+        b"Error: files_home is required for datastore_mode: local\n"
+    );
+
     let path = serde_json::to_string(&files)?;
     configure(
         &home,
         &format!("datastore_mode: local\nfiles_home: {path}\n"),
     )?;
-    let busy = run(&home)?;
+    let alias = root.join("home-alias");
+    symlink(&home, &alias)?;
+    let busy = run(&alias)?;
     assert_eq!(busy.status.code(), Some(1));
     assert!(busy.stdout.is_empty());
     assert_eq!(
@@ -135,5 +153,33 @@ fn migration_refuses_remote_mode_and_an_occupied_singleton_in_python_order() -> 
     );
     assert_eq!(fs::read_dir(&files)?.count(), 0);
     drop(claim);
+
+    let success = run(&alias)?;
+    assert_eq!(success.status.code(), Some(0), "{:?}", success.stderr);
+    assert!(files.join("USER.md").is_file());
+    Ok(())
+}
+
+#[test]
+fn migration_refuses_non_private_bootstrap_before_taking_a_lock() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let root = root.path().canonicalize()?;
+    let home = root.join("home");
+    fs::DirBuilder::new().mode(0o700).create(&home)?;
+    let files = local(&root, &home)?;
+    fs::set_permissions(
+        home.join("bootstrap.yaml"),
+        fs::Permissions::from_mode(0o644),
+    )?;
+
+    let output = run(&home)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"Error: bootstrap.yaml permissions must be 0600 (owner read/write only): file has 0o644\n"
+    );
+    assert!(!home.join("gobby.pid.lock").exists());
+    assert_eq!(fs::read_dir(&files)?.count(), 0);
     Ok(())
 }
