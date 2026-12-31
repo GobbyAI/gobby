@@ -34,9 +34,11 @@ mod process_launch;
 mod rpc;
 mod run;
 mod sandbox_authority;
+mod thread_actions;
 
 pub use run::CodexRun;
 pub use sandbox_authority::CodexSandboxAuthority;
+pub use thread_actions::{CodexThreadActionError, QueuePage, QueuedSubmission, RecentTurn};
 
 /// `SubprocessStderrDrain.wait_finished` and `compact_stderr` (`subprocess_stderr.py:17,119`).
 const STDERR_GRACE: Duration = Duration::from_millis(100);
