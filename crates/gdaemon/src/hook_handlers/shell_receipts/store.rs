@@ -509,6 +509,8 @@ impl Store<'_> {
                                 },
                             )
                             .await?;
+                    } else if call.get("formatter").is_some() {
+                        return Ok((lost.0, Some("another live session holds the files")));
                     }
                 }
                 Ok(lost)

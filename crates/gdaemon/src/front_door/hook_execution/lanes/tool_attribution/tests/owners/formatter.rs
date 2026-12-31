@@ -4,6 +4,7 @@ use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_dispatch_composition::tests::{Release, native_receipt_lifecycle};
 use crate::hook_edit_owners::{HookEditOwner, HookEditScope};
 use crate::hook_fact_reads::HookFactReads;
+use crate::hook_handlers::test_support::logged;
 use gobby_workflows::{
     engine::{
         compiled::HubRuleSource,
@@ -299,7 +300,8 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
         state["task_tool_bindings"] = Value::Null;
         fixture.seed(OWNER, &state).await?;
     }
-    receipts.begin(&shell, &OWNER).await?;
+    let (started, mut lines) = logged(receipts.begin(&shell, &OWNER)).await;
+    started?;
     let mut begun = fixture.variables(OWNER).await?;
     let registered = begun["worktree_shell_calls"][CALL]["root"] == root;
     let should_register = !matches!(case, "unbound" | "ambiguous");
@@ -325,6 +327,13 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
             });
             fixture.seed(PEER, &peer).await?;
         }
+        "held" => {
+            let mut peer = fixture.variables(PEER).await?;
+            let task = PEER_TASK.to_string();
+            peer["task_edited_checkout_hashes"][&task][root][owned_path] = json!(blob(after));
+            peer["task_edited_checkout_times"][&task][root][owned_path] = json!(100.0);
+            fixture.seed(PEER, &peer).await?;
+        }
         "failed" => {
             shell.metadata.insert("is_failure".into(), json!(true));
         }
@@ -335,9 +344,28 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
     fixture.write(owned_path, after)?;
     fixture.write("untouched.rs", "fn untouched() {}\n")?;
     shell.event_type = HookEventType::AfterTool;
-    receipts
-        .record_worktree_shell_writes(&shell, &OWNER, None)
-        .await?;
+    let (recorded, more) =
+        logged(receipts.record_worktree_shell_writes(&shell, &OWNER, None)).await;
+    recorded?;
+    lines.extend(more);
+    lines.retain(|line| line.contains("Formatter call keeps no edit credit"));
+    let reason = match case {
+        "unbound" => Some("no claimed task was bound"),
+        "ambiguous" => Some("its folder was not proven"),
+        "stale" => Some("no owned file was proven"),
+        "overlap" => Some("another call overlapped"),
+        "held" => Some("another live session holds the files"),
+        "failed" => Some("the formatter failed"),
+        _ => None,
+    };
+    if lines.len() != usize::from(reason.is_some())
+        || reason.is_some_and(|reason| !lines[0].contains(reason))
+        || lines
+            .iter()
+            .any(|line| line.contains(root) || line.contains(owned_path) || line.contains("fmt"))
+    {
+        failures.push(format!("{case} logged {lines:?}, expected {reason:?}"));
+    }
     receipts.adopt_shell_writes(&shell, &OWNER, None).await?;
     let settled = fixture.variables(OWNER).await?;
     if !settled["worktree_shell_calls"][CALL].is_null()
@@ -419,6 +447,7 @@ async fn formatter_keeps_ownership_of_a_structured_edit_across_checkouts() -> an
         ("ambiguous", " && cd /tmp"),
         ("stale", ""),
         ("overlap", ""),
+        ("held", ""),
         ("failed", ""),
         ("redirect", " && git status --short > /dev/null 2>&1"),
         (
