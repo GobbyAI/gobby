@@ -14,10 +14,12 @@ use gobby_agents::effects::EffectFailure;
 use gobby_agents::ending_violation_count;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::SpawnOwners;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::hook_session_end::SessionEndSandboxReaping;
 use crate::run_terminal::RunTerminals;
 
 /// A run only this machine may stop.
@@ -35,16 +37,21 @@ pub struct DaemonBlockedRuns<S> {
     home: PathBuf,
     terminals: Arc<RunTerminals>,
     spawns: S,
+    sink: StatusSink,
+    sandbox: Arc<dyn SessionEndSandboxReaping>,
 }
 
 impl<S: SpawnOwners + Send> DaemonBlockedRuns<S> {
-    /// `spawns` answers which terminals an unfinished spawn still holds.
+    /// `spawns` answers which terminals an unfinished spawn still holds. `sink` hears of the
+    /// sessions the cleanup expires, and `sandbox` reaps the ended runs' sandboxes.
     pub fn new(
         pool: Arc<Pool>,
         hub: Uuid,
         home: PathBuf,
         terminals: Arc<RunTerminals>,
         spawns: S,
+        sink: StatusSink,
+        sandbox: Arc<dyn SessionEndSandboxReaping>,
     ) -> Self {
         Self {
             pool,
@@ -52,6 +59,8 @@ impl<S: SpawnOwners + Send> DaemonBlockedRuns<S> {
             home,
             terminals,
             spawns,
+            sink,
+            sandbox,
         }
     }
 
