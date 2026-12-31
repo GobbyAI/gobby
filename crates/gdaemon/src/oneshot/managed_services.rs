@@ -72,6 +72,16 @@ enum Action {
         datastore: Datastore,
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=65534))]
         port: Option<u16>,
+        /// Prepare the hub schema after PostgreSQL is ready for a full stack install.
+        #[arg(long)]
+        prepare_config_schema: bool,
+        #[command(flatten)]
+        assets: Assets,
+    },
+    /// Save and apply the restart policy for the managed local stack.
+    RestartPolicy {
+        #[arg(value_enum)]
+        policy: RestartPolicy,
         #[command(flatten)]
         assets: Assets,
     },
@@ -93,6 +103,12 @@ enum Datastore {
     FalkorDb,
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum RestartPolicy {
+    No,
+    UnlessStopped,
+}
+
 #[derive(Debug, clap::Args)]
 struct Assets {
     /// The directory with the compose template and the pg_search pins.
@@ -105,9 +121,10 @@ impl Action {
         match self {
             Self::Start { .. } => "start",
             Self::Stop { .. } => "stop",
-            Self::Refusal { .. } | Self::Install { .. } | Self::EnvironmentCheck { .. } => {
-                "managed-services"
-            }
+            Self::Refusal { .. }
+            | Self::Install { .. }
+            | Self::RestartPolicy { .. }
+            | Self::EnvironmentCheck { .. } => "managed-services",
         }
     }
 }
@@ -189,15 +206,22 @@ fn perform(action: Action) -> Result<Option<String>, String> {
             Action::Install {
                 datastore,
                 port,
+                prepare_config_schema,
                 assets,
             } => {
+                if prepare_config_schema && !matches!(datastore, Datastore::Postgres) {
+                    return Err("Only the PostgreSQL install prepares the hub schema".into());
+                }
                 let installer = services(assets.assets);
                 match datastore {
                     Datastore::Postgres => {
                         if port.is_some() {
                             return Err("PostgreSQL uses the port in bootstrap.yaml".into());
                         }
-                        installer.install(InstallTarget::Postgres, &cancel).await?;
+                        let _lock = installer.install(InstallTarget::Postgres, &cancel).await?;
+                        if prepare_config_schema {
+                            hub.apply_schema(false).await?;
+                        }
                         Ok(Some("PostgreSQL installed via Docker Compose.".into()))
                     }
                     Datastore::Qdrant => {
@@ -219,6 +243,12 @@ fn perform(action: Action) -> Result<Option<String>, String> {
                         Ok(Some(falkordb_install_message(outcome)))
                     }
                 }
+            }
+            Action::RestartPolicy { policy, assets } => {
+                services(assets.assets)
+                    .set_restart_policy(matches!(policy, RestartPolicy::UnlessStopped), &cancel)
+                    .await?;
+                Ok(Some("Managed container restart policy applied.".into()))
             }
             Action::EnvironmentCheck { assets, profiles } => {
                 let profiles = if profiles.is_empty() {

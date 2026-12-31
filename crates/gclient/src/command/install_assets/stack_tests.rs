@@ -10,6 +10,7 @@ use crate::command::operator_dispatch::OperatorContext;
 
 #[tokio::test]
 async fn policy_requires_healthy_stack() -> Result<(), Box<dyn std::error::Error>> {
+    let refused: &[&str] = &["refusal"];
     let preflight: &[&str] = &["refusal", "postgres"];
     let all_services: &[&str] = &["refusal", "postgres", "qdrant", "falkordb"];
     let with_policy: &[&str] = &[
@@ -19,12 +20,21 @@ async fn policy_requires_healthy_stack() -> Result<(), Box<dyn std::error::Error
         "falkordb",
         "restart-policy:no",
     ];
-    for (failure, expected, exit) in [
-        ("postgres", preflight, 1),
-        ("qdrant", all_services, 1),
-        ("falkordb", all_services, 1),
-        ("restart-policy:no", with_policy, 1),
-        ("", with_policy, 0),
+    let with_policy_enabled: &[&str] = &[
+        "refusal",
+        "postgres",
+        "qdrant",
+        "falkordb",
+        "restart-policy:unless-stopped",
+    ];
+    for (failure, expected, exit, restarts) in [
+        ("refusal", refused, 1, false),
+        ("postgres", preflight, 1, false),
+        ("qdrant", all_services, 1, false),
+        ("falkordb", all_services, 1, false),
+        ("restart-policy:no", with_policy, 1, false),
+        ("", with_policy, 0, false),
+        ("", with_policy_enabled, 0, true),
     ] {
         let temp = tempfile::tempdir()?;
         let home = temp.path().canonicalize()?;
@@ -64,7 +74,7 @@ test "$step" != "$fail"
             cargo_target_dir: None,
         };
 
-        let output = install_required_stack(&context, false).await;
+        let output = install_required_stack(&context, restarts).await;
         assert_eq!(output.exit, exit, "failure={failure:?}");
         let steps = fs::read_to_string(home.join("steps"));
         let expected = format!("{}\n", expected.join("\n"));

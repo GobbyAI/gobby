@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use gobby_core::files_home::{held_folder::HeldFolder, FilesHomeError};
 use serde_json::Value;
 
+use super::gdaemon_exec::Gdaemon;
 use super::operator::OperatorOutput;
 use super::operator_dispatch::OperatorContext;
 
@@ -49,39 +50,69 @@ pub(super) async fn install(
     let Some(home) = context.gobby_home.to_str() else {
         return failure("The Gobby home path is not valid Unicode.");
     };
-    let daemon = match context.gdaemon() {
+    let daemon = match prepare_install(context, home).await {
         Ok(daemon) => daemon,
-        Err(_) => return failure("The managed-service preflight could not start gdaemon."),
+        Err(output) => return output,
     };
-    let environment = [("GOBBY_HOME", home)];
+    run_datastore(
+        &daemon,
+        home,
+        &managed_services_assets(&context.gobby_home),
+        profile,
+        port,
+        false,
+    )
+    .await
+}
+
+async fn prepare_install(context: &OperatorContext, home: &str) -> Result<Gdaemon, OperatorOutput> {
+    let daemon = context
+        .gdaemon()
+        .map_err(|_| failure("The managed-service preflight could not start gdaemon."))?;
     match daemon
-        .run(["managed-services", "refusal", "--install"], &environment)
+        .run(
+            ["managed-services", "refusal", "--install"],
+            &[("GOBBY_HOME", home)],
+        )
         .await
     {
         Ok(0) => {}
         Ok(_) => {
-            return OperatorOutput {
+            return Err(OperatorOutput {
                 exit: 1,
                 ..OperatorOutput::default()
-            }
+            });
         }
-        Err(_) => return failure("The managed-service preflight could not run."),
+        Err(_) => return Err(failure("The managed-service preflight could not run.")),
     }
-    if let Err(error) = write_assets(&context.gobby_home) {
-        return failure(&format!(
+    write_assets(&context.gobby_home).map_err(|error| {
+        failure(&format!(
             "Could not install managed-service assets: {error}"
-        ));
-    }
+        ))
+    })?;
+    Ok(daemon)
+}
 
+async fn run_datastore(
+    daemon: &Gdaemon,
+    home: &str,
+    assets: &Path,
+    profile: &str,
+    port: Option<u16>,
+    prepare_config_schema: bool,
+) -> OperatorOutput {
     let mut arguments: Vec<OsString> = ["managed-services", "install", profile, "--assets"]
         .into_iter()
         .map(OsString::from)
         .collect();
-    arguments.push(managed_services_assets(&context.gobby_home).into_os_string());
+    arguments.push(assets.as_os_str().to_owned());
     if let Some(port) = port {
         arguments.extend(["--port".into(), port.to_string().into()]);
     }
-    match daemon.run(arguments, &environment).await {
+    if prepare_config_schema {
+        arguments.push("--prepare-config-schema".into());
+    }
+    match daemon.run(arguments, &[("GOBBY_HOME", home)]).await {
         Ok(exit) => OperatorOutput {
             exit,
             ..OperatorOutput::default()
@@ -90,12 +121,47 @@ pub(super) async fn install(
     }
 }
 
-#[cfg(all(test, unix))]
-async fn install_required_stack(
-    _context: &OperatorContext,
-    _container_restarts: bool,
+/// Provisions the local installer stack before the full installer continues.
+pub async fn install_required_stack(
+    context: &OperatorContext,
+    container_restarts: bool,
 ) -> OperatorOutput {
-    failure("The required managed service stack is unavailable.")
+    let Some(home) = context.gobby_home.to_str() else {
+        return failure("The Gobby home path is not valid Unicode.");
+    };
+    let daemon = match prepare_install(context, home).await {
+        Ok(daemon) => daemon,
+        Err(output) => return output,
+    };
+    let assets = managed_services_assets(&context.gobby_home);
+    let postgres = run_datastore(&daemon, home, &assets, "postgres", None, true).await;
+    if postgres.exit != 0 {
+        return postgres;
+    }
+    let mut qdrant = run_datastore(&daemon, home, &assets, "qdrant", None, false).await;
+    let falkordb = run_datastore(&daemon, home, &assets, "falkordb", None, false).await;
+    if qdrant.exit != 0 || falkordb.exit != 0 {
+        qdrant.exit = qdrant.exit.max(falkordb.exit);
+        qdrant.stdout.push_str(&falkordb.stdout);
+        qdrant.stderr.push_str(&falkordb.stderr);
+        return qdrant;
+    }
+    let policy = if container_restarts {
+        "unless-stopped"
+    } else {
+        "no"
+    };
+    let arguments = ["managed-services", "restart-policy", policy, "--assets"]
+        .map(OsString::from)
+        .into_iter()
+        .chain([assets.into_os_string()]);
+    match daemon.run(arguments, &[("GOBBY_HOME", home)]).await {
+        Ok(exit) => OperatorOutput {
+            exit,
+            ..OperatorOutput::default()
+        },
+        Err(_) => failure("The managed-service restart policy could not be applied."),
+    }
 }
 
 pub(super) async fn status(

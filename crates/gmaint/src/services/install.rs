@@ -103,9 +103,9 @@ impl Services {
 
     /// Checks the managed-install prerequisites before the client deploys any assets.
     pub async fn install_preflight(&self) -> Result<(), String> {
-        self.check_install_docker().await?;
         let home = HeldFolder::hold(&self.home).map_err(|error| error.to_string())?;
-        read_bootstrap(&home).map(|_| ())
+        read_bootstrap(&home)?;
+        self.check_install_docker().await
     }
 
     /// Installs one service and returns its lock for any final configuration publication.

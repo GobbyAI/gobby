@@ -150,6 +150,7 @@ async fn a_remote_hub_cannot_prepare_local_falkordb_config()
         panic!("remote bootstrap must refuse local provisioning");
     };
     assert!(error.contains("local hub"), "{error}");
+    assert!(fixture.services.install_preflight().await.is_err());
     assert!(!prepared.get());
     assert!(!fixture.home.join("docker.queried").exists());
     assert!(!fixture.assets().join("docker-compose.yml").exists());
