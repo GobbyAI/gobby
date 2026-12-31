@@ -689,6 +689,7 @@ _MACHINE_EXPORT_KEYS = frozenset(
         "hooks.quarantine_scan_limit",
         "hooks.quarantine_sidecar_bytes",
         "indexing.respect_gitignore",
+        "code_index.grep_statement_timeout_ms",
         "runtime_handshake_timeout_seconds",
     }
 )
