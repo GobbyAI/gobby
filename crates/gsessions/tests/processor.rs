@@ -704,12 +704,16 @@ async fn processor_local_failure_does_not_stop_second_session() {
 
 /// Every saved index below `dir`, wherever its writer keeps it.
 fn index_sidecars(dir: &Path) -> Vec<PathBuf> {
+    files_ending(dir, ".gobby-index.json")
+}
+
+fn files_ending(dir: &Path, suffix: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
-            found.extend(index_sidecars(&path));
-        } else if path.to_string_lossy().ends_with(".gobby-index.json") {
+            found.extend(files_ending(&path, suffix));
+        } else if path.to_string_lossy().ends_with(suffix) {
             found.push(path);
         }
     }
@@ -4377,17 +4381,9 @@ async fn an_index_of_the_older_version_is_rebuilt_without_sending_again() {
 
 // The saved mirror position: a restart loses no reply of an attached chat and sends no old one.
 
-/// The saved mirror positions below `dir`, each beside its index.
+/// The saved mirror positions below `dir`. A held reply keeps the index itself back.
 fn position_files(dir: &Path) -> Vec<PathBuf> {
-    index_sidecars(dir)
-        .into_iter()
-        .map(|index| {
-            let mut name = index.into_os_string();
-            name.push(".mirror");
-            PathBuf::from(name)
-        })
-        .filter(|path| path.is_file())
-        .collect()
+    files_ending(dir, ".gobby-index.json.mirror")
 }
 
 /// Makes every saved position below `dir` unusable in the way `case` names.
