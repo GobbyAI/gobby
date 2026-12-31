@@ -4,6 +4,7 @@
 //! and stores no recording. The inputs and the fake replies come from each definition itself:
 //! one reply per pass carries every field its expressions read. The truthy pass gives each
 //! field the value that an expression compares it with, the falsy pass another one.
+//! Synthetic definitions exercise branches that need different replies in the same pass.
 //!
 //! Both engines write to one isolated database and the same reader compares their rows.
 
@@ -53,11 +54,15 @@ renderer.host_local_today = lambda: work["today"]
 
 
 class Tools:
-    def __init__(self, reply):
-        self.reply, self.calls = reply, []
+    def __init__(self, reply, script):
+        self.reply, self.script, self.calls = reply, script, []
 
     async def call_tool(self, server, tool, arguments, **_options):
-        self.calls.append([server, tool, copy.deepcopy(arguments)])
+        call = [server, tool, copy.deepcopy(arguments)]
+        self.calls.append(call)
+        for key, reply in self.script:
+            if call == key:
+                return copy.deepcopy(reply)
         return copy.deepcopy(self.reply)
 
 
@@ -76,7 +81,7 @@ async def run(db, case):
     registry = CompletionEventRegistry()
     registry.register(work["completion"], subscribers=[])
     await registry.notify(work["completion"], copy.deepcopy(case["reply"]))
-    tools = Tools(case["reply"])
+    tools = Tools(case["reply"], case.get("script", []))
     store = LocalPipelineExecutionManager(db, project_id=work["project"])
     executor = PipelineExecutor(
         db,
@@ -448,17 +453,23 @@ fn rendered(expression: &str) -> String {
     step["exec"].as_str().expect("rendered text").to_owned()
 }
 
-/// Answers every call and every wait with one reply.
+/// Answers waits with the pass reply and can override tool replies by rendered call.
 struct Fake {
     reply: Value,
+    script: Vec<Value>,
     calls: Mutex<Vec<Value>>,
 }
 
 impl ToolHost for Fake {
     fn call(&self, call: ToolCall) -> BoxFuture<'_, Result<ToolReply, ToolCallFailure>> {
         let seen = json!([call.server, call.tool, call.arguments]);
+        let reply = self
+            .script
+            .iter()
+            .find(|entry| entry[0] == seen)
+            .map_or(&self.reply, |entry| &entry[1]);
         self.calls.lock().unwrap().push(seen);
-        Box::pin(async { Ok(ToolReply::Value(self.reply.clone())) })
+        Box::pin(async move { Ok(ToolReply::Value(reply.clone())) })
     }
 }
 
@@ -567,6 +578,7 @@ fn result(fx: &Fixture, id: Uuid, mut calls: Value) -> Value {
 fn native(fx: &Fixture, case: &Value) -> Value {
     let fake = Arc::new(Fake {
         reply: case["reply"].clone(),
+        script: case["script"].as_array().cloned().unwrap_or_default(),
         calls: Mutex::new(Vec::new()),
     });
     let executor = fx
@@ -635,6 +647,99 @@ fn python(fx: &Fixture, home: &Path, cases: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+fn scenario_step(id: &str, arguments: Value, condition: Option<&str>) -> Value {
+    let mut step = json!({
+        "id": id,
+        "mcp": {"server": "fixture", "tool": "dispatch", "arguments": arguments},
+    });
+    if let Some(condition) = condition {
+        step["condition"] = json!(condition);
+    }
+    step
+}
+
+fn scenario_reply(arguments: Value, output: Value) -> Value {
+    json!([["fixture", "dispatch", arguments], output])
+}
+
+fn scenarios() -> [Value; 3] {
+    [
+        json!({
+            "definition": {
+                "name": "fixture-allocation", "type": "pipeline", "version": "1.0.0",
+                "inputs": {"roles": {"type": "string", "default": "operator, builder"}},
+                "steps": [
+                    scenario_step("lookup", json!({"operation": "lookup"}), None),
+                    scenario_step("allocate", json!({"operation": "allocate"}), Some(
+                        "${{ not steps.lookup.output.tree and any(r.strip() == 'builder' for r in inputs.roles.split(',')) }}"
+                    )),
+                    scenario_step("reuse", json!({"operation": "reuse"}), Some(
+                        "${{ steps.lookup.output.tree }}"
+                    )),
+                ],
+            },
+            "script": [scenario_reply(json!({"operation": "lookup"}), json!({"tree": null}))],
+            "reached": "allocate",
+            "skipped": "reuse",
+        }),
+        json!({
+            "definition": {
+                "name": "fixture-verification", "type": "pipeline", "version": "1.0.0",
+                "steps": [
+                    scenario_step("begin", json!({"operation": "submit"}), None),
+                    {"id": "finish", "wait": {"completion_id": "${{ steps.begin.output.event }}", "timeout": 5}},
+                    scenario_step("verify", json!({"operation": "verify", "event": "${{ steps.begin.output.event }}"}), Some(
+                        "${{ steps.finish.output.status == 'completed' }}"
+                    )),
+                    scenario_step("reject", json!({"operation": "reject"}), Some(
+                        "${{ not steps.verify.output.proposed.valid or (steps.verify.output.stored and not steps.verify.output.stored.valid) }}"
+                    )),
+                    scenario_step("accept", json!({"operation": "accept"}), Some(
+                        "${{ steps.verify.output.proposed.valid and steps.verify.output.stored.valid }}"
+                    )),
+                ],
+            },
+            "script": [
+                scenario_reply(json!({"operation": "submit"}), json!({"event": COMPLETION})),
+                scenario_reply(json!({"operation": "verify", "event": COMPLETION}), json!({
+                    "proposed": {"valid": true}, "stored": {"valid": false},
+                })),
+            ],
+            "reply": {"status": "completed"},
+            "reached": "reject",
+            "skipped": "accept",
+        }),
+        json!({
+            "definition": {
+                "name": "fixture-single-recipient", "type": "pipeline", "version": "1.0.0",
+                "steps": [
+                    scenario_step("busy", json!({"state": "busy"}), None),
+                    scenario_step("parked", json!({"state": "parked"}), None),
+                    scenario_step("ready", json!({"state": "ready"}), None),
+                    scenario_step("signal", json!({
+                        "recipient": "${{ [s for r in [steps.parked.output, steps.ready.output] for s in r.entries][0].id }}",
+                    }), Some(concat!(
+                        "${{ steps.busy.output.total == 0 ",
+                        "and len([r for r in [steps.busy.output, steps.parked.output, steps.ready.output] if r.count == r.total]) == 3 ",
+                        "and len([s for r in [steps.parked.output, steps.ready.output] for s in r.entries]) == 1 }}",
+                    ))),
+                    scenario_step("defer", json!({"operation": "defer"}), Some(
+                        "${{ steps.busy.output.total > 0 }}"
+                    )),
+                ],
+            },
+            "script": [
+                scenario_reply(json!({"state": "busy"}), json!({"count": 0, "total": 0, "entries": []})),
+                scenario_reply(json!({"state": "parked"}), json!({"count": 1, "total": 1, "entries": [{"id": "recipient-1"}]})),
+                scenario_reply(json!({"state": "ready"}), json!({"count": 0, "total": 0, "entries": []})),
+            ],
+            "reached": "signal",
+            "skipped": "defer",
+            "expected_call": ["fixture", "dispatch", {"recipient": "recipient-1"}],
+        }),
+    ]
+}
+
 #[test]
 fn every_bundled_pipeline_runs_the_same_on_both_engines() {
     let Some(fx) = Fixture::new() else { return };
@@ -665,6 +770,20 @@ fn every_bundled_pipeline_runs_the_same_on_both_engines() {
             }));
         }
     }
+    let bundled_runs = cases.len();
+    for mut case in scenarios() {
+        let name = case["definition"]["name"].as_str().unwrap().to_owned();
+        assert_only_fakes(&name, &case["definition"]);
+        let project = scratch.path().join(&name);
+        fs::create_dir(&project).unwrap();
+        case["project_path"] = json!(project);
+        case["inputs"] = json!({});
+        if case["reply"].is_null() {
+            case["reply"] = json!({"success": true});
+        }
+        shown.push(name);
+        cases.push(case);
+    }
 
     let native: Vec<Value> = cases.iter().map(|case| native(&fx, case)).collect();
     let python = python(&fx, &home, &cases);
@@ -674,13 +793,35 @@ fn every_bundled_pipeline_runs_the_same_on_both_engines() {
         .map(|(case, (native, python))| format!("{case}\n native {native}\n python {python}"))
         .collect();
     assert!(different.is_empty(), "{}", different.join("\n"));
-    println!(
-        "{} runs of bundled pipelines on each engine, two per pipeline",
-        cases.len()
-    );
-    for (case, run) in iter::zip(&shown, &native).step_by(2) {
+    println!("{bundled_runs} runs of bundled pipelines on each engine, two per pipeline");
+    println!("{} synthetic runs on each engine", cases.len() - bundled_runs);
+    for (case, run) in iter::zip(&shown[..bundled_runs], &native).step_by(2) {
         let status = ExecutionStatus::Completed.as_str();
         assert_eq!(run["status"], status, "{case}: {run}");
         assert_ne!(run["calls"], json!([]), "{case}: no step ran");
+    }
+    for (case, run) in iter::zip(&cases, &native).skip(bundled_runs) {
+        let name = &case["definition"]["name"];
+        assert_eq!(
+            run["status"],
+            ExecutionStatus::Completed.as_str(),
+            "{name}: {run}"
+        );
+        let steps = run["steps"].as_array().unwrap();
+        for (expected, status) in [("reached", "completed"), ("skipped", "skipped")] {
+            assert!(
+                steps
+                    .iter()
+                    .any(|step| step[0] == case[expected] && step[1] == status),
+                "{name}: expected {} to be {status}, saw {steps:?}",
+                case[expected],
+            );
+        }
+        if let Some(call) = case.get("expected_call") {
+            assert!(
+                run["calls"].as_array().unwrap().contains(call),
+                "{name}: {run}"
+            );
+        }
     }
 }
