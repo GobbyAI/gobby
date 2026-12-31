@@ -47,7 +47,8 @@ fn a_cold_native_evaluate_pipeline_makes_no_python_call() {
             Backend::Proxy,
         );
         let selected = vec![(ToolKey::new(SERVER, TOOL), Backend::Native)];
-        let fixture = Fixture::over(&hub, registry, selected, Arc::default(), true, None, true).await;
+        let fixture =
+            Fixture::over(&hub, registry, selected, Arc::default(), true, None, true).await;
         let arguments = json!({"name": PIPELINE});
         fixture.decide(allow(SERVER, TOOL, arguments.clone(), json!({})));
         let (status, result) = fixture.call(SERVER, TOOL, arguments, None).await;

@@ -15,7 +15,9 @@ use gobby_core::mcp::ToolFamily;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_pipelines::executions::ExecutionStore;
 use gobby_pipelines::executor::{ApprovalManager, BoxFuture, Executor, PipelineLoader};
-use gobby_pipelines::mcp::executions::{ExecutionToolPorts, MachineOwners, PipelineExecutionTools};
+use gobby_pipelines::mcp::executions::{
+    ExecutionControl, ExecutionToolPorts, MachineOwners, PipelineExecutionTools,
+};
 use gobby_pipelines::resolve::{discover, resolve};
 use gobby_pipelines::runs::{ChildRun, MachineOwner, RunControl, RunHost, RunPorts};
 use gobby_pipelines::store::{CreateDefinition, DefinitionSource, ListDefinitions, PipelineStore};
@@ -199,7 +201,7 @@ impl Rig {
             let family = PipelineExecutionTools::new(
                 ExecutionToolPorts {
                     pool: Arc::clone(&hub.pool),
-                    control: Arc::clone(&control),
+                    control: ExecutionControl::Ready(Arc::clone(&control)),
                     owners: Arc::new(Host),
                 },
                 discover(&rows, None),
