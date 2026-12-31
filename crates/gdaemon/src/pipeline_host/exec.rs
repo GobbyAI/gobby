@@ -91,3 +91,41 @@ fn spawn_failure(error: ChildError) -> ExecOutcome {
     };
     ExecOutcome::SpawnFailed(kind.into())
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use gobby_pipelines::executor::{ChildEnvironment, ChildWorkingDirectory};
+
+    #[tokio::test]
+    async fn high_volume_exec_keeps_only_the_head_of_each_stream() {
+        let runner = PipelineCommandRunner::new(Vec::new());
+        let result = runner
+            .run(ExecRequest {
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    concat!(
+                        "printf stdout && /usr/bin/head -c 1048576 /dev/zero && ",
+                        "printf stderr >&2 && /usr/bin/head -c 1048576 /dev/zero >&2"
+                    )
+                    .into(),
+                ],
+                timeout_seconds: 10.0,
+                environment: ChildEnvironment::Inherit,
+                working_directory: ChildWorkingDirectory::Inherit,
+            })
+            .await;
+        let ExecOutcome::Exited {
+            code: 0,
+            stdout,
+            stderr,
+        } = result
+        else {
+            panic!("high-volume child did not finish successfully: {result:?}");
+        };
+        assert_eq!((stdout.len(), stderr.len()), (64 * 1024, 64 * 1024));
+        assert!(stdout.starts_with(b"stdout"));
+        assert!(stderr.starts_with(b"stderr"));
+    }
+}
