@@ -579,17 +579,25 @@ async fn foreign_landing_merge_is_projected_after_tool() {
         owner: Read::Available(Some(FOREIGN_OWNER.to_string())),
         ..ReviewWorld::new()
     };
-    for lent in [ROOT, ""] {
-        let witnessed = deliver(
-            HookEventType::AfterTool,
-            Some(SESSION),
-            LANDING_MERGE,
-            &world,
-            Some(lent),
-            Map::new(),
-        )
-        .await;
-        assert_eq!(witnessed, seen(&[LANDING]), "project path {lent:?}");
+    // Through rtk it is the same merge; Python does not read that form (operator decision, #27661).
+    let through_rtk = format!("rtk -v {LANDING_MERGE}");
+    for command in [LANDING_MERGE, &through_rtk] {
+        for lent in [ROOT, ""] {
+            let witnessed = deliver(
+                HookEventType::AfterTool,
+                Some(SESSION),
+                command,
+                &world,
+                Some(lent),
+                Map::new(),
+            )
+            .await;
+            assert_eq!(
+                witnessed,
+                seen(&[LANDING]),
+                "{command}, project path {lent:?}"
+            );
+        }
     }
 }
 
