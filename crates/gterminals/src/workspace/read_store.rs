@@ -123,7 +123,21 @@ impl WorkspaceReadStore {
     pub async fn list_nodes(&self, node: Option<&str>) -> Result<Value, WorkspaceOpError> {
         let node = node.filter(|node| !node.is_empty());
         let selected = match node {
-            Some(node) => Some(self.resolve_node(Some(node), false).await?.id),
+            Some(node) => {
+                let needle = node.trim();
+                let numeric =
+                    !needle.is_empty() && needle.bytes().all(|byte| byte.is_ascii_digit());
+                let id = if needle.is_empty() {
+                    Some(self.machine)
+                } else if numeric {
+                    None
+                } else {
+                    needle.parse::<Uuid>().ok()
+                };
+                let reference = if numeric { needle.parse().ok() } else { None };
+                let name = (id.is_none() && !numeric).then_some(needle);
+                Some(self.find_node(needle, id, reference, name, false).await?.id)
+            }
             None => None,
         };
         self.pool
@@ -227,6 +241,17 @@ impl WorkspaceReadStore {
         };
         let reference = node.parse::<i32>().ok();
         let name = (id.is_none() && reference.is_none()).then_some(node);
+        self.find_node(node, id, reference, name, confined).await
+    }
+
+    async fn find_node(
+        &self,
+        node: &str,
+        id: Option<Uuid>,
+        reference: Option<i32>,
+        name: Option<&str>,
+        confined: bool,
+    ) -> Result<Node, WorkspaceOpError> {
         self.pool
             .transaction_with_local(Some(STATEMENT_LIMIT), None, async |tx| {
                 let nodes = tx
