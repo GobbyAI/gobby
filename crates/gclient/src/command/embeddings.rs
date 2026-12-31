@@ -134,16 +134,13 @@ async fn doctor(context: &OperatorContext) -> Result<OperatorOutput, OperatorOut
         .to_str()
         .ok_or_else(|| failure("The Gobby home path is not valid Unicode."))?;
     let daemon = context.gdaemon().map_err(OperatorOutput::from_error)?;
-    // The read-only one-shot owns the report and inherits stderr through the shared runner.
-    let reply = daemon
-        .read(["embeddings-doctor"], &[("GOBBY_HOME", home)])
+    // The read-only one-shot writes the complete report and diagnostic streams.
+    let exit = daemon
+        .run(["embeddings-doctor"], &[("GOBBY_HOME", home)])
         .await
         .map_err(OperatorOutput::from_error)?;
-    let stdout = String::from_utf8(reply.stdout)
-        .map_err(|_| failure("Embedding doctor returned invalid output."))?;
     Ok(OperatorOutput {
-        exit: reply.exit,
-        stdout,
+        exit,
         ..OperatorOutput::default()
     })
 }
@@ -207,7 +204,8 @@ fn render_switch(reply: OperatorReply) -> Result<OperatorOutput, OperatorOutput>
 
     match reply.body {
         Some(Value::String(text)) => Ok(plain_output(&text)),
-        Some(body) => {
+        Some(mut body) => {
+            body.sort_all_objects();
             let mut output =
                 OperatorOutput::json(&body).map_err(|error| failure(&error.message))?;
             output.exit = i32::from(body.get("status").and_then(Value::as_str) == Some("failed"));
