@@ -28,6 +28,7 @@ mod attach;
 #[cfg(test)]
 mod deadlines;
 mod notifications;
+mod passive_metadata;
 #[cfg(all(test, unix))]
 mod prepared_launch_tests;
 mod process_launch;
@@ -35,6 +36,7 @@ mod rpc;
 mod run;
 mod sandbox_authority;
 
+pub use passive_metadata::CodexThreadMetadata;
 pub use run::CodexRun;
 pub use sandbox_authority::CodexSandboxAuthority;
 

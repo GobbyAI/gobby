@@ -1,14 +1,19 @@
 //! Join the real P3 window binding to controlled process and passive-read evidence.
 
 use chrono::{DateTime, Utc};
+use gobby_core::route_family::BoxFut;
+use gobby_ingress::sessions::cli_claim::create_time_matches;
 
 use super::{
     BOUND, CLI, CLI_START, EPOCH, HOST_PID, MACHINE, SESSION, Scene, Seat, TERMINAL, Uuid,
     with_scene,
 };
 use crate::codex_thread_hosts::{ThreadHost, ThreadHosts};
+use crate::codex_window_code::HostWindows;
 use crate::session_liveness::codex_shared::{
-    CodexThreadSeatLookup, CodexThreadState, CodexWorkerEvidence,
+    CodexConnectionGeneration, CodexThreadSeatLookup, CodexThreadSeatRead, CodexThreadState,
+    CodexWorkerEvidence, ProviderRead,
+    binding::{ReadAuthority, SeatKey, read_joined},
 };
 
 const THREAD: &str = "thread";
@@ -57,32 +62,53 @@ impl ReadEvidence {
     }
 }
 
-// Tests-first entry point. The GREEN replaces this with the real joined reader.
-async fn joined_read(_scene: &Scene, evidence: ReadEvidence) -> CodexThreadSeatLookup {
-    let ReadEvidence {
-        caller,
-        worker_birth,
-        tui_birth,
-        host_windows,
-        connection_worker,
-        connection_generation,
-        read_generation,
-        read_thread,
-        ephemeral,
-    } = evidence;
-    let _ = std::future::ready((
-        caller,
-        worker_birth,
-        tui_birth,
-        host_windows,
-        connection_worker,
-        connection_generation,
-        read_generation,
-        read_thread,
-        ephemeral,
-    ))
-    .await;
-    CodexThreadSeatLookup::Unknown
+struct FixtureWindows(Vec<Seat>);
+
+impl HostWindows for FixtureWindows {
+    fn windows(&self, host_pid: u32) -> BoxFut<'_, Option<Vec<Seat>>> {
+        Box::pin(async move { (host_pid == WORKER.pid).then(|| self.0.clone()) })
+    }
+}
+
+async fn joined_read(scene: &Scene, evidence: ReadEvidence) -> CodexThreadSeatLookup {
+    let authority = match evidence.caller {
+        Caller::Disabled => ReadAuthority::Disabled,
+        Caller::Independent => ReadAuthority::Independent,
+        Caller::Passive => ReadAuthority::Passive {
+            worker: evidence.connection_worker,
+            generation: CodexConnectionGeneration(evidence.connection_generation),
+        },
+    };
+    read_joined(
+        &scene.fixture.pool,
+        SeatKey {
+            machine: MACHINE,
+            session: SESSION,
+        },
+        authority,
+        CodexThreadSeatRead::Observe,
+        |seat| {
+            let birth = match seat.pid {
+                pid if pid == WORKER.pid => evidence.worker_birth,
+                pid if pid == TUI.pid => evidence.tui_birth,
+                _ => None,
+            };
+            birth.is_some_and(|birth| create_time_matches(birth, seat.create_time))
+        },
+        &FixtureWindows(evidence.host_windows),
+        async |thread_id, _| {
+            assert!(matches!(evidence.caller, Caller::Passive));
+            assert_eq!(thread_id, THREAD);
+            Some(ProviderRead {
+                generation: CodexConnectionGeneration(evidence.read_generation),
+                thread_id: evidence.read_thread.to_owned(),
+                ephemeral: evidence.ephemeral,
+                state: CodexThreadState::Idle,
+            })
+        },
+    )
+    .await
+    .expect("joined reader queries must succeed")
 }
 
 async fn prove_window(scene: &Scene) -> anyhow::Result<()> {
