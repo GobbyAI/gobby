@@ -16,6 +16,7 @@ pub mod natives;
 pub(crate) mod owners;
 pub(crate) mod readiness;
 pub mod registry;
+pub(crate) mod run_endings;
 pub(crate) mod run_lease;
 pub mod run_recovery;
 pub mod runtime_rotation;

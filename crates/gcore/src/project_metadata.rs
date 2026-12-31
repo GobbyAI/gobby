@@ -109,7 +109,6 @@ impl MetadataGuard {
     }
 
     /// Reads the held marker's raw bytes with a byte limit, whether or not they parse.
-    #[cfg(unix)]
     pub fn read_raw_bounded(&self, max_bytes: u64) -> Result<Option<Vec<u8>>, MetadataRefusal> {
         platform::read_metadata_bounded(&self.dir, max_bytes)
     }
@@ -202,6 +201,21 @@ pub fn read(project_root: &Path, remaining: Duration) -> Result<Option<Metadata>
     match Opened::open(project_root)? {
         Opened::Absent => Ok(None),
         Opened::Present(gobby_dir, dir) => lock_opened(gobby_dir, dir, deadline)?.read(),
+    }
+}
+
+/// Snapshot committed metadata bytes and release the source guard before returning.
+pub fn read_raw_bounded(
+    project_root: &Path,
+    remaining: Duration,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, MetadataRefusal> {
+    let deadline = lock_deadline(Instant::now(), remaining);
+    match Opened::open(project_root)? {
+        Opened::Absent => Ok(None),
+        Opened::Present(gobby_dir, dir) => {
+            lock_opened(gobby_dir, dir, deadline)?.read_raw_bounded(max_bytes)
+        }
     }
 }
 

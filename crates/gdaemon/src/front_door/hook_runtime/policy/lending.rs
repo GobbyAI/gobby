@@ -184,7 +184,7 @@ impl RuleDriver for LendingDriver {
                 (
                     HookEventType::SessionEnd | HookEventType::AfterAgent | HookEventType::Stop,
                     false,
-                ) => {
+                ) if !input.event.agy_turn_continues() => {
                     self.pending.clear(scope);
                     None
                 }

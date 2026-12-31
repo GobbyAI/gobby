@@ -18,6 +18,7 @@ use super::BUNDLED_TAG;
 use super::revisions::pool_database_error;
 use super::rule_store::{self, Publication, RegexExtractor};
 use super::rule_sweep;
+use super::store_handle::StoreHandle;
 
 pub use super::revisions::touch_revision_in_pool;
 pub use super::rule_store::{
@@ -65,11 +66,37 @@ pub async fn sync_embedded_rules(pool: &Pool) -> RuleSyncReport {
     sync_embedded_rules_with_extractor(pool, |_| Vec::new()).await
 }
 
-pub(super) async fn sync_embedded_rules_with_extractor(
+/// [`sync_embedded_rules`] with the caller's regex extractor.
+pub async fn sync_embedded_rules_with_extractor(
     pool: &Pool,
     extract: RegexExtractor,
 ) -> RuleSyncReport {
     let mut report = RuleSyncReport::default();
+    let files = embedded_rule_files(&mut report);
+    sync_scan(pool, embedded_scan(&files), report, extract).await
+}
+
+/// Publishes the embedded rules through `store` and leaves the disposition migration to the
+/// caller, because it runs on a connection of its own.
+pub(super) async fn sync_embedded_rules_in(
+    store: StoreHandle<'_, '_>,
+    extract: RegexExtractor,
+) -> RuleSyncReport {
+    let mut report = RuleSyncReport::default();
+    let files = embedded_rule_files(&mut report);
+    sync_rules(store, embedded_scan(&files), report, extract).await
+}
+
+fn embedded_scan<'a>(files: &'a [RuleFile<'a>]) -> RuleScan<'a> {
+    RuleScan {
+        files,
+        tag: BUNDLED_TAG,
+        project_id: None,
+        authoritative: true,
+    }
+}
+
+fn embedded_rule_files(report: &mut RuleSyncReport) -> Vec<RuleFile<'static>> {
     let mut files = Vec::new();
     for (relative_path, bytes) in bundled_rule_files(BUNDLED.under(RULES_ROOT)) {
         match std::str::from_utf8(bytes) {
@@ -84,18 +111,7 @@ pub(super) async fn sync_embedded_rules_with_extractor(
             )),
         }
     }
-    sync_scan(
-        pool,
-        RuleScan {
-            files: &files,
-            tag: BUNDLED_TAG,
-            project_id: None,
-            authoritative: true,
-        },
-        report,
-        extract,
-    )
-    .await
+    files
 }
 
 /// Publish an enumerated set and merge the disposition sweep into its report.
@@ -120,25 +136,31 @@ async fn sync_scan(
 ) -> RuleSyncReport {
     FenceCapture::current()
         .unwrap_or_else(|| pool.capture_fence())
-        .scope(sync_rules(pool, scan, report, extract))
+        .scope(async {
+            let mut report = sync_rules(StoreHandle::Pool(pool), scan, report, extract).await;
+            let disposition = migrate_rule_delivery_dispositions(pool).await;
+            report.disposition_updated = disposition.updated;
+            report.errors.extend(disposition.errors);
+            report
+        })
         .await
 }
 
 async fn sync_rules(
-    pool: &Pool,
+    store: StoreHandle<'_, '_>,
     scan: RuleScan<'_>,
     mut report: RuleSyncReport,
     extract: RegexExtractor,
 ) -> RuleSyncReport {
     let mut on_disk = HashSet::new();
     for file in scan.files {
-        sync_file(pool, file, scan.tag, &mut report, &mut on_disk, extract).await;
+        sync_file(store, file, scan.tag, &mut report, &mut on_disk, extract).await;
     }
     if scan.authoritative
         && !scan.files.is_empty()
         && report.errors.is_empty()
         && let Err(error) = rule_store::retire_missing(
-            pool,
+            store,
             &on_disk,
             scan.tag,
             scan.project_id,
@@ -151,9 +173,6 @@ async fn sync_rules(
             pool_database_error(error)
         ));
     }
-    let disposition = migrate_rule_delivery_dispositions(pool).await;
-    report.disposition_updated = disposition.updated;
-    report.errors.extend(disposition.errors);
     report
 }
 
@@ -260,7 +279,7 @@ fn template_body(
 }
 
 async fn sync_file(
-    pool: &Pool,
+    store: StoreHandle<'_, '_>,
     file: &RuleFile<'_>,
     tag: &str,
     report: &mut RuleSyncReport,
@@ -343,7 +362,7 @@ async fn sync_file(
             .and_then(Value::as_bool)
             == Some(true);
         let published = async {
-            let collision = rule_store::bundled_collision(pool, name, tag)
+            let collision = rule_store::bundled_collision(store, name, tag)
                 .await
                 .map_err(pool_database_error)?;
             if collision && !requested_override {
@@ -357,7 +376,7 @@ async fn sync_file(
                 sync_tag: tag,
                 override_bundled: collision && requested_override,
             };
-            rule_store::publish(pool, rule, extract)
+            rule_store::publish(store, rule, extract)
                 .await
                 .map_err(PublishError::message)
         }

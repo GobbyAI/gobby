@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::{Map, Value};
 use tokio_postgres::Row;
 
@@ -12,6 +12,7 @@ use crate::sync::BUNDLED_TAG;
 use crate::sync::python_value::{value_repr, values_equal};
 use crate::sync::revisions::{database_error, touch_revision_in_pool};
 use crate::sync::rule_store::{PublishError, RegexExtractor, validate_regex_cap};
+use crate::sync::store_handle::StoreHandle;
 
 const AGENTS: &str = "agents";
 const STEPS: &str = "agent_step_workflows";
@@ -205,15 +206,14 @@ pub async fn lock_agent_definition_names<'a>(
 }
 
 pub(crate) async fn publish(
-    pool: &Pool,
+    store: StoreHandle<'_, '_>,
     template: Template<'_>,
     definition: &Value,
     extract: RegexExtractor,
 ) -> Result<Publication, StoreError> {
-    pool.transaction(None, async move |txn| {
-        reconcile(txn, template, definition, extract).await
-    })
-    .await
+    store
+        .transaction(async move |txn| reconcile(txn, template, definition, extract).await)
+        .await
 }
 
 async fn reconcile(
@@ -370,10 +370,11 @@ pub(crate) async fn write_child(
 }
 
 pub(crate) async fn retire_missing(
-    pool: &Pool,
+    store: StoreHandle<'_, '_>,
     on_disk: &HashSet<String>,
 ) -> Result<usize, StoreError> {
-    pool.transaction(None, async |txn| retire_locked(txn, on_disk).await)
+    store
+        .transaction(async |txn| retire_locked(txn, on_disk).await)
         .await
 }
 

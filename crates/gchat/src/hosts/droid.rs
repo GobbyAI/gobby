@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use gobby_core::route_family::BoxFut;
 use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use super::connect_task::{ConnectCancel, ConnectTask};
@@ -31,6 +32,7 @@ pub(super) struct Host {
 struct Slot {
     state: AsyncMutex<Session>,
     cancel: ConnectCancel,
+    serving_stop: ConnectCancel,
 }
 
 impl Slot {
@@ -49,6 +51,28 @@ struct Session {
 }
 
 impl Host {
+    async fn retire(
+        &self,
+        target: &TurnIdentity,
+        deadline: Option<Instant>,
+    ) -> Result<StopOutcome, String> {
+        let Some(session) = self.session(target) else {
+            return Ok(StopOutcome::AlreadyGone);
+        };
+        if deadline.is_some() {
+            session.serving_stop.cancel();
+        }
+        session.cancel.cancel();
+        let mut state = session.lock().await;
+        state
+            .collect_abandoned_connect()
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        state.close(deadline).await.map_err(|_| UNAVAILABLE)?;
+        self.forget(target, &session)?;
+        Ok(StopOutcome::Stopped)
+    }
+
     #[cfg(test)]
     fn fixture(
         program: std::path::PathBuf,
@@ -99,7 +123,7 @@ impl Session {
         if self.connection.as_mut().is_some_and(Connection::can_reuse) {
             return Ok(());
         }
-        self.close().await?;
+        self.close(None).await?;
         let (connector, launch, target, signal) = (
             connector.clone(),
             self.launch.clone(),
@@ -122,7 +146,7 @@ impl Session {
             result = connection.initialize(&self.launch, self.resume.as_deref(), self.model.as_deref()) => result,
         };
         if let Err(error) = initialized {
-            let _ = self.close().await;
+            let _ = self.close(None).await;
             return Err(error);
         }
         if cancel.is_cancelled() {
@@ -146,9 +170,9 @@ impl Session {
         Ok(())
     }
 
-    async fn close(&mut self) -> Result<(), TurnStreamError> {
+    async fn close(&mut self, deadline: Option<Instant>) -> Result<(), TurnStreamError> {
         if let Some(connection) = self.connection.as_mut() {
-            connection.shutdown().await?;
+            connection.shutdown(deadline).await?;
             self.connection = None;
         }
         Ok(())
@@ -243,6 +267,7 @@ impl ProviderHost for Host {
                     persona_due: true,
                 }),
                 cancel: ConnectCancel::new(),
+                serving_stop: ConnectCancel::new(),
             });
             {
                 use std::collections::hash_map::Entry;
@@ -283,6 +308,7 @@ impl ProviderHost for Host {
                 .session(&request.target)
                 .ok_or(TurnStreamError::Internal)?;
             let cancel = session.cancel.clone();
+            let serving_stop = session.serving_stop.clone();
             let mut session = session.lock().await;
             session.attach(connector, &request.target, &cancel).await?;
             let prompt = session.prompt(request);
@@ -293,7 +319,7 @@ impl ProviderHost for Host {
                 ..
             } = &mut *session;
             let connection = connection.as_mut().ok_or(TurnStreamError::Internal)?;
-            let result = async {
+            let stream = async {
                 let id = connection.next_id("message");
                 connection.active = true;
                 connection
@@ -317,10 +343,14 @@ impl ProviderHost for Host {
                     &callbacks,
                 )
                 .await
-            }
-            .await;
+            };
+            let result = tokio::select! {
+                biased;
+                () = serving_stop.cancelled() => return Err(TurnStreamError::Connection),
+                result = stream => result,
+            };
             if result.is_err() {
-                let _ = session.close().await;
+                let _ = session.close(None).await;
             }
             result
         })
@@ -336,7 +366,7 @@ impl ProviderHost for Host {
                 && (connection.retiring
                     || (connection.active && stream::interrupt(connection).await.is_err()))
             {
-                session.close().await.map_err(|_| UNAVAILABLE)?;
+                session.close(None).await.map_err(|_| UNAVAILABLE)?;
             }
             Ok(())
         })
@@ -360,7 +390,7 @@ impl ProviderHost for Host {
             }) {
                 return Ok(());
             }
-            session.close().await.map_err(|_| UNAVAILABLE)?;
+            session.close(None).await.map_err(|_| UNAVAILABLE)?;
             let old_model = session.model.replace(model.into());
             if session.attach(connector, target, &cancel).await.is_err() {
                 session.model = old_model;
@@ -371,19 +401,18 @@ impl ProviderHost for Host {
     }
 
     fn stop<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
+        Box::pin(self.retire(target, None))
+    }
+
+    fn stop_serving<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<StopOutcome, String>> {
         Box::pin(async move {
-            let Some(session) = self.session(target) else {
-                return Ok(StopOutcome::AlreadyGone);
-            };
-            session.cancel.cancel();
-            let mut state = session.lock().await;
-            state
-                .collect_abandoned_connect()
+            timeout_at(deadline, self.retire(target, Some(deadline)))
                 .await
-                .map_err(|_| UNAVAILABLE)?;
-            state.close().await.map_err(|_| UNAVAILABLE)?;
-            self.forget(target, &session)?;
-            Ok(StopOutcome::Stopped)
+                .map_err(|_| UNAVAILABLE.to_string())?
         })
     }
 }

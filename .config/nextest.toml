@@ -23,7 +23,7 @@ filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | bi
 setup = 'gcore-child-fixtures'
 
 [[profile.default.scripts]]
-filter = 'package(gobby-chat) & (test(hosts::acp::tests::) | test(hosts::tests::acp::) | test(acp_lifecycle::storage::tests::native::))'
+filter = 'package(gobby-chat) & (test(hosts::acp::tests::) | test(hosts::tests::acp::) | test(acp_lifecycle::storage::tests::native::) | test(hosts::claude::tests::) | test(hosts::codex::implementation::tests::))'
 setup = 'gcore-child-fixtures'
 
 [[profile.default.scripts]]
@@ -84,6 +84,7 @@ gdaemon-lease = { max-threads = 1 }
 gdaemon-native-ws = { max-threads = 1 }
 harness-full-daemon = { max-threads = 1 }
 recovery-crash-points = { max-threads = 4 }
+memory-api-key-replay = { max-threads = 4 }
 falkor-store = { max-threads = 1 }
 
 [[profile.default.overrides]]
@@ -217,6 +218,11 @@ slow-timeout = { period = "120s", terminate-after = 3 }
 # replace took 7,945 s in one slot. No higher count has been measured.
 filter = 'package(gobby-daemon) & binary(suite) & test(/^recovery_crash_points::rust_leg_/)'
 test-group = 'recovery-crash-points'
+
+[[profile.default.overrides]]
+# These four workerless rows use separate databases, ports, and recorder stores.
+filter = 'package(gobby-daemon) & binary(suite) & test(/^memory_native::workerless_hub_api_key_mcp(_global|_reindex|_stats)?$/)'
+test-group = 'memory-api-key-replay'
 
 [[profile.default.overrides]]
 # Full-daemon and loopback tests each start gdaemon and a Python worker on their

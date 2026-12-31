@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
-use gobby_core::git_child::GitExit;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::session_variables::{SessionVariableMutation, SessionVariableTransfer, mutate_in};
@@ -33,6 +32,7 @@ pub(crate) use ledger::{checkout_task, edit_call_key};
 
 mod claim;
 mod diagnostic;
+mod history;
 mod ledger;
 #[cfg(test)]
 pub(crate) mod pause;
@@ -360,13 +360,14 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
         event: &HookEvent,
         is_canonical_edit: bool,
     ) -> (CreditReason, anyhow::Result<()>) {
-        if let Err(error) = self
+        let variables = match self
             .pool
-            .read_snapshot(async |tx| admitted_workspace(tx, scope, event, false).await)
+            .read_snapshot(async |tx| credit_variables(tx, scope, event).await)
             .await
         {
-            return (CreditReason::ProofUnavailable, Err(error));
-        }
+            Ok(variables) => variables,
+            Err(error) => return (CreditReason::ProofUnavailable, Err(error)),
+        };
         let reads = self.reads(scope);
         let (targets, unavailable) = self.targets(&reads, scope, event, is_canonical_edit).await;
         if targets.is_empty() {
@@ -381,6 +382,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
         if structured && let Some(cutoff) = self.structured_cutoff {
             scope.deadline = scope.deadline.min(cutoff);
         }
+        let reads = self.reads(scope);
         let edited_at = ledger::epoch(event.timestamp);
         let claim_wait = if structured {
             self.structured_claim_wait
@@ -394,6 +396,22 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
         // A shell retry records matching content unclaimed without reading a task row.
         let first = Mutex::new(BTreeMap::<String, EditSnapshot>::new());
         let attempt = async |rerun: Option<&BTreeMap<String, EditSnapshot>>| {
+            let refreshed;
+            let history = if structured || rerun.is_none() {
+                let variables = if rerun.is_some() {
+                    refreshed = self
+                        .pool
+                        .read_snapshot(async |tx| credit_variables(tx, scope, event).await)
+                        .await
+                        .map_err(CreditRejection::Proof)?;
+                    &refreshed
+                } else {
+                    &variables
+                };
+                history::snapshot(&reads, &targets, variables, event, structured, edited_at).await
+            } else {
+                BTreeMap::new()
+            };
             self.pool.transaction_until(scope.deadline.into(), Some(&lock), async |tx| -> anyhow::Result<CreditReason> {
                 admitted_workspace(tx, scope, event, true).await.map_err(CreditRejection::Proof)?;
                 let variables = full_layered_variables(tx, scope.session).await?;
@@ -415,16 +433,6 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                         Some(task) if claim_is_current(tx, scope.session, scope.project, task).await? => Some(task),
                         _ => None,
                     };
-                    let mut eligible = Vec::new();
-                    if let Some(task) = task {
-                        for path in &paths {
-                            if ledger::already_attributed(&variables, task, root, path)
-                                || !committed_after(&reads, root, path, edited_at).await
-                            {
-                                eligible.push(path.clone());
-                            }
-                        }
-                    }
                     // Read the content while the same session-variable lock used for persistence is held.
                     let requested = paths.iter().cloned().collect();
                     let mut digests = reads.file_fingerprints(root, &requested).await.into_iter().filter_map(|(path, digest)| {
@@ -437,6 +445,18 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                             }
                         }
                     }).collect::<Map<_, _>>();
+                    let mut eligible = Vec::new();
+                    if let Some(task) = task {
+                        let snapshot = history.get(root).filter(|snapshot| {
+                            snapshot.started == started && snapshot.task.as_deref() == Some(task)
+                        });
+                        eligible.extend(paths.iter().filter(|path| {
+                            ledger::already_attributed(&variables, task, root, path)
+                                || snapshot.is_some_and(|snapshot| {
+                                    snapshot.digests.get(*path).is_some_and(|before| digests.get(*path) == Some(before))
+                                })
+                        }).cloned());
+                    }
                     match rerun {
                         None => {
                             first.lock().unwrap_or_else(PoisonError::into_inner).insert(root.clone(), EditSnapshot {
@@ -662,6 +682,15 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
 
 fn sequencer_refusal() -> EditReservationError {
     EditReservationError::Refused(SEQUENCER_REFUSAL.into())
+}
+
+async fn credit_variables(
+    tx: &Transaction<'_>,
+    scope: HookEditScope,
+    event: &HookEvent,
+) -> anyhow::Result<Map<String, Value>> {
+    admitted_workspace(tx, scope, event, false).await?;
+    Ok(full_layered_variables(tx, scope.session).await?)
 }
 
 async fn admitted_workspace(
@@ -911,25 +940,6 @@ async fn mark_had_edits(tx: &Transaction<'_>, session: Uuid, project: Uuid) -> a
     )
     .await?;
     Ok(())
-}
-
-async fn committed_after(reads: &dyn FactReads, root: &str, path: &str, event_time: f64) -> bool {
-    let args = [
-        "--literal-pathspecs",
-        "log",
-        "-1",
-        "--format=%ct",
-        "--",
-        path,
-    ];
-    let Ok(result) = reads.git(root, &args, GIT_BUDGET).await else {
-        return false;
-    };
-    result.status == GitExit::Code(0)
-        && std::str::from_utf8(&result.stdout)
-            .ok()
-            .and_then(|timestamp| timestamp.trim().parse::<f64>().ok())
-            .is_some_and(|timestamp| timestamp > event_time)
 }
 
 #[cfg(test)]
