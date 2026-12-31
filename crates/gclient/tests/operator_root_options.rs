@@ -65,6 +65,15 @@ impl Gobby {
             .write_all(yaml.as_bytes())
             .expect("write bootstrap fixture");
     }
+
+    #[cfg(unix)]
+    fn claim_mock_listener(&self) -> gobby_core::pid_file::PidFileClaim {
+        use gobby_core::pid_file::{claim_pid_file, Role};
+
+        claim_pid_file(&self.home.path().join("state/gobby.pid"), Role::Daemon)
+            .expect("claim fixture daemon PID file")
+            .expect("fixture daemon PID file available")
+    }
 }
 
 fn program(home: &TempDir) -> std::path::PathBuf {
@@ -279,6 +288,7 @@ async fn root_config_routes_health_to_the_selected_daemon() {
         "state/selection.yaml",
         &format!("daemon_url: {}\n", selected.url()),
     );
+    let _claim = gobby.claim_mock_listener();
     default.enqueue("GET", "/api/health", 200, json!({"status": "degraded"}));
     selected.enqueue("GET", "/api/health", 200, json!({"status": "ok"}));
 
@@ -308,7 +318,12 @@ async fn root_config_preserves_endpoint_override_precedence() {
     let daemon = MockDaemon::start("").await;
     daemon.allow_anonymous_health();
     daemon.enqueue("GET", "/api/health", 200, json!({"status": "ok"}));
+    gobby.write_bootstrap(
+        "state/bootstrap.yaml",
+        &format!("daemon_url: {}\n", daemon.url()),
+    );
     gobby.write_bootstrap("invalid.yaml", "daemon_url: [invalid]\n");
+    let _claim = gobby.claim_mock_listener();
     let args = ["--config", "invalid.yaml", "health"];
 
     assert_eq!(
@@ -351,6 +366,7 @@ async fn root_config_routes_operator_reads() {
         "selection.yaml",
         &format!("daemon_url: {}\n", selected.url()),
     );
+    let _claim = gobby.claim_mock_listener();
 
     // The local fixtures return 401 without a credential. The response must stay the same
     // when changing only the bootstrap path, and each invocation must reach its own listener.
@@ -439,13 +455,15 @@ fn root_config_reaches_install_settings_before_writing_hooks() {
         &daemon,
         "#!/bin/sh\n\
          [ \"$#\" -eq 1 ] && [ \"$1\" = provider-hook-settings ] || exit 97\n\
-         /bin/cat \"${GOBBY_BOOTSTRAP_PATH:-$GOBBY_HOME/bootstrap.yaml}\" >&2\n\
+         IFS= read -r line < \"${GOBBY_BOOTSTRAP_PATH:-$GOBBY_HOME/bootstrap.yaml}\" || exit 98\n\
+         printf '%s\\n' \"$line\" > \"$GOBBY_HOME/provider-hook-settings-read\"\n\
          exit 1\n",
     )
     .expect("write the refusing one-shot fixture");
     std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700))
         .expect("make the one-shot fixture executable");
     let env = [("GOBBY_NATIVE_BIN_DIR", bin.to_str().expect("fixture path"))];
+    let selection = gobby.home.path().join("state/provider-hook-settings-read");
 
     for (args, port) in [
         (&["install", "codex", "--no-interactive"][..], 12345),
@@ -462,9 +480,10 @@ fn root_config_reaches_install_settings_before_writing_hooks() {
     ] {
         let (exit, stdout, stderr) = gobby.run_with_env(args, &env);
         assert_eq!((exit, stdout.as_str()), (1, ""), "{args:?}");
+        assert_eq!(stderr, "Error: Could not load provider hook settings.\n");
         assert_eq!(
-            stderr,
-            format!("daemon_port: {port}\nError: Could not load provider hook settings.\n")
+            std::fs::read_to_string(&selection).expect("child read the selected bootstrap"),
+            format!("daemon_port: {port}\n"),
         );
     }
     assert!(!gobby.home.path().join(".codex").exists());
