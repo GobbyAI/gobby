@@ -61,6 +61,13 @@ mod v1b_ui;
 #[path = "v1b_init.rs"]
 mod v1b_init;
 
+#[path = "v1b_install.rs"]
+mod v1b_install;
+
+#[cfg(unix)]
+#[path = "v1b_install_ocr.rs"]
+mod v1b_install_ocr;
+
 #[path = "v1b_sync.rs"]
 mod v1b_sync;
 
