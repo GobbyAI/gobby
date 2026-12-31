@@ -3,6 +3,7 @@
 use super::*;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::UnregisterServices;
 use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::mcp::routing::{Backend, BackendTable};
@@ -21,6 +22,7 @@ fn replay(tool: &str) -> anyhow::Result<usize> {
     let cases: Vec<Case> = serde_json::from_str(include_str!("agent_mutation_recording.json"))?;
     let selected: Vec<_> = cases.into_iter().filter(|case| case.tool == tool).collect();
     let case_count = selected.len();
+    let needs_write_fence = tool == "unregister_agent";
     let completions = Arc::new(RecordingCompletion::default());
     let recorded = Arc::clone(&completions);
     fixture_with(
@@ -37,6 +39,21 @@ fn replay(tool: &str) -> anyhow::Result<usize> {
             });
         },
         async move |pool, registry, _| {
+            if needs_write_fence {
+                let deployment = "agent-mutation-replay";
+                pool.get()
+                    .await
+                    .expect("connect to fixture database")
+                    .execute(
+                        "INSERT INTO deployment_runtime
+                         (deployment_token, fencing_epoch, grant_signing_secret)
+                         VALUES ($1, 1, 'synthetic')",
+                        &[&deployment],
+                    )
+                    .await
+                    .expect("seed fixture write fence");
+                pool.rebind_fence(WriteFence::new(deployment, 1));
+            }
             let routing = BackendTable::compiled_default(&registry);
             for case in selected {
                 assert_eq!(routing.backend("gobby-agents", &case.tool), Backend::Proxy);
