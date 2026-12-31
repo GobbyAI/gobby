@@ -11,7 +11,7 @@ use super::local_backup::{backup_path, error, project_id};
 
 const CLICK: Click<'_> = Click {
     command: "memory backup",
-    usage: "Usage: gobby memory backup [OPTIONS]",
+    usage: "Usage: gobby memory backup [OPTIONS]\n",
 };
 
 const HELP: &str = concat!(
