@@ -199,7 +199,7 @@ impl Fixture {
         let checkout = self.checkout(OWNER);
         self.pool
             .transaction(None, async |txn| {
-                LaneShellLedger.claimed_paths(txn, checkout).await
+                LaneShellLedger.claimed_paths(txn, checkout, None).await
             })
             .await
     }

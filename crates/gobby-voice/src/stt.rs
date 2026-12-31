@@ -107,6 +107,17 @@ pub trait SttEngine: Send + Sync {
     /// Check runtime availability without spawning a child or accessing model files or the network.
     fn is_available(&self) -> bool;
 
+    /// Load the configured model without requiring a recorded utterance.
+    fn warm_model<'a>(
+        &'a self,
+        _settings: WhisperSettings<'a>,
+    ) -> BoxFut<'a, Result<(), SttError>> {
+        Box::pin(async { Err(SttError::Unavailable) })
+    }
+
+    /// Evict the idle model while retaining the engine for future requests.
+    fn unload_model(&self) {}
+
     /// Decode the request audio and perform its requested speech-to-text task.
     fn transcribe<'a>(
         &'a self,
@@ -247,6 +258,27 @@ impl WhisperInference {
         });
         Ok(cache)
     }
+
+    async fn load(
+        &self,
+        settings: WhisperSettings<'_>,
+        deadline: Instant,
+    ) -> Result<Arc<NativeWhisper>, SttError> {
+        self.cache(settings)?
+            .initialize_fetching_native(
+                deadline.into(),
+                settings.use_gpu,
+                settings.model.to_owned(),
+            )
+            .await
+            .map_err(|_| {
+                if tokio::time::Instant::now() >= deadline.into() {
+                    SttError::Timeout
+                } else {
+                    SttError::Unavailable
+                }
+            })
+    }
 }
 
 const PCM_SAMPLE_BYTES: usize = size_of::<i16>();
@@ -282,6 +314,36 @@ impl SttEngine for WhisperReadiness {
 
     fn is_available(&self) -> bool {
         self.ffmpeg().is_some()
+    }
+
+    fn warm_model<'a>(&'a self, settings: WhisperSettings<'a>) -> BoxFut<'a, Result<(), SttError>> {
+        Box::pin(async move {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let native = self.native.as_ref().ok_or(SttError::Unavailable)?;
+                let deadline = Instant::now()
+                    .checked_add(DownloadLimits::default().timeout)
+                    .ok_or(SttError::Timeout)?;
+                native.load(settings, deadline).await.map(|_| ())
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                let _ = settings;
+                Err(SttError::Unavailable)
+            }
+        })
+    }
+
+    fn unload_model(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(native) = &self.native {
+            let retired = native
+                .selected
+                .lock()
+                .ok()
+                .and_then(|mut selected| selected.take());
+            drop(retired);
+        }
     }
 
     fn transcribe<'a>(
@@ -330,21 +392,7 @@ impl SttEngine for WhisperReadiness {
             let ffmpeg = self.ffmpeg().ok_or(SttError::Unavailable)?;
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let loaded = if let Some(native) = &self.native {
-                let engine = native
-                    .cache(settings)?
-                    .initialize_fetching_native(
-                        request.deadline.into(),
-                        settings.use_gpu,
-                        settings.model.to_owned(),
-                    )
-                    .await
-                    .map_err(|_| {
-                        if tokio::time::Instant::now() >= request.deadline.into() {
-                            SttError::Timeout
-                        } else {
-                            SttError::Unavailable
-                        }
-                    })?;
+                let engine = native.load(settings, request.deadline).await?;
                 Some((native, engine))
             } else {
                 None

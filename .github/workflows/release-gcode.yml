@@ -184,8 +184,14 @@ jobs:
   release:
     needs: [build, publish]
     runs-on: ubuntu-latest
+    environment: release
 
     steps:
+      - name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
       - name: Download all artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -202,6 +208,16 @@ jobs:
             sha256sum "$asset" > "$asset.sha256"
           done
 
+      - name: Sign checksums
+        shell: bash
+        env:
+          GOBBY_RELEASE_SIGNING_KEY: ${{ secrets.GOBBY_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          printf '%s\n' "${GITHUB_REF#refs/tags/}" > release-tag
+          "$GITHUB_WORKSPACE/scripts/release/sign_release.sh" sums release-tag gcode-*.tar.gz gcode-*.zip gcode-*.tar.gz.sha256 gcode-*.zip.sha256
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -214,4 +230,5 @@ jobs:
             echo "::error::No gcode release assets found." >&2
             exit 1
           fi
+          assets+=(release-tag SHA256SUMS SHA256SUMS.sig)
           gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag --latest=false

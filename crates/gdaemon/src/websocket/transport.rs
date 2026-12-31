@@ -130,7 +130,7 @@ struct Gate {
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    max_message_size: NonZeroUsize,
+    pub(super) max_message_size: NonZeroUsize,
     ping_interval: NonZeroU64,
     ping_timeout: NonZeroU64,
 }
@@ -876,6 +876,7 @@ impl NativeWs {
                             registration.clone(),
                             caller,
                             registry.lifecycle().to_vec(),
+                            captured.settings.max_message_size.get(),
                         )
                         .map(|connection| {
                             Socket::Verified(Arc::clone(registry), Box::new(connection))

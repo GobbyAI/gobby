@@ -640,7 +640,7 @@ async fn mutation_does_not_notify_index_when_locked_admission_is_refused() -> Re
                             "SELECT EXISTS (
                          SELECT 1 FROM pg_locks locks
                          WHERE NOT locks.granted AND locks.locktype = 'advisory'
-                           AND locks.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                           AND pg_backend_pid() = ANY(pg_blocking_pids(locks.pid))
                      )",
                             &[],
                         )
@@ -649,7 +649,6 @@ async fn mutation_does_not_notify_index_when_locked_admission_is_refused() -> Re
                     if waiting {
                         return Ok::<_, gobby_core::postgres_pool::TransactionError>(());
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await??;
@@ -1507,21 +1506,23 @@ async fn a_mutation_waiting_for_the_variables_table_holds_no_task_row() -> Resul
 
     let record = owner.record_file_mutation(fixture.scope(), &hook, true);
     let observe = async {
-        let mut waiting = false;
-        while !waiting {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            waiting = table
+        loop {
+            let waiting: bool = table
                 .query_one(
                     "SELECT EXISTS (
                          SELECT 1 FROM pg_locks
                          WHERE locktype = 'relation' AND NOT granted
                            AND relation = 'session_variables'::regclass
                            AND database = (SELECT oid FROM pg_database
-                                           WHERE datname = current_database()))",
+                                           WHERE datname = current_database())
+                           AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
                     &[],
                 )
                 .await?
                 .get(0);
+            if waiting {
+                break;
+            }
         }
         let free = table
             .query_opt(

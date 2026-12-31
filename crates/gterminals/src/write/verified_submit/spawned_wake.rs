@@ -88,12 +88,34 @@ pub async fn retire_spawned_wake_in(
 }
 
 impl VerifiedSubmitLease<'_> {
+    /// A watchdog retry shares the spawned write owner only for the expected run and seat.
+    pub async fn submit_spawned_capacity(
+        &self,
+        request: VerifiedSubmitRequest,
+        run: Uuid,
+        session: Uuid,
+        guard: &dyn VerifiedWriteGuard,
+    ) -> Result<SpawnWakeOutcome, Refusal> {
+        self.submit_spawned(request, guard, false, Some((run, session)))
+            .await
+    }
+
     /// The caller admits only a canonical wake for a positively bound spawned seat.
     pub async fn submit_spawned_wake(
         &self,
         request: VerifiedSubmitRequest,
         guard: &dyn VerifiedWriteGuard,
         enter_only: bool,
+    ) -> Result<SpawnWakeOutcome, Refusal> {
+        self.submit_spawned(request, guard, enter_only, None).await
+    }
+
+    async fn submit_spawned(
+        &self,
+        request: VerifiedSubmitRequest,
+        guard: &dyn VerifiedWriteGuard,
+        enter_only: bool,
+        binding: Option<(Uuid, Uuid)>,
     ) -> Result<SpawnWakeOutcome, Refusal> {
         let id = self.terminal_id;
         let action = &request.action_key;
@@ -102,6 +124,11 @@ impl VerifiedSubmitLease<'_> {
         }
         let coordinator = self.coordinator.get();
         let terminal = coordinator.require(id).await?;
+        if let Some((run, session)) = binding
+            && (terminal.agent_run_id != Some(run) || terminal.session_id != Some(session))
+        {
+            return Ok(SpawnWakeOutcome::Withheld);
+        }
         refuse_pending_launch(&terminal, Origin::Daemon)?;
         let mut prior = terminal.unresolved_writes.get(action).cloned();
         let identity = scope(&terminal);

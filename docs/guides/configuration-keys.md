@@ -198,6 +198,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `code_index.embedding_enabled` | `boolean` | `true` | — | live | public | Enable Qdrant vector embeddings for semantic search |
 | `code_index.enabled` | `boolean` | `true` | — | live | public | Enable code indexing via tree-sitter AST parsing |
 | `code_index.graph_enabled` | `boolean` | `true` | — | live | public | Enable FalkorDB call/import graph |
+| `code_index.grep_statement_timeout_ms` | `integer` | `10000` | ≥ `1`, ≤ `2147483647` | live | public | PostgreSQL statement timeout in milliseconds for gcode grep |
 | `code_index.maintenance_index_timeout_seconds` | `integer` | `900` | ≥ `1` | live | public | Timeout for each lightweight maintenance gcode index command |
 | `code_index.maintenance_interval_seconds` | `integer` | `3600` | ≥ `1` | live | public | Lightweight background reindex interval in seconds |
 | `code_index.maintenance_log_file` | `string` | `"~/.gobby/logs/code-index-maintenance.log"` | — | live | public | Dedicated rotating log file for code-index prune and nightly maintenance |
@@ -246,6 +247,13 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `communications.chat_stop_timeout_seconds` | `integer` | `30` | ≥ `1` | live | public | Seconds a native chat command waits for a stopped turn to end |
 | `communications.enabled` | `boolean` | `false` | — | live | public | — |
 | `communications.operator_alert_channel` | `string` | `""` | — | live | public | — |
+| `communications.outbound_attachment_limits.default` | `integer` | `26214400` | ≥ `1` | live | public | Outbound attachment size limit in bytes for other platforms |
+| `communications.outbound_attachment_limits.discord` | `integer` | `26214400` | ≥ `1` | live | public | Outbound attachment size limit in bytes for Discord |
+| `communications.outbound_attachment_limits.email` | `integer` | `26214400` | ≥ `1` | live | public | Outbound attachment size limit in bytes for email |
+| `communications.outbound_attachment_limits.slack` | `integer` | `1073741824` | ≥ `1` | live | public | Outbound attachment size limit in bytes for Slack |
+| `communications.outbound_attachment_limits.sms` | `integer` | `5242880` | ≥ `1` | live | public | Outbound attachment size limit in bytes for SMS |
+| `communications.outbound_attachment_limits.teams` | `integer` | `262144000` | ≥ `1` | live | public | Outbound attachment size limit in bytes for Teams |
+| `communications.outbound_attachment_limits.telegram` | `integer` | `52428800` | ≥ `1` | live | public | Outbound attachment size limit in bytes for Telegram |
 | `communications.retention_batch_limit` | `integer` | `500` | ≥ `1`, ≤ `500` | live | public | Maximum messages and maximum orphan attachments removed per native retention pass |
 | `communications.retention_days` | `integer` | `30` | ≥ `1`, ≤ `3650` | live | public | Days the native retention pass keeps communications messages and attachments |
 | `communications.webhook_base_url` | `string` | `""` | — | live | public | — |
@@ -298,7 +306,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `database_concurrency.coverage_max_concurrency` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Concurrent plan coverage evaluations, or 'auto' for CPU sizing. |
 | `database_concurrency.executor_max_workers` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Blocking database worker count, or 'auto' for CPU sizing. |
-| `database_concurrency.native_pool_share` | `integer` | `2` | ≥ `2`, ≤ `4294967295` | restart_required | public | Maximum connections in each native PostgreSQL pool. |
+| `database_concurrency.native_pool_max_size` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Native serving pool maximum, or 'auto' for the rest of the native budget. |
+| `database_concurrency.native_pool_share` | `integer` | `2` | ≥ `2`, ≤ `4294967295` | restart_required | public | Ceiling for each native control pool and basis of the native budget. |
 | `database_concurrency.pool_max_size` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Runtime PostgreSQL pool maximum, or 'auto' for capacity sizing. |
 | `database_concurrency.pool_recycle_timeout_ms` | `integer` | `1000` | ≥ `1` | restart_required | public | Milliseconds a returned pool connection may spend resetting before discard. |
 | `database_concurrency.serve_pool_acquire_timeout_ms` | `integer` | `5000` | ≥ `1` | restart_required | public | Milliseconds the native serve pool may spend acquiring a connection. |
@@ -375,6 +384,9 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.edit_claim_wait_ms` | `integer` | `250` | > `0` | live | public | Milliseconds per attempt to hold a claimed task row for structured edit attribution in the native hook door. Each attempt is capped by the hook settlement cutoff. |
 | `hooks.grok_pending_message_selection` | `integer` | `16` | > `0` | live | public | Maximum pending inter-session messages considered for one Native Grok briefing. |
 | `hooks.hold_answer_margin_seconds` | `number` | `30.0` | > `0`, ≤ `300` | live | public | Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. The hook client accepts at most 600 seconds in total. The limit AGY itself enforces changes only with the next gobby install. |
+| `hooks.hook_inbox_barrier_budget_seconds` | `number` | `5.0` | > `0` | restart_required | public | Seconds the native hook inbox barrier waits without progress. |
+| `hooks.hook_inbox_barrier_hard_limit_seconds` | `number` | `60.0` | > `0` | restart_required | public | Maximum seconds the native hook inbox barrier waits even with progress. |
+| `hooks.hook_inbox_barrier_poll_ms` | `integer` | `50` | ≥ `1` | restart_required | public | Milliseconds between native hook inbox barrier polls. |
 | `hooks.inline_mcp_credential_ttl_seconds` | `integer` | `30` | ≥ `1`, ≤ `60` | live | public | Lifetime in seconds of a per-call credential for inline MCP compatibility. |
 | `hooks.inline_mcp_shared_timeout_seconds` | `number` | `30.0` | > `0`, ≤ `120` | live | public | Timeout in seconds for a shared inline MCP execution. |
 | `hooks.inline_mcp_wait_seconds` | `number` | `10.0` | > `0`, ≤ `30` | live | public | Maximum hook wait for an inline MCP call, capped by the effect's limit. |
@@ -434,6 +446,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
+| `logging.allow_audit_drain_margin_seconds` | `integer` | `3` | ≥ `0` | restart_required | public | Extra seconds native shutdown waits beyond the rule allow audit deadline. |
 | `logging.allow_audit_max_size_mb` | `integer` | `256` | — | live | public | Maximum size of each rule allow audit rotation |
 | `logging.allow_audit_queue_capacity` | `integer` | `8192` | — | live | public | Maximum queued rule allow audit lines; overflow drops newest |
 | `logging.allow_audit_retention_days` | `integer` | `14` | ≥ `14` | live | public | Target retention in days for durable rule allow audit lines |
@@ -573,6 +586,12 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `metrics.list_limit` | `integer` | `10000` | — | live | public | Maximum items to fetch when counting sessions/tasks for metrics. Set higher for large installs to avoid underreporting. Use 0 for unbounded (uses COUNT queries instead of list). |
+
+### node
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `node.enrollment_max_response_bytes` | `integer` | `65536` | ≥ `1`, ≤ `18446744073709551615` | live | public | Maximum bytes accepted for a node enrollment response |
 
 ### node_checkouts
 

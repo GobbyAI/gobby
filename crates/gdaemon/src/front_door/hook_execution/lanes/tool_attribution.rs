@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use super::{AttributionBundle, LaneHandles, ToolAttribution, WorkerHandoff};
 use crate::{
-    front_door::hook_execution::UnboundCheckoutBackend,
+    front_door::hook_execution::node_checkout::NodeCheckout,
     hook_edit_owners::{SettledEdits, record_settled_edits},
     hook_fact_reads::ownership::{checkout_ledgers, live_held_paths, newest_owners},
     hook_handlers::{
@@ -55,17 +55,25 @@ impl ShellWriteLedger for LaneShellLedger {
         &self,
         txn: &Transaction<'_>,
         checkout: ShellCheckout<'_>,
+        locked_claims: Option<&BTreeSet<String>>,
     ) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
-        let claims: BTreeSet<String> = txn
-            .query(
-                "SELECT id::text FROM tasks WHERE claimed_by_session_id = $1 AND project_id = $2
-                 AND closed_at IS NULL",
-                &[&checkout.session, &checkout.scope.project_id],
-            )
-            .await?
-            .iter()
-            .map(|row| row.try_get(0))
-            .collect::<Result<_, _>>()?;
+        let read_claims: BTreeSet<String>;
+        let claims = match locked_claims {
+            Some(claims) => claims,
+            None => {
+                read_claims = txn
+                    .query(
+                        "SELECT id::text FROM tasks WHERE claimed_by_session_id = $1 AND project_id = $2
+                         AND closed_at IS NULL",
+                        &[&checkout.session, &checkout.scope.project_id],
+                    )
+                    .await?
+                    .iter()
+                    .map(|row| row.try_get(0))
+                    .collect::<Result<_, _>>()?;
+                &read_claims
+            }
+        };
         if claims.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -257,10 +265,10 @@ impl ToolAttribution for LaneAttribution {
                 .get("_platform_session_id")
                 .and_then(Value::as_str)
                 .and_then(|id| Uuid::parse_str(id).ok());
+            let mut backend = NodeCheckout::current();
             // Shell metadata can read the disk and run Git.
             event.data = tokio::task::spawn_blocking(move || {
                 let local = LocalCheckout::default();
-                let mut backend = UnboundCheckoutBackend;
                 let mut reads = CheckoutReads::new(scope, &cwd, &local, &mut backend);
                 normalize_tool_fields(&mut reads, &mut data, can_rewrite).map(|()| data)
             })
