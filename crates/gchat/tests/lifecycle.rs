@@ -72,65 +72,48 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(1)
 }
 
-const EVENTS: [(LifecycleEvent, &str, bool); 13] = [
-    (LifecycleEvent::SessionStart, "session_start", false),
-    (LifecycleEvent::BeforeAgent, "before_agent", false),
-    (LifecycleEvent::BeforeTool, "before_tool", false),
-    (LifecycleEvent::AfterTool, "after_tool", false),
+const EVENTS: [(LifecycleEvent, &str); 13] = [
+    (LifecycleEvent::SessionStart, "session_start"),
+    (LifecycleEvent::BeforeAgent, "before_agent"),
+    (LifecycleEvent::BeforeTool, "before_tool"),
+    (LifecycleEvent::AfterTool, "after_tool"),
     (
         LifecycleEvent::PlanPermissionRequest,
         "plan_permission_request",
-        false,
     ),
     (
         LifecycleEvent::ToolPermissionRequest,
         "tool_permission_request",
-        false,
     ),
-    (LifecycleEvent::PreCompact, "pre_compact", false),
-    (LifecycleEvent::Stop, "stop", false),
+    (LifecycleEvent::PreCompact, "pre_compact"),
+    (LifecycleEvent::Stop, "stop"),
     (
         LifecycleEvent::PlanResolutionNotification,
         "plan_resolution_notification",
-        false,
     ),
-    (LifecycleEvent::SessionEnd, "session_end", true),
-    (LifecycleEvent::Interrupt, "interrupt", true),
-    (
-        LifecycleEvent::AskUserNotification,
-        "ask_user_notification",
-        true,
-    ),
+    (LifecycleEvent::SessionEnd, "session_end"),
+    (LifecycleEvent::Interrupt, "interrupt"),
+    (LifecycleEvent::AskUserNotification, "ask_user_notification"),
     (
         LifecycleEvent::ToolApprovalNotification,
         "tool_approval_notification",
-        true,
     ),
 ];
 
 #[tokio::test]
-async fn managed_and_native_hook_authority_matrix() {
+async fn managed_chat_dispatches_lifecycle_for_both_providers() {
     for provider in ["codex", "agy"] {
         let session = session(provider);
         let worker = Worker::default();
         let port: &dyn LifecyclePort = &WorkerLifecycle::new(&worker);
         let expires = deadline();
-        for (event, _, runs_for_native) in EVENTS {
+        for (event, _) in EVENTS {
             let pass = port.evaluate(&session, event, Map::new(), expires).await;
-            let expected = if provider == "codex" || runs_for_native {
-                LifecycleDecision::Response(data(json!({"decision": "allow"})))
-            } else {
-                LifecycleDecision::NoDecision
-            };
+            let expected = LifecycleDecision::Response(data(json!({"decision": "allow"})));
             assert_eq!(pass.decision, expected, "{provider} {event:?}");
         }
         let calls = worker.calls.lock().unwrap();
-        let expected: Vec<_> = EVENTS
-            .iter()
-            .filter_map(|(_, wire, runs_for_native)| {
-                (provider == "codex" || *runs_for_native).then_some(*wire)
-            })
-            .collect();
+        let expected: Vec<_> = EVENTS.iter().map(|(_, wire)| *wire).collect();
         assert_eq!(
             calls
                 .iter()

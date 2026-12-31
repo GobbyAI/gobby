@@ -198,9 +198,6 @@ impl LifecyclePort for DoorLifecycle {
         deadline: Instant,
     ) -> LifecycleFuture<'a, LifecyclePass> {
         Box::pin(async move {
-            if !event.is_owned_by_web_chat(session) {
-                return without_prompt(LifecycleDecision::NoDecision);
-            }
             // A failed, unbound or late tool lifecycle blocks the tool; any other answers nothing.
             let failed = || {
                 without_prompt(if event == LifecycleEvent::BeforeTool {

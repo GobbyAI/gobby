@@ -15,7 +15,7 @@ fn write_frame(root: &Path, file: &str, frame: Value) {
     fs::write(root.join(file), format!("{frame}\n")).unwrap();
 }
 
-async fn guarded_shell(next_prompt: Option<(&str, bool)>) {
+async fn guarded_shell(next_prompt: Option<(&str, bool)>) -> usize {
     let rewrite = next_prompt.is_some();
     let (workspace, rig, host, port) = fixture_for_provider(false, "agy");
     port.rewrite_shell.store(rewrite, Ordering::SeqCst);
@@ -117,7 +117,6 @@ async fn guarded_shell(next_prompt: Option<(&str, bool)>) {
         .iter()
         .filter(|(event, _)| *event == LifecycleEvent::BeforeTool)
         .count();
-    assert_eq!(policy_calls, 1);
     if let Some((content, offers_rewrite)) = next_prompt {
         assert!(
             frames
@@ -152,24 +151,28 @@ async fn guarded_shell(next_prompt: Option<(&str, bool)>) {
         );
     }
     host.stop(&target()).await.unwrap();
+    policy_calls
 }
 
 #[tokio::test]
-#[ignore = "requires GOBBY_TEST_AGY_ACP_GHOOK pointing to the built guard"]
 async fn agy_managed_hook_and_permission_gate_one_policy_evaluation() {
-    guarded_shell(None).await;
+    assert_eq!(guarded_shell(None).await, 1);
 }
 
 #[tokio::test]
-#[ignore = "requires GOBBY_TEST_AGY_ACP_GHOOK pointing to the built guard"]
 async fn agy_refused_rewrite_is_shown_and_only_offered_on_the_next_prompt() {
-    guarded_shell(Some(("Retry rewritten command", true))).await;
+    assert_eq!(
+        guarded_shell(Some(("Retry rewritten command", true))).await,
+        1
+    );
 }
 
 #[tokio::test]
-#[ignore = "requires GOBBY_TEST_AGY_ACP_GHOOK pointing to the built guard"]
 async fn agy_unrelated_next_prompt_does_not_inherit_the_rewrite() {
-    guarded_shell(Some(("Tell me about this workspace", false))).await;
+    assert_eq!(
+        guarded_shell(Some(("Tell me about this workspace", false))).await,
+        1
+    );
 }
 
 #[tokio::test]

@@ -12392,7 +12392,8 @@ Terminal AGY retains its existing hook registration and transport.
 AGY's first `in_progress` frame and pending frame can arrive before the vendor
 asks. They carry no authorization. The managed wildcard pre-tool hook returns
 `force_ask` only after registering a matching launch-scoped receipt, then the
-ACP client evaluates Gobby policy once on the request. A missing response,
+ACP client evaluates Gobby policy once on the request. The web lifecycle owns
+these decisions for AGY chat and the guard supplies only the receipt. A missing response,
 invalid response or inner deadline returns `deny` before AGY's outer deadline.
 `hooks.agy_acp_guard_timeout_ms` defaults to 30 seconds and can be reduced to
 preserve at least 15 seconds for an explicit denial. Gobby enforces its own plan

@@ -180,7 +180,15 @@ async fn agy_registered_edit_obeys_gobby_plan_mode() {
     use gobby_core::acp::{AgyReceipts, PermissionRequest, PreToolDecision, PreToolRequest};
 
     let rig = Rig::new();
+    let project = tempfile::tempdir().unwrap();
+    *rig.fake.root.lock().unwrap() = Some(project.path().canonicalize().unwrap());
     let callbacks = start_grok(&rig).await;
+    rig.hosts
+        .session(&target())
+        .unwrap()
+        .state()
+        .approved
+        .push("tool:Write".into());
     let receipts = Arc::new(AgyReceipts::default());
     let _turn = receipts
         .begin_turn("local-acp")

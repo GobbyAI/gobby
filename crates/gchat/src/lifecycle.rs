@@ -29,22 +29,6 @@ pub enum LifecycleEvent {
     ToolApprovalNotification,
 }
 
-impl LifecycleEvent {
-    /// Whether web chat owns this event for the runtime session's provider.
-    pub fn is_owned_by_web_chat(self, session: &LifecycleSession) -> bool {
-        // AGY's native hook ingress owns the managed events. Web chat still owns
-        // its own teardown, interrupts and notification responses for that provider.
-        !session.provider.eq_ignore_ascii_case("agy")
-            || matches!(
-                self,
-                Self::SessionEnd
-                    | Self::Interrupt
-                    | Self::AskUserNotification
-                    | Self::ToolApprovalNotification
-            )
-    }
-}
-
 #[derive(Serialize)]
 pub struct LifecycleSession {
     pub session_id: Uuid,
@@ -165,10 +149,6 @@ impl<T: BoundedLifecycleOp> LifecyclePort for WorkerLifecycle<T> {
         deadline: Instant,
     ) -> LifecycleFuture<'a, LifecyclePass> {
         Box::pin(async move {
-            if !event.is_owned_by_web_chat(session) {
-                return without_prompt(LifecycleDecision::NoDecision);
-            }
-
             // Move the tool data into the domain-op request without a second
             // encoding or a handshake-sized payload limit.
             let params = Value::Object(Map::from_iter([

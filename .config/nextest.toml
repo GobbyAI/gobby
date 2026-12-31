@@ -26,6 +26,19 @@ setup = 'gcore-child-fixtures'
 filter = 'package(gobby-chat) & (test(hosts::acp::tests::) | test(hosts::tests::acp::) | test(acp_lifecycle::storage::tests::native::) | test(hosts::claude::tests::) | test(hosts::codex::implementation::tests::))'
 setup = 'gcore-child-fixtures'
 
+[scripts.setup.gchat-agy-guard]
+command = ["sh", "-c", '''
+set -eu
+exe=$(cargo build --locked -p gobby-hooks --bin ghook --message-format=json \
+  | sed -n 's/.*"name":"ghook".*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)
+test -x "$exe"
+printf 'GOBBY_TEST_AGY_ACP_GHOOK=%s\n' "$exe" >> "$NEXTEST_ENV"
+''']
+
+[[profile.default.scripts]]
+filter = 'package(gobby-chat) & test(/^hosts::tests::acp::native::agy::agy_(managed_hook|refused_rewrite|unrelated_next_prompt)/)'
+setup = 'gchat-agy-guard'
+
 [[profile.default.scripts]]
 filter = 'package(gobby-daemon) & test(stop_tests::chat_retirement::owned_provider::)'
 setup = 'gcore-child-fixtures'

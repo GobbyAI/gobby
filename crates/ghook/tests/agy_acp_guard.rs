@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -57,7 +57,7 @@ fn decision(output: &Output) -> Option<Value> {
         .flatten()
 }
 
-fn assert_tool_stopped(failure: InnerFailure, tool: &str) {
+fn tool_stopped(failure: InnerFailure, tool: &str) -> bool {
     let temp = tempfile::tempdir().expect("private fixture directory");
     let socket = temp.path().join("receipt.sock");
     let marker = temp.path().join("effect");
@@ -126,7 +126,6 @@ fn assert_tool_stopped(failure: InnerFailure, tool: &str) {
     if !denial {
         fs::write(&marker, "side effect").expect("model the vendor's fail-open edit");
     }
-    assert!(!marker.exists(), "guard must stop {tool} before execution");
     assert!(
         reached_inner.try_recv().is_ok(),
         "the fixture must exercise the inner step"
@@ -137,31 +136,32 @@ fn assert_tool_stopped(failure: InnerFailure, tool: &str) {
             "the guard waited for the fixture to close"
         );
     }
+    !marker.exists()
 }
 
 #[test]
 fn agy_acp_guard_denies_before_edit_when_inner_step_crashes() {
-    assert_tool_stopped(InnerFailure::Crash, "write_file");
+    assert!(tool_stopped(InnerFailure::Crash, "write_file"));
 }
 
 #[test]
 fn agy_acp_guard_denies_before_edit_when_inner_step_hangs() {
-    assert_tool_stopped(InnerFailure::Hang, "write_file");
+    assert!(tool_stopped(InnerFailure::Hang, "write_file"));
 }
 
 #[test]
 fn agy_acp_guard_denies_before_edit_when_inner_output_is_malformed() {
-    assert_tool_stopped(InnerFailure::BadOutput, "write_file");
+    assert!(tool_stopped(InnerFailure::BadOutput, "write_file"));
 }
 
 #[test]
 fn agy_acp_guard_denies_web_search_when_the_inner_step_hangs() {
-    assert_tool_stopped(InnerFailure::Hang, "search_web");
+    assert!(tool_stopped(InnerFailure::Hang, "search_web"));
 }
 
 #[test]
 fn agy_acp_guard_denies_subagent_when_the_inner_step_crashes() {
-    assert_tool_stopped(InnerFailure::Crash, "invoke_subagent");
+    assert!(tool_stopped(InnerFailure::Crash, "invoke_subagent"));
 }
 
 #[test]
@@ -184,39 +184,33 @@ fn agy_acp_guard_forces_an_ask_for_a_registered_receipt() {
     let listener = UnixListener::bind(&socket).expect("bind receipt socket");
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("restrict socket");
     let input = edit_request(&temp.path().join("effect"));
-    let guard_input = input.clone();
-    let guard_socket = socket.clone();
-    let guard = thread::spawn(move || run_guard(&guard_socket, &guard_input));
-    listener.set_nonblocking(true).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let stream = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(
-                    Instant::now() < deadline && !guard.is_finished(),
-                    "guard never registered the receipt"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("fixture accept: {error}"),
+    let host = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept guard receipt");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        if stream.read_line(&mut line).expect("read guard receipt") == 0 {
+            return None;
         }
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut stream = BufReader::new(stream);
-    let mut line = String::new();
-    stream.read_line(&mut line).expect("read guard receipt");
-    let receipt: Value = serde_json::from_str(&line).expect("decode receipt");
+        let receipt: Value = serde_json::from_str(&line).expect("decode receipt");
+        stream
+            .get_mut()
+            .write_all(b"{\"registered\":true}\n")
+            .expect("acknowledge receipt");
+        Some(receipt)
+    });
+    let output = run_guard(&socket, &input);
+    // Unblock the fixture listener if the guard failed before connecting.
+    drop(UnixStream::connect(&socket));
+    let receipt = host
+        .join()
+        .expect("join fixture host")
+        .expect("guard registered a receipt");
     assert_eq!(receipt["toolCall"], input["toolCall"]);
     assert_eq!(receipt["conversationId"], input["conversationId"]);
     assert_eq!(receipt["rootConversationId"], input["rootConversationId"]);
-    stream
-        .get_mut()
-        .write_all(b"{\"registered\":true}\n")
-        .expect("acknowledge receipt");
-    let output = guard.join().expect("guard thread exited");
     assert_eq!(
         decision(&output).map(|answer| answer["decision"].clone()),
         Some(json!("force_ask"))
