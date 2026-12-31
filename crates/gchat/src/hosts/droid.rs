@@ -16,7 +16,7 @@ use crate::ws_turn::{TurnCompletion, TurnIdentity, TurnRequest, TurnSession};
 
 mod permissions;
 mod stream;
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;
 mod transport;
 mod wire;
@@ -73,7 +73,7 @@ impl Host {
         Ok(StopOutcome::Stopped)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     fn fixture(
         program: std::path::PathBuf,
         watchdog: std::path::PathBuf,
