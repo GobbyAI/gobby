@@ -669,6 +669,44 @@ impl OperatorOutput {
 }
 
 #[cfg(test)]
+mod listener_tests {
+    use super::{HeaderValue, OperatorClient};
+    use crate::mock_daemon::MockDaemon;
+
+    #[tokio::test]
+    async fn checked_shutdown_refuses_an_unclaimed_listener() {
+        let home = tempfile::tempdir().expect("temporary home");
+        let daemon = MockDaemon::start("fixture-token").await;
+        std::fs::write(
+            home.path().join("bootstrap.yaml"),
+            "api_key: fixture-token\n",
+        )
+        .expect("fake bootstrap token");
+        let client = OperatorClient::for_operator_context(daemon.url(), home.path())
+            .expect("valid local daemon URL");
+        daemon.enqueue(
+            "POST",
+            "/api/admin/shutdown/checked?force=false&terminals=false",
+            200,
+            serde_json::json!({"status": "shutting_down"}),
+        );
+
+        let result = client
+            .checked_shutdown(
+                HeaderValue::from_static("fixture-identity"),
+                false,
+                false,
+                false,
+            )
+            .await;
+        assert!(result.is_err_and(|error| error
+            .message
+            .contains("Cannot verify the local Gobby daemon listener")));
+        assert_eq!(daemon.http_request_count(), 0);
+    }
+}
+
+#[cfg(test)]
 mod cli_internal_tests {
     use super::{Method, OperatorClient, CLI_INTERNAL_HEADER};
     use tokio::{

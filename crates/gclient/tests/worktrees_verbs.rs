@@ -128,6 +128,19 @@ async fn default_client_refuses_an_unreadable_listener_proof() {
 }
 
 #[tokio::test]
+async fn default_client_refuses_an_unclaimed_wildcard_listener() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let mut url = reqwest::Url::parse(daemon.url()).expect("mock daemon URL");
+    url.set_host(Some("0.0.0.0")).expect("wildcard address");
+    let context = context(home.path(), url.as_str());
+    daemon.enqueue("GET", "/test-listener", 200, json!({"ok": true}));
+
+    assert_default_client_refuses(&context).await;
+    assert_eq!(daemon.http_request_count(), 0);
+}
+
+#[tokio::test]
 async fn worktree_reads_refuse_without_a_checked_daemon() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
