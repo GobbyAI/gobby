@@ -222,6 +222,7 @@ struct Held {
     /// The tasks its claim variables name, oldest first.
     claimed_tasks: Vec<Uuid>,
     leases: i64,
+    other_runs_leases: i64,
     lease_marker: bool,
     steps: i64,
     session: String,
@@ -300,7 +301,8 @@ async fn held(hub: &Hub) -> Result<Held> {
                     (SELECT count(*) FROM agent_step_instances WHERE session_id = $1),
                     s.status,
                     jsonb_exists(v.variables, 'contested_terminal_expiry'),
-                    v.variables ->> 'kept'
+                    v.variables ->> 'kept',
+                    (SELECT count(*) FROM task_dispatch_mutex WHERE run_id <> $2)
              FROM sessions s JOIN session_variables v ON v.session_id = s.id
              WHERE s.id = $1",
             &[&CHILD, &RUN],
@@ -315,6 +317,7 @@ async fn held(hub: &Hub) -> Result<Held> {
         claims: claims.iter().map(|row| row.get(0)).collect(),
         claimed_tasks: claimed_tasks.iter().map(|row| row.get(0)).collect(),
         leases: row.try_get(0)?,
+        other_runs_leases: row.try_get(6)?,
         lease_marker: row.try_get(1)?,
         steps: row.try_get(2)?,
         session: row.try_get(3)?,
@@ -507,15 +510,25 @@ async fn a_failed_runs_claim_is_released_only_while_its_session_is_its_own() -> 
     Ok(())
 }
 
+/// What a cleanup takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    All,
+    /// What the run itself holds, and nothing of the session.
+    RunsOwn,
+    Nothing,
+}
+
 /// Python's cleanup after an ending leaves the claims and takes the rest, also from a run another
 /// writer parked. The sandbox goes only when asked
-/// (`src/gobby/mcp_proxy/tools/agents_termination.py:24-81`).
+/// (`src/gobby/mcp_proxy/tools/agents_termination.py:24-81`). A session relaunched for a new run
+/// keeps its steps and status, which Python takes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_an_ended_run_loses_what_its_session_holds() -> Result<()> {
     let hub = hub().await?;
     let cases = [
-        ("failed, with its sandbox", String::new(), true, true),
-        ("failed", String::new(), false, true),
+        ("failed, with its sandbox", String::new(), true, Taken::All),
+        ("failed", String::new(), false, Taken::All),
         (
             "succeeded, session expired before",
             format!(
@@ -523,36 +536,52 @@ async fn only_an_ended_run_loses_what_its_session_holds() -> Result<()> {
                 set_run("status = 'success'")
             ),
             false,
-            true,
+            Taken::All,
         ),
         (
             "parked by another writer",
             set_run("status = 'cancelled', terminal_reason = 'daemon_stop'"),
             false,
-            true,
+            Taken::All,
         ),
-        ("still running", set_run("status = 'running'"), true, false),
-        ("queued again", set_run("status = 'queued'"), true, false),
+        (
+            "still running",
+            set_run("status = 'running'"),
+            true,
+            Taken::Nothing,
+        ),
+        (
+            "queued again",
+            set_run("status = 'queued'"),
+            true,
+            Taken::Nothing,
+        ),
         (
             "run of another machine",
             set_run(&format!("machine_id = '{NODE}'")),
             true,
-            false,
+            Taken::Nothing,
         ),
         (
-            "child bound to another run",
-            bind_child(&format!("'{OTHER_RUN}'")),
+            "session relaunched for a new run",
+            format!(
+                "{}; INSERT INTO task_dispatch_mutex (task_id, lease_until, lease_holder, run_id,
+                     action_kind)
+                 VALUES ('{FIRST}', now() + interval '1 hour', 'fixture', '{OTHER_RUN}',
+                         'fixture')",
+                bind_child(&format!("'{OTHER_RUN}'"))
+            ),
             true,
-            false,
+            Taken::RunsOwn,
         ),
         (
             "run row missing",
             format!("DELETE FROM agent_runs WHERE id = '{RUN}'"),
             true,
-            false,
+            Taken::Nothing,
         ),
     ];
-    for (case, change, reap_sandbox, cleaned) in cases {
+    for (case, change, reap_sandbox, taken) in cases {
         seed_failed_run(&hub).await?;
         sql(&hub, &change).await?;
         let mut expected = held(&hub).await?;
@@ -560,9 +589,11 @@ async fn only_an_ended_run_loses_what_its_session_holds() -> Result<()> {
             expected.leases == 1 && expected.steps == 1 && expected.contested,
             "{case}: the fixture"
         );
-        if cleaned {
+        if taken != Taken::Nothing {
             expected.leases = 0;
             expected.lease_marker = false;
+        }
+        if taken == Taken::All {
             expected.steps = 0;
             expected.session = "expired".to_owned();
             expected.contested = false;
@@ -575,7 +606,7 @@ async fn only_an_ended_run_loses_what_its_session_holds() -> Result<()> {
 
         assert_eq!(held(&hub).await?, expected, "{case}");
         let reaped = reaps.0.lock().expect("reaps").clone();
-        let expected = if cleaned && reap_sandbox {
+        let expected = if taken != Taken::Nothing && reap_sandbox {
             vec![RUN]
         } else {
             Vec::new()
