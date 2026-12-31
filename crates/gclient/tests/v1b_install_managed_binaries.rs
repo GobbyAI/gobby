@@ -6,7 +6,7 @@ use gobby_core::version_pins::MANAGED_BIN_VERSION_PINS;
 #[path = "../src/command/install/managed_binaries.rs"]
 mod managed_binaries;
 
-use managed_binaries::{VerifiedHelper, verify_homebrew_helpers};
+use managed_binaries::{verify_homebrew_helpers, VerifiedHelper};
 
 fn floor(name: &str) -> &'static str {
     MANAGED_BIN_VERSION_PINS
@@ -79,12 +79,9 @@ fn homebrew_reports_missing_stale_and_unversioned_helpers_together() {
     )
     .expect_err("one healthy helper cannot satisfy the full Homebrew check");
 
-    assert!(error.contains("gcode") && error.contains("missing"), "{error}");
-    assert!(error.contains("ghook") && error.contains("0.0.1"), "{error}");
-    assert!(
-        error.contains("gterm") && error.contains("unversioned"),
-        "{error}"
-    );
+    assert!(error.contains("gcode: missing"), "{error}");
+    assert!(error.contains("ghook: stale (found 0.0.1"), "{error}");
+    assert!(error.contains("gterm: unversioned"), "{error}");
     assert!(error.contains(floor("ghook")), "{error}");
     assert!(error.contains("GobbyAI/tap/gobby-hooks"), "{error}");
     assert!(!error.contains("gclient"), "{error}");
