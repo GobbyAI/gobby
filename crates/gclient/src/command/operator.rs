@@ -673,6 +673,23 @@ mod listener_tests {
     use super::{HeaderValue, OperatorClient};
     use crate::mock_daemon::MockDaemon;
 
+    #[test]
+    fn default_operator_client_requires_https_for_remote_destinations() {
+        let home = tempfile::tempdir().expect("temporary home");
+        std::fs::write(
+            home.path().join("bootstrap.yaml"),
+            "api_key: fixture-token\n",
+        )
+        .expect("fake bootstrap token");
+
+        let secure = OperatorClient::for_operator_context("https://192.0.2.10:8765", home.path())
+            .expect("accept a remote HTTPS daemon URL");
+        assert!(secure.has_credential());
+
+        let result = OperatorClient::for_operator_context("http://192.0.2.10:8765", home.path());
+        assert!(result.is_err_and(|error| error.message.contains("HTTPS")));
+    }
+
     #[tokio::test]
     async fn checked_shutdown_refuses_an_unclaimed_listener() {
         let home = tempfile::tempdir().expect("temporary home");
