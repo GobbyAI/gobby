@@ -1,0 +1,134 @@
+use flate2::read::GzDecoder;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+
+use super::super::PROXY_PATCHES;
+use super::*;
+
+const UPSTREAM_PROXIES: [&[u8]; 4] = [
+    include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/srt/http-proxy-0.0.79.js.gz"
+    )),
+    include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/srt/mux-proxy-0.0.79.js.gz"
+    )),
+    include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/srt/macos-sandbox-utils-0.0.79.js.gz"
+    )),
+    include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/srt/which-0.0.79.js.gz"
+    )),
+];
+
+struct Home(tempfile::TempDir);
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = remove_tree(self.0.path());
+    }
+}
+
+fn stage_package(staging: &Path) -> Result<()> {
+    let package = staging.join("node_modules").join(SRT_RELEASE.package);
+    fs::create_dir_all(&package)?;
+    fs::write(
+        package.join("package.json"),
+        serde_json::to_vec(&json!({"name": SRT_RELEASE.package, "version": SRT_RELEASE.version}))?,
+    )?;
+    for ((relative, _), fixture) in PROXY_PATCHES.iter().zip(UPSTREAM_PROXIES) {
+        let target = staging.join(relative);
+        fs::create_dir_all(target.parent().context("fixture has no parent")?)?;
+        let mut content = Vec::new();
+        GzDecoder::new(fixture).read_to_end(&mut content)?;
+        fs::write(target, content)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_acquisition_publishes_a_verified_tree_and_replaces_broader_drift() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let root = home.0.path().join("install");
+    let previous = home.0.path().join(".previous");
+    let node = Path::new("/fixture/node");
+    stage_and_promote(&root, &previous, node, stage_package)?;
+    verify_tree(&root)?;
+    let package = root
+        .join("node_modules")
+        .join(SRT_RELEASE.package)
+        .join("package.json");
+    fs::set_permissions(&package, fs::Permissions::from_mode(0o600))?;
+    fs::write(package, b"{}")?;
+
+    stage_and_promote(&root, &previous, node, stage_package)?;
+
+    verify_tree(&root)?;
+    assert!(!previous.exists());
+    assert_eq!(fs::read_dir(home.0.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn invalid_staging_leaves_the_previous_tree_untouched() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let root = home.0.path().join("install");
+    let previous = home.0.path().join(".previous");
+    fs::create_dir(&root)?;
+    fs::write(root.join("runner.mjs"), b"// earlier runner\n")?;
+    let result = stage_and_promote(&root, &previous, Path::new("/fixture/node"), |staging| {
+        stage_package(staging)?;
+        fs::write(staging.join(PROXY_PATCHES[0].0), b"wrong proxy")?;
+        Ok(())
+    });
+
+    let failure = result.unwrap_err().to_string();
+    assert!(
+        failure.contains("does not match the pinned upstream source"),
+        "{failure}"
+    );
+    assert_eq!(fs::read(root.join("runner.mjs"))?, b"// earlier runner\n");
+    assert!(!previous.exists());
+    assert_eq!(fs::read_dir(home.0.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn failed_publish_restores_the_previous_tree() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let root = home.0.path().join("install");
+    let previous = home.0.path().join(".previous");
+    fs::create_dir(&root)?;
+    fs::write(root.join("runner.mjs"), b"// earlier runner\n")?;
+    let missing_staging = home.0.path().join("missing-staging");
+
+    let failure = promote(&missing_staging, &root, &previous).unwrap_err();
+
+    assert!(failure.to_string().contains("publish the staged"));
+    assert_eq!(fs::read(root.join("runner.mjs"))?, b"// earlier runner\n");
+    assert!(!previous.exists());
+    Ok(())
+}
+
+#[test]
+fn rollback_preserves_a_newly_occupied_destination_and_the_backup() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let root = home.0.path().join("install");
+    let previous = home.0.path().join(".previous");
+    fs::create_dir(&root)?;
+    fs::create_dir(&previous)?;
+    fs::write(previous.join("runner.mjs"), b"// earlier runner\n")?;
+    let destination_inode = fs::metadata(&root)?.ino();
+
+    restore_previous(&previous, &root)?;
+
+    assert_eq!(fs::metadata(root)?.ino(), destination_inode);
+    assert_eq!(
+        fs::read(previous.join("runner.mjs"))?,
+        b"// earlier runner\n"
+    );
+    Ok(())
+}
