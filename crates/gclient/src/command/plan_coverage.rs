@@ -295,10 +295,13 @@ async fn coverage_snapshot(
         return Err(error(1, status_error(reply.status)));
     }
     let mut answer = reply.into_json()?;
-    if let Some(problem) = answer["result"]["error"]
-        .as_str()
-        .or_else(|| answer["error"].as_str())
-    {
+    if let Some(code) = answer["result"]["error"].as_str() {
+        return Err(error(
+            3,
+            answer["result"]["message"].as_str().unwrap_or(code),
+        ));
+    }
+    if let Some(problem) = answer["error"].as_str() {
         return Err(error(3, problem));
     }
     if answer["success"] != true {

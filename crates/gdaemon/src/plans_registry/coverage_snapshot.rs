@@ -41,8 +41,14 @@ pub(super) fn definition(pool: &Arc<Pool>) -> ToolDefinition {
                 let result = pool
                     .read_snapshot(async |tx| read(tx, &context, &args).await)
                     .await;
-                Ok(result
-                    .unwrap_or_else(|refusal| json!({"ok": false, "error": refusal.message()})))
+                Ok(result.unwrap_or_else(|refusal| {
+                    let code = match refusal {
+                        Refusal::InvalidProject(_) => "invalid_project",
+                        Refusal::MachineOwnerRequired => "forbidden",
+                        _ => "coverage_snapshot_refused",
+                    };
+                    json!({"ok": false, "error": code, "message": refusal.message()})
+                }))
             }
         },
     )
