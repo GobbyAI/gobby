@@ -549,14 +549,16 @@ fn review_prepare_validates_with_one_database_connection() -> Result<()> {
     let pool = Pool::build(
         hub.harness.database_url(),
         PoolSettings {
-            max_size: 1,
+            max_size: 2,
             application_name: "gobby-review-prepare-single-connection".into(),
             acquire_timeout: Duration::from_secs(5),
         },
     )?
     .with_fence(WriteFence::new(TOKEN, 2));
+    let occupied_slot = hub.runtime.block_on(pool.get())?;
     let registry = registry(pool)?;
     let prepared = fixture.prepare(&hub, &registry)?;
+    drop(occupied_slot);
     assert_eq!(prepared["ok"], true, "{prepared}");
     let rows = fixture.rows(&hub);
     assert_eq!(rows.len(), 1);
