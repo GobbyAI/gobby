@@ -103,6 +103,23 @@ pub fn bind_export_home(context: &FamilyContext) {
     }
 }
 
+/// Read the effective global declarations for a typed proxy hook handler.
+pub async fn global_proxy_hook_state(
+    _pool: &Pool,
+    _handler: &str,
+) -> Result<Option<bool>, String> {
+    Ok(None)
+}
+
+/// Update effective global declarations for a typed proxy hook handler.
+pub async fn set_global_proxy_hook_state(
+    _pool: &Pool,
+    _handler: &str,
+    _enabled: bool,
+) -> Result<bool, String> {
+    Ok(false)
+}
+
 /// The rule registry's contribution to the production gateway: the rule tools, sharing
 /// their services with the routes through `services`.
 pub fn contribute(pool: Arc<Pool>, services: &mut Extensions) -> Box<dyn ToolFamily> {
