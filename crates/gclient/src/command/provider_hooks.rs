@@ -13,6 +13,7 @@ use super::operator_dispatch::{not_ported, OperatorContext};
 
 mod files;
 mod ocr;
+mod srt;
 mod toml_config;
 
 const INSTALL_INPUT_ERROR: &str =
@@ -109,6 +110,7 @@ impl Operation {
 struct Request {
     providers: Vec<Provider>,
     ocr_count: usize,
+    srt_count: usize,
     project: PathBuf,
     yes: bool,
     requires_unported_work: bool,
@@ -122,6 +124,7 @@ fn parse(
     let mut request = Request {
         providers: Vec::new(),
         ocr_count: 0,
+        srt_count: 0,
         project: cwd.to_owned(),
         yes: false,
         requires_unported_work: false,
@@ -163,6 +166,7 @@ fn parse(
                 request.project = cwd.join(path);
             }
             ("ocr", None) if operation == Operation::Install => request.ocr_count += 1,
+            ("srt", None) if operation == Operation::Install => request.srt_count += 1,
             ("git-hooks" | "rtk" | "impeccable", None) if operation == Operation::Uninstall => {
                 request.requires_unported_work = true;
             }
@@ -188,7 +192,8 @@ fn parse(
                 return Err(operation.usage("--embedding-provider requires --embedding-url."));
             }
         }
-        let no_components = request.providers.is_empty() && request.ocr_count == 0;
+        let no_components =
+            request.providers.is_empty() && request.ocr_count == 0 && request.srt_count == 0;
         if no_components && !no_interactive && !io::stdin().is_terminal() {
             return Err(failure(INSTALL_INPUT_ERROR));
         }
@@ -207,15 +212,19 @@ pub(super) async fn install(arguments: &[String], context: &OperatorContext) -> 
         Ok(request) => request,
         Err(output) => return output,
     };
-    if request.ocr_count != 0 {
+    if request.ocr_count != 0 || request.srt_count != 0 {
         // Mixed requests stay dormant until installer component composition is available.
-        if !request.providers.is_empty() {
+        if !request.providers.is_empty() || (request.ocr_count != 0 && request.srt_count != 0) {
             return not_ported(operation.name());
         }
         if let Err(output) = require_installed(&context.gobby_home) {
             return output;
         }
-        return ocr::install(context, request.ocr_count).await;
+        return if request.srt_count != 0 {
+            srt::install(&context.gobby_home, request.srt_count).await
+        } else {
+            ocr::install(context, request.ocr_count).await
+        };
     }
     let settings = match load_settings(&context.gobby_home).await {
         Ok(settings) => settings,

@@ -22,6 +22,7 @@ pub mod postgres_backup;
 pub mod project_init;
 mod provider_hook_settings;
 pub mod secrets;
+mod srt_install;
 pub mod start_proof;
 pub mod status_read;
 pub mod stop_signal;
@@ -105,6 +106,9 @@ pub enum Oneshot {
     /// Print the two effective settings used by the provider hook installer.
     #[command(hide = true)]
     ProviderHookSettings,
+    /// Verify the managed SRT installation and restage runner-only drift.
+    #[command(hide = true)]
+    SrtInstall,
     /// Back up every hub datastore, or restore one backup.
     #[command(hide = true)]
     HubBackup(hub_backup::Options),
@@ -142,6 +146,7 @@ impl Oneshot {
             Self::Secrets(options) => secrets::run(options),
             Self::Datastores(options) => datastores::run(options, caller),
             Self::ProviderHookSettings => provider_hook_settings::run(caller),
+            Self::SrtInstall => srt_install::run(caller),
             Self::HubBackup(options) => hub_backup::run(options, caller),
             Self::Pack(options) => pack::run(options, caller),
             Self::Unpack(options) => pack::run_unpack(options, caller),
