@@ -60,12 +60,15 @@ use crate::telegram_actions::LIVE_SESSION_STATUSES;
 mod clear;
 mod commit;
 mod scoped_list;
+mod start;
 mod transcript;
 
+pub use start::{AttachmentStart, TELEGRAM_AGENT_TARGET_STARTS, TranscriptPoint};
 pub use transcript::{TranscriptBinding, TranscriptBindingGuard};
 pub mod tools;
 
 use clear::Gate;
+use start::KnownStart;
 
 /// The `config_json` key Python persists managed targets under.
 pub const TELEGRAM_AGENT_TARGETS: &str = "telegram_agent_targets";
@@ -185,6 +188,7 @@ pub trait BindingComms: Send + Sync {
         channel_id: Uuid,
         conversation_id: &'a str,
         session_id: Option<Uuid>,
+        start: Option<TranscriptPoint>,
         retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>>;
 
@@ -192,10 +196,12 @@ pub trait BindingComms: Send + Sync {
     /// `store.cancel_transcript_messages`). Its body belongs to the transcript-mirror port.
     fn cancel_transcript_messages(&self, session_id: Uuid) -> BoxFut<'_, Result<(), StoreError>>;
 
-    /// The byte length of the transcript at `transcript_path`, or 0 when it cannot be read
-    /// (Python's `os.path.getsize` with `OSError` read as 0): where mirroring starts for a
-    /// newly attached session.
-    fn transcript_offset<'a>(&'a self, transcript_path: &'a str) -> BoxFut<'a, u64>;
+    /// The end of the transcript at `transcript_path` (Python's `os.path.getsize`), or `None`
+    /// when it cannot be read: where mirroring starts for a newly attached session.
+    fn transcript_point<'a>(
+        &'a self,
+        transcript_path: &'a str,
+    ) -> BoxFut<'a, Option<TranscriptPoint>>;
 
     /// Spawns a commit task, which must run to its end whatever happens to its caller. An
     /// implementation carries the caller's task-local context into it here.
@@ -226,7 +232,7 @@ impl BindingKey {
 struct BindingState {
     holders: Vec<(BindingKey, Holder)>,
     managed: HashSet<BindingKey>,
-    mirror_offsets: HashMap<Uuid, u64>,
+    starts: HashMap<Uuid, KnownStart>,
 }
 
 #[derive(Debug)]
@@ -299,10 +305,10 @@ struct Claim {
     session_id: Uuid,
     /// A `dm` or `topic` target, persisted; a `group` one is not.
     managed: bool,
-    /// The transcript length, read before the gate; recorded only for a new holder.
-    offset: u64,
+    /// The transcript's end, read before the gate; recorded only for a new holder.
+    start: Option<TranscriptPoint>,
     /// A switch: Python pops the holder first, so its commit skips the live-holder check,
-    /// always records the offset and cancels the new holder's queue, and re-inserts the key
+    /// always records the start and cancels the new holder's queue, and re-inserts the key
     /// last. Natively the holder is never popped; the commit replaces it in one step instead.
     switching: bool,
 }
@@ -504,8 +510,10 @@ impl ConversationBindings {
 
     /// Restores a Telegram channel's persisted targets as managed holders: each
     /// `telegram_agent_targets` entry whose key is `dm:<address>` or `topic:<address>` with a
-    /// non-empty address and whose value is a session UUID. No session is checked here: the
-    /// live view checks each one when it is read (see the module's read path). Answers the
+    /// non-empty address and whose value is a session UUID, with the start of its transcript
+    /// mirror. No session's state is checked here: the live view checks each one when it is
+    /// read (see the module's read path). A target whose session cannot be read is not
+    /// restored, so its replies wait until the next restart or attach. Answers the
     /// restored session ids, first-seen order and without repeats, for the caller to
     /// reconcile through its status-transition handler. A non-Telegram channel restores
     /// nothing.
@@ -523,11 +531,13 @@ impl ConversationBindings {
             tracing::warn!(channel_id = %channel.id, error_kind = "restore_read", "targets not restored");
             return Vec::new();
         };
-        let Some(targets) = stored.as_ref().and_then(targets_of) else {
+        let Some(stored) = stored else {
+            return Vec::new();
+        };
+        let Some(targets) = targets_of(&stored) else {
             return Vec::new();
         };
         let mut restored = Vec::new();
-        let mut state = self.state();
         for (conversation_id, value) in targets {
             if !restorable(conversation_id) {
                 continue;
@@ -536,9 +546,17 @@ impl ConversationBindings {
             else {
                 continue;
             };
+            let start = self.restored_start(&stored, conversation_id, session_id);
+            let Ok(start) = start.await else {
+                tracing::warn!(%session_id, error_kind = "restore_read", "target not restored");
+                continue;
+            };
             let key = BindingKey::new(channel.id, conversation_id);
+            let mut state = self.state();
             state.set_holder(key.clone(), session_id);
             state.managed.insert(key);
+            state.restore_start(session_id, start);
+            drop(state);
             if !restored.contains(&session_id) {
                 restored.push(session_id);
             }
@@ -596,12 +614,12 @@ impl ConversationBindings {
             return Err(Refusal::ProjectOwnership.into());
         }
         let managed = managed_kind(conversation_id)?;
-        let offset = self.offset_of(&session).await;
+        let start = self.start_of(&session).await;
         Ok(Claim {
             key: BindingKey::new(channel.id, conversation_id),
             session_id,
             managed,
-            offset,
+            start,
             switching: false,
         })
     }
@@ -784,16 +802,6 @@ impl ConversationBindings {
         state.remove_if_holder(channel_id, conversation_id, session_id)
     }
 
-    /// Where transcript mirroring starts for the session: the transcript length when it was
-    /// last newly attached, 0 when never (Python's `_attachment_mirror_offsets.get(id, 0)`).
-    pub fn attachment_mirror_offset(&self, session_id: Uuid) -> u64 {
-        self.state()
-            .mirror_offsets
-            .get(&session_id)
-            .copied()
-            .unwrap_or(0)
-    }
-
     /// The active channel named `channel_name` when it is a Telegram channel.
     async fn active_telegram_channel(
         &self,
@@ -805,11 +813,11 @@ impl ConversationBindings {
         }
     }
 
-    /// The session's transcript length, 0 without a transcript path.
-    async fn offset_of(&self, session: &BindingSession) -> u64 {
+    /// The end of the session's transcript, `None` without a transcript path.
+    async fn start_of(&self, session: &BindingSession) -> Option<TranscriptPoint> {
         match session.transcript_path.as_deref() {
-            Some(path) if !path.is_empty() => self.comms.transcript_offset(path).await,
-            _ => 0,
+            Some(path) if !path.is_empty() => self.comms.transcript_point(path).await,
+            _ => None,
         }
     }
 
@@ -829,12 +837,12 @@ impl ConversationBindings {
         }
         let managed = managed_kind(conversation_id)?;
         let session = attachable(self.comms.session(session_id).await?)?;
-        let offset = self.offset_of(&session).await;
+        let start = self.start_of(&session).await;
         let claim = Claim {
             key: BindingKey::new(channel.id, conversation_id),
             session_id,
             managed,
-            offset,
+            start,
             switching: true,
         };
         self.commit(claim, gate).await
