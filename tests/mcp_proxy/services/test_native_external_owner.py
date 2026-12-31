@@ -9,10 +9,13 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from mcp.types import CallToolResult, TextContent
 
+from gobby.config.bootstrap import BootstrapConfig
 from gobby.hooks.events import HookEvent, HookEventType, SessionSource
+from gobby.mcp_proxy import native_external
 from gobby.mcp_proxy.models import MCPServerConfig
 from gobby.mcp_proxy.services.tool_proxy import ToolProxyService
 from gobby.scheduler.executor import CronExecutor
@@ -27,6 +30,76 @@ from gobby.workflows.pipeline_executor import PipelineExecutor
 
 if TYPE_CHECKING:
     from gobby.storage.hub.protocol import HubDatabase
+
+
+@pytest.fixture
+def worker_requests(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
+    monkeypatch.setenv("GOBBY_NATIVE_EXTERNAL_MCP", "1")
+    monkeypatch.setattr(native_external, "front_door_secret", lambda: "pair-fixture")
+    monkeypatch.setattr(native_external, "supervisor_write_token", lambda: "worker-fixture")
+    monkeypatch.setattr(native_external, "supervisor_fd", lambda: 3)
+
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"success": True, "tool": SCHEMA})
+
+    client = httpx.AsyncClient
+
+    def make_client(*, trust_env: bool, timeout: float) -> httpx.AsyncClient:
+        return client(transport=httpx.MockTransport(respond), trust_env=trust_env, timeout=timeout)
+
+    monkeypatch.setattr(httpx, "AsyncClient", make_client)
+    return requests
+
+
+@pytest.mark.parametrize(
+    ("address", "host"), [("127.0.0.2:60887", "127.0.0.2"), ("[::1]:60887", "::1")]
+)
+async def test_worker_owner_uses_bound_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+    worker_requests: list[httpx.Request],
+    address: str,
+    host: str,
+) -> None:
+    monkeypatch.setenv("GOBBY_NATIVE_EXTERNAL_MCP_ADDR", address)
+    owner = native_external.NativeExternalOwner.for_worker(BootstrapConfig(daemon_port=60887))
+    assert owner is not None
+    schema = await owner.get_tool_schema(
+        server_id=SERVER_ID,
+        server_name=SERVER,
+        tool_name=TOOL,
+        session_id=SESSION_ID,
+        project_id=GLOBAL_PROJECT_ID,
+    )
+    assert schema["tool"] == SCHEMA
+    assert len(worker_requests) == 1
+    request = worker_requests[0]
+    assert request.url.host == host
+    assert request.url.port == 60887
+    assert request.url.path == native_external.PATH
+    assert request.headers["x-gobby-front-door"] == "pair-fixture"
+    assert request.headers["x-gobby-backend-token"] == "worker-fixture"
+
+
+@pytest.mark.parametrize("address", ["", "192.0.2.10:60887", "127.0.0.1:60888"])
+async def test_worker_owner_refuses_invalid_supervised_address(
+    monkeypatch: pytest.MonkeyPatch, worker_requests: list[httpx.Request], address: str
+) -> None:
+    monkeypatch.setenv("GOBBY_NATIVE_EXTERNAL_MCP_ADDR", address)
+    owner = native_external.NativeExternalOwner.for_worker(BootstrapConfig(daemon_port=60887))
+    assert owner is not None
+    with pytest.raises(native_external.NativeExternalUnavailable):
+        await owner.get_tool_schema(
+            server_id=SERVER_ID,
+            server_name=SERVER,
+            tool_name=TOOL,
+            session_id=SESSION_ID,
+            project_id=GLOBAL_PROJECT_ID,
+        )
+    assert worker_requests == []
+
 
 SERVER = "synthetic-external"
 SERVER_ID = "a1347a27-fe02-458f-8256-c9ece842b3e2"
@@ -246,6 +319,8 @@ async def test_internal_tool_stays_on_worker_with_native_external_owner(
 
     assert result == {"marker": "internal"}
     registry.call.assert_awaited_once()
+    assert registry.call.await_args.args == (TOOL, {"tag": "request"})
+    assert registry.get_schema.call_args.args == (TOOL,)
     native_owner.get_tool_schema.assert_not_awaited()
     native_owner.call_tool.assert_not_awaited()
     legacy_manager.get_tool_info.assert_not_awaited()

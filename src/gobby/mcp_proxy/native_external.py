@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -24,16 +25,26 @@ class NativeExternalUnavailable(MCPError):
 
 
 class NativeExternalOwner:
-    def __init__(self, origin: str) -> None:
-        self._url = f"{origin}{PATH}"
+    def __init__(self, url: str | None) -> None:
+        self._url = url
 
     @classmethod
     def for_worker(cls, bootstrap: BootstrapConfig) -> NativeExternalOwner | None:
         if os.environ.get("GOBBY_NATIVE_EXTERNAL_MCP") != "1":
             return None
-        # Keep the selected owner even if its transport is not ready yet.
-        host = "[::1]" if ":" in bootstrap.bind_host else "127.0.0.1"
-        return cls(f"http://{host}:{bootstrap.daemon_port}")
+        # The supervisor supplies the actual bound HTTP address. Keep the owner selected
+        # if its transport is unavailable so discovery cannot fall back to the old manager.
+        address = os.environ.get("GOBBY_NATIVE_EXTERNAL_MCP_ADDR", "")
+        host, _, port = address.rpartition(":")
+        try:
+            ip = ip_address(host.removeprefix("[").removesuffix("]"))
+        except ValueError:
+            return cls(None)
+        expected_port = bootstrap.daemon_port
+        if not ip.is_loopback or not 0 < expected_port <= 65535 or port != str(expected_port):
+            return cls(None)
+        authority_host = f"[{ip}]" if ip.version == 6 else str(ip)
+        return cls(f"http://{authority_host}:{port}{PATH}")
 
     async def get_tool_schema(
         self,
@@ -103,7 +114,13 @@ class NativeExternalOwner:
     async def _post(self, body: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         secret = front_door_secret()
         token = supervisor_write_token()
-        if supervisor_fd() is None or not secret or not token or not body["session_id"]:
+        if (
+            not self._url
+            or supervisor_fd() is None
+            or not secret
+            or not token
+            or not body["session_id"]
+        ):
             raise NativeExternalUnavailable(
                 "Native external MCP owner is unavailable for this session"
             )
