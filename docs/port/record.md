@@ -12295,3 +12295,7 @@ Follow-up: #27597.
 ### #26048 Local operator listener proof
 
 - Every verb using the default native operator client checks who owns the local daemon listener before sending credentials, including when a wildcard address resolves to loopback. If the check fails on a listening port, the client reports `Cannot verify the local Gobby daemon listener` and refuses the request. Python sends the request without this check.
+
+### #26048 Remote operator transport
+
+- The default native operator client requires HTTPS for a remote daemon. It refuses plain HTTP before looking up the operator key. Local HTTP still requires listener ownership proof. This is an intentional difference from Python.

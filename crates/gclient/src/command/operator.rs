@@ -157,6 +157,11 @@ impl OperatorClient {
         if LocalOperatorListener::local_listener_ip(&base_url).is_some() {
             return Self::with_local_listener(base_url, gobby_home);
         }
+        if base_url.scheme() != "https" {
+            return Err(CommandError::connection(
+                "Remote Gobby daemon URLs must use HTTPS",
+            ));
+        }
         let token = gobby_core::local_token::read_api_key_for(gobby_home).ok();
         Self::with_credential(base_url, token.as_deref().map(str::trim), None)
     }
