@@ -1,5 +1,6 @@
 //! Typed local Git operations for a checkpoint's private view.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
@@ -76,6 +77,19 @@ impl CheckpointView {
     pub async fn stage_tracked(&mut self) -> Result<(), Unavailable> {
         self.run(&["add", "-u"], STATUS_TIMEOUT, STATUS_CAP).await?;
         Ok(())
+    }
+
+    pub async fn stage_admitted(
+        &mut self,
+        _parent: &CheckpointCommit,
+        _paths: &BTreeSet<String>,
+    ) -> Result<(), Unavailable> {
+        Err(Unavailable)
+    }
+
+    #[cfg(test)]
+    pub(super) fn private_git_dir(&self) -> &Path {
+        self.checkout.snapshot.path()
     }
 
     pub async fn commit_tree(
