@@ -14,6 +14,7 @@ async fn failed_refresh_preserves_the_last_verified_release_target() {
             .await,
         Ok(Some(selected.clone()))
     );
+    assert_eq!(cache.current().as_ref(), Some(&selected));
     assert_eq!(
         cache.refresh(async || Err("temporary outage")).await,
         Err("temporary outage")
