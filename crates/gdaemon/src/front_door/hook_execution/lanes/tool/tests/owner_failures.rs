@@ -65,6 +65,66 @@ fn one_line(cause: &str) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn bash_without_a_background_output_path_skips_the_job_tree_checkout() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let turns = RecordedTurns::default();
+        let session = SESSION.to_string();
+        let records = Records::default();
+        let _logs = tracing::subscriber::set_default(Registry::default().with(records.clone()));
+        with_tools(pool, &turns, Some(owner()), Some("call"), async |tools| {
+            for output in [
+                "done",
+                "Command running in background with ID: job",
+            ] {
+                let event = tool_event(
+                    HookEventType::AfterTool,
+                    json!({"tool_name": "Bash", "tool_response": output}),
+                );
+                let expired = pool
+                    .capture_fence()
+                    .with_cutoff(tokio::time::Instant::now(), Duration::from_secs(30));
+                let result = expired.scope(tools.receipt_job_tree(&event, &session)).await;
+                assert!(
+                    matches!(result, Ok(None)),
+                    "a Bash call without a background output path does not need owner admission: {result:?}"
+                );
+                assert!(records.take().is_empty());
+            }
+            anyhow::Ok(())
+        })
+        .await
+    })
+}
+
+#[test]
+fn bash_with_a_background_output_path_attempts_the_job_tree_checkout() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let turns = RecordedTurns::default();
+        let session = SESSION.to_string();
+        let records = Records::default();
+        let _logs = tracing::subscriber::set_default(Registry::default().with(records.clone()));
+        with_tools(pool, &turns, Some(owner()), Some("call"), async |tools| {
+            let event = tool_event(
+                HookEventType::AfterTool,
+                json!({
+                    "tool_name": "Bash",
+                    "tool_response": "Command running in background with ID: job. Output is being written to: /tmp/job-receipt-fixture.log."
+                }),
+            );
+            let _held = [pool.get().await?, pool.get().await?];
+            let cutoff = pool.capture_fence().with_cutoff(
+                tokio::time::Instant::now() + Duration::from_millis(250),
+                Duration::from_secs(30),
+            );
+            assert_unavailable(cutoff.scope(tools.receipt_job_tree(&event, &session)).await);
+            assert_checkout_refusal(&records, "hook cutoff expired", 2, true);
+            anyhow::Ok(())
+        })
+        .await
+    })
+}
+
+#[test]
 fn a_scoped_hook_cutoff_is_distinct_from_a_full_pool() -> anyhow::Result<()> {
     with_pool(json!({}), async |pool| {
         let turns = RecordedTurns::default();
