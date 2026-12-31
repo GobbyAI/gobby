@@ -34,7 +34,11 @@ fn wake_target_uses_the_durable_session_and_full_live_identity() {
         })
     );
 
-    runtime.register_conversation("live-chat".into(), conversation(other));
+    {
+        let mut state = runtime.state();
+        let (live, _) = state.conversations.get_mut("live-chat").unwrap();
+        *live = conversation(other);
+    }
     assert_eq!(runtime.wake_target(session), None);
 }
 
