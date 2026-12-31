@@ -363,7 +363,7 @@ async fn launch_offline(
     let child = ChildSpec::new(daemon.path().as_os_str(), &context.cwd)
         .args(words)
         .env(
-            std::env::vars_os().collect(),
+            start::inherited_environment(),
             EnvPolicy::Inherit {
                 remove: &["GOBBY_ARCHIVE_PREFLIGHT"],
                 overlay: start::launch_environment(context),

@@ -31,7 +31,7 @@ type Writer = Builder<GzEncoder<File>>;
 /// The file contents used for both the dump destination and the packaged bootstrap.
 pub struct PackBootstrap {
     contents: Option<String>,
-    files_home: PathBuf,
+    files_home: Option<PathBuf>,
     database_url: Option<String>,
 }
 
@@ -45,7 +45,22 @@ impl PackBootstrap {
             &default
         };
         let contents = match read_bootstrap(path) {
-            Ok(contents) => Some(contents),
+            Ok((contents, bad_mode)) => {
+                if let Some(mode) = bad_mode {
+                    // Python checks for dump configuration before loading its credentials.
+                    // An insecure file contributes neither a files root nor archive data.
+                    if database_url(&contents)?.is_some() {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+                            format!("bootstrap.yaml permissions must be 0600 (owner read/write only): file has {mode:#04o}")).into());
+                    }
+                    return Ok(Self {
+                        contents: None,
+                        files_home: None,
+                        database_url: None,
+                    });
+                }
+                Some(contents)
+            }
             Err(ArchiveError::Io(error))
                 if selected.is_none() && error.kind() == io::ErrorKind::NotFound =>
             {
@@ -61,30 +76,19 @@ impl PackBootstrap {
                         "invalid bootstrap files configuration",
                     )
                 })?;
-                let bootstrap = parse_hub_database_bootstrap(contents).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid bootstrap database configuration",
-                    )
-                })?;
-                (
-                    files.files_home,
-                    bootstrap
-                        .as_ref()
-                        .and_then(postgres_database_url_from_bootstrap),
-                )
+                (files.files_home, database_url(contents)?)
             }
             None => (None, None),
         };
         Ok(Self {
             contents,
-            files_home: files_home.unwrap_or_else(|| home.join("files")),
+            files_home: Some(files_home.unwrap_or_else(|| home.join("files"))),
             database_url,
         })
     }
 
-    pub fn files_home(&self) -> &Path {
-        &self.files_home
+    pub fn files_home(&self) -> Option<&Path> {
+        self.files_home.as_deref()
     }
 
     pub fn database_url(&self) -> Option<&str> {
@@ -96,7 +100,19 @@ impl PackBootstrap {
     }
 }
 
-fn read_bootstrap(path: &Path) -> Result<String, ArchiveError> {
+fn database_url(contents: &str) -> io::Result<Option<String>> {
+    let bootstrap = parse_hub_database_bootstrap(contents).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid bootstrap database configuration",
+        )
+    })?;
+    Ok(bootstrap
+        .as_ref()
+        .and_then(postgres_database_url_from_bootstrap))
+}
+
+fn read_bootstrap(path: &Path) -> Result<(String, Option<u32>), ArchiveError> {
     let (parent, name) = path
         .parent()
         .zip(path.file_name())
@@ -112,6 +128,8 @@ fn read_bootstrap(path: &Path) -> Result<String, ArchiveError> {
         .into());
     }
     let file = open_unchanged(&directory, name, &status)?;
+    let mode = file.metadata()?.permissions().mode() & 0o777;
+    let bad_mode = (name == OsStr::new("bootstrap.yaml") && mode != 0o600).then_some(mode);
     let mut contents = String::new();
     (&file)
         .take((status.st_size as u64).saturating_add(1))
@@ -120,7 +138,7 @@ fn read_bootstrap(path: &Path) -> Result<String, ArchiveError> {
     {
         return Err(FilesArchiveError::Changed.into());
     }
-    Ok(contents)
+    Ok((contents, bad_mode))
 }
 
 /// A private archive staged beside the output. Publishing consumes the writer.

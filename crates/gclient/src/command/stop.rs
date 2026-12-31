@@ -204,6 +204,8 @@ async fn stop(
         }
         finish_stop(&identity, || remove_service(context, &identity)).await?;
         step(output, "Daemon stopped", false);
+    } else if options.checked_only {
+        return Err("the running service does not have a checked daemon identity".into());
     } else {
         step(output, "Daemon is not running", false);
     }

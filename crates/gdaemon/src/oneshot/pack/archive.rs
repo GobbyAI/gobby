@@ -113,9 +113,10 @@ async fn pack(
     check_pack_output(&output)?;
     let bootstrap = capture(home)?;
     let files_home = bootstrap.files_home();
+    let default_files = home.join("files");
     let locations = Locations {
         home,
-        files_home,
+        files_home: files_home.unwrap_or(&default_files),
         project_gobby: &project,
     };
     let postgres_configured = bootstrap.database_url().is_some();
@@ -157,7 +158,7 @@ async fn pack(
         }
     }
     check_pack_cancel(cancel)?;
-    if exists(files_home)? {
+    if files_home.map(exists).transpose()?.unwrap_or(false) {
         archive
             .append_files_home()
             .map_err(|error| error.to_string())?;
@@ -412,8 +413,10 @@ fn pack_preview(
             skipped.push(format!("{directory}/"));
         }
     }
-    if exists(bootstrap.files_home())? {
-        total = total.saturating_add(show_directory("gobby/files", bootstrap.files_home())?);
+    if let Some(files_home) = bootstrap.files_home() {
+        if exists(files_home)? {
+            total = total.saturating_add(show_directory("gobby/files", files_home)?);
+        }
     }
     if exists(project)? {
         let resolved = project.canonicalize().map_err(|error| error.to_string())?;

@@ -48,7 +48,7 @@ fn pack_uses_one_bootstrap_after_replacement() -> TestResult {
     )?;
     fs::rename(replacement, selected)?;
 
-    assert_eq!(bootstrap.files_home(), source.files);
+    assert_eq!(bootstrap.files_home(), Some(source.files.as_path()));
     assert_eq!(bootstrap.database_url(), Some(database_url));
     let output = source.output();
     let locations = source.locations();
@@ -66,6 +66,36 @@ fn pack_uses_one_bootstrap_after_replacement() -> TestResult {
     entry.read_to_string(&mut archived)?;
     assert_eq!(archived, original);
     assert!(entries.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn pack_enforces_the_bootstrap_filename_mode_before_using_its_settings() -> TestResult {
+    let source = Installation::new()?;
+    let canonical = source.home.join("bootstrap.yaml");
+    let alternate = source.home.join("alternate.yaml");
+    let files = format!("files_home: {}\n", source.files.display());
+    fs::write(&canonical, &files)?;
+    fs::set_permissions(&canonical, Permissions::from_mode(0o644))?;
+    let omitted = PackBootstrap::capture(&source.home, None)?;
+    assert_eq!(omitted.files_home(), None);
+    assert_eq!(omitted.archived_size(), None);
+
+    let with_database = format!("{files}database_url: postgresql://localhost/gobby\n");
+    fs::write(&canonical, &with_database)?;
+    let refusal = PackBootstrap::capture(&source.home, None)
+        .err()
+        .expect("insecure dump config must be refused");
+    assert!(refusal.to_string().contains("permissions must be 0600"));
+
+    fs::write(&alternate, &with_database)?;
+    fs::set_permissions(&alternate, Permissions::from_mode(0o644))?;
+    let admitted = PackBootstrap::capture(&source.home, Some(&alternate))?;
+    assert_eq!(admitted.files_home(), Some(source.files.as_path()));
+    assert_eq!(
+        admitted.database_url(),
+        Some("postgresql://localhost/gobby")
+    );
     Ok(())
 }
 

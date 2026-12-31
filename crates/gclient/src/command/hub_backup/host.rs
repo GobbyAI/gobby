@@ -218,7 +218,8 @@ impl Host for LiveHost<'_> {
                 environment.insert(name.to_owned(), value.to_owned());
             }
         }
-        let inherited = std::env::vars_os()
+        let inherited = start::inherited_environment()
+            .into_iter()
             .filter(|(name, _)| name != DATABASE_ENV)
             .collect();
         let child = ChildSpec::new(daemon.path().as_os_str(), &self.context.cwd)

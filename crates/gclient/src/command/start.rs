@@ -419,7 +419,7 @@ async fn has_readiness_listener(pid: u32, port: u16) -> Result<bool, ReadinessEr
 
 #[cfg(unix)]
 pub(super) fn launch_environment(context: &OperatorContext) -> ProviderEnvironment {
-    [
+    let mut environment: ProviderEnvironment = [
         (
             "GOBBY_HOME".into(),
             context.gobby_home.as_os_str().to_owned(),
@@ -428,12 +428,22 @@ pub(super) fn launch_environment(context: &OperatorContext) -> ProviderEnvironme
             "GOBBY_NATIVE_BIN_DIR".into(),
             context.bin_dir.as_os_str().to_owned(),
         ),
-        (
-            gobby_core::bootstrap::BOOTSTRAP_PATH_ENV.into(),
-            context.bootstrap_path().as_os_str().to_owned(),
-        ),
     ]
-    .into()
+    .into();
+    if let Some(path) = &context.config_path {
+        environment.insert(
+            gobby_core::bootstrap::BOOTSTRAP_PATH_ENV.into(),
+            path.as_os_str().to_owned(),
+        );
+    }
+    environment
+}
+
+#[cfg(unix)]
+pub(super) fn inherited_environment() -> ProviderEnvironment {
+    std::env::vars_os()
+        .filter(|(key, _)| key != gobby_core::bootstrap::BOOTSTRAP_PATH_ENV)
+        .collect()
 }
 
 #[cfg(unix)]
@@ -450,7 +460,7 @@ pub(super) async fn oneshot(
     let child = ChildSpec::new(daemon.as_os_str(), &context.cwd)
         .args(args)
         .env(
-            std::env::vars_os().collect(),
+            inherited_environment(),
             EnvPolicy::Inherit {
                 remove: &["GOBBY_BACKEND_COMMAND"],
                 overlay: launch_environment(context),

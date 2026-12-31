@@ -1310,6 +1310,7 @@ fn verbose_install_reports_that_logging_follows_configuration() -> io::Result<()
 #[tokio::test]
 async fn a_service_restart_leaves_a_different_config_to_the_direct_launcher() -> io::Result<()> {
     use super::selection::{checked_direct_restart, RestartRoute};
+    use super::OperatorOutput;
     use crate::command::restart::host::dispatch_stop_start;
     use crate::command::stop;
 
@@ -1675,7 +1676,11 @@ fn a_test_cannot_look_up_the_installed_service() -> anyhow::Result<()> {
     const CHILD: &str = "GOBBY_TEST_SERVICE_LOOKUP_CHILD";
     if std::env::var_os(CHILD).is_some() {
         let context = Fixture::new()?.context;
-        println!("lookup answered: {}", super::installed_for_start(&context)?);
+        let installed = matches!(
+            super::installed_for_start(&context)?,
+            super::selection::StartRoute::Service
+        );
+        println!("lookup answered: {installed}");
         return Ok(());
     }
     // The child's home holds a fake unit, so even a missing guard finds only that one.

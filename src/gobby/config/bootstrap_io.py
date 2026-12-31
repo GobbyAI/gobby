@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
@@ -23,12 +25,25 @@ def read_bootstrap_yaml(path: Path) -> dict[str, Any]:
     return read_present_bootstrap_mapping(path)
 
 
-def read_present_bootstrap_mapping(path: Path) -> dict[str, Any]:
+def read_present_bootstrap_mapping(path: Path, *, private: bool = False) -> dict[str, Any]:
     """Read a present bootstrap file. Fail closed on any I/O or parse error."""
     from gobby.config.bootstrap import BootstrapConfigError
 
     try:
-        raw = path.read_bytes()
+        if private:
+            from gobby.config.bootstrap import _validate_bootstrap_file_mode
+
+            def open_private(file: str, flags: int) -> int:
+                return os.open(file, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+            with open(path, "rb", opener=open_private) as file:
+                mode = os.fstat(file.fileno()).st_mode
+                if not stat.S_ISREG(mode):
+                    raise BootstrapConfigError("bootstrap.yaml must be a regular file")
+                _validate_bootstrap_file_mode(mode & 0o7777, mask=0o7777)
+                raw = file.read()
+        else:
+            raw = path.read_bytes()
     except OSError as exc:
         raise BootstrapConfigError(f"cannot read bootstrap.yaml: {exc}") from exc
     try:
