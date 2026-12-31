@@ -338,7 +338,9 @@ impl WakeReplay {
 
     fn wake_follow_up(&self, answer: LiveWake) -> Option<FollowUp> {
         match answer {
-            LiveWake::Failed(Some(WakeMethod::WebChat), "no_live_web_chat_session")
+            LiveWake::Delivered(WakeMethod::WebChat)
+            | LiveWake::Failed(Some(WakeMethod::WebChat), "no_live_web_chat_session")
+            | LiveWake::Deferred(Some(WakeMethod::WebChat), "debounced" | "session_active")
                 if self.include_web_chat =>
             {
                 Some(FollowUp::Backoff)
