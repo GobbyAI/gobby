@@ -12,7 +12,7 @@ use gobby_terminals::repository::{self, Backend, Ownership, State, Terminal};
 use gobby_terminals::write::{Kind, Origin, Step};
 
 const EPOCH: &str = "fixture-host-epoch";
-const STATES: [&str; 4] = ["empty", "draft", "held", "unknown"];
+const STATES: [&str; 5] = ["empty", "draft", "held", "unknown", "none"];
 
 /// What the ledger knows about a target's terminal.
 #[derive(Clone, Copy)]
@@ -39,8 +39,8 @@ struct Target {
     project: &'static str,
     tie: Tie,
     composer: Composer,
-    /// The state the rule reads; `None` when it reads no terminal at all.
-    read: Option<&'static str>,
+    /// The state the rule reads.
+    read: &'static str,
 }
 
 const fn target(
@@ -48,7 +48,7 @@ const fn target(
     project: &'static str,
     tie: Tie,
     composer: Composer,
-    read: Option<&'static str>,
+    read: &'static str,
 ) -> Target {
     Target {
         name,
@@ -60,37 +60,31 @@ const fn target(
 }
 
 const TARGETS: [Target; 8] = [
-    target("empty", PROJECT, Tie::Bound, Composer::Empty, Some("empty")),
-    target("draft", PROJECT, Tie::Bound, Composer::Draft, Some("draft")),
-    target("held", PROJECT, Tie::Bound, Composer::Held, Some("held")),
-    target(
-        "blocked",
-        PROJECT,
-        Tie::Bound,
-        Composer::Blocked,
-        Some("unknown"),
-    ),
+    target("empty", PROJECT, Tie::Bound, Composer::Empty, "empty"),
+    target("draft", PROJECT, Tie::Bound, Composer::Draft, "draft"),
+    target("held", PROJECT, Tie::Bound, Composer::Held, "held"),
+    target("blocked", PROJECT, Tie::Bound, Composer::Blocked, "unknown"),
     target(
         "untracked",
         PROJECT,
         Tie::Bound,
         Composer::Untracked,
-        Some("unknown"),
+        "unknown",
     ),
     target(
         "named in the context",
         PROJECT,
         Tie::Context,
         Composer::Draft,
-        Some("draft"),
+        "draft",
     ),
-    target("no terminal", PROJECT, Tie::Absent, Composer::Draft, None),
+    target("no terminal", PROJECT, Tie::Absent, Composer::Draft, "none"),
     target(
         "other project",
         NODE_PROJECT,
         Tie::Bound,
         Composer::Draft,
-        Some("draft"),
+        "draft",
     ),
 ];
 
@@ -249,11 +243,11 @@ fn reason(state: &str) -> String {
     format!("The fixture target's composer reads {state}.")
 }
 
-/// The answer each target must give: the refusal that names its state, or none.
+/// The answer each target must give: the refusal by its state's rule.
 fn expected() -> Vec<(&'static str, Option<String>)> {
     TARGETS
         .iter()
-        .map(|target| (target.name, target.read.map(reason)))
+        .map(|target| (target.name, Some(target.read.to_owned())))
         .collect()
 }
 
@@ -354,11 +348,12 @@ fn gateway_pass_reads_a_target_sessions_composer() -> Result<()> {
     Ok(())
 }
 
-/// The fixture reason inside a refusal, or the whole refusal when it carries none.
+/// The state whose rule alone refused, or the whole refusal. The refusal's header names the rule;
+/// its reason is shortened when the turn repeats it.
 fn named_state(refusal: &str) -> String {
     STATES
-        .map(reason)
         .into_iter()
-        .find(|reason| refusal.contains(reason.as_str()))
-        .unwrap_or_else(|| refusal.to_owned())
+        .find(|state| refusal.contains(&format!("[fixture-composer-{state}]")))
+        .unwrap_or(refusal)
+        .to_owned()
 }
