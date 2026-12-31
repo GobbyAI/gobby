@@ -214,6 +214,7 @@ async fn unavailable_dream_config_degrades_memory_without_blocking_recovery() {
 /// A start with a worker degrades memory the same way and becomes ready, as Python's does.
 #[tokio::test]
 async fn unavailable_dream_config_does_not_block_a_start_with_a_worker() {
+    use crate::lifecycle::worker_handshake::RunnerMode;
     use RecoverySlot::{
         HookBarrierClassification, HookInboxDrain, MemoryDreamReconcile, MemoryProjectionRepair,
         RecoveryReady,
@@ -242,6 +243,11 @@ async fn unavailable_dream_config_does_not_block_a_start_with_a_worker() {
     // Dropping the lifetime would publish the lease as lost.
     let _lifetime = process.acquire(None).await;
     process.rebind();
+    // This order runs with no periodic registry, which a Rust-mode readiness slot refuses.
+    process
+        .driver
+        .monitor_readiness
+        .set_runner_mode(RunnerMode::Python);
     let original = dream_run_rows(&process).await;
     publish_dream_config(&process, ConfigEpoch::unpublished()).await;
 
