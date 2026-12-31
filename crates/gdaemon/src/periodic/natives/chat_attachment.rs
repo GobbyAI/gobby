@@ -124,6 +124,86 @@ mod tests {
     }
 
     #[test]
+    fn sweep_refuses_to_allocate_a_pool_when_the_lease_has_published_none() {
+        let family = gobby_core::family::FamilyContext::unconfigured();
+        let context = super::NativeContext {
+            database_url: "postgresql://fixture@127.0.0.1:1/fixture",
+            home: family.home(),
+            fence: None,
+            family: Some(&family),
+            native_families: None,
+            clock: None,
+        };
+        let entry = registrations().next().expect("registered chat sweep");
+
+        assert!(
+            (entry.construct)(&context).is_err(),
+            "the chat sweep must wait for the lease's active pool"
+        );
+    }
+
+    #[test]
+    fn sweep_retains_the_published_active_pool_for_its_lease() {
+        use crate::hook_inbox_drain::HookRecoveryPool;
+        use gobby_core::family::{ContextParts, Extensions, FamilyContext, config_channel};
+        use gobby_core::write_fence::WriteFence;
+
+        let fence = WriteFence::new("chat-attachment-sweep-fixture", 1);
+        let url = "postgresql://fixture@127.0.0.1:1/fixture";
+        let active = Arc::new(
+            crate::native_pools::build_set(
+                url,
+                false,
+                Some(&fence),
+                crate::native_pools::lease_pool_share(None),
+            )
+            .expect("build a lazy fenced pool")
+            .active,
+        );
+        let slot = Arc::new(HookRecoveryPool::default());
+        let mut extensions = Extensions::new();
+        extensions.insert_shared(Arc::clone(&slot));
+        let binding = slot.bind(Arc::clone(&active));
+        let home = tempfile::tempdir().expect("temporary family home");
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let family = FamilyContext::new(ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: None,
+            config,
+            home: home.path().into(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        });
+        let context = super::NativeContext {
+            database_url: url,
+            home: home.path(),
+            fence: Some(&fence),
+            family: Some(&family),
+            native_families: None,
+            clock: None,
+        };
+        let entry = registrations().next().expect("registered chat sweep");
+        let initial_refs = Arc::strong_count(&active);
+
+        let step = (entry.construct)(&context).expect("construct the chat sweep");
+        assert_eq!(
+            Arc::strong_count(&active),
+            initial_refs + 1,
+            "the sweep must retain the already allocated pool"
+        );
+        assert!(active.capture_fence_for(&fence).is_some());
+        drop(step);
+        assert_eq!(Arc::strong_count(&active), initial_refs);
+        drop(binding);
+        assert!((entry.construct)(&context).is_err());
+    }
+
+    #[test]
     fn reads_the_sweep_delay_from_each_captured_config_epoch() {
         let cadence = registrations().find_map(|entry| entry.cadence);
         let epoch = |revision, minutes| ConfigEpoch {
