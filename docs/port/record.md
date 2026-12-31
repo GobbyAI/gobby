@@ -12480,3 +12480,9 @@ Owed before the sweep is active on Windows: its Windows tests, and either proof 
 - The step runs on every worker start. The daemon keeps one dispatch owner, so a worker respawn types no attempt twice. An attempt that may already have been submitted is only confirmed.
 - A refused registration leaves no native processor.
 - The owner row needs the native processor and the native terminal owner together. Both are off, so Python still owns the slot.
+
+### #26052 `gobby` without arguments (dormant until the operator switch)
+
+- **Chosen difference from Python** (Josh, December 31, 2026, about 8:59 AM Central, over Telegram, answer to Q49): "Open the workspace". `gobby` without arguments opens the terminal workspace, as `gclient` does. Python prints the command's help and exits 2.
+- Both names run the same startup, also in a pipe, a script or a workspace pane. A caller without a terminal therefore gets what `gclient` does there, and no longer the help.
+- Only an empty command line opens the workspace. `gobby --help` and `gobby --version` answer as in Python, and `gobby --` or `gobby --config PATH` without a command stays a usage error.
