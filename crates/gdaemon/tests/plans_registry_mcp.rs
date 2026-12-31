@@ -1,5 +1,6 @@
 //! Native plan registry tests through the production MCP composition.
 
+mod coverage_snapshot;
 mod review_rounds;
 
 use std::fs;

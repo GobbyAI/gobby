@@ -30,6 +30,10 @@ use super::{
 #[path = "../../tests/plans_verb.rs"]
 mod plans_tests;
 
+#[cfg(test)]
+#[path = "../../tests/plan_coverage_verb.rs"]
+mod plan_coverage_tests;
+
 /// The program name that reads operator verbs.
 const OPERATOR_PROGRAM: &str = "gobby";
 
