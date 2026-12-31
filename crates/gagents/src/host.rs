@@ -20,6 +20,10 @@ pub enum WakeRoute {
 pub struct WakeState {
     pub status: String,
     pub route: WakeRoute,
+    /// The current running spawn that owns both the session and its local terminal.
+    pub spawned_run_id: Option<Uuid>,
+    /// The daemon's durable wake setting for the pane holding this terminal.
+    pub pane_no_wakes: bool,
     pub unread: bool,
     pub debounced: bool,
     pub handoff_pending: bool,
@@ -60,6 +64,10 @@ pub enum ForegroundProcess {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WakeWrite<'a> {
     Prompt(&'a str),
+    WipeThenPrompt {
+        prompt: &'a str,
+        run_id: Uuid,
+    },
     /// Submits the exact canonical wake already stranded in the composer.
     EnterOnly,
 }

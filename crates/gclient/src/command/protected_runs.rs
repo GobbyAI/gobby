@@ -75,8 +75,23 @@ pub async fn clear_protected_runs(
     wait: bool,
     step: impl FnMut(&str, bool),
 ) -> bool {
+    clear_proved_runs(client, async || Ok(()), force, wait, step).await
+}
+
+/// As [`clear_protected_runs`], but `prove` runs before every request that carries the key.
+/// Its error refuses, also under `force`.
+pub(super) async fn clear_proved_runs(
+    client: &OperatorClient,
+    mut prove: impl AsyncFnMut() -> Result<(), String>,
+    force: bool,
+    wait: bool,
+    step: impl FnMut(&str, bool),
+) -> bool {
     clear_with_probe(
-        async |deadline| client.probe(PATH, deadline).await,
+        async |deadline| {
+            prove().await?;
+            Ok(client.probe(PATH, deadline).await)
+        },
         force,
         wait,
         step,
@@ -85,12 +100,12 @@ pub async fn clear_protected_runs(
 }
 
 async fn clear_with_probe(
-    mut probe: impl AsyncFnMut(Duration) -> Probe,
+    mut probe: impl AsyncFnMut(Duration) -> Result<Probe, String>,
     force: bool,
     wait: bool,
     mut step: impl FnMut(&str, bool),
 ) -> bool {
-    let Some(mut runs) = checked_runs(probe(FETCH_TIMEOUT).await, &mut step) else {
+    let Some(mut runs) = checked_runs(probe(FETCH_TIMEOUT).await, force, &mut step) else {
         return false;
     };
     if runs.is_empty() {
@@ -159,8 +174,8 @@ async fn clear_with_probe(
             );
             return false;
         }
-        let Some(current) = checked_runs(probe(FETCH_TIMEOUT.min(remaining)).await, &mut step)
-        else {
+        let probed = probe(FETCH_TIMEOUT.min(remaining)).await;
+        let Some(current) = checked_runs(probed, force, &mut step) else {
             return false;
         };
         if current.is_empty() {
@@ -171,7 +186,20 @@ async fn clear_with_probe(
     }
 }
 
-fn checked_runs(probe: Probe, step: &mut impl FnMut(&str, bool)) -> Option<Vec<ProtectedRun>> {
+/// Returns the active runs, or `None` when the caller must refuse.
+/// Only `force` passes an unknown answer, after saying so. Nothing passes a failed proof.
+fn checked_runs(
+    probe: Result<Probe, String>,
+    force: bool,
+    step: &mut impl FnMut(&str, bool),
+) -> Option<Vec<ProtectedRun>> {
+    let probe = match probe {
+        Ok(probe) => probe,
+        Err(reason) => {
+            step(&format!("Refusing to stop the daemon: {reason}"), true);
+            return None;
+        }
+    };
     let reason = match probe {
         Probe::Refused => return Some(Vec::new()),
         Probe::Unanswered(_) => "the protected-run probe did not receive a complete answer".into(),
@@ -208,6 +236,10 @@ fn checked_runs(probe: Probe, step: &mut impl FnMut(&str, bool)) -> Option<Vec<P
             status.as_u16()
         ),
     };
+    if force {
+        step(&unknown_runs(&reason), false);
+        return Some(Vec::new());
+    }
     step(
         &format!("The daemon was not stopped because {reason}."),
         true,
@@ -215,5 +247,13 @@ fn checked_runs(probe: Probe, step: &mut impl FnMut(&str, bool)) -> Option<Vec<P
     None
 }
 
+/// What a forced stop says when it cannot learn the protected runs.
+pub(super) fn unknown_runs(reason: &str) -> String {
+    format!(
+        "The daemon's protected-run answer is unknown ({reason}); \
+         proceeding without knowing whether a cron run is active"
+    )
+}
+
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

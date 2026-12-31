@@ -244,6 +244,30 @@
       "visibility": "public"
     },
     {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 16777216,
+      "description": "Total bytes copied from sandbox diagnostics during node startup cleanup.",
+      "key": "agent_sandbox.startup_reap_artifact_bytes",
+      "machineExport": true,
+      "namespace": "agent_sandbox",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 25000,
+      "description": "Maximum entries in each scan and tree-walk phase of node sandbox startup cleanup.",
+      "key": "agent_sandbox.startup_reap_entry_limit",
+      "machineExport": true,
+      "namespace": "agent_sandbox",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
       "activation": "live",
       "daemonKey": true,
       "default": null,
@@ -2775,6 +2799,18 @@
     {
       "activation": "restart_required",
       "daemonKey": true,
+      "default": 5000,
+      "description": "Milliseconds the native serve pool may spend acquiring a connection.",
+      "key": "database_concurrency.serve_pool_acquire_timeout_ms",
+      "machineExport": false,
+      "namespace": "database_concurrency",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
       "default": 0.5,
       "description": "Minimum entity vector similarity score for graph search (0.0-1.0)",
       "key": "databases.falkordb.graph_min_score",
@@ -3012,6 +3048,30 @@
         "string",
         "null"
       ],
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 16384,
+      "description": "Maximum UTF-8 bytes contributed by one repository source file to an expansion prompt",
+      "key": "gobby-tasks.expansion.repository_context_file_max_bytes",
+      "machineExport": false,
+      "namespace": "gobby-tasks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 65536,
+      "description": "Maximum combined source bytes contributed by repository files to an expansion prompt",
+      "key": "gobby-tasks.expansion.repository_context_total_max_bytes",
+      "machineExport": false,
+      "namespace": "gobby-tasks",
+      "secrecy": "none",
+      "type": "integer",
       "visibility": "public"
     },
     {
@@ -3603,6 +3663,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 5000,
+      "description": "Maximum duration in milliseconds for one Codex thread wake or stop action.",
+      "key": "hooks.codex_thread_action_timeout_ms",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 10.0,
       "description": "Seconds a printed Codex window code may link its thread to a pane after it was made. Python does not read it.",
       "key": "hooks.codex_window_code_lifetime_seconds",
@@ -3651,7 +3723,7 @@
     {
       "activation": "live",
       "daemonKey": true,
-      "default": 2.0,
+      "default": 8.0,
       "description": "Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it.",
       "key": "hooks.codex_window_search_seconds",
       "machineExport": false,
@@ -3831,6 +3903,54 @@
     {
       "activation": "restart_required",
       "daemonKey": true,
+      "default": 3600,
+      "description": "Seconds between node-local hook quarantine retention passes.",
+      "key": "hooks.quarantine_interval_seconds",
+      "machineExport": true,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 86400,
+      "description": "Age in seconds before node-local quarantined hook files can be pruned.",
+      "key": "hooks.quarantine_retention_seconds",
+      "machineExport": true,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 100000,
+      "description": "Maximum entries examined per node-local hook quarantine retention pass.",
+      "key": "hooks.quarantine_scan_limit",
+      "machineExport": true,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 65536,
+      "description": "Maximum sidecar bytes read for each node-local hook quarantine record.",
+      "key": "hooks.quarantine_sidecar_bytes",
+      "machineExport": true,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
       "default": 4,
       "description": "Threads that all pane proofs of native hooks may hold together. While each of them hangs, a further proof starts none and the stored pane stays as it is. A change needs a daemon restart. Python does not read it.",
       "key": "hooks.terminal_probe_max_threads",
@@ -3860,6 +3980,30 @@
       "key": "http_body_drain_timeout_ms",
       "machineExport": false,
       "namespace": "http_body_drain_timeout_ms",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 120,
+      "description": "Seconds a managed service may take to become healthy after backup restart.",
+      "key": "hub_backup.volume_restart_health_seconds",
+      "machineExport": false,
+      "namespace": "hub_backup",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 45,
+      "description": "Seconds Docker allows a managed service to stop before cold volume capture.",
+      "key": "hub_backup.volume_stop_grace_seconds",
+      "machineExport": false,
+      "namespace": "hub_backup",
       "secrecy": "none",
       "type": "integer",
       "visibility": "public"
@@ -4324,6 +4468,30 @@
       "key": "mcp_client_proxy.top_k",
       "machineExport": false,
       "namespace": "mcp_client_proxy",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 5000,
+      "description": "Maximum time in milliseconds to produce a failure suggestion in native MCP discovery.",
+      "key": "mcp_discovery.failure_suggestion_timeout_ms",
+      "machineExport": false,
+      "namespace": "mcp_discovery",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 100,
+      "description": "Number of upstream vector results requested per page in native MCP discovery.",
+      "key": "mcp_discovery.vector_page_size",
+      "machineExport": false,
+      "namespace": "mcp_discovery",
       "secrecy": "none",
       "type": "integer",
       "visibility": "public"
@@ -5092,6 +5260,18 @@
       "key": "metrics.list_limit",
       "machineExport": false,
       "namespace": "metrics",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": false,
+      "default": 1048576,
+      "description": "Maximum project marker bytes read when admitting a node checkout.",
+      "key": "node_checkouts.marker_max_bytes",
+      "machineExport": false,
+      "namespace": "node_checkouts",
       "secrecy": "none",
       "type": "integer",
       "visibility": "public"

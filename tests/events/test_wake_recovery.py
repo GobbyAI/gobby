@@ -344,6 +344,54 @@ class _TurnDispatcher:
 
 
 @pytest.mark.asyncio
+async def test_declined_replay_logs_session_and_reason_at_info(
+    temp_db: HubDatabase,
+    session_manager: SessionManager,
+    sample_project: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sender_id = _session(session_manager, sample_project["id"], "decline-sender")
+    recipient_id = _session(session_manager, sample_project["id"], "decline-recipient")
+    messages = InterSessionMessageManager(temp_db)
+    _pending_wake(messages, sender_id, recipient_id)
+    dispatcher = _ControlledDispatcher()
+    dispatcher.release.set()
+    dispatcher.outcomes.append(
+        {
+            "session_id": recipient_id,
+            "delivered": False,
+            "method": "terminal",
+            "skipped": "composer_unconfirmed",
+            "decline_reason": "composer_unconfirmed",
+            "detail": "not for the log",
+        }
+    )
+    coordinator = WakeReplayCoordinator(
+        message_manager=messages,
+        session_manager=session_manager,
+        dispatcher=dispatcher,
+        run_db=_run_db,
+    )
+    coordinator.bind_owner_loop(asyncio.get_running_loop())
+
+    with caplog.at_level(logging.INFO, logger="gobby.events.wake_recovery"):
+        await coordinator.open()
+        await drain_asyncio_tasks()
+
+    assert dispatcher.calls == 1
+    assert [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.name == "gobby.events.wake_recovery"
+    ] == [
+        (
+            logging.INFO,
+            f"Wake replay declined for session {recipient_id}: composer_unconfirmed",
+        )
+    ]
+
+
+@pytest.mark.asyncio
 async def test_two_mid_turn_messages_replay_through_acknowledged_receipt(
     temp_db: HubDatabase,
     session_manager: SessionManager,

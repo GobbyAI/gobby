@@ -218,6 +218,7 @@ _PER_OPERATION_ROUTES: Mapping[str, _ConsumerRoute] = {
     "gobby-tasks": _route("task tools and validation", "operation ConfigRuntime.capture"),
     "hook_extensions": _route("hook extension resolution", "operation ConfigRuntime.capture"),
     "hooks": _route("hook execution", "operation ConfigRuntime.capture"),
+    "hub_backup": _route("native hub backup", "volume capture active-state read"),
     "import_mcp_server": _route("MCP import", "request ConfigRuntime.capture"),
     "indexing": _route("memory indexing", "operation ConfigRuntime.capture"),
     "logging": _route("logging operations", "operation ConfigRuntime.capture"),
@@ -227,6 +228,7 @@ _PER_OPERATION_ROUTES: Mapping[str, _ConsumerRoute] = {
     "merge_resolution": _route("merge resolution", "operation ConfigRuntime.capture"),
     "metrics": _route("metrics cleanup", "iteration ConfigRuntime.capture"),
     "node_reports": _route("node report admission", "request ConfigRuntime.capture"),
+    "node_checkouts": _route("checkout admission", "request ConfigRuntime.capture"),
     "pipelines": _route("pipeline execution", "operation ConfigRuntime.capture"),
     "postgres_pool": _route("database acquisition", "operation ConfigRuntime.capture"),
     "project_verification_synthesis": _route(

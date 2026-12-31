@@ -92,7 +92,8 @@ async fn empty_prepared_argv_is_refused_and_cleaned_up() {
 async fn prepared_cleanup_follows_reaping_on_forced_stop_and_drop() {
     for explicit_stop in [true, false] {
         let cleaned = Arc::new(AtomicUsize::new(0));
-        let pid = Arc::new(Mutex::new(None::<Value>));
+        let cleanup_done = Arc::new(tokio::sync::Notify::new());
+        let pid = Arc::new(std::sync::Mutex::new(None::<Value>));
         let mut options = prepared(
             r#"trap '' TERM
 IFS= read -r initialize
@@ -105,11 +106,13 @@ while IFS= read -r line; do :; done"#,
         );
         options.prepared_launch.as_mut().unwrap().cleanup = Box::new({
             let cleaned = cleaned.clone();
+            let cleanup_done = cleanup_done.clone();
             let pid = pid.clone();
             move || {
                 let pid = pid.lock().unwrap();
                 if pid.as_ref().is_some_and(super::tests::reaped) {
                     cleaned.fetch_add(1, Ordering::Relaxed);
+                    cleanup_done.notify_one();
                 }
             }
         });
@@ -123,13 +126,9 @@ while IFS= read -r line; do :; done"#,
             tokio::time::resume();
         }
         drop(client);
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while cleaned.load(Ordering::Relaxed) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("cleanup must observe that the child was reaped");
+        tokio::time::timeout(Duration::from_secs(15), cleanup_done.notified())
+            .await
+            .expect("cleanup must observe that the child was reaped");
         assert_eq!(cleaned.load(Ordering::Relaxed), 1);
     }
 }

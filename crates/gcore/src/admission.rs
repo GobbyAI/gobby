@@ -29,10 +29,10 @@ pub use json_body::{
     DecodeError, RepeatedJson, is_py_space, json_decode_error, json_media_type, json_text, py_strip,
 };
 pub use node::{
-    ApiKeyIdentity, AuthorityUnavailable, ClassBLookup, NODE_ADMISSION_PATH,
-    NodeAdmissionAuthority, NodeAdmissionReply, NodeAdmissionRequest, NodeAdmissionTransport,
-    NodeAdmitted, NodeCheckoutBinding, NodeCredential, NodeCredentialKind, NodeTransportError,
-    browser_route_allowed,
+    ApiKeyIdentity, AuthorityUnavailable, CHECKOUT_MARKER_LIMIT_KEY, ClassBLookup,
+    NODE_ADMISSION_PATH, NodeAdmissionAuthority, NodeAdmissionReply, NodeAdmissionRequest,
+    NodeAdmissionTransport, NodeAdmitted, NodeCheckoutBinding, NodeCredential, NodeCredentialKind,
+    NodeTransportError, browser_route_allowed, checkout_marker_limit,
 };
 pub use peer::{
     PeerClaimant, PendingSocketPeer, ProcessStart, SocketPeerProbe, VerifiedCredentialIssuer,

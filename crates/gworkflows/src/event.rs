@@ -168,6 +168,20 @@ pub struct HookEvent {
     pub lifecycle: HookLifecycle,
 }
 
+impl HookEvent {
+    /// An AGY turn-end hook that comes while the turn's work goes on: PostInvocation
+    /// (AfterAgent) follows every model call, and a Stop with `fullyIdle` false comes while a
+    /// command still runs, whose PostToolUse follows. Cleanup at the end of a turn skips both.
+    pub fn agy_turn_continues(&self) -> bool {
+        self.source == SessionSource::Agy
+            && match self.event_type {
+                HookEventType::AfterAgent => true,
+                HookEventType::Stop => self.data.get("fully_idle") == Some(&Value::Bool(false)),
+                _ => false,
+            }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum HookDecision {
     #[default]

@@ -21,7 +21,7 @@ use gobby_agents::termination::SandboxViolations;
 use gobby_daemon::hook_session_end::{
     SessionEndSandboxReaping, SessionEndSandboxRequest, SessionEndScope,
 };
-use gobby_daemon::nodes::agents::sandbox::reaper::{SandboxReap, SandboxReaper};
+use gobby_daemon::nodes::agents::sandbox::reaper::{SandboxReap, SandboxReaper, StartupReapLimits};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -342,5 +342,183 @@ async fn session_end_reap_without_log_retains_nothing() -> TestResult {
     assert_eq!(reaped.retained.settings_path, None);
     assert_eq!(reaped.violations, None);
     assert!(absent(&home.sandbox_root(&run)));
+    Ok(())
+}
+
+#[test]
+fn node_startup_reaps_only_stale_unowned_roots_and_retains_diagnostics() -> TestResult {
+    use std::collections::BTreeSet;
+
+    let home = Home::new()?;
+    let stale_id: Uuid = RUN.parse()?;
+    let owned_id = Uuid::new_v4();
+    let stale = home.sandbox_root(RUN);
+    let fresh_sibling = home.managed_root(RUN);
+    let owned = home.sandbox_root(&owned_id.to_string());
+    let unknown = home.managed_root("unrecognized-directory");
+    let log = "{\"operation\":\"read\"}\n";
+    write(&stale.join("logs/violations.jsonl"), log)?;
+    write(&stale.join("assets/settings.json"), "{}")?;
+    for root in [&fresh_sibling, &owned, &unknown] {
+        fs::create_dir_all(root)?;
+    }
+    let now = SystemTime::now();
+    let min_age = Duration::from_secs(3600);
+    for root in [&stale, &owned, &unknown] {
+        File::open(root)?.set_modified(now - min_age - Duration::from_secs(1))?;
+    }
+    File::open(&fresh_sibling)?.set_modified(now - min_age)?;
+
+    let limits = StartupReapLimits::from_settings(&BTreeMap::new());
+    let bounded = StartupReapLimits {
+        artifact_bytes: 1,
+        ..limits
+    };
+    let skipped = home.reaper().reap_node_startup_roots(
+        &BTreeSet::from([owned_id]),
+        now,
+        min_age,
+        bounded,
+        || true,
+    )?;
+    assert_eq!(skipped[&stale_id].skipped_roots, 1);
+    assert!(stale.is_dir());
+    let reaped = home.reaper().reap_node_startup_roots(
+        &BTreeSet::from([owned_id]),
+        now,
+        min_age,
+        limits,
+        || true,
+    )?;
+
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[&stale_id].removed_roots, 1);
+    assert!(!stale.try_exists()?);
+    assert!(fresh_sibling.is_dir() && owned.is_dir() && unknown.is_dir());
+    let retained_log = reaped[&stale_id].retained_violation_log.as_ref().unwrap();
+    let retained_settings = reaped[&stale_id].retained_settings.as_ref().unwrap();
+    assert_eq!(fs::read_to_string(retained_log)?, log);
+    assert_eq!(fs::read_to_string(retained_settings)?, "{}");
+    let retention: serde_json::Value = serde_json::from_slice(&fs::read(
+        home.retention().join(format!("{RUN}.retention.json")),
+    )?)?;
+    assert_eq!(
+        retention["violation_log"],
+        retained_log.file_name().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        retention["settings"],
+        retained_settings.file_name().unwrap().to_str().unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn node_startup_preserves_published_pair_when_second_copy_exceeds_budget() -> TestResult {
+    use std::collections::BTreeSet;
+
+    let home = Home::new()?;
+    let run: Uuid = RUN.parse()?;
+    let root = home.sandbox_root(RUN);
+    let now = SystemTime::now();
+    let min_age = Duration::from_secs(3600);
+    let stale = now - min_age - Duration::from_secs(1);
+    write(&root.join("logs/violations.jsonl"), "previous log\n")?;
+    write(&root.join("assets/settings.json"), "{}")?;
+    File::open(&root)?.set_modified(stale)?;
+    let limits = StartupReapLimits::from_settings(&BTreeMap::new());
+    let reaped =
+        home.reaper()
+            .reap_node_startup_roots(&BTreeSet::new(), now, min_age, limits, || true)?;
+    let retained_log = reaped[&run].retained_violation_log.as_ref().unwrap();
+    let retained_settings = reaped[&run].retained_settings.as_ref().unwrap();
+    let record = home.retention().join(format!("{RUN}.retention.json"));
+    let published = fs::read(&record)?;
+
+    let newer_log = "new diagnostic\n";
+    write(&root.join("logs/violations.jsonl"), newer_log)?;
+    write(&root.join("assets/settings.json"), "{\"updated\":true}")?;
+    File::open(&root)?.set_modified(stale)?;
+    let skipped = home.reaper().reap_node_startup_roots(
+        &BTreeSet::new(),
+        now,
+        min_age,
+        StartupReapLimits {
+            artifact_bytes: newer_log.len().try_into()?,
+            ..limits
+        },
+        || true,
+    )?;
+    assert_eq!(skipped[&run].skipped_roots, 1);
+    assert!(root.is_dir());
+    assert_eq!(fs::read(record)?, published);
+    assert_eq!(fs::read_to_string(retained_log)?, "previous log\n");
+    assert_eq!(fs::read_to_string(retained_settings)?, "{}");
+    Ok(())
+}
+
+#[test]
+fn node_startup_limits_the_cleanup_walk() -> TestResult {
+    use std::collections::BTreeSet;
+
+    let home = Home::new()?;
+    let run: Uuid = RUN.parse()?;
+    let root = home.sandbox_root(RUN);
+    write(&root.join("cache/first"), "first")?;
+    write(&root.join("cache/second"), "second")?;
+    let now = SystemTime::now();
+    let min_age = Duration::from_secs(3600);
+    File::open(&root)?.set_modified(now - min_age - Duration::from_secs(1))?;
+    let limits = StartupReapLimits::from_settings(&BTreeMap::new());
+    let reaped = home.reaper().reap_node_startup_roots(
+        &BTreeSet::new(),
+        now,
+        min_age,
+        StartupReapLimits {
+            entries: 2,
+            ..limits
+        },
+        || true,
+    )?;
+    assert_eq!(reaped[&run].removed_roots, 0);
+    assert_eq!(reaped[&run].skipped_roots, 1);
+    assert_eq!(fs::read_to_string(root.join("cache/first"))?, "first");
+    assert_eq!(fs::read_to_string(root.join("cache/second"))?, "second");
+    Ok(())
+}
+
+#[test]
+fn node_startup_leaves_recovered_run_temp_intact() -> TestResult {
+    use std::collections::BTreeSet;
+
+    let home = Home::new()?;
+    let stale_id: Uuid = RUN.parse()?;
+    let recovered_id = Uuid::new_v4();
+    let stale = home.sandbox_root(RUN);
+    let recovered = home.sandbox_root(&recovered_id.to_string());
+    let temporary = tempfile::Builder::new()
+        .prefix("gobby-")
+        .rand_bytes(8)
+        .tempdir_in(fs::canonicalize(std::env::temp_dir())?)?;
+    let registration = temporary.path().to_str().unwrap();
+    write(&recovered.join("tmp-path"), registration)?;
+    write(&stale.join("tmp-path"), registration)?;
+    let payload = temporary.path().join("recovered-data");
+    write(&payload, "owned by the recovered run")?;
+    let now = SystemTime::now();
+    let min_age = Duration::from_secs(3600);
+    for root in [&stale, &recovered] {
+        File::open(root)?.set_modified(now - min_age - Duration::from_secs(1))?;
+    }
+    let reaped = home.reaper().reap_node_startup_roots(
+        &BTreeSet::from([recovered_id]),
+        now,
+        min_age,
+        StartupReapLimits::from_settings(&BTreeMap::new()),
+        || true,
+    )?;
+    assert_eq!(reaped[&stale_id].removed_roots, 1);
+    assert!(recovered.is_dir());
+    assert_eq!(fs::read_to_string(payload)?, "owned by the recovered run");
     Ok(())
 }

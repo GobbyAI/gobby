@@ -75,6 +75,7 @@ async fn search(context: &FamilyContext, query: Option<&str>) -> Result<Value, B
             .map_err(|_| graph_failure("read hub project id"))?,
         database_url,
         overlay_project_id: None,
+        overlay_index_roots: None,
     };
     let project = NodeScope {
         root,

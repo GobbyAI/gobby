@@ -137,28 +137,34 @@ async fn start_on_host(
         fail(&mut output, &format!("Refusing to start: {reason}"));
         return output;
     }
-    if let Some(reason) = gobby_core::dependencies::unsupported_platform_error() {
-        fail(&mut output, reason);
-        return output;
-    }
-    let bootstrap =
-        match gobby_core::bootstrap::private::read(&context.gobby_home.join("bootstrap.yaml")) {
-            Ok(bootstrap) => bootstrap,
-            Err(error) => {
-                fail(&mut output, &format!("Invalid bootstrap.yaml: {error}"));
-                return output;
-            }
-        };
-    if bootstrap.mode == RunMode::Node {
-        fail(&mut output, NODE_REFUSAL);
-        return output;
-    }
+    let bootstrap = match host_bootstrap(context) {
+        Ok(bootstrap) => bootstrap,
+        Err(error) => {
+            fail(&mut output, &error);
+            return output;
+        }
+    };
     if let Err(error) =
         start_checked(context, &bootstrap, verbose, dependency_errors, &mut output).await
     {
         fail(&mut output, &error);
     }
     output
+}
+
+/// The private bootstrap of a host that may run the daemon.
+#[cfg(unix)]
+pub(super) fn host_bootstrap(context: &OperatorContext) -> Result<HubDatabaseBootstrap, String> {
+    if let Some(reason) = gobby_core::dependencies::unsupported_platform_error() {
+        return Err(reason.into());
+    }
+    let bootstrap =
+        gobby_core::bootstrap::private::read(&context.gobby_home.join("bootstrap.yaml"))
+            .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
+    if bootstrap.mode == RunMode::Node {
+        return Err(NODE_REFUSAL.into());
+    }
+    Ok(bootstrap)
 }
 
 #[cfg(unix)]
@@ -394,7 +400,7 @@ async fn has_readiness_listener(pid: u32, port: u16) -> Result<bool, ReadinessEr
 }
 
 #[cfg(unix)]
-fn launch_environment(context: &OperatorContext) -> ProviderEnvironment {
+pub(super) fn launch_environment(context: &OperatorContext) -> ProviderEnvironment {
     [
         (
             "GOBBY_HOME".into(),
@@ -468,14 +474,12 @@ pub(super) fn startup_text(text: &str, bootstrap: &HubDatabaseBootstrap) -> Stri
     if let Some(database) = &bootstrap.database_url {
         safe = safe.replace(database, "<redacted database url>");
         if let Ok(url) = Url::parse(database) {
+            safe = redact_database_password(safe, &url);
             if let Some(host) = url.host_str().filter(|host| !host.is_empty()) {
                 if let Some(port) = url.port() {
                     safe = safe.replace(&format!("{host}:{port}"), "<redacted database address>");
                 }
                 safe = safe.replace(host, "<redacted database host>");
-            }
-            if let Some(password) = url.password().filter(|password| !password.is_empty()) {
-                safe = safe.replace(password, "<redacted credential>");
             }
         }
     }
@@ -496,6 +500,21 @@ pub(super) fn startup_text(text: &str, bootstrap: &HubDatabaseBootstrap) -> Stri
         .collect();
     let safe = gobby_core::redaction::redact_and_bound(&safe, 8 * 1024).unwrap_or_default();
     escape_terminal_multiline(&safe).into_owned()
+}
+
+#[cfg(unix)]
+pub(super) fn redact_database_password(text: String, url: &reqwest::Url) -> String {
+    let Some(encoded) = url.password().filter(|password| !password.is_empty()) else {
+        return text;
+    };
+    let decoded = percent_encoding::percent_decode_str(encoded).decode_utf8_lossy();
+    let mut passwords = [encoded, decoded.as_ref()];
+    passwords.sort_by_key(|password| std::cmp::Reverse(password.len()));
+    let mut text = text.replace(passwords[0], "<redacted credential>");
+    if passwords[0] != passwords[1] && !passwords[1].is_empty() {
+        text = text.replace(passwords[1], "<redacted credential>");
+    }
+    text
 }
 
 #[cfg(unix)]

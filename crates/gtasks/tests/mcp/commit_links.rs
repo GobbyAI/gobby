@@ -802,6 +802,55 @@ fn link_commit_without_a_verified_caller_links_an_unclaimed_task() -> Result<()>
     })
 }
 
+/// Python takes the project from the task a UUID names, so an operator's call needs none of its
+/// own. The claim refusal stays.
+#[test]
+fn an_operator_without_a_project_links_an_unclaimed_task_by_uuid() -> Result<()> {
+    for (tool, case, checkout, commit) in [
+        ("link_commit", link_ok(), "candidate", "427e27558468"),
+        (
+            "auto_link_commits",
+            auto_link_ok(),
+            "autolink",
+            "7457a78350ca",
+        ),
+    ] {
+        with_database_url(async |url, client| {
+            let checkout = Checkout::build(checkout)?;
+            let context = ToolContext {
+                project_id: None,
+                ..operator(&seed(&client, &case, &checkout.0).await?)
+            };
+            let registry = candidate(&url)?;
+            let mut named = arguments(tool);
+            named["task_id"] = json!(task_id(&client, &case).await?);
+            let linked = answer(&registry, tool, &context, named).await?;
+            assert!(linked.get("error").is_none(), "{tool}: {linked}");
+            assert_eq!(
+                links(&client, &case).await?,
+                Some(json!([commit])),
+                "{tool}"
+            );
+            Ok(())
+        })?;
+    }
+    let case = link_claimed();
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("candidate")?;
+        let context = ToolContext {
+            project_id: None,
+            ..operator(&seed(&client, &case, &checkout.0).await?)
+        };
+        let registry = candidate(&url)?;
+        let mut named = arguments("link_commit");
+        named["task_id"] = json!(task_id(&client, &case).await?);
+        let refused = answer(&registry, "link_commit", &context, named).await?;
+        assert_eq!(refused["error_code"], "SESSION_REQUIRED", "{refused}");
+        assert_eq!(links(&client, &case).await?, None);
+        Ok(())
+    })
+}
+
 /// The project-wide scan stays refused without a verified caller (COORD-25972-N2).
 #[test]
 fn auto_link_commits_without_a_verified_caller_takes_only_a_named_task() -> Result<()> {

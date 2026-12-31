@@ -314,6 +314,10 @@ pub(super) async fn observe(
     {
         return ObserverResult::Unchanged;
     }
+    // Python cleans up here too (#27331 in docs/port/record.md).
+    if event.agy_turn_continues() {
+        return ObserverResult::Unchanged;
+    }
     // :194-204.
     let boundary = match event.event_type {
         HookEventType::Stop | HookEventType::AfterAgent | HookEventType::StopFailure => {

@@ -73,6 +73,7 @@ mod signals;
 mod startup;
 mod suspend;
 mod terminal_location;
+pub(super) mod wake_controls;
 mod workspace_actions;
 mod workspaces;
 pub(super) mod writer;
@@ -734,6 +735,7 @@ async fn route_live_input(
     }
     if let RawInputEvent::Mouse(mouse) = event {
         let outcome = route_mouse(&*workspace, chrome, mouse);
+        wake_controls::load_open_menu(workspace, chrome, jobs.outcomes());
         if outcome != MouseOutcome::Ignore {
             return apply_live_mouse_outcome(workspace, chrome, jobs, outcome).await;
         }

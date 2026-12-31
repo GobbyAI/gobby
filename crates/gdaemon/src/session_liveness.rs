@@ -28,6 +28,9 @@ use crate::lifecycle::ownership::{OwnerKey, ProcessorOwner};
 use crate::lifecycle::services::LifespanEntry;
 use crate::native_seat_repair::SystemProbe;
 
+#[cfg(test)]
+pub(crate) mod codex_shared;
+
 pub(crate) const OWNER: OwnerKey = OwnerKey::Lifespan(LifespanEntry::SessionLivenessMonitor);
 const POLL_INTERVAL_KEY: &str = "session_lifecycle.liveness_poll_interval_seconds";
 
@@ -400,6 +403,7 @@ async fn poll_loop<Fut: Future<Output = ()>>(
     mut stop: watch::Receiver<bool>,
     mut sweep: impl FnMut() -> Fut,
 ) {
+    tracing::info!(target: "gobby.sessions", "session liveness monitor started");
     while !*stop.borrow() {
         tokio::select! {
             biased;

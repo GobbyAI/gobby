@@ -121,7 +121,7 @@ mod checkout_read {
     use std::sync::Arc;
 
     use gobby_core::mcp::{ToolCaller, ToolContext, ToolError};
-    use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+    use gobby_core::postgres_pool::{Pool, TransactionError};
     use gobby_plans::completed_sections::LandingRoots;
     use gobby_plans::plan_answer::{PlanFileOutcome, plan_answer};
     use gobby_plans::plan_file::read_plan_file;
@@ -134,9 +134,8 @@ mod checkout_read {
     use uuid::Uuid;
 
     use super::ValidatePlanFile;
-    use crate::git::require_root_in;
     use crate::mcp::{Arguments, HubConnector, pool_failure, raised, scope};
-    use crate::targets::CheckoutRefusal;
+    use crate::targets::{CheckoutRefusal, primary_root};
 
     /// F9's text: the call proves no project whose checkout could hold the plan.
     const NO_VERIFIED_PROJECT: &str = "no verified caller project for project checkout";
@@ -161,45 +160,6 @@ mod checkout_read {
             }
             ToolCaller::DaemonOwned { .. } => None,
         }
-    }
-
-    /// `require_root` for the call (`tasks/_context.py:127-162`): the primary checkout of `project`
-    /// on the session's machine, which must be this one, or on this machine with no session.
-    async fn primary_root(
-        tx: &Transaction<'_>,
-        project: &str,
-        session: Option<&str>,
-        current_machine: Uuid,
-    ) -> Result<Result<PathBuf, CheckoutRefusal>, TransactionError> {
-        let current = current_machine.to_string();
-        if let Some(session) = session {
-            let owner: Option<String> = tx
-                .query_opt(
-                    "SELECT machine_id::text FROM sessions WHERE id = $1::text::uuid",
-                    &[&session],
-                )
-                .await?
-                .map(|row| row.try_get(0))
-                .transpose()?;
-            let Some(owner) = owner else {
-                return Ok(Err(CheckoutRefusal::Unresolved(format!(
-                    "session {session} has no machine_id for project checkout"
-                ))));
-            };
-            if owner != current {
-                return Ok(Err(CheckoutRefusal::MachineMismatch {
-                    project: project.to_owned(),
-                    owner,
-                    current,
-                }));
-            }
-        }
-        Ok(match require_root_in(tx, project, &current).await? {
-            Ok(root) => Ok(PathBuf::from(root)),
-            Err(error) => Err(CheckoutRefusal::Unresolved(
-                error.message(project, &current),
-            )),
-        })
     }
 
     fn transaction_failure(error: TransactionError) -> ToolError {

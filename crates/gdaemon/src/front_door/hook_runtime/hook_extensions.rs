@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{Extensions, FamilyContext};
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::Door;
@@ -16,11 +17,14 @@ use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome,
     AdmittedDelivery, LifecycleIdentity, LifecycleRun,
 };
+use gobby_ingress::node_hooks::{ArchiveCall, ArchiveCallPort};
+use gobby_ingress::replay_decision::ArchiveTarget;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_workflows::engine::native_driver::RuleHelpers;
+use serde_json::Value;
 use uuid::Uuid;
 
-use super::super::hook_execution::replay::{ExecutionSlot, InboxReplay};
+use super::super::hook_execution::replay::{ExecutionSlot, InboxReplay, close_archived};
 use super::super::hook_execution::{
     HookExecution, RulePass, claude_projects_root, grok_sessions_root, receipt_store,
     session_codex_observations,
@@ -38,7 +42,7 @@ use crate::codex_thread_credential::ThreadCredentialDoor;
 use crate::hook_activation_reconcile::hub::{HubActivationInputs, hub_session_activation};
 use crate::hook_fact_reads::StopConfirmationModel;
 use crate::hook_flip_lifecycle::{AdmittedDispatch, HookFlipLifecycle};
-use crate::hook_inbox_drain::HubInboxDrain;
+use crate::hook_inbox_drain::{BARRIER_BUDGET, CheckedSession, HubInboxDrain, ReplayBinding};
 use crate::hook_receipt_ack::HubReceiptAck;
 use crate::mcp::registry_hook::NativeToolsSlot;
 
@@ -134,6 +138,34 @@ impl HookDoor {
 /// `HookDoor` is dropped.
 struct AdapterExecutionSlot(ExecutionSlot);
 
+struct NodeArchiveCall {
+    slot: ExecutionSlot,
+    hub: Uuid,
+}
+
+impl ArchiveCall for NodeArchiveCall {
+    fn close<'a>(
+        &'a self,
+        envelope: &'a Value,
+        target: ArchiveTarget,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
+        let binding = ReplayBinding {
+            hub_machine: self.hub,
+            session: Some(CheckedSession {
+                id: target.session_id,
+                project_id: target.project_id,
+            }),
+        };
+        Box::pin(close_archived(
+            &self.slot,
+            envelope,
+            binding,
+            EpochScope::Remote(target.machine_id),
+            BARRIER_BUDGET,
+        ))
+    }
+}
+
 impl AdapterExecution for AdapterExecutionSlot {
     fn execute(
         &self,
@@ -213,7 +245,11 @@ pub(crate) async fn hook_extensions_for_backend(
     extensions.insert(receipt_store(Arc::clone(&pool)));
     extensions.insert(grok_sessions_root(user_home));
     extensions.insert(session_codex_observations(user_home));
-    extensions.insert(claude_projects_root(user_home));
+    let claude_config_dir = environment
+        .iter()
+        .find(|(name, _)| name == "CLAUDE_CONFIG_DIR")
+        .map(|(_, value)| value.as_os_str());
+    extensions.insert(claude_projects_root(user_home, claude_config_dir));
     extensions.insert(crate::cwd_marker_checkouts::extension(Arc::clone(&pool), &home).await);
     extensions
         .insert(ThreadCredentialDoor::new(Arc::clone(&pool), hub.to_string(), home.clone()).port());
@@ -275,6 +311,10 @@ pub(crate) async fn hook_extensions_for_backend(
         activation: Arc::clone(&passes.hook.activation),
     });
     let slot = Arc::new(OnceLock::new());
+    extensions.insert(ArchiveCallPort(Arc::new(NodeArchiveCall {
+        slot: Arc::clone(&slot),
+        hub,
+    })));
     extensions.insert(AdapterExecutionPort(Arc::new(AdapterExecutionSlot(
         Arc::clone(&slot),
     ))));

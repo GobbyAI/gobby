@@ -1073,6 +1073,22 @@ def test_mcp_recording_carries_the_case_masks() -> None:
 
 
 @pytest.mark.unit
+def test_refused_mcp_response_skips_success_result_normalizers() -> None:
+    expected = {"success": True, "result": {"updated_at": "@ts@"}}
+    case = _v3_case(
+        kind="mcp",
+        response=expected,
+        normalizers={"/response/result/updated_at": "timestamp"},
+    )
+    del case["request"]
+    refused = {"success": False, "error": "policy evaluation refused"}
+    assert recorder_v3._normalize_response(case, refused, WINDOW) == refused
+
+    success = {"success": True, "result": {"updated_at": WINDOW.start.isoformat()}}
+    assert recorder_v3._normalize_response(case, success, WINDOW) == expected
+
+
+@pytest.mark.unit
 def test_recorded_db_values_carry_the_case_masks() -> None:
     entry = {
         "table": "comms_channels",

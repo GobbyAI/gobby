@@ -35,11 +35,17 @@ mod config_verb;
 #[path = "feedback_verbs.rs"]
 mod feedback_verbs;
 
+#[path = "skills_verbs.rs"]
+mod skills_verbs;
+
 #[path = "memory_record_verbs.rs"]
 mod memory_record_verbs;
 
 #[path = "observations_verbs.rs"]
 mod observations_verbs;
+
+#[path = "v1b_auth.rs"]
+mod v1b_auth;
 
 mod v1b_secrets;
 
@@ -48,6 +54,19 @@ mod v1b_tokens;
 
 #[path = "v1b_ui.rs"]
 mod v1b_ui;
+
+#[path = "v1b_init.rs"]
+mod v1b_init;
+
+#[path = "v1b_sync.rs"]
+mod v1b_sync;
+
+#[cfg(unix)]
+#[path = "v1b_provider_hooks.rs"]
+mod v1b_provider_hooks;
+
+#[path = "v1b_ui_verbs.rs"]
+mod v1b_ui_verbs;
 
 #[path = "sessions_verbs.rs"]
 mod sessions_verbs;
@@ -100,6 +119,9 @@ mod lease_control;
 
 #[path = "lease_verb.rs"]
 mod lease_verb;
+
+#[path = "wakes_verb.rs"]
+mod wakes_verb;
 
 #[path = "logging.rs"]
 mod logging;

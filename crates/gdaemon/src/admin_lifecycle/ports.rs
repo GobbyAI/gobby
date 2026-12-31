@@ -139,6 +139,11 @@ pub trait BlockerCounts: Send + Sync {
 
 /// Ownership of a held lease. Dropping it without release must roll it back.
 pub trait HeldLease: Send {
+    /// Whether the lease is proven to be held now. A lease that cannot tell answers `false`.
+    fn still_held(&mut self) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
     fn release(
         self: Box<Self>,
         deadline: Instant,
@@ -150,6 +155,10 @@ pub struct HandoffGuard(Box<dyn HeldLease>);
 impl HandoffGuard {
     pub fn new(lease: Box<dyn HeldLease>) -> Self {
         Self(lease)
+    }
+
+    pub async fn still_held(&mut self) -> bool {
+        self.0.still_held().await
     }
 
     pub async fn release(self, deadline: Instant) -> Result<(), PortUnavailable> {

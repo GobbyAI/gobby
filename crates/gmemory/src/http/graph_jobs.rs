@@ -127,7 +127,7 @@ async fn execute(
 ) -> Response {
     let result = match run {
         Some(run) => service.run_graph(run, project, Some(&reservation)).await,
-        None => Ok(empty_run(&reservation)),
+        None => Ok(empty_run(Some(&reservation))),
     };
     match result {
         Ok(result) => {

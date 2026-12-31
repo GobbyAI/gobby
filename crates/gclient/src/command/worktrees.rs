@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::{
     click::{Click, ValueOption},
     operator::{escape_terminal_text, OperatorClient, OperatorOutput},
-    operator_dispatch::not_ported,
+    operator_dispatch::{not_ported, OperatorContext},
     CommandError,
 };
 
@@ -73,11 +73,7 @@ const DAYS_OPTION: &[ValueOption] = &[ValueOption {
     short: Some("-d"),
 }];
 
-pub(super) async fn run(
-    arguments: &[String],
-    cwd: &Path,
-    client: &OperatorClient,
-) -> OperatorOutput {
+pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
     let (leaf, arguments) = match GROUP.subcommand(arguments, GROUP_HELP) {
         Ok(command) => command,
         Err(output) => return output,
@@ -102,31 +98,43 @@ pub(super) async fn run(
     if let Err(output) = click.exact_positions(&parsed.positions, positions) {
         return output;
     }
+    let status = parsed.value("--status");
+    if let Some(status) = status.filter(|status| !STATUSES.contains(status)) {
+        let status = escape_terminal_text(status);
+        return click.usage_error(&format!(
+            "Invalid value for '-s' / '--status': '{status}' is not one of '{}'.",
+            STATUSES.join("', '")
+        ));
+    }
+    let days = parsed.value("--days").unwrap_or("7");
+    let Ok(days) = days.trim().parse::<i64>() else {
+        return click.usage_error(&format!(
+            "Invalid value for '-d' / '--days': '{}' is not a valid integer.",
+            escape_terminal_text(days)
+        ));
+    };
+    let client = match context
+        .daemon_url()
+        .and_then(|url| OperatorClient::for_local_listener(&url, &context.gobby_home))
+    {
+        Ok(client) => client,
+        Err(error) => return OperatorOutput::from_error(error),
+    };
     let json = parsed.has("--json");
     let result = match leaf {
         "list" => {
-            let status = parsed.value("--status");
-            if let Some(status) = status.filter(|status| !STATUSES.contains(status)) {
-                let status = escape_terminal_text(status);
-                return click.usage_error(&format!(
-                    "Invalid value for '-s' / '--status': '{status}' is not one of '{}'.",
-                    STATUSES.join("', '")
-                ));
-            }
-            list(client, cwd, parsed.value("--project"), status, json).await
+            list(
+                &client,
+                &context.cwd,
+                parsed.value("--project"),
+                status,
+                json,
+            )
+            .await
         }
-        "show" => show(client, parsed.positions[0], json).await,
-        "stale" => {
-            let days = parsed.value("--days").unwrap_or("7");
-            let Ok(days) = days.trim().parse::<i64>() else {
-                return click.usage_error(&format!(
-                    "Invalid value for '-d' / '--days': '{}' is not a valid integer.",
-                    escape_terminal_text(days)
-                ));
-            };
-            stale(client, days, json).await
-        }
-        _ => stats(client, cwd, json).await,
+        "show" => show(&client, parsed.positions[0], json).await,
+        "stale" => stale(&client, days, json).await,
+        _ => stats(&client, &context.cwd, json).await,
     };
     result.unwrap_or_else(OperatorOutput::from_error)
 }

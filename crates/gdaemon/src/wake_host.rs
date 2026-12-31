@@ -3,7 +3,7 @@
 //! Dormant: serve builds it once, and no lane dispatches through it until activation.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError};
 
 use chrono::{DateTime, Utc};
@@ -33,6 +33,7 @@ pub(crate) mod replay;
 mod response;
 pub(crate) mod settle;
 mod state;
+pub(crate) use state::LIVE_SPAWNED_TERMINAL;
 mod subscription;
 mod terminal;
 mod web_chat;
@@ -46,6 +47,7 @@ pub(crate) use recovery_steps::{
 };
 pub(crate) use subscription::{ComposerFeed, NativeComposerLedger};
 use terminal::PaneIdentity;
+pub(crate) use terminal::retire_wake_submission_in;
 pub use terminal::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
 pub use web_chat::NativeWebChatWake;
 
@@ -64,6 +66,8 @@ pub struct NativeAttentionHost {
     terminal: Option<TerminalHandles>,
     restart: RestartPolicy,
     restart_run_cursor: Mutex<Option<(FenceCapture, RunCursor)>>,
+    /// The sessions whose agent run the last complete barrier left unresolved.
+    turn_end_held: std::sync::Mutex<HashSet<String>>,
     /// Carries the status effects of a reconcile that idles a session.
     sink: StatusSink,
     /// The sessions whose wake a focused pane withheld, by terminal.
@@ -98,6 +102,7 @@ impl NativeAttentionHost {
             terminal,
             restart: RestartPolicy::default(),
             restart_run_cursor: Mutex::default(),
+            turn_end_held: std::sync::Mutex::default(),
             sink,
             focus_holds: Mutex::default(),
             launch_receipts: terminal::launch::LaunchReceipts::default(),
@@ -125,6 +130,23 @@ impl NativeAttentionHost {
     /// Recovery arms this after a safe restart step and disarms it when a round begins.
     pub fn restart_policy(&self) -> &RestartPolicy {
         &self.restart
+    }
+
+    /// Replaces the sessions whose agent run is unresolved. Recovery sets them after each
+    /// complete barrier.
+    pub(crate) fn hold_turn_end_idle(&self, sessions: HashSet<String>) {
+        *self
+            .turn_end_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = sessions;
+    }
+
+    /// Whether the idle-prompt reconcile must leave `session` active.
+    pub(crate) fn turn_end_idle_held(&self, session: Uuid) -> bool {
+        self.turn_end_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&session.to_string())
     }
 
     /// A viewer stopped focusing `terminal`: re-dispatches each wake that focus withheld

@@ -121,7 +121,7 @@ fn exportable(token: Option<&Value>) -> bool {
 /// `is_dev_mode` (`utils/dev.py:43-85`): whether `path` is, or lies under, a checkout of the
 /// Gobby source, whose definitions are edited in place. The folder of bundled definitions alone
 /// marks one: Python also reads the project file, which is the caller's and could be anything.
-fn in_source_tree(path: &Path) -> bool {
+pub fn in_source_tree(path: &Path) -> bool {
     std::path::absolute(path).is_ok_and(|path| {
         path.ancestors()
             .any(|folder| folder.join("src/gobby/install/shared").is_dir())

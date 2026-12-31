@@ -222,7 +222,7 @@ pub struct Context {
     pub code_vectors: CodeVectorSettings,
     /// Whether runtime configuration capture fell back to degraded mode.
     pub(crate) runtime_config_capture_degraded: bool,
-    /// Present only when a native daemon worker owns this index operation.
+    /// Transaction fence for a native daemon worker or a hub overlay apply.
     pub(crate) index_lease: Option<crate::db::IndexLease>,
     /// Shared indexing behavior.
     pub indexing: IndexingSettings,
