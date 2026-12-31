@@ -10,6 +10,10 @@ use serde_json::Value;
 use super::operator::OperatorOutput;
 use super::operator_dispatch::OperatorContext;
 
+#[cfg(all(test, unix))]
+#[path = "install_assets/stack_tests.rs"]
+mod stack_tests;
+
 const SERVICES_DIRECTORY: &str = "services";
 const COMPOSE: &[u8] = include_bytes!("../../assets/install/docker-compose.services.yml");
 const POSTGRES: &[(&str, &[u8])] = &[
@@ -84,6 +88,14 @@ pub(super) async fn install(
         },
         Err(_) => failure("The managed-service installer could not run."),
     }
+}
+
+#[cfg(all(test, unix))]
+async fn install_required_stack(
+    _context: &OperatorContext,
+    _container_restarts: bool,
+) -> OperatorOutput {
+    failure("The required managed service stack is unavailable.")
 }
 
 pub(super) async fn status(
