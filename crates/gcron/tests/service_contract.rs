@@ -485,7 +485,7 @@ async fn check_mcp_run_pages() -> Result<()> {
         case.project,
         &Caller::BreakGlass,
         "list_cron_runs",
-        &json!({"job_id":job}),
+        &json!({"job_id":job,"limit":50}),
     )
     .await?;
     assert_eq!(first["count"], 50);
@@ -498,7 +498,7 @@ async fn check_mcp_run_pages() -> Result<()> {
         case.project,
         &Caller::BreakGlass,
         "list_cron_runs",
-        &json!({"job_id":job,"cursor":cursor}),
+        &json!({"job_id":job,"limit":50,"cursor":cursor}),
     )
     .await?;
     assert_eq!(last["count"], 5);

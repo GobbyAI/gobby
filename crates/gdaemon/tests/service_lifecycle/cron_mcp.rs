@@ -146,6 +146,7 @@ fn native_cron_mcp_refuses_foreign_reads_and_agent_mutation() {
     const SESSION: &str = "437a0000-0000-4000-8000-000000000001";
     const FOREIGN: &str = "437a0000-0000-4000-8000-000000000002";
     const RUN: &str = "437a0000-0000-4000-8000-000000000003";
+    const CHILD: &str = "437a0000-0000-4000-8000-000000000004";
 
     let Some(url) = test_hub() else { return };
     let daemon = super::start_seeded(|context| {
@@ -170,16 +171,22 @@ fn native_cron_mcp_refuses_foreign_reads_and_agent_mutation() {
     .expect("seed the foreign project");
     db.execute(
         "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
-         VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'paused')",
-        &[&SESSION, &MACHINE, &PROJECT],
+         VALUES ($1::text::uuid, $1, $3::text::uuid, 'codex', $4::text::uuid, 'paused'),
+                ($2::text::uuid, $2, $3::text::uuid, 'codex', $4::text::uuid, 'paused')",
+        &[&SESSION, &CHILD, &MACHINE, &PROJECT],
     )
-    .expect("seed the local caller session");
+    .expect("seed the parent and child sessions");
     db.execute(
-        "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, status, prompt)
-         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, 'codex', 'running', 'fixture')",
-        &[&RUN, &MACHINE, &SESSION],
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider, status, prompt)
+         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4::text::uuid, 'codex', 'running', 'fixture')",
+        &[&RUN, &MACHINE, &SESSION, &CHILD],
     )
     .expect("seed the active caller run");
+    db.execute(
+        "UPDATE sessions SET agent_run_id = $1::text::uuid WHERE id = $2::text::uuid",
+        &[&RUN, &CHILD],
+    )
+    .expect("link the child session to the caller run");
     drop(db);
 
     let job = create_shell_job(&daemon);
@@ -195,7 +202,7 @@ fn native_cron_mcp_refuses_foreign_reads_and_agent_mutation() {
     let token = mint_agent_token(
         &SIGNING_KEY,
         &AgentTokenClaims {
-            session_id: SESSION,
+            session_id: CHILD,
             project_id: PROJECT,
             machine_id: MACHINE,
             iat,
@@ -209,7 +216,7 @@ fn native_cron_mcp_refuses_foreign_reads_and_agent_mutation() {
         agent()
             .post(&format!("{}/api/mcp/tools/call", daemon.front_door()))
             .set("Authorization", &format!("Bearer {token}"))
-            .set("X-Gobby-Session-Id", SESSION)
+            .set("X-Gobby-Session-Id", CHILD)
             .set("X-Gobby-Project-Id", PROJECT)
             .set(AGENT_RUN_HEADER, RUN)
             .send_json(cron_request(PROJECT, tool, json!({"job_id": job_id})))
