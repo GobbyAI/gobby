@@ -18,6 +18,7 @@ use crate::git_child::run_git_in_held_directory_capped;
 
 impl HeldCheckoutGit {
     /// Write supported settings into a new config file in the caller's private Git view.
+    /// Callers must establish fetch authority before enabling lazy fetch.
     pub async fn write_effective_config(&self, destination: &Path) -> io::Result<()> {
         let home = std::env::var_os("HOME");
         self.write_effective_config_inner(
@@ -50,8 +51,8 @@ impl HeldCheckoutGit {
         let deadline = Instant::now() + REF_TIMEOUT;
         let common = read_common_config(&self.metadata)?;
         let stamp = common.as_ref().map(CommonConfig::stamp);
-        let layout = read_layout(common.as_ref(), deadline).await?;
-        let mut carried = parse_layout(&layout)?;
+        let common_settings = read_common_settings(common.as_ref(), deadline).await?;
+        let mut carried = parse_layout(&common_settings)?;
         #[cfg(test)]
         after_layout()?;
 
@@ -89,11 +90,21 @@ impl HeldCheckoutGit {
             };
             carried.set_boolean(name, flag);
         }
-        carried.write(destination)
+        let mut config = carried.render();
+        append_common_fetch_settings(&mut config, &common_settings)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(destination)?
+            .write_all(config.as_bytes())
     }
 }
 
-async fn read_layout(common: Option<&CommonConfig>, deadline: Instant) -> io::Result<Vec<u8>> {
+async fn read_common_settings(
+    common: Option<&CommonConfig>,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
     // Git can load checkout config during repository setup, even with --no-includes.
     let directory = tempfile::Builder::new()
         .prefix("gobby-git-layout-")
@@ -119,7 +130,10 @@ async fn read_layout(common: Option<&CommonConfig>, deadline: Instant) -> io::Re
             "held-config",
             "--no-includes",
             "--get-regexp",
-            r"^(core\.repositoryformatversion$|extensions\.)",
+            concat!(
+                r"^(core\.(repositoryformatversion|sshcommand|gitproxy|askpass)$",
+                r"|extensions\.|remote\.|promisor\.|protocol\.|url\.|http\.|credential\.|ssh\.)",
+            ),
         ],
     )
     .await
@@ -159,7 +173,9 @@ fn settings(output: &[u8]) -> io::Result<impl Iterator<Item = (&str, Option<&str
 }
 
 fn parse_layout(output: &[u8]) -> io::Result<Carried> {
-    let entries: BTreeMap<_, _> = settings(output)?.collect();
+    let entries: BTreeMap<_, _> = settings(output)?
+        .filter(|(key, _)| *key == "core.repositoryformatversion" || key.starts_with("extensions."))
+        .collect();
     let version = match entries.get("core.repositoryformatversion") {
         Some(value) => parse_version(value.ok_or_else(refused)?).ok_or_else(refused)?,
         None => 0,
@@ -167,7 +183,12 @@ fn parse_layout(output: &[u8]) -> io::Result<Carried> {
     let mut sha256 = false;
     for (key, value) in entries {
         match (key, value) {
-            ("core.repositoryformatversion" | "extensions.worktreeconfig", _) => {}
+            (
+                "core.repositoryformatversion"
+                | "extensions.worktreeconfig"
+                | "extensions.partialclone",
+                _,
+            ) => {}
             // These extensions need no settings in the private read-only view.
             (
                 "extensions.noop"
@@ -190,6 +211,62 @@ fn parse_layout(output: &[u8]) -> io::Result<Carried> {
         sha256,
         booleans: Vec::new(),
     })
+}
+
+fn append_common_fetch_settings(config: &mut String, output: &[u8]) -> io::Result<()> {
+    let entries = settings(output)?.collect::<Vec<_>>();
+    if !entries.iter().any(|(key, _)| {
+        *key == "extensions.partialclone"
+            || (key.starts_with("remote.") && key.ends_with(".promisor"))
+    }) {
+        return Ok(());
+    }
+    // Only values from the held common config enter this projection. Effective
+    // settings from other origins need a fetch trust decision before launch.
+    for (key, value) in entries {
+        if key == "core.repositoryformatversion"
+            || (key.starts_with("extensions.") && key != "extensions.partialclone")
+        {
+            continue;
+        }
+        let (section, rest) = key.split_once('.').ok_or_else(refused)?;
+        config.push('[');
+        config.push_str(section);
+        let name = if let Some((subsection, name)) = rest.rsplit_once('.') {
+            if subsection.contains(['\n', '\r']) {
+                return Err(refused());
+            }
+            config.push_str(" \"");
+            for character in subsection.chars() {
+                if matches!(character, '\\' | '"') {
+                    config.push('\\');
+                }
+                config.push(character);
+            }
+            config.push('"');
+            name
+        } else {
+            rest
+        };
+        config.push_str("]\n\t");
+        config.push_str(name);
+        if let Some(value) = value {
+            config.push_str(" = \"");
+            for character in value.chars() {
+                match character {
+                    '\\' => config.push_str("\\\\"),
+                    '"' => config.push_str("\\\""),
+                    '\n' => config.push_str("\\n"),
+                    '\t' => config.push_str("\\t"),
+                    '\u{0008}' => config.push_str("\\b"),
+                    _ => config.push(character),
+                }
+            }
+            config.push('"');
+        }
+        config.push('\n');
+    }
+    Ok(())
 }
 
 fn parse_version(value: &str) -> Option<u32> {
