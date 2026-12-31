@@ -392,6 +392,7 @@ async fn lock(
             started_at,
             child_session: Some(child),
             requested_at: Some(requested_at),
+            terminal_attempt: None,
         },
         host,
         counters: [

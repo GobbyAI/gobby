@@ -321,6 +321,7 @@ async fn lock(
             started_at,
             child_session: Some(Some(child)),
             requested_at: Some(requested_at),
+            terminal_attempt: None,
         },
         incarnation: TerminalIncarnation::from(&terminal),
         exited,

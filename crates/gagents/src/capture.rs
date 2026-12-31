@@ -608,7 +608,14 @@ async fn end_run(
     let cancelled = intent.action == TerminalAction::Cancel;
     let (status, error, terminal_reason) = match intent.action {
         TerminalAction::Complete => (RunStatus::Success, None, request.terminal_reason),
-        TerminalAction::Fail => (RunStatus::Error, Some(error), None),
+        TerminalAction::Fail => (
+            RunStatus::Error,
+            Some(error),
+            match binding {
+                EndBinding::Sweep { .. } => request.terminal_reason,
+                _ => None,
+            },
+        ),
         TerminalAction::Timeout => (RunStatus::Timeout, Some(error), None),
         TerminalAction::Cancel => (RunStatus::Cancelled, None, intent.reason),
     };
