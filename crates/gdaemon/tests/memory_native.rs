@@ -1464,6 +1464,35 @@ fn no_worker_child() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn no_worker_fixture_rejects_unsafe_homes_before_serving() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let other_home = tempfile::tempdir()?;
+    // Even the regular serve fixture must stop at config parsing in this home.
+    fs::write(home.path().join("bootstrap.yaml"), "[")?;
+    fs::write(other_home.path().join("bootstrap.yaml"), "[")?;
+
+    let fixture = crate::common::rust_serve();
+    let mut unprotected = fixture_command(&fixture, home.path());
+    unprotected.env_remove("GOBBY_TEST_PROTECT");
+    let mut mismatched_home = fixture_command(&fixture, home.path());
+    mismatched_home.env("GOBBY_HOME", other_home.path());
+    let missing_marker = fixture_command(&fixture, home.path());
+
+    for (mut command, diagnostic) in [
+        (unprotected, "Memory no-worker fixture requires test protection"),
+        (mismatched_home, "Memory no-worker fixture home must match its working directory"),
+        (missing_marker, "missing Memory no-worker fixture marker"),
+    ] {
+        let output = command.arg("memory-no-worker").output()?;
+        assert!(
+            !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "the fixture must refuse before reading the bootstrap: {diagnostic}"
+        );
+    }
+    Ok(())
+}
+
 struct NoWorker {
     child: Child,
     root: FixtureRoot,
