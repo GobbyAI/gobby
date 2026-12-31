@@ -168,6 +168,14 @@ fn parse_layout(output: &[u8]) -> io::Result<Carried> {
     for (key, value) in entries {
         match (key, value) {
             ("core.repositoryformatversion" | "extensions.worktreeconfig", _) => {}
+            // These extensions need no settings in the private read-only view.
+            (
+                "extensions.noop"
+                | "extensions.noop-v1"
+                | "extensions.preciousobjects"
+                | "extensions.relativeworktrees",
+                _,
+            ) => {}
             ("extensions.objectformat", Some(value)) if value.eq_ignore_ascii_case("sha1") => {}
             ("extensions.objectformat", Some(value)) if value.eq_ignore_ascii_case("sha256") => {
                 sha256 = version == 1;
