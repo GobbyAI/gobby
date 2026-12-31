@@ -19,6 +19,8 @@ mod gateway_admission;
 mod gateway_agreement;
 #[path = "hooks_policy/gateway_boundary.rs"]
 mod gateway_boundary;
+#[path = "hooks_policy/grok_witness.rs"]
+mod grok_witness;
 #[path = "hooks_policy/host_lending.rs"]
 mod host_lending;
 #[path = "hooks_policy/injected_text.rs"]

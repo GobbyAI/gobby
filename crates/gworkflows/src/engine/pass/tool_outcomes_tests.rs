@@ -98,10 +98,12 @@ pub(super) async fn evaluate_with_facts(
     let local = LocalCheckout::default();
     let mut node = ScriptedCheckout::default();
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
+    let event = super::context::event_value(&input, None, None);
     let mut scope = PassScope {
         input: &input,
         facts,
         variables,
+        event: &event,
         reads: &mut reads,
         session_queries: None,
         task_queries: None,
@@ -111,6 +113,83 @@ pub(super) async fn evaluate_with_facts(
         .expect("test condition prepares")
         .evaluate(&mut scope)
         .await
+}
+
+#[test]
+fn rule_event_projection_reads_prepared_fields_without_raw_authority_fallback() {
+    use crate::event::{HookEvent, HookEventType, HookLifecycle, SessionSource};
+    use gobby_core::json::Json as PythonJson;
+
+    let project = uuid::Uuid::from_u128(42);
+    let data = Map::from_iter([
+        ("project_id".into(), json!("unverified")),
+        ("tool_name".into(), json!("Bash")),
+    ]);
+    let metadata = Map::from_iter([("project_id".into(), json!("unverified"))]);
+    let tool_classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let input = PassInput {
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
+        project_id: Some(project),
+        project_path: None,
+        data: &data,
+        metadata: &metadata,
+        variables: &Map::new(),
+        is_spawned_agent: false,
+        agent: None,
+        tool_classes: &tool_classes,
+        host: &NoHostHelpers,
+        path_host: None,
+        can_rewrite_input: false,
+    };
+    let hook = HookEvent {
+        event_type: HookEventType::BeforeTool,
+        session_id: "canonical-external-session".into(),
+        source: SessionSource::Grok,
+        timestamp: time::OffsetDateTime::UNIX_EPOCH,
+        data: Map::new(),
+        machine_id: Some("prepared-machine".into()),
+        cwd: Some("/fixture/worktree".into()),
+        user_id: Some("prepared-user".into()),
+        project_id: Some("event-project-is-not-authority".into()),
+        task_id: Some("prepared-task".into()),
+        workflow_id: None,
+        metadata: Map::new(),
+        lifecycle: HookLifecycle::from_wire(&[
+            (
+                "turn_disposition".into(),
+                PythonJson::Str("completed".into()),
+            ),
+            ("wait_kind".into(), PythonJson::Str("input".into())),
+            ("wait_token".into(), PythonJson::Str("fixture-wait".into())),
+            ("wait_resolution".into(), PythonJson::Str("resumed".into())),
+            (
+                "provider_turn_key".into(),
+                PythonJson::Str("fixture-turn".into()),
+            ),
+            (
+                "request_id".into(),
+                PythonJson::Str("fixture-request".into()),
+            ),
+            ("protocol_cursor".into(), PythonJson::Int("9".into())),
+        ])
+        .expect("fixture lifecycle is valid"),
+    };
+
+    let event = super::context::event_value(&input, Some(&hook), Some("grok"));
+    assert_eq!(
+        event,
+        json!({
+            "event_type": "before_tool", "data": data, "metadata": metadata, "source": "grok",
+            "project_id": project, "session_id": "canonical-external-session",
+            "timestamp": "1970-01-01 00:00:00+00:00", "machine_id": "prepared-machine",
+            "cwd": "/fixture/worktree", "user_id": "prepared-user", "task_id": "prepared-task",
+            "workflow_id": null, "turn_disposition": "completed", "wait_kind": "input",
+            "wait_token": "fixture-wait", "wait_resolution": "resumed",
+            "provider_turn_key": "fixture-turn", "request_id": "fixture-request",
+            "protocol_cursor": 9,
+        })
+    );
 }
 
 #[tokio::test]
