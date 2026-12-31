@@ -11,10 +11,10 @@ use crate::{
     },
 };
 use gobby_agents::effects::{
-    CheckoutRead, CheckoutReadReply, CheckoutStatus, CheckoutStatusRequest, DeliveryStage,
-    EffectFailure, InspectedCheckout, LocalCheckoutInspection, LocalRemovalSurface,
-    LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects, MergeOutcome, PreparedLocalRemoval,
-    RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
+    CheckoutRead, CheckoutReadReply, DeliveryStage, EffectFailure, InspectedCheckout,
+    LocalCheckoutInspection, LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove,
+    MachineEffects, MergeOutcome, PreparedLocalRemoval, RemoveOutcome, WorkspaceMerge,
+    WorkspaceMode, WorkspaceRemove,
 };
 use gobby_core::{
     git_child::{GitExit, GitOutput, run_git_for_local_removal_with_input},
@@ -62,6 +62,8 @@ pub(crate) mod cargo_target;
 
 #[path = "agent_effects/checkout_read.rs"]
 mod checkout_read;
+#[path = "agent_effects/workspace_merge.rs"]
+mod workspace_merge;
 
 /// Uses the same hub node registry as the listener and the same local per-tree lock as the node.
 pub struct AgentEffects {
@@ -219,19 +221,15 @@ impl MachineEffects for AgentEffects {
     }
     fn workspace_merge(
         &self,
-        _machine: Uuid,
-        _request: WorkspaceMerge,
+        machine: Uuid,
+        request: WorkspaceMerge,
     ) -> BoxFut<'_, Result<MergeOutcome, EffectFailure>> {
-        // Checkpoint 3 binds the workspace merge rows.
-        Box::pin(async { Err(failure("effect_not_bound", Some(DeliveryStage::None))) })
-    }
-    fn checkout_status(
-        &self,
-        _machine: Uuid,
-        _request: CheckoutStatusRequest,
-    ) -> BoxFut<'_, Result<CheckoutStatus, EffectFailure>> {
-        // Checkpoint 3 binds checkout status rows.
-        Box::pin(async { Err(failure("effect_not_bound", Some(DeliveryStage::None))) })
+        Box::pin(workspace_merge::send(
+            self.nodes.as_deref(),
+            &self.pool,
+            machine,
+            request,
+        ))
     }
     fn checkout_read(
         &self,

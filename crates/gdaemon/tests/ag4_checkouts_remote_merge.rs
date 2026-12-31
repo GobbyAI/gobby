@@ -338,21 +338,25 @@ async fn run_case(db: &TestDb, case: &Value, guard: Guard) -> Result<()> {
         ));
         let (code, stage) = match guard {
             Guard::WrongReply | Guard::MissingSha | Guard::InvalidSha => {
-                ("invalid_reply", "partial")
+                ("invalid_reply", Some("partial"))
             }
-            Guard::ReboundBeforeReply => ("write_authority_lost", "partial"),
-            Guard::StaleBeforeSend | Guard::RevokedBeforeSend => ("write_authority_lost", "none"),
-            Guard::UnsafeTarget => ("invalid_request", "none"),
-            Guard::ForeignRoot => ("checkout_unresolved", "none"),
-            Guard::UnknownCallerMachine => ("machine_not_owned", "none"),
+            Guard::ReboundBeforeReply => ("write_authority_lost", Some("partial")),
+            Guard::StaleBeforeSend | Guard::RevokedBeforeSend => {
+                ("write_authority_lost", Some("none"))
+            }
+            Guard::UnsafeTarget => ("invalid_request", Some("none")),
+            Guard::ForeignRoot => ("checkout_unresolved", None),
+            Guard::UnknownCallerMachine => ("machine_not_owned", Some("none")),
             Guard::None => unreachable!(),
         };
         ensure!(
-            result["success"] == false && result["error_code"] == code && result["stage"] == stage,
-            "{guard:?}: expected {code}/{stage}, got {result}"
+            result["success"] == false
+                && result["error_code"] == code
+                && result.get("stage") == stage.map(Value::from).as_ref(),
+            "{guard:?}: expected {code}/{stage:?}, got {result}"
         );
         ensure!(
-            stage != "partial" || result.get("merged").is_none(),
+            stage != Some("partial") || result.get("merged").is_none(),
             "{guard:?}: the merge outcome is unconfirmed: {result}"
         );
         ensure!(
@@ -499,9 +503,7 @@ async fn remote_merge_routing_and_references() -> Result<()> {
 #[tokio::test]
 async fn remote_merge_waits_250000_ms_for_node_reply() -> Result<()> {
     let db = TestDb::open().await?.context("isolated remote-merge hub")?;
-    tokio::time::pause();
     let outcome = assert_reply_deadline(&db.pool).await;
-    tokio::time::resume();
     db.close().await?;
     outcome
 }
@@ -527,24 +529,35 @@ async fn assert_reply_deadline(pool: &Arc<Pool>) -> Result<()> {
             source_root: format!("/node-only/{REMOTE}/checkout"),
         },
     );
+    let started = tokio::time::Instant::now();
     tokio::select! {
         frame = peer.recv() => ensure!(matches!(frame, Some(CommandFrame::Merge(_)))),
         result = &mut request => anyhow::bail!("merge ended before sending: {result:?}"),
         () = tokio::time::sleep(Duration::from_secs(1)) => anyhow::bail!("merge did not enqueue"),
     }
 
-    tokio::time::advance(Duration::from_millis(249_999)).await;
-    tokio::select! {
-        biased;
-        result = &mut request => anyhow::bail!("merge ended before 250000 ms: {result:?}"),
-        () = tokio::task::yield_now() => {}
+    tokio::time::pause();
+    let outcome = async {
+        // Bound the wait on both sides of the deadline. Allow for the live first poll and
+        // Tokio's millisecond timer rounding.
+        let before = started + Duration::from_millis(249_990);
+        let after = started + Duration::from_millis(250_010);
+        tokio::time::advance(before.saturating_duration_since(tokio::time::Instant::now())).await;
+        tokio::select! {
+            biased;
+            result = &mut request => anyhow::bail!("merge ended before 250000 ms: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        tokio::time::advance(after.saturating_duration_since(tokio::time::Instant::now())).await;
+        tokio::select! {
+            biased;
+            result = &mut request => Ok(result),
+            () = tokio::task::yield_now() => anyhow::bail!("merge still waits after 250000 ms"),
+        }
     }
-    tokio::time::advance(Duration::from_millis(1)).await;
-    let result = tokio::select! {
-        biased;
-        result = &mut request => result,
-        () = tokio::task::yield_now() => anyhow::bail!("merge still waits at 250000 ms"),
-    };
+    .await;
+    tokio::time::resume();
+    let result = outcome?;
     ensure!(
         matches!(result, Err(ref failure) if failure.code == "node_reply_lost"
             && failure.stage == Some(DeliveryStage::Partial)),

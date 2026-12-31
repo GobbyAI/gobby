@@ -115,6 +115,19 @@ pub(crate) async fn locate(
     local: Uuid,
     reference: &str,
 ) -> Result<Result<Checkout, Value>, DomainError> {
+    Ok(locate_row(pool, kind, project, caller, local, reference)
+        .await?
+        .and_then(|row| checkout(kind, &row, local)))
+}
+
+pub(crate) async fn locate_row(
+    pool: &Pool,
+    kind: Kind,
+    project: Uuid,
+    caller: &Principal,
+    local: Uuid,
+    reference: &str,
+) -> Result<Result<tokio_postgres::Row, Value>, DomainError> {
     let Ok((owner, confined)) = caller_owner(caller, project) else {
         return Ok(Err(route_refusal("machine_not_owned")));
     };
@@ -153,11 +166,12 @@ pub(crate) async fn locate(
     }
     let (table, path_column) = table(kind);
     let scope = confined.then_some(project);
-    let rows = conn
+    let mut rows = conn
         .query(
             &format!(
-                "SELECT w.id, w.machine_id, w.branch_name, w.{path_column}, w.base_branch,
-                      m.owner_user_id, w.status, w.xmin::text AS checkout_version
+                "SELECT w.id, w.machine_id, w.branch_name, w.{path_column} AS checkout_path,
+                      w.base_branch, m.owner_user_id, w.status, w.xmin::text AS checkout_version,
+                      w.project_id
                       FROM {table} w JOIN machines m ON m.id=w.machine_id
                       WHERE ($3::uuid IS NULL OR w.project_id=$3)
                       AND (w.id=$1 OR starts_with(w.id::text,$2)) ORDER BY w.id LIMIT 2"
@@ -165,30 +179,30 @@ pub(crate) async fn locate(
             &[&exact, &prefix, &scope],
         )
         .await
-        .map_err(DomainError::internal)?;
-    let row = match rows.as_slice() {
-        [row] => row,
-        [] => return Ok(Err(missing())),
-        [first, second, ..] => {
-            if first.get::<_, Uuid>(1) != local || second.get::<_, Uuid>(1) != local {
-                return Ok(Err(json!({
-                    "success": false,
-                    "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
-                    "error_code": "ambiguous_reference",
-                    "stage": "none",
-                })));
-            }
-            let first: Uuid = first.get(0);
-            let second: Uuid = second.get(0);
-            return Ok(Err(failure(format!(
-                "Ambiguous worktree reference '{reference}' matches: {first}, {second}. Pass the full worktree UUID to disambiguate."
-            ))));
-        }
+        .map_err(DomainError::internal)?
+        .into_iter();
+    let Some(row) = rows.next() else {
+        return Ok(Err(missing()));
     };
+    if let Some(second) = rows.next() {
+        if row.get::<_, Uuid>(1) != local || second.get::<_, Uuid>(1) != local {
+            return Ok(Err(json!({
+                "success": false,
+                "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
+                "error_code": "ambiguous_reference",
+                "stage": "none",
+            })));
+        }
+        let first: Uuid = row.get(0);
+        let second: Uuid = second.get(0);
+        return Ok(Err(failure(format!(
+            "Ambiguous worktree reference '{reference}' matches: {first}, {second}. Pass the full worktree UUID to disambiguate."
+        ))));
+    }
     if owner.is_some() && row.get::<_, Option<Uuid>>(5) != owner {
         return Ok(Err(route_refusal("machine_not_owned")));
     }
-    Ok(checkout(kind, row, local))
+    Ok(Ok(row))
 }
 
 fn table(kind: Kind) -> (&'static str, &'static str) {
@@ -199,7 +213,11 @@ fn table(kind: Kind) -> (&'static str, &'static str) {
 }
 
 /// The located row, or the machine-ownership refusal when another machine holds it.
-fn checkout(kind: Kind, row: &tokio_postgres::Row, local: Uuid) -> Result<Checkout, Value> {
+pub(crate) fn checkout(
+    kind: Kind,
+    row: &tokio_postgres::Row,
+    local: Uuid,
+) -> Result<Checkout, Value> {
     let id: Uuid = row.get(0);
     let machine: Uuid = row.get(1);
     if machine != local {
