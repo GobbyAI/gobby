@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -13,7 +14,7 @@ from mcp.types import CallToolResult, TextContent
 
 from gobby.hooks.events import HookEvent, HookEventType, SessionSource
 from gobby.mcp_proxy.models import MCPServerConfig
-from gobby.mcp_proxy.server import GobbyDaemonTools
+from gobby.mcp_proxy.services.tool_proxy import ToolProxyService
 from gobby.scheduler.executor import CronExecutor
 from gobby.servers.websocket.chat._lifecycle import ChatLifecycleMixin
 from gobby.storage.cron import CronJobStorage
@@ -67,25 +68,17 @@ def legacy_manager() -> MagicMock:
 
 
 @pytest.fixture
-def proxy(legacy_manager: MagicMock) -> GobbyDaemonTools:
-    return GobbyDaemonTools(
-        legacy_manager,
-        daemon_port=0,
-        websocket_port=0,
-        start_time=0,
-        internal_manager=None,
-        db=None,
-        session_manager=legacy_manager.session_manager,
-    )
+def proxy(legacy_manager: MagicMock) -> ToolProxyService:
+    return ToolProxyService(legacy_manager)
 
 
 @pytest.fixture
-def native_owner(proxy: GobbyDaemonTools, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+def native_owner(proxy: ToolProxyService, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     owner = MagicMock()
     owner.get_tool_schema = AsyncMock(return_value={"success": True, "tool": SCHEMA})
     owner.call_tool = AsyncMock(return_value=tagged_result("native"))
     # The baseline ignores the installed owner. Observe which path actually runs.
-    monkeypatch.setattr(proxy.tool_proxy, "_native_external_owner", owner, raising=False)
+    monkeypatch.setattr(proxy, "_native_external_owner", owner, raising=False)
     return owner
 
 
@@ -115,9 +108,9 @@ def assert_native_call(owner: MagicMock, legacy: MagicMock, session_id: str) -> 
 
 @pytest.mark.asyncio
 async def test_web_chat_lifecycle_external_effect_uses_native_owner(
-    proxy: GobbyDaemonTools, legacy_manager: MagicMock, native_owner: MagicMock
+    proxy: ToolProxyService, legacy_manager: MagicMock, native_owner: MagicMock
 ) -> None:
-    host = cast("ChatLifecycleMixin", SimpleNamespace(tool_proxy_getter=lambda: proxy.tool_proxy))
+    host = cast("ChatLifecycleMixin", SimpleNamespace(tool_proxy_getter=lambda: proxy))
     event = HookEvent(
         event_type=HookEventType.BEFORE_TOOL,
         session_id="synthetic-session",
@@ -140,7 +133,7 @@ async def test_web_chat_lifecycle_external_effect_uses_native_owner(
 
 @pytest.mark.asyncio
 async def test_pipeline_external_step_prefetch_and_dispatch_use_native_owner(
-    proxy: GobbyDaemonTools,
+    proxy: ToolProxyService,
     legacy_manager: MagicMock,
     native_owner: MagicMock,
     step: PipelineStep,
@@ -159,14 +152,13 @@ async def test_pipeline_external_step_prefetch_and_dispatch_use_native_owner(
 @pytest.mark.integration
 async def test_cron_pipeline_uses_native_owner_under_its_own_session(
     temp_db: HubDatabase,
-    proxy: GobbyDaemonTools,
+    proxy: ToolProxyService,
     legacy_manager: MagicMock,
     native_owner: MagicMock,
     step: PipelineStep,
 ) -> None:
     sessions = SessionManager(temp_db)
     legacy_manager.session_manager = sessions
-    proxy._session_manager = sessions
     pipeline = PipelineDefinition(name="synthetic-external-cron", steps=[step])
     loader = MagicMock()
     loader.load_pipeline = AsyncMock(return_value=pipeline)
@@ -200,20 +192,23 @@ async def test_cron_pipeline_uses_native_owner_under_its_own_session(
     execution = executions.get_execution(dispatched.pipeline_execution_id)
     assert execution is not None
     assert execution.session_id is not None
-    assert_native_call(native_owner, legacy_manager, execution.session_id)
     completed = storage.get_run(run.id)
     assert completed is not None
     assert completed.status == "completed"
+    steps = executions.get_steps_for_execution(execution.id)
+    assert len(steps) == 1
+    assert json.loads(steps[0].output_json or "null") == {"result": "native"}
+    assert_native_call(native_owner, legacy_manager, execution.session_id)
 
 
 @pytest.mark.asyncio
 async def test_native_external_owner_failure_never_falls_back(
-    proxy: GobbyDaemonTools, legacy_manager: MagicMock, native_owner: MagicMock
+    proxy: ToolProxyService, legacy_manager: MagicMock, native_owner: MagicMock
 ) -> None:
     native_owner.get_tool_schema.side_effect = ConnectionError("native owner unavailable")
     native_owner.call_tool.side_effect = ConnectionError("native owner unavailable")
 
-    result = await proxy.tool_proxy.call_tool(SERVER, TOOL, {"tag": "request"}, SESSION_ID)
+    result = await proxy.call_tool(SERVER, TOOL, {"tag": "request"}, SESSION_ID)
 
     assert isinstance(result, dict)
     assert result["success"] is False
@@ -224,9 +219,9 @@ async def test_native_external_owner_failure_never_falls_back(
 
 @pytest.mark.asyncio
 async def test_dormant_worker_still_uses_legacy_external_owner(
-    proxy: GobbyDaemonTools, legacy_manager: MagicMock
+    proxy: ToolProxyService, legacy_manager: MagicMock
 ) -> None:
-    result = await proxy.tool_proxy.call_tool(SERVER, TOOL, {"tag": "request"}, SESSION_ID)
+    result = await proxy.call_tool(SERVER, TOOL, {"tag": "request"}, SESSION_ID)
 
     assert result == tagged_result("legacy")
     legacy_manager.get_tool_info.assert_awaited_once()
@@ -235,7 +230,7 @@ async def test_dormant_worker_still_uses_legacy_external_owner(
 
 @pytest.mark.asyncio
 async def test_internal_tool_stays_on_worker_with_native_external_owner(
-    proxy: GobbyDaemonTools,
+    proxy: ToolProxyService,
     legacy_manager: MagicMock,
     native_owner: MagicMock,
     monkeypatch: pytest.MonkeyPatch,
@@ -246,9 +241,9 @@ async def test_internal_tool_stays_on_worker_with_native_external_owner(
     manager = MagicMock()
     manager.is_internal.return_value = True
     manager.get_registry.return_value = registry
-    monkeypatch.setattr(proxy.tool_proxy, "_internal_manager", manager)
+    monkeypatch.setattr(proxy, "_internal_manager", manager)
 
-    result = await proxy.tool_proxy.call_tool("synthetic-internal", TOOL, {"tag": "request"})
+    result = await proxy.call_tool("synthetic-internal", TOOL, {"tag": "request"})
 
     assert result == {"marker": "internal"}
     registry.call.assert_awaited_once()
