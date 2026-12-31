@@ -1,5 +1,157 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug)]
+enum QueueOperation {
+    List,
+    ReadHistory,
+    DeleteExact,
+    Add,
+}
+
+// The existing wake gate is the baseline before the checked queue port.
+fn permits_queue_operation(
+    captured: &CodexThreadSeatSnapshot,
+    current: &CodexThreadSeatLookup,
+    _operation: QueueOperation,
+) -> bool {
+    permits_action(captured, current, CodexThreadAction::Wake)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OriginalWorkerLiveness {
+    Live,
+    ProvenDead,
+    Unknown,
+}
+
+// The current binary liveness check cannot establish a positive death proof.
+fn original_worker_liveness(
+    worker: Seat,
+    observed_birth: Result<f64, ProbeError>,
+) -> OriginalWorkerLiveness {
+    use gobby_ingress::sessions::cli_claim::create_time_matches;
+
+    if observed_birth.is_ok_and(|birth| create_time_matches(birth, worker.create_time)) {
+        OriginalWorkerLiveness::Live
+    } else {
+        OriginalWorkerLiveness::Unknown
+    }
+}
+
+#[test]
+fn checked_queue_allows_read_and_exact_cleanup_during_activity() {
+    let captured = bound("root-thread", 4);
+    let active = CodexThreadSeatSnapshot {
+        state: CodexThreadState::Active {
+            turn_id: None,
+            waiting_on_approval: true,
+            waiting_on_user_input: true,
+        },
+        ..captured.clone()
+    };
+    let active = observe(&active, CodexThreadSeatRead::Observe);
+    for operation in [
+        QueueOperation::List,
+        QueueOperation::ReadHistory,
+        QueueOperation::DeleteExact,
+    ] {
+        assert!(
+            permits_queue_operation(&captured, &active, operation),
+            "same-incarnation activity must permit {operation:?}"
+        );
+    }
+    assert!(!permits_queue_operation(
+        &captured,
+        &active,
+        QueueOperation::Add
+    ));
+    let idle = observe(&captured, CodexThreadSeatRead::Observe);
+    assert!(permits_queue_operation(
+        &captured,
+        &idle,
+        QueueOperation::Add
+    ));
+}
+
+#[test]
+fn checked_queue_refuses_changed_seat_root_worker_and_generation() {
+    let captured = bound("root-thread", 4);
+    let different_root = bound("different-root", 4);
+    let different_generation = bound("root-thread", 5);
+    let different_epoch = CodexThreadSeatSnapshot {
+        terminal_epoch: "new-epoch".into(),
+        ..captured.clone()
+    };
+    let different_terminal = CodexThreadSeatSnapshot {
+        terminal_id: Uuid::from_u128(9),
+        ..captured.clone()
+    };
+    let different_tui = CodexThreadSeatSnapshot {
+        tui: Seat {
+            create_time: captured.tui.create_time + 60.0,
+            ..captured.tui
+        },
+        ..captured.clone()
+    };
+    let different_worker = CodexThreadSeatSnapshot {
+        worker: CodexWorkerEvidence::Live {
+            process: Seat {
+                pid: 201,
+                create_time: 1_800_000_100.0,
+            },
+            generation: CodexConnectionGeneration(Uuid::from_u128(4)),
+        },
+        ..captured.clone()
+    };
+    for current in [
+        CodexThreadSeatLookup::Unknown,
+        CodexThreadSeatLookup::ProvenUnbound,
+        observe(&different_root, CodexThreadSeatRead::Observe),
+        observe(&different_generation, CodexThreadSeatRead::Observe),
+        observe(&different_epoch, CodexThreadSeatRead::Observe),
+        observe(&different_terminal, CodexThreadSeatRead::Observe),
+        observe(&different_tui, CodexThreadSeatRead::Observe),
+        observe(&different_worker, CodexThreadSeatRead::Observe),
+    ] {
+        for operation in [
+            QueueOperation::List,
+            QueueOperation::ReadHistory,
+            QueueOperation::DeleteExact,
+            QueueOperation::Add,
+        ] {
+            assert!(
+                !permits_queue_operation(&captured, &current, operation),
+                "{operation:?} must refuse changed or missing authority"
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_queue_requires_positive_original_worker_death_evidence() {
+    let worker = Seat {
+        pid: 201,
+        create_time: 1_800_000_000.0,
+    };
+    assert_eq!(
+        original_worker_liveness(worker, Ok(worker.create_time)),
+        OriginalWorkerLiveness::Live
+    );
+    for observation in [Err(ProbeError::Unreadable), Ok(f64::NAN)] {
+        assert_eq!(
+            original_worker_liveness(worker, observation),
+            OriginalWorkerLiveness::Unknown
+        );
+    }
+    for observation in [Err(ProbeError::Gone), Ok(worker.create_time + 60.0)] {
+        assert_eq!(
+            original_worker_liveness(worker, observation),
+            OriginalWorkerLiveness::ProvenDead,
+            "missing PID or conclusive birth mismatch must prove the original worker died"
+        );
+    }
+}
+
 fn bound(thread: &str, generation: u128) -> CodexThreadSeatSnapshot {
     CodexThreadSeatSnapshot {
         machine_id: Uuid::from_u128(1),
