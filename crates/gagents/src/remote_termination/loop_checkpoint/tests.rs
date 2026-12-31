@@ -77,10 +77,7 @@ async fn held_checkpoint_stages_locally_and_preserves_the_real_checkout() -> Res
 #[cfg(unix)]
 #[test]
 fn held_checkpoint_counts_renames_and_multiline_paths_once() -> Result<()> {
-    assert_eq!(
-        count_status_entries(b"R  new\0old\0?? line\nbreak\0")?,
-        2
-    );
+    assert_eq!(count_status_entries(b"R  new\0old\0?? line\nbreak\0")?, 2);
     assert!(count_status_entries(b"R  new\0").is_err());
     Ok(())
 }

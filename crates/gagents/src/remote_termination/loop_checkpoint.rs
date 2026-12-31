@@ -52,10 +52,20 @@ async fn stage_held_checkpoint(
     if files_changed == 0 {
         return Ok(None);
     }
-    view.write_tree().await.context("snapshot held checkpoint index")?;
-    view.stage_tracked().await.context("stage tracked checkpoint paths")?;
-    let tree = view.write_tree().await.context("write held checkpoint tree")?;
-    let parent = view.head().await.context("resolve held checkpoint parent")?;
+    view.write_tree()
+        .await
+        .context("snapshot held checkpoint index")?;
+    view.stage_tracked()
+        .await
+        .context("stage tracked checkpoint paths")?;
+    let tree = view
+        .write_tree()
+        .await
+        .context("write held checkpoint tree")?;
+    let parent = view
+        .head()
+        .await
+        .context("resolve held checkpoint parent")?;
     let message = checkpoint_message(task_id, run_id);
     let commit = view
         .commit_tree(&tree, &parent, &message)
