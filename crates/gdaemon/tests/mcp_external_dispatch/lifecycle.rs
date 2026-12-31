@@ -206,6 +206,7 @@ async fn template_add_reports_only_required_missing_parameters(enabled: bool) ->
     let mut router = management_router(&world)?;
     let template = json!({
         "name": "registry-secret-fixture",
+        "version": 1,
         "transport": "stdio",
         "command": "fixture-command",
         "params": [
@@ -233,6 +234,8 @@ async fn template_add_reports_only_required_missing_parameters(enabled: bool) ->
             "values": {"required_token": "$secret:mux_fixture_required", "optional_token": "$secret:mux_fixture_optional"}}),
     )
     .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["success"], true, "{body}");
     let (list_status, listed) = send(
         &mut router,
         Caller::BreakGlass,
@@ -252,8 +255,6 @@ async fn template_add_reports_only_required_missing_parameters(enabled: bool) ->
         .await?;
     world.backend.shutdown().await;
 
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["success"], true);
     assert_eq!(body["connected"], false);
     assert_eq!(body["needs_configuration"], true);
     assert_eq!(body["missing_secrets"], json!(["mux_fixture_required"]));
