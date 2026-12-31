@@ -17,6 +17,50 @@ fn hold(path: &Path) -> HeldFolder {
     HeldFolder::hold(path).expect("hold the folder")
 }
 
+#[test]
+fn admitted_owned_file_identity_follows_the_opened_object() {
+    let (_temp, path) = scratch();
+    let folder = hold(&path);
+    let name = OsStr::new("original");
+    let saved = OsStr::new("saved");
+    create(&folder, "original", "same contents");
+    let first = folder
+        .open_owned_admitted(name)
+        .expect("admit original file");
+
+    folder.rename_new(name, saved).expect("rename original file");
+    create(&folder, "original", "same contents");
+    let captured = folder.open_owned_admitted(saved).expect("admit saved file");
+    let replacement = folder
+        .open_owned_admitted(name)
+        .expect("admit replacement file");
+
+    assert_eq!(first.identity(), captured.identity());
+    assert_ne!(first.identity(), replacement.identity());
+}
+
+#[test]
+fn held_directory_identity_follows_the_opened_directory() {
+    let (_temp, path) = scratch();
+    let source = path.join("source");
+    let saved = path.join("saved");
+    fs::create_dir(&source).expect("create source directory");
+    let first = hold(&source);
+    fs::rename(&source, &saved).expect("rename the original directory");
+    fs::create_dir(&source).expect("create replacement directory");
+
+    assert!(
+        first
+            .same_directory(&hold(&saved))
+            .expect("compare original directory")
+    );
+    assert!(
+        !first
+            .same_directory(&hold(&source))
+            .expect("compare replacement directory")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn held_directory_move_never_overwrites_or_follows_links() {

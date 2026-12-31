@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::path::Path;
 
-use super::FilesHomeError;
+use super::{Admitted, FilesHomeError};
 #[cfg(unix)]
 use super::unix::held::Folder;
 #[cfg(windows)]
@@ -66,6 +66,16 @@ impl HeldFolder {
     #[cfg(unix)]
     pub fn open_owned(&self, name: &OsStr) -> Result<File, FilesHomeError> {
         self.0.open_owned(name)
+    }
+
+    /// Opens an owned regular file and returns the identity of the opened file.
+    pub fn open_owned_admitted(&self, _name: &OsStr) -> Result<Admitted<File>, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    /// Compares the directory identities of two held descriptors.
+    pub fn same_directory(&self, _other: &Self) -> Result<bool, FilesHomeError> {
+        Ok(false)
     }
 
     /// The names in this folder, in no particular order.
