@@ -1,5 +1,6 @@
-//! Dormant node-side file facts for `checkout.read`.
+//! Node-side file facts for authenticated `checkout.read` commands.
 
+#[cfg(test)]
 mod git;
 
 use std::fs::File;
@@ -10,18 +11,24 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use gobby_core::admission::NodeCheckoutBinding;
 use gobby_core::checkout_paths::{PathError, Target};
 use gobby_core::{deployment::resolve_links, held_directory};
 use rustix::fs::{AtFlags, FileType, statat};
 use rustix::io::Errno;
 
 use crate::node_commands::checkout_read::{
-    CheckoutReadResult, EntryKind, FileEntry, FilesQuery, REPLY_BUDGET,
+    CheckoutReadCommand, CheckoutReadQuery, CheckoutReadResult, EntryKind, FileEntry, FilesQuery,
+    REPLY_BUDGET,
 };
+use crate::node_commands::skills::MAX_FRAME_BYTES;
 use crate::node_commands::{
     CONTRACT_VERSION, LIST_LIMIT, OkReply, ReplyResult, ReplyTag, TrueFlag,
 };
-use crate::nodes::agents::checkouts::held_marker_project;
+use crate::nodes::agents::{
+    NodeAgents,
+    checkouts::{held_marker_project, hold_registered_root},
+};
 
 const INVALID_PAYLOAD: &str = "invalid_payload";
 const NO_PROJECT_ROOT: &str = "no_project_root";
@@ -34,8 +41,68 @@ struct RegisteredCheckout<'a> {
     marker_limit: NonZeroU32,
 }
 
-/// The Files receiver for paths within the current project root. The command dispatcher
-/// remains unchanged while the linked-checkout proof and receiver admission are built.
+pub(super) async fn dispatch(
+    agents: &NodeAgents,
+    home: &Path,
+    frame: serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    let command: CheckoutReadCommand =
+        serde_json::from_value(frame).map_err(|_| INVALID_PAYLOAD)?;
+    let cwd = PathBuf::from(command.payload.cwd);
+    if !cwd.is_absolute() {
+        return Err(INVALID_PAYLOAD);
+    }
+    let cwd = tokio::task::spawn_blocking(move || cwd.canonicalize())
+        .await
+        .map_err(|_| INVALID_PAYLOAD)?
+        .map_err(|_| INVALID_PAYLOAD)?;
+    let (root, project) = {
+        let registered = agents.registered.lock().await;
+        cwd.ancestors()
+            .find_map(|root| {
+                registered
+                    .get(root)
+                    .map(|&project| (root.to_owned(), project))
+            })
+            .ok_or(OUTSIDE)?
+    };
+
+    let CheckoutReadQuery::Files(query) = command.payload.query else {
+        return Err(INVALID_PAYLOAD);
+    };
+    let home = home.to_owned();
+    let gobby_home = agents.home.clone();
+    tokio::task::spawn_blocking(move || {
+        let binding = NodeCheckoutBinding {
+            root_path: root,
+            marker_max_bytes: None,
+        };
+        let marker_limit = binding.marker_limit().ok_or(OUTSIDE)?;
+        let root = &binding.root_path;
+        let directory =
+            hold_registered_root(&gobby_home, root, project, marker_limit).ok_or(OUTSIDE)?;
+        let checkout = RegisteredCheckout {
+            root,
+            directory: &directory,
+            project,
+            marker_limit,
+        };
+        let result = read_files(
+            checkout,
+            &cwd,
+            &home,
+            &gobby_home,
+            &std::env::temp_dir(),
+            query,
+        )?;
+        let reply = encode_reply(result, command.request_id, MAX_FRAME_BYTES)?;
+        serde_json::from_slice(&reply).map_err(|_| INVALID_PAYLOAD)
+    })
+    .await
+    .map_err(|_| INVALID_PAYLOAD)?
+}
+
+/// The Files receiver for paths within the current project root.
 fn read_files(
     checkout: RegisteredCheckout<'_>,
     cwd: &Path,
