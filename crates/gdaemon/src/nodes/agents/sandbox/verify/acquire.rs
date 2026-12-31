@@ -1,23 +1,27 @@
 //! Acquire and publish the pinned SRT runtime under the shared install lock.
 
 mod patch;
-#[cfg(test)]
 mod trust;
 
 use anyhow::{Context, Result, bail, ensure};
+use gobby_core::child::{
+    CancelSignal, Capture, ChildSpec, Cleanup, EnvPolicy, LeaderExit, ProviderEnvironment,
+    RunOutcome, RunSpec, run, run_blocking,
+};
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
-use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{
-    BUNDLED_RUNNER, CONTENT_MANIFEST_NAME, SRT_RELEASE, SandboxError, build_srt_content_manifest,
-    install_root, lockout, paths, receipt_fields,
+    BUNDLED_RUNNER, CONTENT_MANIFEST_NAME, NODE_PROBE_TIMEOUT, NODE_VERSION_OUTPUT_LIMIT, SRT_RELEASE,
+    SandboxError, build_srt_content_manifest, install_root, lockout, receipt_fields,
+    require_supported_node_version,
     restage::{RunnerRestage, restage_runner},
-    sha256_hex, verify_locked, verify_node_health, verify_tree, walk, with_install_lock,
+    sha256_hex, verify_tree, walk, with_install_lock,
 };
 
 const LOCKFILE: &[u8] = include_bytes!(concat!(
@@ -45,28 +49,55 @@ pub(crate) fn install_srt(home: &Path) -> Result<(), SandboxError> {
 
 fn install_locked(root: &Path) -> Result<()> {
     let previous = root.with_file_name(format!(".{}.previous", SRT_RELEASE.version));
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let node = trust::find_absolute_tool(&search, "node")
+        .context("Node.js is required to install Gobby's managed SRT runtime")?;
+    let node = trust::admit_node(&node)?;
     let verified = fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir())
-        && verify_locked(root).is_ok();
+        && verify_tree(root).is_ok();
     if verified {
+        probe_node(&node)?;
         return remove_tree(&previous).context("clean the previous managed SRT installation");
     }
-    if matches!(restage_runner(root)?, RunnerRestage::Restaged) {
-        verify_locked(root)?;
+    if matches!(
+        restage_runner(root, || probe_node(&node))?,
+        RunnerRestage::Restaged
+    ) {
+        verify_tree(root)?;
         return remove_tree(&previous).context("clean the previous managed SRT installation");
     }
 
-    let node = verify_node_health()?;
-    let search = std::env::var("PATH").ok();
-    let npm = paths::which("npm", search.as_deref())
-        .context("npm is required to install Gobby's managed SRT runtime")?
-        .canonicalize()
-        .context("resolve managed SRT npm executable")?;
+    let npm = trust::find_absolute_tool(&search, "npm")
+        .context("npm is required to install Gobby's managed SRT runtime")?;
+    let npm = trust::admit_npm(&npm)?;
+    probe_node(&node)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     stage_and_promote(root, &previous, &node, |staging| {
-        runtime.block_on(acquire_package(staging, &npm))
+        runtime.block_on(acquire_package(staging, &node, &npm))
     })
+}
+
+fn probe_node(node: &Path) -> Result<(), SandboxError> {
+    let spec = RunSpec {
+        child: ChildSpec::new(node, "/").args(["--version"]),
+        stdin: None,
+        stdout: Capture::Head(NODE_VERSION_OUTPUT_LIMIT),
+        stderr: Capture::Head(0),
+        leader_exit: LeaderExit::AwaitEof,
+    };
+    match run_blocking(spec, Instant::now() + NODE_PROBE_TIMEOUT) {
+        RunOutcome::Exited {
+            code: 0,
+            capture,
+            cleanup: Cleanup::Confirmed,
+        } if capture.io.is_none() && capture.stdout_total <= NODE_VERSION_OUTPUT_LIMIT as u64 => {
+            require_supported_node_version(&capture.stdout)
+        }
+        RunOutcome::TimedOut { .. } => Err(lockout("Node.js version check timed out")),
+        _ => Err(lockout("Node.js version could not be verified")),
+    }
 }
 
 fn stage_and_promote(
@@ -206,31 +237,55 @@ fn remove_tree(path: &Path) -> io::Result<()> {
     }
 }
 
-async fn acquire_package(staging: &Path, npm: &Path) -> Result<()> {
+async fn acquire_package(staging: &Path, node: &Path, npm: &Path) -> Result<()> {
     fs::write(staging.join(TARBALL), download_tarball().await?)?;
-    let mut command = tokio::process::Command::new(npm);
-    command
+    let home = tempfile::Builder::new()
+        .prefix(".npm-")
+        .tempdir_in(staging)?;
+    let environment = ProviderEnvironment::from([
+        ("HOME".into(), home.path().as_os_str().to_owned()),
+        ("TMPDIR".into(), home.path().as_os_str().to_owned()),
+    ]);
+    let child = ChildSpec::new(node, staging)
         .args([
-            "ci",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-            "--omit=dev",
+            OsStr::new("--no-global-search-paths"),
+            npm.as_os_str(),
+            OsStr::new("ci"),
+            OsStr::new("--ignore-scripts"),
+            OsStr::new("--no-audit"),
+            OsStr::new("--no-fund"),
+            OsStr::new("--omit=dev"),
+            OsStr::new("--userconfig=/dev/null"),
+            OsStr::new("--globalconfig=/dev/null"),
         ])
-        .current_dir(staging)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let status = tokio::time::timeout(Duration::from_secs(180), command.status())
-        .await
-        .context("npm timed out installing managed SRT")?
-        .context("start npm to install managed SRT")?;
-    ensure!(
-        status.success(),
-        "npm failed to install managed SRT ({status})"
-    );
-    Ok(())
+        .env(
+            ProviderEnvironment::new(),
+            EnvPolicy::Clear {
+                allow: &[],
+                overlay: environment,
+            },
+        );
+    let spec = RunSpec {
+        child,
+        stdin: None,
+        stdout: Capture::Head(0),
+        stderr: Capture::Head(0),
+        leader_exit: LeaderExit::AwaitEof,
+    };
+    match run(spec, Instant::now() + Duration::from_secs(180), CancelSignal::new()).await {
+        RunOutcome::Exited {
+            code: 0,
+            capture,
+            cleanup: Cleanup::Confirmed,
+        } if capture.io.is_none() => {
+            home.close().context("clean managed SRT npm home")
+        }
+        RunOutcome::TimedOut { .. } => bail!("npm timed out installing managed SRT"),
+        RunOutcome::Exited { code, .. } if code != 0 => {
+            bail!("npm failed to install managed SRT (exit code {code})")
+        }
+        _ => bail!("npm did not complete a managed SRT installation"),
+    }
 }
 
 async fn download_tarball() -> Result<Vec<u8>> {

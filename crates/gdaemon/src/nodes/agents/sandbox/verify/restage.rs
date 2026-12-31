@@ -17,7 +17,7 @@ pub(crate) fn restage_srt_installation(home: &Path) -> Result<(), SandboxError> 
     let root = install_root(home);
     with_install_lock(&root, || match verify_locked(&root) {
         Ok(_) => Ok(()),
-        Err(original) => match restage_runner(&root)? {
+        Err(original) => match restage_runner(&root, || verify_node_health().map(|_| ()))? {
             RunnerRestage::Restaged => verify_locked(&root).map(|_| ()),
             RunnerRestage::Ineligible => Err(original),
             RunnerRestage::InvalidTree(error) => Err(error),
@@ -25,7 +25,10 @@ pub(crate) fn restage_srt_installation(home: &Path) -> Result<(), SandboxError> 
     })
 }
 
-pub(super) fn restage_runner(root: &Path) -> Result<RunnerRestage, SandboxError> {
+pub(super) fn restage_runner(
+    root: &Path,
+    check_node: impl FnOnce() -> Result<(), SandboxError>,
+) -> Result<RunnerRestage, SandboxError> {
     let failed = |_| lockout("failed to restage the managed SRT runner");
     if sha256_hex(BUNDLED_RUNNER) != SRT_RELEASE.runner_sha256 {
         return Err(lockout("bundled SRT runner checksum mismatch"));
@@ -76,7 +79,7 @@ pub(super) fn restage_runner(root: &Path) -> Result<RunnerRestage, SandboxError>
     {
         return Ok(RunnerRestage::InvalidTree(error));
     }
-    verify_node_health()?;
+    check_node()?;
 
     manifest_data.insert(
         "runner.mjs".to_owned(),

@@ -81,6 +81,11 @@ mod trust {
 printf 'v21.0.0\n'
 "#;
 
+    fn fixture_home() -> Result<tempfile::TempDir> {
+        // Keep lookup ancestors outside the shared sticky temporary directory.
+        Ok(tempfile::tempdir_in(std::env::current_dir()?)?)
+    }
+
     fn setup_node(home: &Path, mode: u32) -> Result<()> {
         let bin = home.join("bin");
         fs::create_dir(&bin)?;
@@ -123,7 +128,7 @@ printf 'v21.0.0\n'
 
     #[test]
     fn refuses_other_account_writable_node_before_invocation() -> Result<()> {
-        let home = tempfile::tempdir()?;
+        let home = fixture_home()?;
         setup_node(home.path(), 0o722)?;
         setup_linked_npm(home.path())?;
         assert_unprobed_refusal(home.path(), "managed SRT Node.js executable is not trusted")
@@ -131,7 +136,7 @@ printf 'v21.0.0\n'
 
     #[test]
     fn refuses_npm_shell_launcher_before_node_invocation() -> Result<()> {
-        let home = tempfile::tempdir()?;
+        let home = fixture_home()?;
         setup_node(home.path(), 0o700)?;
         let npm = home.path().join("bin/npm");
         fs::write(&npm, "#!/bin/sh\nexit 64\n")?;
@@ -141,7 +146,7 @@ printf 'v21.0.0\n'
 
     #[test]
     fn refuses_writable_bundled_npm_module_before_node_invocation() -> Result<()> {
-        let home = tempfile::tempdir()?;
+        let home = fixture_home()?;
         setup_node(home.path(), 0o700)?;
         let module = setup_linked_npm(home.path())?;
         fs::set_permissions(module, fs::Permissions::from_mode(0o622))?;
@@ -150,7 +155,7 @@ printf 'v21.0.0\n'
 
     #[test]
     fn refuses_writable_ancestor_lookup_root_before_node_invocation() -> Result<()> {
-        let home = tempfile::tempdir()?;
+        let home = fixture_home()?;
         setup_node(home.path(), 0o700)?;
         setup_linked_npm(home.path())?;
         let lookup_root = home.path().join("node_modules");
@@ -161,7 +166,7 @@ printf 'v21.0.0\n'
 
     #[test]
     fn admits_trusted_linked_npm_and_probes_node_with_scrubbed_environment() -> Result<()> {
-        let home = tempfile::tempdir()?;
+        let home = fixture_home()?;
         setup_node(home.path(), 0o700)?;
         setup_linked_npm(home.path())?;
 

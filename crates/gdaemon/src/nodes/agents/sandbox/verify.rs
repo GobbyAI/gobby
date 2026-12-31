@@ -483,8 +483,11 @@ fn check_node_version(node: &Path, timeout: Duration) -> Result<(), SandboxError
         let _ = child.kill();
         let _ = child.wait();
     }
-    let stdout = result?;
-    let text = String::from_utf8_lossy(&stdout);
+    require_supported_node_version(&result?)
+}
+
+fn require_supported_node_version(stdout: &[u8]) -> Result<(), SandboxError> {
+    let text = String::from_utf8_lossy(stdout);
     match parse_version(text.trim()) {
         Some(version) if version >= NODE_MIN_VERSION => Ok(()),
         _ => Err(lockout(format!(
