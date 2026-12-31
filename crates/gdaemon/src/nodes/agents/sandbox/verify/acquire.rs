@@ -1,6 +1,8 @@
 //! Acquire and publish the pinned SRT runtime under the shared install lock.
 
 mod patch;
+#[cfg(test)]
+mod trust;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
