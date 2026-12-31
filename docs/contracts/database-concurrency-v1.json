@@ -51,6 +51,32 @@
       "error_contains": "at least 32 connections"
     },
     {
+      "name": "native-serving-capacity-with-existing-control-budget",
+      "cpu_count": 8,
+      "capacity": {
+        "max_connections": 100,
+        "superuser_reserved_connections": 3,
+        "reserved_connections": 0
+      },
+      "config": {
+        "pool_max_size": 40,
+        "executor_max_workers": "auto",
+        "coverage_max_concurrency": "auto",
+        "native_pool_share": 8
+      },
+      "expected": {
+        "usable_connections": 97,
+        "pool_budget": 72,
+        "pool_max_size": 40,
+        "native_pool_max_size": 16,
+        "executor_max_workers": 16,
+        "coverage_max_concurrency": 2,
+        "direct_connection_reserve": 10,
+        "bootstrap_pool_size": 2,
+        "hardware_warning": false
+      }
+    },
+    {
       "name": "explicit-limits-exceed-pool",
       "cpu_count": 18,
       "capacity": {"max_connections": 100, "superuser_reserved_connections": 3, "reserved_connections": 0},

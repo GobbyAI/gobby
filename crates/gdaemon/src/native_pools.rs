@@ -342,6 +342,29 @@ mod tests {
         assert_eq!(max_sizes(&follower), vec![Some(2), None, None]);
     }
 
+    #[tokio::test]
+    async fn degraded_owner_controls_fit_the_resolved_budget() {
+        let keys = StoredKeys {
+            pool_max_size: Some("64".into()),
+            native_pool_share: Some("8".into()),
+            ..StoredKeys::default()
+        };
+        let capacity = PostgresCapacity {
+            max_connections: 100,
+            superuser_reserved_connections: 3,
+            reserved_connections: 0,
+        };
+        let outcome = outcome_for(Ok((keys, capacity)), 8);
+        let PoolOutcome::Ready(budget) = outcome else {
+            panic!("eight native slots must admit the minimum owner set: {outcome:?}");
+        };
+        assert_eq!(budget.native_budget, 8);
+        assert_eq!(budget.degraded, Some("database_pool"));
+        let owner = build_set(LAZY_URL, true, None, lease_pool_share(Some(&budget)))
+            .expect("the owner set builds lazily");
+        assert_eq!(max_sizes(&owner), vec![Some(2), Some(2), Some(2)]);
+    }
+
     #[test]
     fn outcome_for_separates_refusal_from_degradation() {
         let refused_keys = StoredKeys {
