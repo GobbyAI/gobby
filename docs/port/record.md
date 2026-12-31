@@ -12295,4 +12295,6 @@ Follow-up: #27597.
 - Memory in Rust needs hooks in Rust. A start with `hooks: proxy` or `hooks: compare` and no `memory: proxy` is refused, and `gdaemon schema preflight` refuses it before restart or cutover stops the daemon.
 - A new tool of either server needs an entry in the reviewed list `MEMORY_TOOLS`.
 - The nightly dream job stays with the scheduler. Its handler moves in a separate commit after #27577.
+- Outdated graph relations that Python left behind may stay at the cut (Q47, Josh, Dec 31, 2026: "Yes."). Normal rebuilds remove only some of them.
+- Follow-up step after the cut: clear the whole graph and rebuild it completely, after a fresh backup and on Josh's word.
 - Source only. It takes effect with the Memory cut.
