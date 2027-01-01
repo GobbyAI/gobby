@@ -985,9 +985,10 @@ async fn a_mixed_group_keeps_the_delay_its_worker_reports() {
     attach(&handle, GENERATION, &worker);
     sleep(81 * SECOND).await;
     handle.drain().await;
+    // The first poll, after 100 ms, sees the Python segment's finish; the delay counts from there.
     assert_eq!(
         offsets(&worker.starts("system-automation"), origin),
-        [Duration::ZERO, 40 * SECOND, 80 * SECOND]
+        [Duration::ZERO, 40_100 * MS, 80_200 * MS]
     );
 }
 
