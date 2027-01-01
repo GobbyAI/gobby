@@ -697,6 +697,193 @@ async fn restart_run_and_session_steps_refuse_revoked_or_replaced_authority() ->
     Ok(())
 }
 
+/// Makes every update of `run` fail until the trigger is dropped.
+async fn break_updates(rig: &Rig, run: Uuid) -> Result<()> {
+    rig.hub
+        .pool
+        .get()
+        .await?
+        .batch_execute(&format!(
+            "RESET ROLE;
+             CREATE FUNCTION fixture_refuse_update() RETURNS trigger LANGUAGE plpgsql
+               AS $$ BEGIN RAISE EXCEPTION 'fixture refuses the update'; END $$;
+             CREATE TRIGGER fixture_refuse_update BEFORE UPDATE ON agent_runs
+               FOR EACH ROW WHEN (OLD.id = '{run}') EXECUTE FUNCTION fixture_refuse_update();
+             SET ROLE gobby_daemon_runtime"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// The run that failed stays unfenced, so the periodic recheck would not find the runs after
+/// it. They must settle in the same pass, and the pass still reports its failure.
+#[tokio::test]
+async fn one_run_s_database_error_does_not_hold_back_the_later_runs() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (broken, _) = terminal_run(&rig, "exited", false).await?;
+    let (later, _) = terminal_run(&rig, "exited", false).await?;
+    let (uncertain, _) = terminal_run(&rig, "pending", false).await?;
+    let before = run_state(&rig, broken).await?;
+    break_updates(&rig, broken).await?;
+
+    let failed = reconcile_runs(&rig, None, &[]).await;
+    assert!(
+        matches!(
+            failed,
+            Err(RunReadError::Transaction(TransactionError::Database(_)))
+        ),
+        "the pass must report the failed run: {failed:?}"
+    );
+    assert_eq!(run_state(&rig, broken).await?, before);
+    let parked = run_state(&rig, later).await?;
+    assert_eq!(
+        (parked.status.as_str(), parked.reason.as_deref()),
+        ("cancelled", Some("daemon_stop"))
+    );
+    assert!(run_state(&rig, uncertain).await?.fenced());
+
+    rig.hub
+        .pool
+        .get()
+        .await?
+        .batch_execute(
+            "RESET ROLE;
+             DROP TRIGGER fixture_refuse_update ON agent_runs;
+             SET ROLE gobby_daemon_runtime",
+        )
+        .await?;
+    reconcile_runs(&rig, None, &[]).await?;
+    assert_eq!(run_state(&rig, broken).await?.status, "cancelled");
+    Ok(())
+}
+
+/// Gives `run` a task, and that task the lease of `holder` with its action kind.
+async fn lease(rig: &Rig, run: Uuid, seq: i32, holder: Option<(Uuid, &str)>) -> Result<Uuid> {
+    let task = Uuid::new_v4();
+    let client = rig.hub.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO tasks (id, project_id, title, seq_num) VALUES ($1, $2, 'fixture', $3)",
+            &[&task, &PROJECT, &seq],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET task_id = $2 WHERE id = $1",
+            &[&run, &task],
+        )
+        .await?;
+    if let Some((holder, kind)) = holder {
+        client
+            .execute(
+                "INSERT INTO task_dispatch_mutex
+                   (task_id, lease_until, lease_holder, run_id, action_kind)
+                 VALUES ($1, now() - interval '1 hour', 'fixture-holder', $2, $3)",
+                &[&task, &holder, &kind],
+            )
+            .await?;
+    }
+    Ok(task)
+}
+
+/// The run, holder and kind of the task's lease, and whether it runs for about ten minutes.
+async fn stored_lease(rig: &Rig, task: Uuid) -> Result<Value> {
+    Ok(rig
+        .hub
+        .pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT jsonb_build_array(run_id, lease_holder, action_kind,
+               lease_until BETWEEN now() + interval '9 minutes' AND now() + interval '11 minutes')
+             FROM task_dispatch_mutex WHERE task_id = $1",
+            &[&task],
+        )
+        .await?
+        .map_or(Value::Null, |row| row.get(0)))
+}
+
+/// Python's `renew_owned_for_run`, and the fence each outcome clears or keeps.
+#[tokio::test]
+async fn a_surviving_run_keeps_only_a_dispatch_lease_of_its_own() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let rival = Uuid::new_v4();
+    for (seq, (case, kind, own, restores)) in (1..).zip([
+        ("own", Some("spawn_agent"), true, false),
+        ("foreign", Some("spawn_agent"), false, true),
+        ("heartbeat", Some("heartbeat"), true, true),
+        ("missing, taken by its own spawn", None, true, true),
+        ("missing, never taken", None, true, false),
+    ]) {
+        let (run, _) = terminal_run(&rig, "live", true).await?;
+        let holder = if own { run } else { rival };
+        let task = lease(&rig, run, seq, kind.map(|kind| (holder, kind))).await?;
+        if restores {
+            rig.hub
+                .pool
+                .get()
+                .await?
+                .execute(
+                    "UPDATE agent_runs SET resume_metadata_json = resume_metadata_json
+                       || jsonb_build_object('spawn_lease_run_id', id::text) WHERE id = $1",
+                    &[&run],
+                )
+                .await?;
+        }
+        reconcile_runs(&rig, Some(&[run]), &[]).await?;
+        let expected = match case {
+            "own" => json!([run, "fixture-holder", "spawn_agent", true]),
+            "foreign" => json!([rival, "fixture-holder", "spawn_agent", false]),
+            "missing, taken by its own spawn" => {
+                json!([
+                    run,
+                    format!("spawn-agent:restore:{run}"),
+                    "spawn_agent",
+                    true
+                ])
+            }
+            _ => Value::Null,
+        };
+        assert_eq!(stored_lease(&rig, task).await?, expected, "{case}");
+        let state = run_state(&rig, run).await?;
+        assert_eq!(state.status, "running", "{case}");
+        assert_eq!(state.fenced(), !own, "{case}");
+    }
+    Ok(())
+}
+
+/// A relaunch takes the lease again only if the parked run held one of its own spawn.
+#[tokio::test]
+async fn parking_releases_the_run_s_dispatch_lease_and_records_it() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let rival = Uuid::new_v4();
+    for (seq, (case, kind, own, held)) in (1..).zip([
+        ("own", Some("spawn_agent"), true, true),
+        ("foreign", Some("spawn_agent"), false, false),
+        ("heartbeat", Some("heartbeat"), true, false),
+        ("missing", None, true, false),
+    ]) {
+        let (run, _) = terminal_run(&rig, "exited", false).await?;
+        let holder = if own { run } else { rival };
+        let task = lease(&rig, run, seq, kind.map(|kind| (holder, kind))).await?;
+        reconcile_runs(&rig, Some(&[run]), &[]).await?;
+        let expected = if own {
+            Value::Null
+        } else {
+            json!([rival, "fixture-holder", "spawn_agent", false])
+        };
+        assert_eq!(stored_lease(&rig, task).await?, expected, "{case}");
+        let state = run_state(&rig, run).await?;
+        assert_eq!(state.status, "cancelled", "{case}");
+        assert_eq!(
+            state.metadata.context("the parked run has no metadata")?["daemon_stop_dispatch_lease_held"],
+            held,
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
 /// A barrier ID that is no UUID.
 const MALFORMED: &str = "not-a-uuid";
 
