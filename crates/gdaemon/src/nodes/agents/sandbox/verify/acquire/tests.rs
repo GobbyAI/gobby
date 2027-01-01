@@ -337,3 +337,64 @@ fn rollback_preserves_a_newly_occupied_destination_and_the_backup() -> Result<()
     );
     Ok(())
 }
+
+/// Move the staging directory aside and fill a new one under its name in the same parent.
+fn swap_staging(staging: &Staging) -> Result<()> {
+    fs::rename(&staging.path, staging.path.with_file_name("moved-staging"))?;
+    fs::create_dir(&staging.path)?;
+    stage_package_inputs(&held_directory::open(&staging.path)?)?;
+    stage_package(staging)
+}
+
+#[test]
+fn replaced_staging_directory_is_never_published() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let root = home.0.path().join("install");
+    let previous = home.0.path().join(".previous");
+    fs::create_dir(&root)?;
+    fs::write(root.join("runner.mjs"), b"// earlier runner\n")?;
+    let held = held_directory::open(home.0.path())?;
+    let node = Path::new("/fixture/node");
+
+    let result = stage_and_promote(&held, &root, &previous, node, swap_staging);
+
+    assert_eq!(
+        fs::read(root.join("runner.mjs"))?,
+        b"// earlier runner\n",
+        "published a directory that replaced the staging directory"
+    );
+    let failure = format!("{:#}", result.unwrap_err());
+    assert!(
+        failure.contains("managed SRT staging directory changed"),
+        "{failure}"
+    );
+    assert!(!previous.exists());
+    Ok(())
+}
+
+#[test]
+fn cleanup_keeps_a_directory_that_replaced_staging() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let root = home.0.path().join("install");
+    let previous = home.0.path().join(".previous");
+    let held = held_directory::open(home.0.path())?;
+    let node = Path::new("/fixture/node");
+    let mut replacement = None;
+
+    let result = stage_and_promote(&held, &root, &previous, node, |staging| {
+        swap_staging(staging)?;
+        replacement = Some(staging.path.clone());
+        bail!("fixture acquisition failed")
+    });
+
+    assert!(result.is_err());
+    assert!(!root.exists());
+    assert!(
+        replacement
+            .context("acquisition did not run")?
+            .join("package.json")
+            .is_file(),
+        "cleanup removed a directory that replaced the staging directory"
+    );
+    Ok(())
+}
