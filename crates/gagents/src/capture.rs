@@ -82,6 +82,14 @@ pub trait RunTerminal: Send + Sync {
         bound: Option<&'a TerminalIncarnation>,
     ) -> BoxFut<'a, Result<Held<Option<CapturedOutput>>, EffectFailure>>;
 
+    /// Quiesces a provider thread for the bound terminal before stopping its pane.
+    fn quiesce<'a>(
+        &'a self,
+        _bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<(), EffectFailure>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Stops the terminal, settling the stop within `deadline` at the effect boundary. One
     /// stop per bound attempt runs at a time: while an earlier one can still take effect, the
     /// call dispatches nothing and answers that stop's outcome.
@@ -400,6 +408,10 @@ pub(crate) async fn stop_recorded_guarded(
         }
         captured = Some(output.text);
     }
+    terminal
+        .quiesce(bound)
+        .await
+        .map_err(|failure| StopFailure::Stop(Some(failure)))?;
     // Presence is read before the run row is held, so a host that writes the run while it
     // answers cannot wait on this call's own lock; only an unconfirmed stop reads it again
     // inside the hold.
