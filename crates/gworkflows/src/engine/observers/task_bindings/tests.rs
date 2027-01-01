@@ -104,6 +104,66 @@ fn equal_checkout_maps_are_stored_once_and_leave_with_their_last_binding() {
     }
 }
 
+/// A running background call keeps the map that it shares with the ended turn (#27758).
+#[test]
+fn a_map_shared_with_the_turn_stays_while_a_background_call_refers_to_it() {
+    let facts = CheckoutFacts {
+        roots: state(json!({"/owned": "owned"})),
+        selected_lineage: BTreeSet::new(),
+    };
+    let mut variables = state(json!({"claimed_tasks": {"owned": {}}}));
+    let turn = hook(HookEventType::BeforeAgent, json!({"turn_id": "turn-1"}));
+    assert!(begin_turn_in(&mut variables, &turn, &facts));
+    let call = hook(
+        HookEventType::BeforeTool,
+        json!({"tool_name": "Bash", "verification_execution_id": "background"}),
+    );
+    start_in(&mut variables, &call, &facts);
+    variables[BINDINGS]["codex:background"]["background"] = json!(true);
+    assert_eq!(
+        variables[BINDINGS]["codex:background"]["checkout_tasks"],
+        variables[TURN]["checkout_tasks"]
+    );
+
+    assert!(matches!(
+        clear_pending(&mut variables, Uuid::nil(), Boundary::TurnEnd),
+        Ok(true)
+    ));
+    assert!(!variables.contains_key(TURN));
+    assert_eq!(
+        shared_map(&variables, &variables[BINDINGS]["codex:background"]),
+        &json!({"/owned": "owned"})
+    );
+    assert!(matches!(
+        clear_pending(&mut variables, Uuid::nil(), Boundary::SessionEnd),
+        Ok(true)
+    ));
+    assert_eq!(variables["task_tool_checkout_maps"], json!({}));
+}
+
+/// Python reads the same fixture in test_checkout_edit_attribution.py (#27758).
+#[test]
+fn a_started_call_stores_the_shared_map_that_python_reads() {
+    let stored: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/shared_checkout_maps.json"
+    ))
+    .expect("the stored state");
+    let mut variables = state(json!({
+        "claimed_tasks": stored["claimed_tasks"],
+        "task_selection_history": stored["task_selection_history"]
+    }));
+    let call = hook(
+        HookEventType::BeforeTool,
+        json!({"tool_name": "Bash", "verification_execution_id": "call"}),
+    );
+    let facts = CheckoutFacts {
+        roots: state(json!({"/unowned": null, "/owned": "owned"})),
+        selected_lineage: BTreeSet::new(),
+    };
+    start_in(&mut variables, &call, &facts);
+    assert_eq!(Value::Object(variables), stored);
+}
+
 /// The queued hook of a completed call still has to credit its files or say that it cannot (#27453).
 /// Without a hook the entry ends at the first boundary after its time, and always with its session.
 /// A call that ends in both maps is one line.

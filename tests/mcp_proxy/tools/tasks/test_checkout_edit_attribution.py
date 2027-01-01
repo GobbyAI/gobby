@@ -1,5 +1,6 @@
 """Tool-start checkout ownership survives unrelated claim selection."""
 
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -196,6 +197,28 @@ def test_shared_checkout_map_answers_a_shell_call_and_credits_nobody_once_lost(
     saved = variables.get_variables(session_id)
     assert checkout_task_at_start(saved, root, started) is None
     assert checkout_task_at_start(saved, "/unregistered", started) is None
+
+
+def test_python_reads_the_shared_checkout_map_that_rust_stores(
+    temp_db: HubDatabase, canonical_task_session: Session, tmp_path: Path
+) -> None:
+    """The Rust writer's own test checks the same fixture (task_bindings/tests.rs)."""
+    fixture = "crates/gworkflows/tests/fixtures/shared_checkout_maps.json"
+    stored = json.loads((Path(__file__).parents[4] / fixture).read_text())
+    session_id = canonical_task_session.id
+    variables = SessionVariableManager(temp_db)
+    variables.merge_variables(session_id, stored)
+    saved = variables.get_variables(session_id)
+    assert {name: saved[name] for name in stored} == stored
+
+    binding = TaskToolBindings(variables, session_id)
+    event = replace(edit_event(canonical_task_session, "project", tmp_path), request_id="call")
+    assert binding.isolated_shell_call(event, "/owned") == (0.0, True)
+    assert binding.isolated_shell_call(event, "/unowned") == (0.0, False)
+    assert binding.isolated_shell_call(event, "/unregistered") is None
+    assert checkout_task_at_start(saved, "/owned", 0.0) == "owned"
+    assert checkout_task_at_start(saved, "/unowned", 0.0) is None
+    assert checkout_task_at_start(saved, "/unregistered", 0.0) == "leaf"
 
 
 @pytest.mark.parametrize("release", [False, True])

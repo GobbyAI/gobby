@@ -308,7 +308,7 @@ struct Raised;
 
 /// Retire the boundary's abandoned calls in one locked mutation, then re-read the bindings
 /// into the view. The re-read is assigned only when it differs from the held value, because
-/// workflows/hooks.py:835-850 persists only such a difference. The other four keys change in
+/// workflows/hooks.py:835-850 persists only such a difference. The other five keys change in
 /// the store only.
 pub(super) async fn observe(
     reads: &dyn ObserverReads,
