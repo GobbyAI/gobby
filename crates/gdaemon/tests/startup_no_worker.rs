@@ -1539,9 +1539,9 @@ fn wait_for_dream_recovery(
         if usable {
             return row["restart_recovery_pending"] == false;
         }
-        // Pending alone also describes a round that has not reached the step yet.
+        // A failed Dream reconcile leaves the daemon ready with memory refused.
         row["done"] == true
-            && row["restart_recovery_pending"] == true
+            && row["restart_recovery_pending"] == false
             && std::fs::read_to_string(&recovery_log).is_ok_and(|log| {
                 log.contains(
                     "recovery step memory_dream_reconcile failed: native recovery step failed",
@@ -1700,12 +1700,11 @@ fn memory_maintenance_agent(
 
 fn memory_fixture_root(url: &str, native: bool) -> Result<FixtureRoot> {
     let root = FixtureRoot::new(url);
-    if native {
-        let path = root.bootstrap_path();
-        let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        bootstrap["front_door"]["routes"]["memory"] = "native".into();
-        std::fs::write(path, serde_json::to_vec(&bootstrap)?)?;
-    }
+    let path = root.bootstrap_path();
+    let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let backend = if native { "native" } else { "proxy" };
+    bootstrap["front_door"]["routes"]["memory"] = backend.into();
+    std::fs::write(path, serde_json::to_vec(&bootstrap)?)?;
     Ok(root)
 }
 

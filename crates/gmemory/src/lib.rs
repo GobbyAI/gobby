@@ -30,6 +30,7 @@ use axum::{
     Router,
     http::{Method, request::Parts},
 };
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::{
     admission::{Admission, BrowserScope, ObjectScope},
     family::{
@@ -568,6 +569,10 @@ impl MemoryFamily {
 impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
     fn name(&self) -> &'static str {
         "memory"
+    }
+
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
     }
 
     fn prefixes(&self) -> &'static [&'static str] {

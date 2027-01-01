@@ -12,6 +12,7 @@ use super::{
     owned::{Doors, Owner, serve_owned},
     publish_start_outcome,
     routed::{RoutedActivation, routed_backend_command},
+    with_memory_tools,
 };
 use crate::front_door::{
     FrontDoor,
@@ -19,7 +20,7 @@ use crate::front_door::{
     auth::{AuthState, KeyResolver, PostgresKeyResolver},
     compare::CompareLog,
     internal_call::InternalCaller,
-    registry::activation_plan,
+    registry::{activation_plan, selected_backend},
     routes::terminal_route_latch,
     tls,
 };
@@ -433,18 +434,13 @@ where
             supervisor.worker_ops(),
             broker.clone(),
         );
-        let memory_http_native =
-            bootstrap.front_door.routes.get("memory") == Some(&RouteBackend::Native);
-        let memory_mcp_native = native_tools
-            .iter()
-            .any(|key| matches!(key.server.as_str(), "gobby-memory" | "gobby-review-learning"));
-        let bind_memory = memory_http_native || memory_mcp_native;
+        // One selection decides the Memory routes, its tools and its recovery.
+        let bind_memory = selected_backend(&gobby_memory::MEMORY, &bootstrap.front_door.routes)
+            == RouteBackend::Native;
         #[cfg(all(unix, feature = "memory-recovery-fixture"))]
         let bind_memory = bind_memory && !matches!(fixture, Some(ServeFixture::MemoryRecords));
         if bind_memory {
-            let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(
-                memory_http_native,
-            )));
+            let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(true)));
             extensions.insert(mcp::registry_hook::ServeMemory(memory));
         }
         let target = SocketAddr::from(([127, 0, 0, 1], backend_http));
@@ -508,7 +504,7 @@ where
                 extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
             )
             .with_queue_capacity(supervisor.queue_capacity());
-        let mut selected = native_tools.to_vec();
+        let mut selected = with_memory_tools(native_tools, bind_memory);
         selected.extend(
             registry
                 .tools(CronTools::SERVER)
@@ -736,10 +732,6 @@ where
             &bootstrap.front_door.routes,
             home,
         )?;
-        let mut lifecycle_routes = bootstrap.front_door.routes.clone();
-        if bind_memory {
-            lifecycle_routes.insert("memory".to_owned(), RouteBackend::Native);
-        }
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -750,7 +742,7 @@ where
                 prepare: crate::family_start::PrepareInputs {
                     serve_pool: Some(Arc::clone(&pool)),
                     home: home.to_owned(),
-                    routes: lifecycle_routes,
+                    routes: bootstrap.front_door.routes.clone(),
                     publisher,
                     backend: Some(state.backend.clone()),
                     lease: state.lease_state.clone(),

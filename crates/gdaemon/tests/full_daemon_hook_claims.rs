@@ -51,7 +51,7 @@ const SIGNING_KEY: [u8; 32] = *b"hook-claims-seat-token-sign-key!";
 const DSN_FILE: &str = "hook-claims-test-dsn";
 const SEED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
-/// Pins `front_door.routes.hooks` in the run home's bootstrap to `sys.argv[2]`.
+/// Pins the hooks and Memory routes in the run home's bootstrap to `sys.argv[2]`.
 const HOOKS_ROUTE: &str = r#"
 import sys
 from pathlib import Path
@@ -60,7 +60,8 @@ from gobby.config.bootstrap_io import update_bootstrap_yaml
 
 
 def route_row(data):
-    data.setdefault("front_door", {}).setdefault("routes", {})["hooks"] = sys.argv[2]
+    routes = data.setdefault("front_door", {}).setdefault("routes", {})
+    routes["hooks"] = routes["memory"] = sys.argv[2]
 
 
 update_bootstrap_yaml(Path(sys.argv[1]) / "bootstrap.yaml", route_row)

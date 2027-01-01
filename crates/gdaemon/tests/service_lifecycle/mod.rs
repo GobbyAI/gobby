@@ -73,6 +73,8 @@ def route_row(data):
     routes["startup_progress"] = "native"
     if sys.argv[2]:
         routes["hooks"] = sys.argv[2]
+        if sys.argv[2] != "native":
+            routes["memory"] = "proxy"
     if sys.argv[3]:
         routes["terminal_ws"] = "proxy"
     if sys.argv[4]:

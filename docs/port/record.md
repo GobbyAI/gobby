@@ -12606,3 +12606,14 @@ For distinct tasks, native `gobby tasks dep add --type` rejects unknown types wi
 - Native coverage refuses an unregistered project UUID through the same selector as the sibling Plans routes. Python filters task rows by UUID and can evaluate an empty task set for an unregistered project.
 - If the daemon is unreachable, native database coverage exits 3 with `Error: daemon request failed`. Python reads the hub directly and also uses exit 3 for invalid coverage.
 - Matrix-file coverage runs locally and checks project scope before attempting to read task evidence. For database evidence, the requested task must belong to the selected project. The daemon returns the artifact path only when the stored checkout ID and path match a worktree or clone on the caller's machine. The checkout can have been reassigned in the meantime. The client runs Git locally.
+
+### #27618 Memory runs in Rust by default
+
+- Without a `memory` entry in `front_door.routes`, the Memory routes, all tools of `gobby-memory` and `gobby-review-learning`, the dream reconcile at the start and the two dream retention steps run in Rust.
+- One selection decides all of them. `memory: proxy` returns all of them to Python at the next start. A start with only the tools or only the routes in Rust no longer exists.
+- Memory in Rust needs hooks in Rust. A start with `hooks: proxy` or `hooks: compare` and no `memory: proxy` is refused, and `gdaemon schema preflight` refuses it before restart or cutover stops the daemon.
+- A new tool of either server needs an entry in the reviewed list `MEMORY_TOOLS`.
+- The nightly dream job stays with the scheduler. Its handler moves in a separate commit after #27577.
+- Outdated graph relations that Python left behind may stay at the cut (Q47, Josh, Dec 31, 2026: "Yes."). Normal rebuilds remove only some of them.
+- Follow-up step after the cut: clear the whole graph and rebuild it completely, after a fresh backup and on Josh's word.
+- Source only. It takes effect with the Memory cut.

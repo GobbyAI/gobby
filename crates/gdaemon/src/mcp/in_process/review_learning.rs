@@ -1,8 +1,8 @@
-//! The dormant review-learning tool server over the Memory family's handlers.
+//! The review-learning tool server over the Memory family's handlers.
 //!
-//! Registration lists the six tools on Proxy (compiled default). Only an isolated harness's
-//! native selection routes them here. Production borrows the front door's `MEMORY`, which
-//! binds no records, so every tool answers unavailable before reaching a store.
+//! The Memory family's backend selects the six tools together. Without a bound family they
+//! borrow the front door's `MEMORY`, which binds no records, so every tool answers unavailable
+//! before reaching a store.
 
 use gobby_core::domain_error::DomainErrorClass;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};

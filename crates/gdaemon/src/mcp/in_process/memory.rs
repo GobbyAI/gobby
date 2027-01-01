@@ -138,9 +138,9 @@ const DESCRIPTION: &str = "Memory management - create_memory, search_memories, \
 
 /// Every Memory tool, for registration with the shared gateway.
 ///
-/// Registration lists the tools on Proxy (compiled default). Only an isolated harness's native
-/// selection routes them here. Production borrows the front door's `MEMORY`, which binds no
-/// records and no dream service, so every tool refuses before reaching a store.
+/// The Memory family's backend selects all of them together. Without a bound family they borrow
+/// the front door's `MEMORY`, which binds no records and no dream service, so every tool refuses
+/// before reaching a store.
 pub struct MemoryToolsFamily {
     memory: &'static MemoryFamily,
 }
