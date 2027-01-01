@@ -129,6 +129,8 @@ fn unavailable(message: &str) -> DomainError {
 fn forbidden() -> DomainError {
     DomainError::new(DomainErrorClass::Forbidden, "checkout authority refused")
 }
+/// The refusal of an MCP caller whose user does not own the row's machine.
+pub(crate) const NOT_OWNED: &str = "machine_not_owned";
 fn require_status(status: Option<String>) -> Result<String, DomainError> {
     status.ok_or_else(|| {
         DomainError::new(DomainErrorClass::Conflict, "Checkout record has no status")
@@ -372,6 +374,9 @@ async fn remove_with_services(
     let Some(selected) = local::select(pool, kind, id, target_column).await? else {
         return Ok(Outcome::Missing);
     };
+    if matches!(caller, Some(Principal::Owner(user)) if selected.owner != Some(*user)) {
+        return Err(DomainError::new(DomainErrorClass::Forbidden, NOT_OWNED).into());
+    }
     if project.is_some_and(|project| project != selected.project)
         || caller.is_some_and(|caller| !authorized(caller, selected.project, selected.owner))
     {

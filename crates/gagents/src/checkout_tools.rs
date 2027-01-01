@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::checkout_gate::{Principal, admit, route_refusal};
 use crate::checkout_sync;
-use crate::deletion::Kind;
+use crate::deletion::{Kind, NOT_OWNED};
 
 /// The recorded tools that have no native handler.
 #[cfg(unix)]
@@ -259,7 +259,8 @@ async fn serve(
     let resolves = resolves_project(tool, &arguments) && (path.is_some() || default.is_none());
     let needs_repository =
         matches!(tool, "sync_clone" | "merge_clone" | "delete_clone") && default.is_none();
-    let project = if resolves || needs_repository {
+    let counts_nothing = tool == "get_clone_stats" && default.is_none();
+    let project = if resolves || needs_repository || counts_nothing {
         // Python's hub guard checks machine ownership, and sends another machine's row to its
         // node, before the tool asks for a project; only the list tools are exempt
         // (`hub/remote_workspaces.py:54,305-361`).
@@ -270,6 +271,7 @@ async fn serve(
         match guard {
             Guarded::Refused(refused) => return Ok(refused),
             Guarded::Remote => default,
+            Guarded::Here if counts_nothing => default,
             Guarded::Here if needs_repository => {
                 return Ok(refusal("Clone tools require a git repository context"));
             }
@@ -290,7 +292,13 @@ async fn serve(
         context, project, &principal, session, server, tool, &arguments,
     )
     .await
-    .map_err(failed)
+    .or_else(|error| match tool {
+        // Python's hub guard answers a delete of another user's row as a tool result.
+        "delete_worktree" | "delete_clone" if error.message() == NOT_OWNED => {
+            Ok(route_refusal(NOT_OWNED))
+        }
+        _ => Err(failed(error)),
+    })
 }
 
 /// Whether a session or agent caller speaks for `current`: its claims session, or the
