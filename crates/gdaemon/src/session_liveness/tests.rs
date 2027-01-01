@@ -24,6 +24,8 @@ use crate::lifecycle::ownership::{OWNER_TABLE, OwnerKey};
 use crate::lifecycle::services::LifespanEntry;
 use crate::logging::classify::{Surface, surface_for_target};
 
+mod codex_sweep;
+
 const MACHINE: Uuid = Uuid::from_u128(10);
 const OTHER_MACHINE: Uuid = Uuid::from_u128(11);
 const PROJECT: Uuid = Uuid::from_u128(12);

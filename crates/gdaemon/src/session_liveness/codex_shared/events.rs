@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use serde_json::Value;
+
 use super::{CodexConnectionGeneration, CodexThreadState};
 
 #[derive(Clone, Copy)]
@@ -29,6 +31,8 @@ impl ThreadEvents {
             self.watched.insert(thread.to_owned(), None);
         }
     }
+
+    fn notify(&mut self, _method: &str, _params: &Value) {}
 
     fn notify_closed(&mut self, thread: &str) {
         self.notify_status(thread, true);
@@ -61,6 +65,7 @@ impl ThreadEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use uuid::Uuid;
 
     const THREAD: &str = "first-thread";
@@ -96,6 +101,39 @@ mod tests {
         assert!(!events.confirms_release(closed, &CodexThreadState::NotLoaded));
         let reloaded = events.before_read(THREAD);
         assert!(!events.confirms_release(reloaded, &CodexThreadState::NotLoaded));
+    }
+
+    #[test]
+    fn provider_notifications_become_evidence_only_when_they_name_an_unload() {
+        let unload = |method: &str, params: Value| {
+            let mut events = events(1);
+            events.notify(method, &params);
+            let read = events.before_read(THREAD);
+            events.confirms_release(read, &CodexThreadState::NotLoaded)
+        };
+        assert!(
+            unload("thread/closed", json!({"threadId": THREAD})),
+            "a close notification is release evidence"
+        );
+        assert!(
+            unload(
+                "thread/status/changed",
+                json!({"threadId": THREAD, "status": {"type": "notLoaded"}}),
+            ),
+            "a not-loaded status is release evidence"
+        );
+        for (method, params) in [
+            (
+                "thread/status/changed",
+                json!({"threadId": THREAD, "status": {"type": "idle"}}),
+            ),
+            ("thread/status/changed", json!({"threadId": THREAD})),
+            ("thread/closed", json!({"threadId": SIBLING})),
+            ("thread/closed", json!({})),
+            ("turn/completed", json!({"threadId": THREAD})),
+        ] {
+            assert!(!unload(method, params), "{method} is not an unload");
+        }
     }
 
     #[test]

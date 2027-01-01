@@ -18,6 +18,8 @@ pub(crate) mod binding;
 mod events;
 #[cfg(test)]
 mod observer;
+#[cfg(test)]
+pub(super) mod sweep;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexThreadSeatRead {
