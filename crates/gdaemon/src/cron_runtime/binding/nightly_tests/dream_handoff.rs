@@ -476,7 +476,11 @@ async fn timed_out_nightly_dream_resumes_without_restarting_the_daemon() -> Resu
     owner.cron.recover().await?;
     owner.reconcile_dreams().await?;
 
-    let mut action_config = owner.job_config.as_object().context("handler config")?.clone();
+    let mut action_config = owner
+        .job_config
+        .as_object()
+        .context("handler config")?
+        .clone();
     action_config.insert("timeout_seconds".into(), 5.into());
     let job = Jobs::create(
         &owner.pool,
@@ -512,7 +516,10 @@ async fn timed_out_nightly_dream_resumes_without_restarting_the_daemon() -> Resu
 
     owner.pause.release.notify_one();
     let resumed = owner.admit(fixture.project, job).await?;
-    assert_eq!(settled(&fixture, resumed).await?.status, RunStatus::Completed);
+    assert_eq!(
+        settled(&fixture, resumed).await?.status,
+        RunStatus::Completed
+    );
     assert_eq!(aggregates(&fixture, "completed").await?, [dream]);
     owner.end().await?;
     Ok(())
@@ -540,7 +547,10 @@ async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
     };
     let config = &owner.job_config;
     job(false, "0 2 * * *", config).await?;
-    assert!(read().await?.is_none(), "disabled startup must not create a job");
+    assert!(
+        read().await?.is_none(),
+        "disabled startup must not create a job"
+    );
 
     job(true, "0 2 * * *", config).await?;
     let created = read().await?.context("enabled startup creates the job")?;
@@ -560,9 +570,19 @@ async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
     assert_eq!(repaired.get::<_, Value>("action_config"), changed);
 
     job(false, "15 3 * * *", &changed).await?;
-    assert!(!read().await?.context("disabled job exists")?.get::<_, bool>("enabled"));
+    assert!(
+        !read()
+            .await?
+            .context("disabled job exists")?
+            .get::<_, bool>("enabled")
+    );
     job(true, "15 3 * * *", &changed).await?;
-    assert!(!read().await?.context("disabled job survives repair")?.get::<_, bool>("enabled"));
+    assert!(
+        !read()
+            .await?
+            .context("disabled job survives repair")?
+            .get::<_, bool>("enabled")
+    );
     owner.end().await?;
     Ok(())
 }
