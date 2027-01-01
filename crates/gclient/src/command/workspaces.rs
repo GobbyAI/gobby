@@ -66,7 +66,7 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
         Ok(parsed) => parsed,
         Err(output) => return output,
     };
-    let timeout = if matches!(verb, Verb::Delete) { 60 } else { 30 };
+    let timeout = Duration::from_secs(if matches!(verb, Verb::Delete) { 60 } else { 30 });
     let result = call_tool(context, verb.tool(), &body, timeout).await;
     match result.and_then(|payload| render(verb, &payload, as_json)) {
         Ok(stdout) => OperatorOutput {
@@ -192,7 +192,7 @@ pub(super) async fn call_tool(
     context: &OperatorContext,
     name: &str,
     body: &Value,
-    timeout_seconds: u64,
+    timeout: Duration,
 ) -> Result<Value, CommandError> {
     let bootstrap = read_files_home_view_at(&context.gobby_home.join("bootstrap.yaml"))
         .map_err(|error| CommandError::connection(format!("cannot read bootstrap: {error}")))?;
@@ -210,7 +210,7 @@ pub(super) async fn call_tool(
             &[],
             None,
             Some(body),
-            Duration::from_secs(timeout_seconds),
+            timeout,
         )
         .await?
         .into_json()?;
@@ -346,7 +346,7 @@ fn optional_label(value: &Value) -> String {
         })
 }
 
-fn display(value: &Value) -> Cow<'_, str> {
+pub(super) fn display(value: &Value) -> Cow<'_, str> {
     match value {
         Value::String(text) => escape_terminal_text(text),
         Value::Null => Cow::Borrowed("None"),
@@ -354,7 +354,7 @@ fn display(value: &Value) -> Cow<'_, str> {
     }
 }
 
-fn rows<'a>(payload: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+pub(super) fn rows<'a>(payload: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
     payload[key]
         .as_array()
         .into_iter()
@@ -362,14 +362,14 @@ fn rows<'a>(payload: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
         .filter(|value| value.is_object())
 }
 
-fn row<'a>(payload: &'a Value, key: &str) -> Result<&'a Value, CommandError> {
+pub(super) fn row<'a>(payload: &'a Value, key: &str) -> Result<&'a Value, CommandError> {
     payload
         .get(key)
         .filter(|value| value.is_object())
         .ok_or_else(|| click_error(format!("Gobby daemon returned no {key}")))
 }
 
-fn click_error(message: String) -> CommandError {
+pub(super) fn click_error(message: String) -> CommandError {
     CommandError {
         code: 1,
         message: format!("Error: {}", escape_terminal_text(&message)),
