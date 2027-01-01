@@ -423,7 +423,10 @@ def _typed_backend_down(response: httpx.Response) -> bool:
 def test_compare_mode_records_zero_mismatches(
     daemon_instance: DaemonInstance, managed: ManagedRun, tmp_path: Path
 ) -> None:
-    """6.3.1: every read matches; handshake, challenge and every write verify."""
+    """6.3.1: every read matches; handshake, challenge and every write verify.
+
+    The config schema is waived: one of its keys exists only in the native registry.
+    """
     home = daemon_instance.gobby_home
     _route_runtime(daemon_instance, "compare")
     with _client(daemon_instance) as client, _fake_endpoint(tmp_path / "endpoint") as base:
@@ -441,7 +444,10 @@ def test_compare_mode_records_zero_mismatches(
     assert recorded == {
         ("runtime", "POST", HANDSHAKE, "verified"),
         ("runtime", "GET", "/api/runtime/config", "match"),
-        *(("runtime", "GET", path, "match") for path in _read_paths(prompt)),
+        *(
+            ("runtime", "GET", path, "waived" if path == "/api/config/schema" else "match")
+            for path in _read_paths(prompt)
+        ),
         ("runtime", "POST", CHALLENGE, "verified"),
         *(("runtime", *write.split(" ", 1), "verified") for write in writes),
     }, records
