@@ -236,7 +236,7 @@ while [ "$count" -gt 0 ]; do
     shift
     count=$((count - 1))
 done
-export COPYFILE_DISABLE=1 PATH="$FIXTURE_ROOT/tools:/usr/bin:/bin"
+export COPYFILE_DISABLE=1 PATH="$FIXTURE_ROOT/tools:/usr/bin:/bin:/usr/sbin"
 if [ -f "$FIXTURE_ROOT/extract-fails" ] && [ "$(cat "$FIXTURE_ROOT/extract-fails")" = "$volume" ]; then
     PATH="$FIXTURE_ROOT/broken:$PATH"
 fi
@@ -267,6 +267,13 @@ case "$2" in
 %a) exec /usr/bin/stat -f %Lp "$3" ;;
 esac
 exit 64
+"#;
+
+/// macOS marks new files with an attribute, which its tar would store and a container's does not.
+const TAR: &str = r#"#!/bin/sh
+mode=$1
+shift
+exec /usr/bin/tar --no-xattrs --no-acls "-$mode" "$@"
 "#;
 
 /// Moves until the calls that `moves-fail` names by their first and last number.
@@ -328,6 +335,7 @@ impl Machine {
         for (path, script) in [
             ("docker", DOCKER),
             ("tools/stat", STAT),
+            ("tools/tar", TAR),
             ("tools/mv", MV),
             ("broken/tar", BROKEN_TAR),
         ] {
