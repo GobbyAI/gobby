@@ -256,3 +256,62 @@ fn mounted_pipeline_stops_each_run_at_its_own_terminal() -> Result<()> {
         },
     )
 }
+
+#[test]
+fn mounted_pipeline_retries_unfinished_cancellation_cleanup() -> Result<()> {
+    let fixture = Fixture::new()?;
+    with_hook_database_on_prepared(
+        &mut tokio::runtime::Builder::new_current_thread(),
+        |url| fixture.prepare(url),
+        async |pool| {
+            pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+            let executions = ExecutionStore::new(Arc::clone(&pool), Some(fixture.project));
+            let execution = fixture.create_running(&executions).await?;
+            let terminal = create_agent(&fixture, &pool, execution, "retry-slot", 50_002).await?;
+            let run = terminal.agent_run_id.context("fixture child run")?;
+            let host = Host::default();
+            host.0.lock().unwrap().live = vec![entry(&terminal, "retry-slot")];
+            let terminals =
+                RunTerminals::new(Arc::clone(&pool), Arc::new(host.clone()), Arc::new(Groups));
+            let (context, stop) = fixture
+                .start_with(&pool, |extensions| extensions.insert_shared(terminals))
+                .await?;
+            let result = async {
+                let runtime = context
+                    .extension::<PipelineRuntime>()
+                    .context("serve startup must publish the native pipeline runtime")?;
+                pool.transaction(None, async |tx| {
+                    tx.execute(
+                        "UPDATE agent_runs SET terminal_id = NULL WHERE id = $1",
+                        &[&run],
+                    )
+                    .await?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?;
+                let first = runtime.control.cancel(execution, None).await?;
+                assert_eq!(first["status"], "cancelled", "{first}");
+                assert_eq!(first["agents_not_killed"], json!([run.to_string()]));
+                assert!(host.0.lock().unwrap().stops.is_empty());
+
+                pool.transaction(None, async |tx| {
+                    tx.execute(
+                        "UPDATE agent_runs SET terminal_id = $1 WHERE id = $2",
+                        &[&terminal.id, &run],
+                    )
+                    .await?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?;
+                let retry = runtime.control.cancel(execution, None).await?;
+                assert_eq!(retry["success"], true, "{retry}");
+                assert!(retry.get("agents_not_killed").is_none(), "{retry}");
+                assert_eq!(host.0.lock().unwrap().stops, ["retry-slot"]);
+                Ok(())
+            }
+            .await;
+            stop.stop().await;
+            result
+        },
+    )
+}

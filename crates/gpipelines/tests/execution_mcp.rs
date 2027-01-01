@@ -1790,3 +1790,106 @@ fn a_pipeline_left_out_of_the_tools_is_logged_once_per_build() {
         assert!(line.contains(&start.escape_debug().to_string()), "{line}");
     }
 }
+/// Drop the MCP request while its admitted database operation is blocked on an
+/// isolated fixture lock. The database confirms the boundary before the drop.
+fn disconnect_blocked_mcp(rig: &Rig, tool: &'static str, arguments: Value, lock: &str) {
+    rig.fx.sql(lock);
+    let registry = rig.registry.clone();
+    let request = rig.fx.spawn(async move {
+        registry.call(SERVER, tool, operator(), arguments).await
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let blocked = loop {
+        let blocked: bool = rig.fx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+               WHERE datname = current_database()
+                 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            &[],
+        ).get(0);
+        if blocked || request.is_finished() || Instant::now() >= deadline {
+            break blocked;
+        }
+        rig.fx.run(async { tokio::time::sleep(Duration::from_millis(5)).await });
+    };
+    request.abort();
+    let response = rig.fx.run(request);
+    rig.fx.sql("ROLLBACK");
+    assert!(blocked, "{tool} did not reach the held database lock");
+    assert!(response.expect_err("client request was dropped").is_cancelled());
+}
+
+fn assert_mcp_effect_persists(rig: &Rig, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < deadline, "the admitted operation did not persist after disconnect");
+        rig.fx.run(async { tokio::time::sleep(Duration::from_millis(5)).await });
+    }
+}
+
+#[test]
+fn mcp_run_continues_after_request_disconnect() {
+    let Some(rig) = Rig::new(&[success()]) else { return };
+    disconnect_blocked_mcp(
+        &rig,
+        "run_pipeline",
+        json!({"name": "synthetic-runtime-success", "inputs": {"label": "synthetic-label"}}),
+        "BEGIN; LOCK TABLE pipeline_executions IN SHARE MODE",
+    );
+    let store = rig.fx.store();
+    assert_mcp_effect_persists(&rig, || {
+        let rows = rig.fx.run(store.list_executions(
+            Some(ExecutionStatus::Completed), Default::default(), 10, 0,
+        )).expect("read completed pipeline runs");
+        let Some(row) = rows.first() else { return false };
+        assert_eq!(row.outputs_json, Some(json!({"result": "synthetic-label"})));
+        true
+    });
+}
+
+#[test]
+fn mcp_resume_continues_after_request_disconnect() {
+    let Some(rig) = Rig::new(&[success()]) else { return };
+    let back = rig.call("run_pipeline", json!({
+        "name": "synthetic-runtime-success", "inputs": {"label": "synthetic-label"},
+    }));
+    let id = rig.finish(&back);
+    assert_eq!(rig.fx.execution(id).unwrap().status, ExecutionStatus::Completed);
+    rig.fx.sql(&format!("UPDATE pipeline_executions SET status = 'failed', completed_at = NULL
+                        WHERE id = '{id}';
+                        UPDATE step_executions SET status = 'failed'
+                        WHERE execution_id = '{id}' AND step_id = 'produce'"));
+    disconnect_blocked_mcp(&rig, "resume_pipeline", json!({"execution_id": id}),
+        &format!("BEGIN; SELECT id FROM pipeline_executions WHERE id = '{id}' FOR UPDATE"));
+    assert_mcp_effect_persists(&rig, || rig.fx.query_one(
+        "SELECT status FROM pipeline_executions WHERE id = $1", &[&id],
+    ).get::<_, String>(0) == "completed");
+    assert_eq!(rig.fx.execution(id).unwrap().outputs_json, Some(json!({"result": "synthetic-label"})));
+}
+
+#[test]
+fn mcp_approval_continues_after_request_disconnect() {
+    let Some(rig) = Rig::new(&[gated()]) else { return };
+    let run = rig.call("run_pipeline", json!({"name": "synthetic-runtime-approval"}));
+    let id = rig.finish(&run);
+    disconnect_blocked_mcp(&rig, "approve_pipeline", json!({"token": rig.token(id)}),
+        &format!("BEGIN; SELECT id FROM step_executions WHERE execution_id = '{id}' FOR UPDATE"));
+    assert_mcp_effect_persists(&rig, || rig.fx.query_one(
+        "SELECT status FROM pipeline_executions WHERE id = $1", &[&id],
+    ).get::<_, String>(0) == "completed");
+    let step = &rig.fx.steps(id)[0];
+    assert!(step.approval_token.is_none());
+    assert_eq!(step.approved_by.as_deref(), Some(format!("session:{CALLER}").as_str()));
+}
+
+#[test]
+fn mcp_cancel_continues_after_request_disconnect() {
+    let Some(rig) = Rig::new(&[gated()]) else { return };
+    let run = rig.call("run_pipeline", json!({"name": "synthetic-runtime-approval"}));
+    let id = rig.finish(&run);
+    disconnect_blocked_mcp(&rig, "cancel_pipeline", json!({"execution_id": id}),
+        &format!("BEGIN; SELECT id FROM pipeline_executions WHERE id = '{id}' FOR UPDATE"));
+    assert_mcp_effect_persists(&rig, || rig.fx.query_one(
+        "SELECT status FROM pipeline_executions WHERE id = $1", &[&id],
+    ).get::<_, String>(0) == "cancelled");
+    assert!(rig.fx.execution(id).expect("persisted cancelled execution").completed_at.is_some());
+}
