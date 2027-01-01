@@ -195,6 +195,17 @@ pub trait BindingComms: Send + Sync {
         retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>>;
 
+    /// Stores a missing start beside a target that names the session, whether or not its
+    /// channel is active ([`crate::store::store_telegram_agent_start`]). An error when the
+    /// stored target no longer names the session.
+    fn store_telegram_agent_start<'a>(
+        &'a self,
+        channel_id: Uuid,
+        conversation_id: &'a str,
+        session_id: Uuid,
+        start: TranscriptPoint,
+    ) -> BoxFut<'a, Result<(), StoreError>>;
+
     /// Cancels the session's queued transcript-mirror messages (Python's
     /// `store.cancel_transcript_messages`). Its body belongs to the transcript-mirror port.
     fn cancel_transcript_messages(&self, session_id: Uuid) -> BoxFut<'_, Result<(), StoreError>>;

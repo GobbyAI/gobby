@@ -356,6 +356,75 @@ async fn a_start_read_after_a_detach_leaves_the_target_cleared() -> Result<()> {
     Ok(())
 }
 
+/// Names `holder` in the channel's stored target by a settings update, which knows no start.
+async fn store_target_by_settings(rig: &Rig, channel: &ChannelConfig, holder: Uuid) -> Result<()> {
+    let root = rig.home.path().canonicalize()?;
+    let owner = NativeChannels::new(NativeChannelParts {
+        pool: rig.pool.clone(),
+        machine_id: rig.machine,
+        secrets: Arc::new(SecretStore::new(rig.pool.clone(), root)),
+        runtime: rig.activation.runtime().clone(),
+    });
+    let conversation = format!("dm:{CHAT}");
+    let mut config = channel.config_json.clone();
+    config.remove("bot_token");
+    config.insert(
+        "telegram_agent_targets".to_owned(),
+        json!({conversation.as_str(): holder}),
+    );
+    let update = ChannelUpdate {
+        name: None,
+        config: Some(config),
+        enabled: None,
+        secrets: None,
+    };
+    owner
+        .update(channel.id, update)
+        .await
+        .map_err(|error| anyhow::anyhow!("settings update: {error:?}"))?;
+    assert_eq!(
+        rig.config(channel).await?["telegram_agent_targets"][&conversation],
+        json!(holder)
+    );
+    Ok(())
+}
+
+/// A chat detached and stored again by a settings update, while its channel is down, begins at
+/// the end of the transcript of that moment. The start remembered from before the detach is
+/// not answered, and the new one is stored.
+#[tokio::test]
+async fn a_target_stored_again_after_a_detach_gets_a_new_start() -> Result<()> {
+    let (rig, _telegram, session, channel) = attached_at_size(500).await?;
+    let project = serde_json::from_value(channel.config_json["operator_project_id"].clone())?;
+    let conversation = format!("dm:{CHAT}");
+    let operator = rig.activation.operator_io().context("native operator")?;
+    let detached = binding_registry(operator)?
+        .call(
+            "gobby-communications",
+            "detach_conversation",
+            binding_context(&rig, project, session),
+            json!({"channel": channel.name, "conversation_id": conversation}),
+        )
+        .await?;
+    assert_ne!(detached["success"], json!(false), "{detached}");
+    rig.activation.runtime().stop().await;
+
+    let transcript = rig.home.path().canonicalize()?.join("attached.jsonl");
+    std::fs::write(&transcript, vec![b'x'; 900])?;
+    store_target_by_settings(&rig, &channel, session).await?;
+    let mirror = rig.activation.new_transcript_mirror();
+    let session_id = session.to_string();
+    for size in [900, 1200] {
+        std::fs::write(&transcript, vec![b'x'; size])?;
+        let known = mirror.transcript_mirror_start_offset(&session_id).await?;
+        assert_eq!(known.map(|known| known.offset), Some(900), "at {size}");
+    }
+    let start = rig.config(&channel).await?["telegram_agent_target_starts"][&conversation].clone();
+    assert_eq!(start["session"], json!(session));
+    assert_eq!(start["offset"], 900, "the new start is stored at once");
+    Ok(())
+}
+
 /// Row 23: the chat goes from A to B and back to A by settings updates, which know no start.
 /// The next owner begins A at the end of its transcript and stores that start.
 #[tokio::test]
@@ -383,34 +452,8 @@ async fn a_chat_that_returns_without_a_start_begins_at_the_end() -> Result<()> {
     assert_eq!(start["offset"], 500, "the attachment's own start");
 
     std::fs::write(&transcript, vec![b'x'; 900])?;
-    let root = rig.home.path().canonicalize()?;
-    let owner = NativeChannels::new(NativeChannelParts {
-        pool: rig.pool.clone(),
-        machine_id: rig.machine,
-        secrets: Arc::new(SecretStore::new(rig.pool.clone(), root)),
-        runtime: rig.activation.runtime().clone(),
-    });
     for holder in [successor, session] {
-        let mut config = channel.config_json.clone();
-        config.remove("bot_token");
-        config.insert(
-            "telegram_agent_targets".to_owned(),
-            json!({conversation.as_str(): holder}),
-        );
-        let update = ChannelUpdate {
-            name: None,
-            config: Some(config),
-            enabled: None,
-            secrets: None,
-        };
-        owner
-            .update(channel.id, update)
-            .await
-            .map_err(|error| anyhow::anyhow!("settings update: {error:?}"))?;
-        assert_eq!(
-            rig.config(&channel).await?["telegram_agent_targets"][&conversation],
-            json!(holder)
-        );
+        store_target_by_settings(&rig, &channel, holder).await?;
     }
     rig.activation.runtime().stop().await;
 

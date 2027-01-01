@@ -2282,6 +2282,8 @@ async fn rejected_target_write_keeps_the_successor_mirror_offset() -> Result<()>
     let conversation = format!("dm:{CHAT}");
     let arguments = json!({"channel": channel.name, "conversation_id": conversation});
     bind_session(&tools, context(), &channel, session).await?;
+    let start = rig.config(&channel).await?["telegram_agent_target_starts"][&conversation].clone();
+    assert_eq!(start["offset"], attached.len(), "the attachment's own start");
     let detached = tools
         .call(
             "gobby-communications",
@@ -2316,8 +2318,13 @@ async fn rejected_target_write_keeps_the_successor_mirror_offset() -> Result<()>
     )
     .await?;
 
-    // A restored target becomes the holder without measuring the transcript again.
-    let targets = json!({"telegram_agent_targets": {conversation: session}});
+    // A target restored with its start becomes the holder without measuring the transcript
+    // again. The start keeps its first time, so a later one that the refused attachment had
+    // remembered would win.
+    let targets = json!({
+        "telegram_agent_targets": {conversation.as_str(): session},
+        "telegram_agent_target_starts": {conversation.as_str(): start},
+    });
     rig.pool
         .get()
         .await?

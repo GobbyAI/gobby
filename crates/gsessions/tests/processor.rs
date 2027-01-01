@@ -4846,6 +4846,9 @@ async fn a_chat_attached_while_the_start_is_unknown_gets_no_earlier_reply() {
     let turn_end = processor.complete_turn(SESSION, Some("Text of before"));
     let turn_end = turn_end.await;
     assert!(turn_end.is_err(), "the turn stays open: {turn_end:?}");
+    // Ends the reply before the attachment. Otherwise the later reply would be merged into it
+    // and take its place in the transcript, which is before the start.
+    fixture.append(&mirror_record("user", "close-before", &["Continue"]));
     fixture.attach_now();
     fixture.know_start(true);
     fixture.append(&reply("after"));

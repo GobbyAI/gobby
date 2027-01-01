@@ -271,6 +271,16 @@ impl BindingComms for Fake {
         })
     }
 
+    fn store_telegram_agent_start<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a str,
+        _: Uuid,
+        _: TranscriptPoint,
+    ) -> BoxFut<'a, Result<(), StoreError>> {
+        unreachable!("no session here has a transcript")
+    }
+
     fn cancel_transcript_messages(&self, session_id: Uuid) -> BoxFut<'_, Result<(), StoreError>> {
         Box::pin(async move {
             lock(&self.world).calls.push(Call::Cancel(session_id));

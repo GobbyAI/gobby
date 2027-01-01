@@ -417,6 +417,22 @@ impl BindingComms for TelegramPublisher {
         })
     }
 
+    fn store_telegram_agent_start<'a>(
+        &'a self,
+        channel_id: Uuid,
+        conversation_id: &'a str,
+        session_id: Uuid,
+        start: TranscriptPoint,
+    ) -> BoxFut<'a, Result<(), StoreError>> {
+        Box::pin(store::store_telegram_agent_start(
+            &self.pool,
+            channel_id,
+            conversation_id,
+            session_id,
+            start,
+        ))
+    }
+
     fn cancel_transcript_messages(&self, _: Uuid) -> BoxFut<'_, Result<(), StoreError>> {
         // The read-only question binding view never mutates a transcript queue.
         Box::pin(async { Ok(()) })

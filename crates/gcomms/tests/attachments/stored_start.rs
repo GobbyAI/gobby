@@ -70,6 +70,22 @@ impl BindingComms for Stored {
         })
     }
 
+    fn store_telegram_agent_start<'a>(
+        &'a self,
+        channel_id: Uuid,
+        conversation_id: &'a str,
+        session_id: Uuid,
+        start: TranscriptPoint,
+    ) -> BoxFut<'a, Result<(), StoreError>> {
+        Box::pin(store::store_telegram_agent_start(
+            &self.pool,
+            channel_id,
+            conversation_id,
+            session_id,
+            start,
+        ))
+    }
+
     fn cancel_transcript_messages(&self, session_id: Uuid) -> BoxFut<'_, Result<(), StoreError>> {
         Box::pin(store::cancel_transcript_messages(&self.pool, session_id))
     }
@@ -323,6 +339,53 @@ async fn clearing_a_target_removes_its_start() -> anyhow::Result<()> {
     );
     assert_eq!(rig.start(CHAT).await?, Value::Null);
     assert_eq!(rig.start(TOPIC).await?, point(LANE, 300));
+    Ok(())
+}
+
+/// A missing start is stored only while the enabled channel's target names its session, and
+/// changes nothing beside it.
+#[tokio::test]
+async fn a_missing_start_is_stored_only_for_the_targets_own_session() -> anyhow::Result<()> {
+    let Some(rig) = Rig::open().await? else {
+        return Ok(());
+    };
+    for (chat, holder) in [(CHAT, HOLDER), (TOPIC, LANE)] {
+        rig.bindings
+            .attach_conversation(CHANNEL, chat, holder)
+            .await?;
+    }
+    let end = TranscriptPoint {
+        device: 1,
+        inode: 2,
+        offset: 900,
+    };
+    let write = async |conversation_id, session_id| {
+        let pool = &rig.db.pool;
+        store::store_telegram_agent_start(pool, CHANNEL_ID, conversation_id, session_id, end).await
+    };
+    let before = rig.config().await?;
+    for (conversation_id, session_id) in [(CHAT, OTHER), ("dm:43", HOLDER)] {
+        let refused = write(conversation_id, session_id).await;
+        assert!(refused.is_err(), "{conversation_id} names another session");
+        assert_eq!(rig.config().await?, before);
+    }
+    for enabled in [false, true] {
+        let set = "UPDATE comms_channels SET enabled = $2 WHERE id = $1";
+        rig.db
+            .client
+            .execute(set, &[&CHANNEL_ID, &enabled])
+            .await?;
+        assert_eq!(write(CHAT, HOLDER).await.is_ok(), enabled);
+        if !enabled {
+            assert_eq!(rig.config().await?, before);
+        }
+    }
+
+    assert_eq!(rig.start(CHAT).await?, point(HOLDER, 900));
+    assert_eq!(rig.start_is_from_the_last_write().await?, Some(true));
+    let mut after = rig.config().await?;
+    after[STARTS][CHAT] = before[STARTS][CHAT].clone();
+    assert_eq!(after, before, "only the one start changed");
     Ok(())
 }
 

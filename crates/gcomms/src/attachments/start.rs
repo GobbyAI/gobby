@@ -215,13 +215,9 @@ impl ConversationBindings {
             return Ok(Some((stored, true)));
         }
         tracing::warn!(%session_id, "transcript start replaced by the end of the transcript");
-        let write = self.comms.set_telegram_agent_target(
-            channel.id,
-            conversation_id,
-            Some(session_id),
-            Some(point),
-            &[],
-        );
+        let write =
+            self.comms
+                .store_telegram_agent_start(channel.id, conversation_id, session_id, point);
         let stored = write.await.is_ok();
         if !stored {
             tracing::warn!(%session_id, "transcript start not stored");
@@ -231,10 +227,16 @@ impl ConversationBindings {
     }
 
     /// Where transcript mirroring starts for the session: the end of its transcript when it
-    /// was last newly attached (Python's `_attachment_mirror_offsets`), `None` when unknown.
-    /// The age is judged on every read, because a daemon can outlive the limit.
+    /// was last newly attached (Python's `_attachment_mirror_offsets`), `None` when unknown or
+    /// when no chat in memory holds the session: a start remembered past a detach is not the
+    /// start of a target stored since. The age is judged on every read, because a daemon can
+    /// outlive the limit.
     pub fn attachment_start(&self, session_id: Uuid) -> Option<AttachmentStart> {
-        let start = self.state().starts.get(&session_id).copied()?;
-        Some(start.seen())
+        let state = self.state();
+        let mut holders = state.holders.iter();
+        if !holders.any(|(_, holder)| holder.session_id == session_id) {
+            return None;
+        }
+        state.starts.get(&session_id).copied().map(KnownStart::seen)
     }
 }

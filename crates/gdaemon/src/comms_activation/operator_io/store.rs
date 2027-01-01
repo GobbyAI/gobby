@@ -185,6 +185,28 @@ impl BindingComms for OperatorStore {
         })
     }
 
+    /// Needs no active channel, and leaves the active copy alone: every reader of a start takes
+    /// the stored row.
+    fn store_telegram_agent_start<'a>(
+        &'a self,
+        id: Uuid,
+        conversation: &'a str,
+        session: Uuid,
+        start: TranscriptPoint,
+    ) -> BoxFut<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let store = self.clone();
+            let conversation = conversation.to_owned();
+            tokio::spawn(FenceCapture::carry(async move {
+                let _write = store.writes.lock().await;
+                store::store_telegram_agent_start(&store.pool, id, &conversation, session, start)
+                    .await
+            }))
+            .await
+            .map_err(|_| StoreError::Insert)?
+        })
+    }
+
     fn cancel_transcript_messages(&self, session: Uuid) -> BoxFut<'_, Result<(), StoreError>> {
         Box::pin(store::cancel_transcript_messages(&self.pool, session))
     }

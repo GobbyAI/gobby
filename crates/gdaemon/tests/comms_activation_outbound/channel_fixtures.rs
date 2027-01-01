@@ -253,6 +253,16 @@ impl BindingComms for Unused {
         unreachable!("binding write")
     }
 
+    fn store_telegram_agent_start<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a str,
+        _: Uuid,
+        _: TranscriptPoint,
+    ) -> BoxFut<'a, Result<(), StoreError>> {
+        unreachable!("binding write")
+    }
+
     fn cancel_transcript_messages(&self, _: Uuid) -> BoxFut<'_, Result<(), StoreError>> {
         unreachable!("binding write")
     }

@@ -353,14 +353,9 @@ pub async fn set_telegram_agent_target(
     retire_sessions: &[Uuid],
 ) -> Result<Value, StoreError> {
     let target = session_id.map(|id| id.to_string());
-    let start = target.as_ref().zip(start).map(|(session, point)| {
-        let TranscriptPoint {
-            device,
-            inode,
-            offset,
-        } = point;
-        json!({"session": session, "device": device, "inode": inode, "offset": offset})
-    });
+    let start = session_id
+        .zip(start)
+        .map(|(session, point)| start_entry(session, point));
     pool.fenced_transaction(None, async |tx| {
         let locked = tx
             .query_opt(
@@ -386,6 +381,52 @@ pub async fn set_telegram_agent_target(
             .await?;
         retire_transcripts_in(tx, &retire).await?;
         Ok(row.try_get(0)?)
+    })
+    .await
+}
+
+/// A start as stored beside its target. The write adds `attached_at`.
+fn start_entry(session: Uuid, point: TranscriptPoint) -> Value {
+    let TranscriptPoint {
+        device,
+        inode,
+        offset,
+    } = point;
+    json!({"session": session.to_string(), "device": device, "inode": inode, "offset": offset})
+}
+
+/// Store the start of a target that has none which fits, with the time of this write. Only an
+/// enabled Telegram channel whose stored target still names the session takes it; otherwise
+/// this is an error and nothing is written. The target and the queues stay as they are.
+pub async fn store_telegram_agent_start(
+    pool: &Pool,
+    channel_id: Uuid,
+    conversation_id: &str,
+    session_id: Uuid,
+    start: TranscriptPoint,
+) -> Result<(), StoreError> {
+    let start = start_entry(session_id, start);
+    pool.fenced_transaction(None, async |tx| {
+        let changed = tx
+            .execute(
+                "UPDATE comms_channels \
+                 SET config_json = config_json || jsonb_build_object(\
+                         'telegram_agent_target_starts', \
+                         CASE jsonb_typeof(config_json->'telegram_agent_target_starts') \
+                             WHEN 'object' THEN config_json->'telegram_agent_target_starts' \
+                             ELSE '{}'::jsonb END \
+                         || jsonb_build_object(\
+                             $2::text, $4::jsonb || jsonb_build_object('attached_at', now()))), \
+                     updated_at = now() \
+                 WHERE id = $1 AND enabled AND channel_type = 'telegram' \
+                   AND (config_json->'telegram_agent_targets'->>$2::text)::uuid = $3",
+                &[&channel_id, &conversation_id, &session_id, &start],
+            )
+            .await?;
+        if changed != 1 {
+            return Err(StoreError::Insert);
+        }
+        Ok(())
     })
     .await
 }
