@@ -650,7 +650,15 @@ async fn dispatch(
             }
             (Some(external), Outbound::Credential(_) | Outbound::DaemonOwned(_)) => {
                 let scope = receipt.scope.clone();
-                external_call::call(external, scope, (server, tool), args, None).await
+                external_call::call(
+                    external,
+                    scope,
+                    (server, tool),
+                    args,
+                    None,
+                    super::external::ArgumentMode::AsSupplied,
+                )
+                .await
             }
         },
     }

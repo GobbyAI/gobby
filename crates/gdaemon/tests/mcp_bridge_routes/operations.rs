@@ -33,17 +33,17 @@ const REFRESH_UNKNOWN: &str =
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
-fn backend_dependent_routes_have_their_own_dormant_cut() -> Result<()> {
+fn operations_and_bridge_default_to_native_and_can_be_proxied_independently() -> Result<()> {
     let state = state(ConfigEpoch::unpublished())?;
     let default = RouteTable::new(FAMILIES, &BTreeMap::new(), &state);
-    let bridge = RouteTable::new(
+    let bridge_proxied = RouteTable::new(
         FAMILIES,
-        &BTreeMap::from([(BRIDGE.into(), RouteBackend::Native)]),
+        &BTreeMap::from([(BRIDGE.into(), RouteBackend::Proxy)]),
         &state,
     );
-    let operations = RouteTable::new(
+    let operations_proxied = RouteTable::new(
         FAMILIES,
-        &BTreeMap::from([(OPERATIONS.into(), RouteBackend::Native)]),
+        &BTreeMap::from([(OPERATIONS.into(), RouteBackend::Proxy)]),
         &state,
     );
 
@@ -61,16 +61,29 @@ fn backend_dependent_routes_have_their_own_dormant_cut() -> Result<()> {
                 .context("refresh path")?,
         ),
     ] {
-        assert_eq!(default.claim_owner(&method, path, false), None, "{path}");
-        assert_eq!(bridge.claim_owner(&method, path, false), None, "{path}");
         assert_eq!(
-            operations.claim_owner(&method, path, false),
+            default.claim_owner(&method, path, false),
             Some(OPERATIONS),
             "{path}"
         );
+        assert_eq!(
+            bridge_proxied.claim_owner(&method, path, false),
+            Some(OPERATIONS),
+            "{path}"
+        );
+        assert_eq!(
+            operations_proxied.claim_owner(&method, path, false),
+            None,
+            "{path}"
+        );
     }
-    assert_eq!(operations.claim_owner(&Method::GET, TIMEOUTS, false), None);
-    assert_eq!(operations.claim_owner(&Method::POST, READY, false), None);
+    for (method, path) in [(Method::GET, TIMEOUTS), (Method::POST, READY)] {
+        assert_eq!(
+            operations_proxied.claim_owner(&method, path, false),
+            Some(BRIDGE)
+        );
+        assert_eq!(bridge_proxied.claim_owner(&method, path, false), None);
+    }
     Ok(())
 }
 

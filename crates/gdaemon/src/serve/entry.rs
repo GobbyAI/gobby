@@ -23,7 +23,8 @@ use crate::startup::StartForm;
 use crate::startup::readiness::ReadinessProbes;
 
 #[cfg(any(unix, windows))]
-pub(super) const TASK_WRITE_TOOLS: [(&str, &str); 25] = [
+pub(super) const TASK_WRITE_TOOLS: [(&str, &str); 27] = [
+    ("gobby-tasks", "add_dependency"),
     ("gobby-tasks", "add_label"),
     ("gobby-tasks", "backup_tasks"),
     ("gobby-tasks", "claim_task"),
@@ -35,6 +36,7 @@ pub(super) const TASK_WRITE_TOOLS: [(&str, &str); 25] = [
     ("gobby-tasks", "hand_off_task_claim"),
     ("gobby-tasks", "link_task_to_session"),
     ("gobby-tasks", "release_task_claim"),
+    ("gobby-tasks", "remove_dependency"),
     ("gobby-tasks", "remove_label"),
     ("gobby-tasks", "reopen_task"),
     ("gobby-tasks", "update_observed_files"),
@@ -313,6 +315,21 @@ mod tests {
     use crate::mcp::in_process::review_learning::ReviewLearningFamily;
 
     #[test]
+    fn production_selects_both_native_evaluation_tools() {
+        for (server, tool) in [
+            ("gobby-workflows", "evaluate_agent"),
+            ("gobby-agents", "evaluate_spawn"),
+        ] {
+            assert!(
+                PRODUCTION_NATIVE_TOOLS
+                    .iter()
+                    .any(|key| key.server == server && key.tool == tool),
+                "{server}:{tool} must use the native evaluation path"
+            );
+        }
+    }
+
+    #[test]
     fn production_selects_all_reviewed_task_reads() {
         let profile: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../tests/contracts/fixtures/b0_read/activation.json"
@@ -360,6 +377,7 @@ mod tests {
             (
                 "gobby-tasks",
                 &[
+                    "add_dependency",
                     "add_label",
                     "auto_link_commits",
                     "backup_tasks",
@@ -376,6 +394,7 @@ mod tests {
                     "list_attestations",
                     "record_attestation",
                     "release_task_claim",
+                    "remove_dependency",
                     "remove_label",
                     "reopen_task",
                     "repair_closed_candidate",

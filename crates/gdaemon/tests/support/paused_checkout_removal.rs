@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use gobby_agents::effects::{
-    CheckoutRead, CheckoutReadReply, CheckoutStatus, CheckoutStatusRequest, EffectFailure,
-    LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects, MergeOutcome, PreparedLocalRemoval,
-    RemoveOutcome, WorkspaceMerge, WorkspaceRemove,
+    CheckoutRead, CheckoutReadReply, EffectFailure, LocalRemoveOutcome, LocalWorkspaceRemove,
+    MachineEffects, MergeOutcome, PreparedLocalRemoval, RemoveOutcome, WorkspaceMerge,
+    WorkspaceRemove,
 };
 use gobby_core::route_family::BoxFut;
 use tokio::sync::Notify;
@@ -48,14 +48,6 @@ impl MachineEffects for PausedRemoval {
         request: WorkspaceRemove,
     ) -> BoxFut<'_, Result<RemoveOutcome, EffectFailure>> {
         self.effects().workspace_remove(machine, request)
-    }
-
-    fn checkout_status(
-        &self,
-        machine: Uuid,
-        request: CheckoutStatusRequest,
-    ) -> BoxFut<'_, Result<CheckoutStatus, EffectFailure>> {
-        self.effects().checkout_status(machine, request)
     }
 
     fn checkout_read(

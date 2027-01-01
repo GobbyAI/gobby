@@ -2,6 +2,8 @@
 
 mod task_tools;
 
+#[cfg(unix)]
+use super::fd_limit::{NOFILE_TARGET, raise_nofile_limit};
 use super::{
     ListenerShared, ServeExit, ServingConsumer, ServingRegistration, TARGET, admin_ports, ai,
     backend_table, bind, browser_testing_for,
@@ -67,44 +69,14 @@ pub(super) struct TemplateFixture {
 /// How often the configuration poller reads the active configuration.
 const CONFIG_POLL: Duration = Duration::from_secs(5);
 
-/// Soft `RLIMIT_NOFILE` target, matching the Python runner's `_raise_fd_limit`.
-#[cfg(unix)]
-pub(super) const NOFILE_TARGET: libc::rlim_t = 10240;
-
-/// Raise the soft `RLIMIT_NOFILE` toward `target`, capped by the hard limit.
-/// launchd starts the front door at 256 and every proxied connection holds two
-/// descriptors. Returns the soft limit before and after.
-#[cfg(unix)]
-pub(super) fn raise_nofile_limit(
-    target: libc::rlim_t,
-) -> std::io::Result<(libc::rlim_t, libc::rlim_t)> {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `limit` is a valid, writable rlimit for getrlimit to fill.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let before = limit.rlim_cur;
-    // RLIM_INFINITY is the largest rlim_t, so `min` also covers an unlimited hard limit.
-    let raised = target.min(limit.rlim_max);
-    if before >= raised {
-        return Ok((before, before));
-    }
-    limit.rlim_cur = raised;
-    // SAFETY: `limit` is an initialized rlimit whose soft value does not exceed its hard value.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok((before, raised))
-}
-
 pub(super) enum ServeFixture {
     #[cfg(unix)]
     PublishTemplates(TemplateFixture),
-    /// The harness's pool policy: it serves from a binary without a child watchdog.
-    NativeExternalMcp(crate::mcp_client::PoolConfig),
+    /// Pool policy for the isolated harness and optional leg-free socket coverage.
+    NativeExternalMcp {
+        config: crate::mcp_client::PoolConfig,
+        leg_free_ws: bool,
+    },
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
     MemoryRecords,
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
@@ -306,12 +278,16 @@ where
             drop(claim);
             return result.map(|()| ServeExit::Exit);
         };
+        let native_external_mcp = runner == RunnerMode::Rust
+            && mount == GatewayMount::Native
+            && (NATIVE_EXTERNAL_MCP || matches!(&fixture, Some(ServeFixture::NativeExternalMcp { .. })));
         let Some((state, mut supervisor)) = crate::state::RuntimeState::prepare_claimed(
             &bootstrap,
             home,
             &secret,
             pool.clone(),
             runner,
+            native_external_mcp,
             adopted,
         )?
         else {
@@ -453,13 +429,10 @@ where
             &mut extensions,
         );
         // Before the registry, whose management tools take the gateway's backend as they are built.
-        if runner == RunnerMode::Rust
-            && mount == GatewayMount::Native
-            && (NATIVE_EXTERNAL_MCP || matches!(&fixture, Some(ServeFixture::NativeExternalMcp(_))))
-        {
+        if native_external_mcp {
             let policy = policy.as_ref().context("native external MCP requires a gateway policy")?;
             let config = match &fixture {
-                Some(ServeFixture::NativeExternalMcp(config)) => config.clone(),
+                Some(ServeFixture::NativeExternalMcp { config, .. }) => config.clone(),
                 _ => crate::mcp_client::PoolConfig::default(),
             };
             extensions.insert(mcp::external::ExternalBackend::new(
@@ -527,7 +500,8 @@ where
             policy_worker(),
             mcp::serve_compat_client(target, Arc::clone(&auth), form),
         ));
-        extensions.insert(mcp::runtime::attach_external(tools, &extensions));
+        let tools = mcp::runtime::attach_external(tools, &mut extensions);
+        extensions.insert(tools);
         extensions.insert(crate::front_door::sessions::status_worker(
             supervisor.exchange_watch(),
         ));
@@ -568,6 +542,10 @@ where
             &pool,
         );
         supervisor = wired;
+        let leg_free_ws = matches!(
+            &fixture,
+            Some(ServeFixture::NativeExternalMcp { leg_free_ws: true, .. })
+        );
         let template_fixture = match fixture {
             #[cfg(unix)]
             Some(ServeFixture::PublishTemplates(template_fixture)) => Some(template_fixture),
@@ -793,6 +771,14 @@ where
             false,
         )
         .await?;
+        let worker_address = if native_external_mcp {
+            super::doors::native_external_worker_addr(
+                listeners.iter().filter_map(|door| door.listener.local_addr().ok()),
+            )
+        } else {
+            None
+        };
+        supervisor.set_native_external_mcp_address(worker_address);
         listeners.extend(
             bind(
                 &bootstrap.bind_host,
@@ -831,6 +817,14 @@ where
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
         )
         .with_admission(admission.clone());
+        let native_ws = match started.as_ref() {
+            Ok(started) if leg_free_ws && mcp::runtime::external_owner(&started.ctx) => {
+                native_ws.with_leg_free(crate::websocket::transport::Settings::from_epoch(
+                    &started.ctx.config_epoch(),
+                )?)
+            }
+            _ => native_ws,
+        };
         let retire = tokio::spawn({
             let native_ws = native_ws.clone();
             let backend = state.backend.clone();

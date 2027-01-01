@@ -16,9 +16,10 @@ use gobby_core::telemetry::Telemetry;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::kept_replies::KeptReply;
 use crate::processor::{ProcessorEvent, ProcessorHost};
 use crate::processor_transcripts::Registration;
-use crate::transcript_mirror::{MirrorError, TranscriptMirror};
+use crate::transcript_mirror::TranscriptMirror;
 use crate::transcripts::protocol::TranscriptRecord;
 use crate::transcripts::render::RenderedMessage;
 
@@ -45,10 +46,21 @@ pub(crate) async fn before_read(host: &dyn ProcessorHost, registration: &Registr
     let Some(mirror) = host.transcript_mirror() else {
         return;
     };
+    registration.kept.waits.reset();
+    let calls = recover_deliveries(mirror, registration);
+    registration.kept.waits.scope(calls).await;
+}
+
+async fn recover_deliveries(mirror: &dyn TranscriptMirror, registration: &Registration) {
     let session_id = registration.session_id;
     let session = session_id.to_string();
+    // First, so the ledger retry below already sends them.
+    if let Err(error) = registration.kept.hold(mirror, &session).await {
+        let class = error.class();
+        tracing::warn!(%session_id, class, "Holding kept transcript replies failed");
+    }
     if let Err(error) = mirror.retry_transcript_deliveries(&session).await {
-        let class = failure_class(&error);
+        let class = error.class();
         tracing::warn!(%session_id, class, "Transcript delivery recovery failed");
     }
     let restored = {
@@ -68,7 +80,7 @@ pub(crate) async fn before_read(host: &dyn ProcessorHost, registration: &Registr
         Some(id) => match mirror.get_transcript_delivery(&session, &id).await {
             Ok(delivered) => delivered,
             Err(error) => {
-                let class = failure_class(&error);
+                let class = error.class();
                 tracing::warn!(%session_id, class, "Transcript delivery lookup failed");
                 false
             }
@@ -96,10 +108,14 @@ pub(crate) async fn raised_floor(
     };
     let current = registration.progress().mirror_start_offset;
     let session = registration.session_id.to_string();
-    let attachment = mirror
-        .transcript_mirror_start_offset(&session)
+    let read = mirror.transcript_mirror_start_offset(&session);
+    let attachment = registration
+        .kept
+        .waits
+        .scope(read)
         .await
         .map_err(DomainError::internal)?;
+    registration.kept.note_attachment(attachment);
     Ok(Some((attachment > current).then_some(attachment)))
 }
 
@@ -150,7 +166,8 @@ pub(crate) async fn publish(
         {
             let texts = eligible_texts(registration, message);
             if !texts.is_empty() && !message.id.is_empty() {
-                mirror_blocks(mirror, &session_id.to_string(), &message.id, &texts).await;
+                let blocks = mirror_blocks(mirror, registration, &message.id, &texts);
+                registration.kept.waits.scope(blocks).await;
             }
         }
         announce(host, session_id, message, true).await;
@@ -191,7 +208,14 @@ fn eligible_texts(registration: &Registration, message: &RenderedMessage) -> Vec
 /// Mirrors each block in order. The last block keeps the turn's id, so its delivery row
 /// marks the whole turn. The first failed block and every later one are held, and
 /// holding stops at the first block that cannot be held.
-async fn mirror_blocks(mirror: &dyn TranscriptMirror, session: &str, turn: &str, texts: &[String]) {
+async fn mirror_blocks(
+    mirror: &dyn TranscriptMirror,
+    registration: &Registration,
+    turn: &str,
+    texts: &[String],
+) {
+    let session = &registration.session_id.to_string();
+    let kept = &registration.kept;
     let last = texts.len() - 1;
     let key = |index: usize| {
         if index == last {
@@ -206,6 +230,20 @@ async fn mirror_blocks(mirror: &dyn TranscriptMirror, session: &str, turn: &str,
         order.insert("transcript_block_index".into(), json!(index));
         order
     };
+    let keep_from = |first: usize| {
+        for (index, text) in texts.iter().enumerate().skip(first) {
+            kept.keep(KeptReply {
+                message_id: key(index),
+                order: order(index),
+                text: text.clone(),
+            });
+        }
+    };
+    // A later reply never overtakes a kept one: the next pass holds both in order.
+    if !kept.is_empty() {
+        keep_from(0);
+        return;
+    }
     for (index, text) in texts.iter().enumerate() {
         let (key_at, order_at) = (key(index), order(index));
         let mirrored = mirror.mirror_session_message(session, &key_at, text, Some(&order_at));
@@ -216,21 +254,17 @@ async fn mirror_blocks(mirror: &dyn TranscriptMirror, session: &str, turn: &str,
             let (key_held, order_held) = (key(held), order(held));
             let hold = mirror.hold_transcript_message(session, &key_held, text, &order_held);
             if let Err(error) = hold.await {
-                let class = failure_class(&error);
+                let class = error.class();
                 tracing::warn!(key = %key_held, class, "Holding transcript block failed");
+                if error.is_unreached() {
+                    keep_from(held);
+                }
                 break;
             }
         }
-        let class = failure_class(&error);
+        let class = error.class();
         tracing::warn!(message_id = %turn, class, "Transcript mirror failed");
         return;
-    }
-}
-
-fn failure_class(error: &MirrorError) -> &'static str {
-    match error {
-        MirrorError::SeamUnavailable => "seam_unavailable",
-        MirrorError::Failed(_) => "failed",
     }
 }
 

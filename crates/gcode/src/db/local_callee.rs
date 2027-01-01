@@ -214,21 +214,9 @@ pub fn resolve_local_type_member_symbol_ids(
     }
     let machine_id = id_param(machine_id)?;
     let project_id = id_param(project_id)?;
-    let sql = format!(
-        "SELECT DISTINCT req.slot, s.id, s.kind, s.parent_symbol_id
-         FROM unnest($3::int8[], $4::text[], $5::text[], $6::text[])
-              AS req(slot, file_path, name, qualified_name)
-         CROSS JOIN LATERAL (
-             SELECT s.id, s.kind, s.parent_symbol_id{LOCAL_SYMBOL_FROM}
-               AND s.name = req.name
-               AND s.file_path = req.file_path
-               AND s.qualified_name = req.qualified_name
-               AND s.kind = 'method'
-         ) s"
-    );
     let rows = IndexTimings::sql("local_import_calls.lookup_member", || {
         conn.query(
-            &sql,
+            member_callee_query(),
             &[
                 &machine_id,
                 &project_id,
@@ -244,6 +232,43 @@ pub fn resolve_local_type_member_symbol_ids(
         answers[slot] = unique_id(&ids);
     }
     Ok(answers)
+}
+
+fn member_callee_query() -> &'static str {
+    // Resolve requested file visibility first, then probe the qualified-name
+    // index once per visible project and qualified name. Keep the probe
+    // correlated so the planner does not widen it into a scan by method kind.
+    "WITH req AS MATERIALIZED (
+         SELECT * FROM unnest($3::int8[], $4::text[], $5::text[], $6::text[])
+                      AS r(slot, file_path, name, qualified_name)
+     ), visible AS MATERIALIZED (
+         SELECT r.*, c.project_id, c.content_hash
+           FROM req r JOIN code_indexed_file_states c ON c.file_path = r.file_path
+          WHERE c.machine_id = $1 AND c.project_id = $2
+         UNION ALL
+         SELECT r.*, p.source_project_id, p.content_hash
+           FROM req r JOIN code_overlay_pins p ON p.file_path = r.file_path
+          WHERE p.machine_id = $1 AND p.overlay_project_id = $2
+            AND NOT EXISTS (
+                SELECT 1 FROM code_indexed_file_states c
+                 WHERE c.machine_id = $1 AND c.project_id = $2 AND c.file_path = p.file_path
+            )
+     ), names AS (
+         SELECT DISTINCT project_id, qualified_name FROM visible
+     ), methods AS MATERIALIZED (
+         SELECT n.project_id, n.qualified_name, s.*
+           FROM names n CROSS JOIN LATERAL (
+               SELECT id, file_path, file_content_hash, name, kind, parent_symbol_id
+                 FROM code_symbols s
+                WHERE s.qualified_name = n.qualified_name
+                  AND s.project_id = n.project_id AND s.kind = 'method'
+               OFFSET 0
+           ) s
+     )
+     SELECT DISTINCT v.slot, s.id, s.kind, s.parent_symbol_id
+       FROM visible v JOIN methods s
+         ON s.project_id = v.project_id AND s.qualified_name = v.qualified_name
+        AND s.file_path = v.file_path AND s.file_content_hash = v.content_hash AND s.name = v.name"
 }
 
 /// Resolve JavaScript default imports, one answer per candidate-file request, in

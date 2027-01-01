@@ -44,8 +44,15 @@ pub(crate) async fn call_for_operator(
         project,
     );
     if let Some(external) = tools.external_for(&routed) {
-        let args = rule_arguments.clone();
-        return external_call::call(external, scope, (&routed, tool), args, timeout).await;
+        return external_call::call_rule(
+            external,
+            scope,
+            (&routed, tool),
+            args,
+            Some(rule_arguments),
+            timeout,
+        )
+        .await;
     }
     let bound = BoundDispatch::mint(&scope, operator.tool_caller(), Outbound::NativeOnly);
     dispatch(

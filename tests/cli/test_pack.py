@@ -19,7 +19,7 @@ import pytest
 import yaml
 from click.testing import CliRunner
 
-from gobby.cli import daemon_preflight
+from gobby.cli import daemon_preflight, service_preflight
 from gobby.cli.hub_backup.files_home import FilesHomeArchiveError
 from gobby.cli.pack import _human_size, _import_docker_volume, pack, unpack
 from gobby.config.bootstrap_io import update_bootstrap_yaml, write_bootstrap_yaml
@@ -69,6 +69,7 @@ def clean_start_proof(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(daemon_preflight, "preflight_schema", lambda *_a, **_k: "")
     monkeypatch.setattr(daemon_preflight, "node_daemon_refusal", lambda _bootstrap: None)
     monkeypatch.setattr(daemon_preflight, "worktree_daemon_refusal", lambda: None)
+    monkeypatch.setattr(service_preflight, "managed_services_refusal", lambda: None)
     monkeypatch.setattr(schema_divergence, "binary_set_apply_refusal", lambda: None)
     monkeypatch.setattr(schema_divergence, "schema_apply_refusal", lambda *_args, **_kwargs: None)
 

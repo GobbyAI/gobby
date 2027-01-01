@@ -368,6 +368,39 @@ async fn ended(spoken: JoinHandle<Result<(), VoiceError>>) {
 }
 
 #[tokio::test]
+async fn leg_free_voice_prepares_refuses_missing_audio_and_stops_speech() {
+    let mut door = Door::open().await;
+    let mut client = door.listener().await;
+    client
+        .send(json!({"type":"voice_prepare","conversation_id":CONVERSATION,"tts_enabled":true}))
+        .await;
+    assert_eq!(
+        client.json().await,
+        json!({"type":"voice_status","conversation_id":CONVERSATION,"status":"preparing"})
+    );
+
+    client
+        .send(json!({"type":"voice_audio","conversation_id":CONVERSATION,"request_id":"empty"}))
+        .await;
+    let refused = client.json().await;
+    assert_eq!(refused["type"], "voice_status");
+    assert_eq!(refused["conversation_id"], CONVERSATION);
+    assert_eq!(refused["request_id"], "empty");
+    assert_eq!(refused["status"], "error");
+    assert_eq!(refused["error"], "No audio data provided");
+
+    let (audio, spoken) = door.speech.reply("stopped-over-ws").await;
+    audio.send(&[1, 0]);
+    client.hears("stopped-over-ws", 0, &[1, 0]).await;
+    client
+        .send(json!({"type":"tts_stop","conversation_id":CONVERSATION}))
+        .await;
+    ended(spoken).await;
+    drop(audio);
+    client.hears_nothing_more().await;
+}
+
+#[tokio::test]
 async fn audio_reaches_the_socket_as_ordered_pairs() {
     let mut door = Door::open().await;
     let mut client = door.listener().await;
@@ -422,21 +455,24 @@ async fn a_failed_audio_write_retires_only_its_listener() {
             .set_speech(WsConnectionId::new(id), SESSION, true)
             .await;
     }
-    let (audio, spoken) = speech.reply("reply-1").await;
-
-    for pcm in [[1, 0], [2, 0]] {
+    for (reply_id, pcm) in [("reply-1", [1, 0]), ("reply-2", [2, 0])] {
+        let (audio, spoken) = speech.reply(reply_id).await;
         audio.send(&pcm);
         let metadata = within("metadata", frames.recv()).await.expect("metadata");
-        assert!(metadata.is_text());
+        let metadata: Value =
+            serde_json::from_str(metadata.to_text().expect("text metadata")).unwrap();
+        assert_eq!(metadata["reply_id"], reply_id);
         let binary = within("PCM", frames.recv()).await.expect("PCM");
         assert_eq!(binary.into_data().as_ref(), pcm);
-        // Lets the write receipt arrive before the next chunk.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(audio);
+        ended(spoken).await;
     }
-    drop(audio);
-    ended(spoken).await;
 
     assert!(speech.attached.is_voice_mode(SESSION));
+    assert_eq!(
+        speech.attached.disconnect(WsConnectionId::new(1)).await,
+        None
+    );
     assert_eq!(
         speech
             .attached
@@ -471,6 +507,7 @@ async fn sockets_on_one_session_stop_and_close_independently() {
     staying.hears("reply-1", 2, &[3, 0]).await;
     drop(audio);
     ended(spoken).await;
+    assert!(door.speech.attached.is_voice_mode(SESSION));
 }
 
 #[tokio::test]

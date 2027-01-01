@@ -17,6 +17,8 @@ mod grok_home;
 mod monitor;
 #[cfg(unix)]
 pub use monitor::snapshot as monitor_snapshot;
+#[cfg(unix)]
+pub(crate) use monitor::started::{MONITORS, MONITORS_END};
 mod operator_account;
 mod paths;
 #[cfg(unix)]

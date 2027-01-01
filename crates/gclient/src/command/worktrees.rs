@@ -8,9 +8,11 @@ use uuid::Uuid;
 use super::{
     click::{Click, ValueOption},
     operator::{escape_terminal_text, OperatorClient, OperatorOutput},
-    operator_dispatch::{not_ported, OperatorContext},
+    operator_dispatch::OperatorContext,
     CommandError,
 };
+
+mod mutation;
 
 const ROSTER: &[&str] = &["api", "source-control", "worktrees", "operator"];
 const STATUSES: &[&str] = &["active", "stale", "merged", "abandoned"];
@@ -84,7 +86,7 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
         "stale" => (STALE, STALE_HELP, DAYS_OPTION, &[][..]),
         "stats" => (STATS, STATS_HELP, &[][..], &[][..]),
         "claim" | "cleanup" | "create" | "delete" | "release" | "sync" => {
-            return not_ported(&format!("worktrees {leaf}"));
+            return mutation::run(leaf, arguments, context).await;
         }
         _ => return GROUP.unknown_command(leaf),
     };
@@ -203,59 +205,7 @@ async fn show(
     reference: &str,
     json: bool,
 ) -> Result<OperatorOutput, CommandError> {
-    let not_found = || click_error(&format!("Worktree not found: {reference}"));
-    let row = if reference.len() == 36 && Uuid::parse_str(reference).is_ok() {
-        let mut response = client
-            .request(
-                Method::GET,
-                ROSTER,
-                &[("worktree_id", reference)],
-                None,
-                None,
-            )
-            .await?
-            .into_json()?;
-        if response["error_code"] == "machine_ownership_mismatch" {
-            let object = response.as_object_mut().ok_or_else(invalid_response)?;
-            object.sort_keys();
-            let message = dumps(&Json::from(&response), PYTHON).map_err(|_| invalid_response())?;
-            return Err(click_error(&message));
-        }
-        match response.get("worktree") {
-            Some(Value::Null) => return Err(not_found()),
-            Some(row) => project_row(row)?,
-            None => return Err(invalid_response()),
-        }
-    } else {
-        let rows = roster(client, &[]).await?;
-        let matches: Vec<_> = rows
-            .iter()
-            .filter(|row| {
-                row["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with(reference))
-            })
-            .collect();
-        match matches.as_slice() {
-            [] => return Err(not_found()),
-            [row] => (*row).clone(),
-            _ => {
-                let shown = escape_terminal_text(reference);
-                let mut stderr = format!("Ambiguous worktree reference '{shown}' matches:\n");
-                for row in matches {
-                    let short: String = field(row, "id")?.chars().take(8).collect();
-                    let branch = escape_terminal_text(nullable_field(row, "branch_name")?);
-                    let _ = writeln!(stderr, "  {} ({branch})", escape_terminal_text(&short));
-                }
-                let _ = writeln!(stderr, "Error: Ambiguous worktree reference: {shown}");
-                return Ok(OperatorOutput {
-                    exit: 1,
-                    stderr,
-                    ..OperatorOutput::default()
-                });
-            }
-        }
-    };
+    let row = lookup(client, reference).await?;
     if json {
         return OperatorOutput::json(&row);
     }
@@ -282,6 +232,54 @@ async fn show(
         );
     }
     Ok(stdout(output))
+}
+
+async fn lookup(client: &OperatorClient, reference: &str) -> Result<Value, CommandError> {
+    let not_found = || click_error(&format!("Worktree not found: {reference}"));
+    if reference.len() == 36 && Uuid::parse_str(reference).is_ok() {
+        let mut response = client
+            .request(
+                Method::GET,
+                ROSTER,
+                &[("worktree_id", reference)],
+                None,
+                None,
+            )
+            .await?
+            .into_json()?;
+        if response["error_code"] == "machine_ownership_mismatch" {
+            let object = response.as_object_mut().ok_or_else(invalid_response)?;
+            object.sort_keys();
+            let message = dumps(&Json::from(&response), PYTHON).map_err(|_| invalid_response())?;
+            return Err(click_error(&message));
+        }
+        return match response.get("worktree") {
+            Some(Value::Null) => Err(not_found()),
+            Some(row) => project_row(row),
+            None => Err(invalid_response()),
+        };
+    }
+    let mut matches = roster(client, &[]).await?;
+    matches.retain(|row| {
+        row["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with(reference))
+    });
+    match matches.len() {
+        0 => Err(not_found()),
+        1 => matches.pop().ok_or_else(not_found),
+        _ => {
+            let shown = escape_terminal_text(reference);
+            let mut message = format!("Ambiguous worktree reference '{shown}' matches:\n");
+            for row in &matches {
+                let short: String = field(row, "id")?.chars().take(8).collect();
+                let branch = escape_terminal_text(nullable_field(row, "branch_name")?);
+                let _ = writeln!(message, "  {} ({branch})", escape_terminal_text(&short));
+            }
+            let _ = write!(message, "Error: Ambiguous worktree reference: {shown}");
+            Err(CommandError { code: 1, message })
+        }
+    }
 }
 
 fn project_row(row: &Value) -> Result<Value, CommandError> {

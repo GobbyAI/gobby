@@ -22,7 +22,7 @@ use super::rollback::python_repr;
 use super::{
     comms, config, cron, cutover, datastores, health, hooks, hub_backup, lease, mcp_proxy, memory,
     pack, postgres, postgres_admin, postgres_backup, qdrant, restart, rollback, rules, schema,
-    service, sessions, skills, start, status, stop, worktrees, CommandError,
+    service, sessions, skills, start, status, stop, workspaces, worktrees, CommandError,
 };
 
 #[cfg(test)]
@@ -175,6 +175,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "install" => super::provider_hooks::install(rest, context).await,
         "lease" => lease::run(rest, context).await,
         "mcp-proxy" => mcp_proxy::run_operator(rest, context).await,
+        "memory" => memory::run_operator(rest, context).await,
         "nodes" => super::nodes::run(rest, context).await,
         "observations" => observations::run(rest, context).await,
         "pack" => pack::run(rest, context).await,
@@ -209,8 +210,9 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "variables" => super::variables::run(rest, context).await,
         "wakes" => super::wakes::run(rest, context).await,
         "webhooks" => super::webhooks::run(rest, context).await,
+        "workspaces" => workspaces::run(rest, context).await,
         "worktrees" => worktrees::run(rest, context).await,
-        "comms" | "cron" | "memory" | "plans" | "projects" | "rules" | "sessions" | "tasks" => {
+        "comms" | "cron" | "plans" | "projects" | "rules" | "sessions" | "tasks" => {
             match context.client() {
                 Ok(client) => run_with_client(verb, rest, context, &client).await,
                 Err(error) => OperatorOutput::from_error(error),
@@ -236,7 +238,6 @@ async fn run_with_client(
             }
         },
         "cron" => cron::run(arguments, cwd, client).await,
-        "memory" => memory::run(arguments, cwd, client).await,
         "plans" => plans::run(arguments, cwd, client).await,
         "projects" => projects::run(arguments, cwd, &context.gobby_home, client).await,
         "rules" => rules::run(arguments, cwd, client).await,

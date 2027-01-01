@@ -321,3 +321,170 @@ async fn operator_server_id_explicit_global_excludes_ambient_project() -> Result
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn worker_ingress_fences_scope_and_calls_only_the_native_external_owner() -> Result<()> {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+
+    use gobby_daemon::front_door::{FrontDoor, routes::RouteTable};
+    use gobby_daemon::websocket::transport::NativeWs;
+    use gobby_terminals::write_api::TokenSlot;
+
+    const PATH: &str = "/api/internal/mcp-worker";
+    const CURRENT: &str = "current-fixture-worker";
+    const RETIRED: &str = "retired-fixture-worker";
+    const SECRET: &str = "fixture-front-door";
+    const TOOL: &str = "listed-by-fixture";
+    const TAG: &str = "worker-through-native";
+
+    let world = World::new().await?;
+    let session_id: Uuid = SESSION.parse()?;
+    let machine_id = Uuid::from_u128(903);
+    let user_id = Uuid::from_u128(904);
+    let execution_id = Uuid::from_u128(906);
+    let database = world.db.get().await?;
+    database
+        .execute(
+            "INSERT INTO users (id, email, name, password_hash) VALUES \
+             ($1, 'worker-mcp-fixture@example.test', 'Fixture', 'synthetic')",
+            &[&user_id],
+        )
+        .await?;
+    database
+        .execute(
+            "INSERT INTO machines (id, hostname, owner_user_id) VALUES ($1, 'fixture', $2)",
+            &[&machine_id, &user_id],
+        )
+        .await?;
+    database
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) \
+             VALUES ($1, 'external-worker-session', $2, 'claude', $3, 'active')",
+            &[&session_id, &machine_id, &PROJECT],
+        )
+        .await?;
+    database
+        .execute(
+            "INSERT INTO pipeline_executions (id, pipeline_name, project_id, session_id, status) \
+             VALUES ($1, 'external-worker-fixture', $2, $3, 'running')",
+            &[&execution_id, &PROJECT, &session_id],
+        )
+        .await?;
+    drop(database);
+
+    let (native, native_addr, native_task) = start_peer().await?;
+    let id = world
+        .server(SERVER, "http", Some(&format!("http://{native_addr}/rpc")))
+        .await?;
+    let legacy_hits = Arc::new(AtomicUsize::new(0));
+    let legacy_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let legacy_addr = legacy_listener.local_addr()?;
+    let legacy_app = Router::new().fallback({
+        let legacy_hits = legacy_hits.clone();
+        move || {
+            let legacy_hits = legacy_hits.clone();
+            async move {
+                legacy_hits.fetch_add(1, Ordering::Relaxed);
+                StatusCode::IM_A_TEAPOT
+            }
+        }
+    });
+    let legacy_task = tokio::spawn(async move { axum::serve(legacy_listener, legacy_app).await });
+    let mut state = gateway(&world, legacy_addr).await?;
+    let tokens = TokenSlot::default();
+    let retired = tokens.install(RETIRED.into());
+    drop(retired);
+    let _current = tokens.install(CURRENT.into());
+    state.native_ws = NativeWs::new(Default::default(), SECRET.into(), Some(tokens), legacy_addr);
+    let table = RouteTable::new(&[&GatewaySurface], &BTreeMap::new(), &state);
+    let door = FrontDoor::new(state, table);
+    let loopback = "127.0.0.1:45781".parse()?;
+
+    let base = json!({
+        "operation": "call",
+        "session_id": session_id,
+        "project_id": PROJECT,
+        "server_id": id,
+        "server_name": SERVER,
+        "tool_name": TOOL,
+        "arguments": {"text": TAG},
+    });
+    let request = |token, secret, body: &Value| {
+        let mut builder = Request::post(PATH)
+            .header("content-type", "application/json")
+            .header("x-gobby-front-door", secret);
+        if let Some(token) = token {
+            builder = builder.header("x-gobby-backend-token", token);
+        }
+        builder.body(Body::from(body.to_string()))
+    };
+    let mut foreign = base.clone();
+    foreign["project_id"] = json!(FOREIGN);
+    let mut unbound = base.clone();
+    unbound["session_id"] = Value::Null;
+    let mut mismatched_server = base.clone();
+    mismatched_server["server_name"] = json!("another-server");
+    let mut unknown_execution = base.clone();
+    unknown_execution["pipeline_execution_id"] = json!(Uuid::from_u128(905));
+    let nonloopback = "192.0.2.10:45781".parse()?;
+    for operation in ["schema", "call"] {
+        for (token, secret, peer, payload) in [
+            (None, SECRET, loopback, &base),
+            (Some(RETIRED), SECRET, loopback, &base),
+            (Some(CURRENT), "invalid-pair", loopback, &base),
+            (Some(CURRENT), SECRET, nonloopback, &base),
+            (Some(CURRENT), SECRET, loopback, &foreign),
+            (Some(CURRENT), SECRET, loopback, &unbound),
+            (Some(CURRENT), SECRET, loopback, &mismatched_server),
+            (Some(CURRENT), SECRET, loopback, &unknown_execution),
+        ] {
+            let mut payload = payload.clone();
+            payload["operation"] = json!(operation);
+            let refusal = door
+                .handle(request(token, secret, &payload)?, peer, false)
+                .await;
+            assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+        }
+    }
+    assert_eq!(native.initialized.load(Ordering::Relaxed), 0);
+    assert_eq!(native.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(legacy_hits.load(Ordering::Relaxed), 0);
+
+    native.list_released.notify_one();
+    let mut schema = base.clone();
+    schema["operation"] = json!("schema");
+    let described = door
+        .handle(request(Some(CURRENT), SECRET, &schema)?, loopback, false)
+        .await;
+    assert_eq!(described.status(), StatusCode::OK);
+    let description: Value = serde_json::from_slice(&to_bytes(described.into_body(), 8192).await?)?;
+    assert_eq!(description["tool"]["name"], TOOL);
+    assert_eq!(native.calls.load(Ordering::Relaxed), 0);
+
+    let called = door
+        .handle(request(Some(CURRENT), SECRET, &base)?, loopback, false)
+        .await;
+    assert_eq!(called.status(), StatusCode::OK);
+    let result: Value = serde_json::from_slice(&to_bytes(called.into_body(), 8192).await?)?;
+    assert_eq!(result["content"][0]["text"], TAG);
+    assert_eq!(native.calls.load(Ordering::Relaxed), 1);
+
+    let mut pipeline = base;
+    pipeline["pipeline_execution_id"] = json!(execution_id);
+    pipeline["arguments"]["text"] = json!("pipeline-through-native");
+    let called = door
+        .handle(request(Some(CURRENT), SECRET, &pipeline)?, loopback, false)
+        .await;
+    assert_eq!(called.status(), StatusCode::OK);
+    let result: Value = serde_json::from_slice(&to_bytes(called.into_body(), 8192).await?)?;
+    assert_eq!(result["content"][0]["text"], "pipeline-through-native");
+    assert_eq!(native.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(legacy_hits.load(Ordering::Relaxed), 0);
+    assert!(!world.home.path().join("launches").exists());
+
+    world.backend.shutdown().await;
+    native_task.abort();
+    legacy_task.abort();
+    Ok(())
+}

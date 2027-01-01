@@ -74,6 +74,8 @@ pub use entry::{
 };
 #[cfg(all(unix, feature = "memory-recovery-fixture"))]
 pub use entry::{run_memory_coordination_fixture, run_memory_recovery_fixture};
+#[cfg(all(test, unix))]
+use fd_limit::{NOFILE_TARGET, raise_nofile_limit};
 #[cfg(any(unix, windows))]
 pub(crate) use mcp_runtime::{install_mcp_runtime, pipeline_runtime_owner};
 #[cfg(all(test, unix))]
@@ -82,8 +84,6 @@ use owned::{Doors, Owner, serve_owned};
 use routed::{RoutedActivation, routed_backend_command};
 #[cfg(any(unix, windows))]
 use start::run_adopting;
-#[cfg(all(test, unix))]
-use start::{NOFILE_TARGET, raise_nofile_limit};
 
 /// The routed target of the serve path's records.
 const TARGET: &str = "gobby.daemon";
@@ -166,12 +166,13 @@ where
 
 /// Serve with native external MCP ownership for an isolated harness. The daemon CLI cannot select
 /// this entry point; the daemon itself always uses the default pool policy. `native_tools` are
-/// compiled Native.
+/// compiled Native. `leg_free_ws` opts into the socket fixture without a Python counterpart.
 #[cfg(any(unix, windows))]
 pub fn run_form_with_native_external_mcp<P, F>(
     form: StartForm,
     native_tools: &[ToolKey],
     config: crate::mcp_client::PoolConfig,
+    leg_free_ws: bool,
     probes: F,
 ) -> Result<ServeExit>
 where
@@ -185,7 +186,10 @@ where
         native_tools,
         probes,
         None,
-        Some(start::ServeFixture::NativeExternalMcp(config)),
+        Some(start::ServeFixture::NativeExternalMcp {
+            config,
+            leg_free_ws,
+        }),
     )
 }
 
@@ -412,6 +416,8 @@ pub(crate) mod drain;
 #[cfg(any(unix, windows))]
 pub(crate) mod ending;
 mod entry;
+#[cfg(unix)]
+mod fd_limit;
 #[cfg(any(unix, windows))]
 mod hook_door;
 #[cfg(any(unix, windows))]

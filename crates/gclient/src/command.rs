@@ -57,6 +57,7 @@ mod variables;
 mod verbs;
 pub(crate) mod wakes;
 mod webhooks;
+mod workspaces;
 mod worktrees;
 
 use gobby_core::bootstrap::{read_files_home_view, DatastoreMode};

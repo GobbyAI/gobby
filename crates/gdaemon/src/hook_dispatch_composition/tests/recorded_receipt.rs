@@ -609,6 +609,7 @@ async fn execute_recorded_after_tool(
         )),
         tools: Arc::new(NativeToolsSlot::default()),
         activation: Arc::new(UnboundActivation),
+        composer: None,
     });
     extensions.insert(ReceiptStore(Arc::new(HubReceiptPreparation::new(
         Arc::clone(pool),

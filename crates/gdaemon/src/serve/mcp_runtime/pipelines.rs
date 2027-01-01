@@ -10,6 +10,7 @@ use gobby_core::family::{ConfigEpoch, ContextParts, lifecycle::StartFailure};
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::postgres_pool::{RowError, TransactionError};
 use gobby_pipelines::executor::{ConfigSource, PipelineConfig};
+use gobby_pipelines::mcp::executions::RunControlSlot;
 use gobby_pipelines::render::StepRenderer;
 use gobby_workflows::templates::Templates;
 use tokio::sync::watch;
@@ -92,6 +93,9 @@ pub(super) async fn install(parts: &mut ContextParts) -> Result<(), StartFailure
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect();
     let machine = lanes.hub;
+    let control_slot = context
+        .extension::<RunControlSlot>()
+        .ok_or_else(|| missing("the MCP run control slot"))?;
     let runtime = PipelineRuntime::native(
         &context,
         NativeRuntimePorts {
@@ -123,6 +127,11 @@ pub(super) async fn install(parts: &mut ContextParts) -> Result<(), StartFailure
         },
     )
     .ok_or_else(|| pipeline_start_failure("native pipeline recovery could not be registered"))?;
+    if !control_slot.bind(&runtime.control) {
+        return Err(pipeline_start_failure(
+            "native pipeline run control already bound",
+        ));
+    }
     parts.extensions.insert(runtime);
     Ok(())
 }

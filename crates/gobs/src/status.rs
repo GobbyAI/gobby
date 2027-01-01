@@ -36,6 +36,9 @@ pub trait ExternalMcpStatus: Send + Sync {
     fn connections(&self) -> BTreeMap<Uuid, McpConnection>;
 }
 
+/// Tool counts by native internal MCP server name.
+pub struct InternalMcpStatus(pub BTreeMap<String, i64>);
+
 /// What is known of one server's connection. It carries no text of a peer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct McpConnection {

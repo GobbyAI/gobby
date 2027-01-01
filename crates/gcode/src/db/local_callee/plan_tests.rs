@@ -1,4 +1,4 @@
-use super::{exact_callee_query, prefix_callee_query};
+use super::{exact_callee_query, member_callee_query, prefix_callee_query};
 use postgres::types::ToSql;
 
 const FIXTURE: &str = "
@@ -188,5 +188,118 @@ fn callee_queries_preserve_pinned_and_shadowed_versions() {
             candidates(prefix_rows),
             [(0, -7), (0, -1), (1, -7), (1, -1)]
         );
+    });
+}
+
+#[test]
+#[serial_test::serial(serial_db)]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+fn member_callee_queries_scope_qualified_probes_to_visible_files() {
+    with_fixture(|tx| {
+        tx.batch_execute(
+            "
+            ALTER TABLE code_symbols ADD COLUMN qualified_name text;
+            INSERT INTO code_symbols
+            SELECT 200000+f*8+s, 1+f/2000, 'src/m'||f/100||'/f'||f||'.rs', 'hash'||f,
+                   'other'||s, 'method', NULL, 'Type'||f||'::other'||s
+            FROM generate_series(0,3999) f CROSS JOIN generate_series(0,7) s;
+            INSERT INTO code_symbols VALUES
+              (-1, 1, 'pkg/provider.rs', 'current', 'target', 'method', -101, 'Type::target'),
+              (-2, 1, 'pkg/provider.rs', 'pinned', 'target', 'method', -102, 'Type::target'),
+              (-3, 1, 'pkg/shadow.rs', 'pinned', 'target', 'method', NULL, 'Type::target'),
+              (-4, 3, 'pkg/shadow.rs', 'edited', 'target', 'method', NULL, 'Type::target'),
+              (-5, 1, 'pkg/gone.rs', 'pinned', 'target', 'method', NULL, 'Type::target'),
+              (-6, 1, 'pkg/remote.rs', 'remote', 'target', 'method', NULL, 'Type::target'),
+              (-7, 3, 'pkg/overlay.rs', 'active', 'target', 'method', NULL, 'Type::target'),
+              (-8, 1, 'pkg/provider.rs', 'current', 'target', 'method', NULL, 'Other::target'),
+              (-9, 1, 'pkg/provider.rs', 'current', 'target', 'function', NULL, 'Type::target'),
+              (-10, 1, 'pkg/provider.rs', 'current', 'different', 'method', NULL, 'Type::target');
+            INSERT INTO code_indexed_file_states VALUES
+              (1, 1, 'pkg/provider.rs', 'current'),
+              (1, 1, 'pkg/shadow.rs', 'pinned'),
+              (1, 1, 'pkg/gone.rs', 'pinned'),
+              (1, 3, 'pkg/shadow.rs', 'edited'),
+              (1, 3, 'pkg/gone.rs', 'tombstone'),
+              (1, 3, 'pkg/overlay.rs', 'active');
+            INSERT INTO code_overlay_pins VALUES
+              (1, 3, 'pkg/provider.rs', 1, 'pinned'),
+              (1, 3, 'pkg/shadow.rs', 1, 'pinned'),
+              (1, 3, 'pkg/gone.rs', 1, 'pinned'),
+              (2, 3, 'pkg/remote.rs', 1, 'remote'),
+              (1, 4, 'pkg/remote.rs', 1, 'remote');
+            CREATE INDEX plan_symbols_qualified ON code_symbols (qualified_name);
+            ANALYZE code_symbols;
+            ANALYZE code_indexed_file_states;
+            ANALYZE code_overlay_pins;
+            ",
+        )
+        .expect("seed primary and overlay member candidates");
+
+        let sql = member_callee_query();
+        let explain = format!("EXPLAIN (COSTS OFF) {sql}");
+        let slots = [0_i64, 0, 1, 2, 3, 4];
+        let paths = [
+            "pkg/provider.rs",
+            "pkg/provider.rs",
+            "pkg/shadow.rs",
+            "pkg/gone.rs",
+            "pkg/overlay.rs",
+            "pkg/remote.rs",
+        ];
+        let names = ["target"; 6];
+        let qualified = ["Type::target"; 6];
+        let mut plans = Vec::new();
+        for plan_mode in ["force_custom_plan", "force_generic_plan"] {
+            tx.query_one(
+                "SELECT set_config('plan_cache_mode', $1, true)",
+                &[&plan_mode],
+            )
+            .expect("set member plan mode");
+            for (project_id, expected) in [
+                (1, [(0, -1, Some(-101)), (1, -3, None), (2, -5, None)]),
+                (3, [(0, -2, Some(-102)), (1, -4, None), (3, -7, None)]),
+            ] {
+                let params: &[&(dyn ToSql + Sync)] = &[
+                    &1,
+                    &project_id,
+                    &slots.as_slice(),
+                    &paths.as_slice(),
+                    &names.as_slice(),
+                    &qualified.as_slice(),
+                ];
+                let mut rows: Vec<(i64, i64, Option<i64>)> = tx
+                    .query(sql, params)
+                    .expect("query visible member candidates")
+                    .into_iter()
+                    .map(|row| (row.get("slot"), row.get("id"), row.get("parent_symbol_id")))
+                    .collect();
+                rows.sort_unstable();
+                assert_eq!(rows, expected, "{plan_mode}, project {project_id}");
+                let plan = tx
+                    .query(&explain, params)
+                    .expect("explain production member query")
+                    .into_iter()
+                    .map(|row| row.get::<_, String>(0))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                plans.push((plan_mode, project_id, plan));
+            }
+        }
+
+        for (plan_mode, project_id, plan) in plans {
+            assert!(
+                plan.lines()
+                    .zip(plan.lines().skip(1))
+                    .any(|(scan, condition)| {
+                        scan.contains("Index Scan using plan_symbols_qualified on code_symbols ")
+                            && condition.trim_start().starts_with("Index Cond:")
+                            && condition.contains("qualified_name = visible.qualified_name")
+                    }),
+                "{plan_mode}, project {project_id} must probe symbols by visible qualified name:\n{plan}"
+            );
+        }
     });
 }

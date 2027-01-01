@@ -1,7 +1,7 @@
-//! A retry binds every host call to the terminal attempt it read under the terminal row's
-//! lock. A spawn retry moves the attempt on the same run, so the run's start time still owns
-//! the intent and the attempt fences only the host's effects. The host epoch only routes the
-//! host's stop and is never a reason to refuse one.
+//! A retry and the two run endings bind every host call to the terminal attempt they read under
+//! the terminal row's lock. A spawn retry moves the attempt on the same run, so the run's start
+//! time still owns the intent and the attempt fences only the host's effects. The host epoch only
+//! routes the host's stop and is never a reason to refuse one.
 
 use super::*;
 
@@ -191,11 +191,39 @@ fn a_child_that_appears_before_an_uncaptured_stop_stops_nothing() {
     assert_eq!(run["status"], json!("running"));
 }
 
-/// Callers that read no terminal row stop unbound. Each is an activation condition.
-#[test]
-fn a_stop_outside_admission_is_unbound() {
+type EndingOutcome = (Result<EndedRun, StopFailure>, Vec<TailStep>);
+
+/// Ends `RUN` as completed through one of the two entries.
+type Entry = fn(&Fixture, &FakeTerminal) -> EndingOutcome;
+
+fn by_request(fixture: &Fixture, terminal: &FakeTerminal) -> EndingOutcome {
+    let request = termination(RUN, TerminalAction::Complete);
+    (terminate(fixture, terminal, &request), Vec::new())
+}
+
+fn by_its_own_agent(fixture: &Fixture, terminal: &FakeTerminal) -> EndingOutcome {
+    let request = structured(RUN, clean_exit(RUN).0);
+    end_structured(fixture, Some(terminal), &request, [false, false])
+}
+
+const ENTRIES: [(&str, Entry); 2] = [
+    ("by request", by_request),
+    ("by its own agent", by_its_own_agent),
+];
+
+/// A running run with a live terminal at `ATTEMPT`. Its stored result means that a completion
+/// takes no capture.
+fn seed_bound() -> Fixture {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
+    set_attempt(&fixture, RUN, ATTEMPT);
+    fixture
+}
+
+#[test]
+fn a_captured_stop_binds_every_host_call_to_the_attempt_it_locked() {
+    let fixture = seed_bound();
     let terminal = FakeTerminal::holding(ATTEMPT, None);
     let pool = fixture.armed_pool("gobby-gdaemon-stop-candidate");
     let outcome = stop_with(&pool, &terminal, &intent(RUN, TerminalAction::Fail));
@@ -211,7 +239,168 @@ fn a_stop_outside_admission_is_unbound() {
         ),
         "{outcome:?}"
     );
-    assert_eq!(terminal.calls(), capture_and_stop(None));
+    assert_eq!(
+        terminal.calls(),
+        capture_and_stop(bound(RUN, ATTEMPT, Some(EPOCH)))
+    );
+}
+
+#[test]
+fn an_ending_binds_every_host_call_to_the_attempt_it_locked() {
+    for (entry, end) in ENTRIES {
+        let fixture = seed_bound();
+        let terminal = FakeTerminal::holding(ATTEMPT, None);
+        let (outcome, _) = end(&fixture, &terminal);
+        fixture.teardown();
+        assert_done(&outcome, &ENDED_HERE);
+        let at = bound(RUN, ATTEMPT, Some(EPOCH));
+        assert_eq!(
+            terminal.calls(),
+            ["present", "present", "stop"].map(|call| (call, at.clone())),
+            "{entry}"
+        );
+    }
+}
+
+/// Each host call in turn finds the host holding the next attempt.
+#[test]
+fn an_ending_whose_host_holds_another_attempt_ends_nothing() {
+    for (entry, end) in ENTRIES {
+        for (at, asked) in [&[][..], &[], &["stop"]].into_iter().enumerate() {
+            let fixture = seed_bound();
+            let terminal = FakeTerminal::holding(ATTEMPT, Some(at));
+            let (outcome, steps) = end(&fixture, &terminal);
+            let run = stored_run(&fixture, RUN);
+            fixture.teardown();
+            assert!(
+                matches!(outcome, Err(StopFailure::OtherAttempt)),
+                "{entry}, host call {at}: {outcome:?}"
+            );
+            assert_eq!(terminal.effects(), asked, "{entry}, host call {at}");
+            assert_eq!(steps, [], "{entry}, host call {at}");
+            assert_eq!(run["status"], json!("running"), "{entry}, host call {at}");
+        }
+    }
+}
+
+#[test]
+fn an_ending_never_touches_a_terminal_that_is_not_the_runs_own() {
+    let other_run = Uuid::from_u128(RUN.as_u128() + 1);
+    let other_machine = "60000000-0000-0000-0000-000000000002";
+    let owners = [
+        ("no run", "agent_run_id = NULL".to_owned()),
+        ("another run", format!("agent_run_id = '{other_run}'")),
+        ("another machine", format!("machine_id = '{other_machine}'")),
+    ];
+    for (entry, end) in ENTRIES {
+        for (owner, change) in &owners {
+            let fixture = seed_bound();
+            fixture.seed_run(other_run, "running", None);
+            fixture.change_binding(&format!(
+                "INSERT INTO machines (id, hostname, owner_user_id) VALUES
+                   ('{other_machine}', 'other', '50000000-0000-0000-0000-000000000001')"
+            ));
+            fixture.change_binding(&format!(
+                "UPDATE terminals SET {change} WHERE id = '{}'",
+                terminal_for(RUN)
+            ));
+            let before = stored_run(&fixture, RUN);
+            let terminal = FakeTerminal::live();
+            let (outcome, steps) = end(&fixture, &terminal);
+            let after = stored_run(&fixture, RUN);
+            fixture.teardown();
+            assert!(
+                matches!(outcome, Err(StopFailure::OtherAttempt)),
+                "{entry}, {owner}: {outcome:?}"
+            );
+            assert_eq!(terminal.calls(), Vec::new(), "{entry}, {owner}");
+            assert_eq!(steps, [], "{entry}, {owner}");
+            assert_eq!(after, before, "{entry}, {owner}");
+        }
+    }
+}
+
+#[test]
+fn a_retry_of_a_cut_short_ending_leaves_a_replacement() {
+    for (entry, end) in ENTRIES {
+        let fixture = seed_bound();
+        let stuck = FakeTerminal {
+            stop: StopReply::Fails,
+            ..FakeTerminal::live()
+        };
+        let (outcome, steps) = end(&fixture, &stuck);
+        assert!(
+            matches!(outcome, Err(StopFailure::Stop(Some(_)))),
+            "{entry}: {outcome:?}"
+        );
+        assert_eq!(steps, [], "{entry}");
+        assert_a_retry_leaves_a_replacement(&fixture, TerminalAction::Complete);
+        fixture.teardown();
+    }
+}
+
+#[test]
+fn an_attempt_that_replaces_the_stopped_one_is_not_ended() {
+    for (entry, end) in ENTRIES {
+        let fixture = seed_bound();
+        let terminal =
+            FakeTerminal::holding(ATTEMPT, None).meanwhile(&fixture, "stop", retried_attempt());
+        let (outcome, steps) = end(&fixture, &terminal);
+        let run = stored_run(&fixture, RUN);
+        let row = fixture.stored(TERMINAL_ROW, terminal_for(RUN));
+        fixture.teardown();
+        assert!(
+            matches!(outcome, Err(StopFailure::CaptureConflict)),
+            "{entry}: {outcome:?}"
+        );
+        assert_eq!(terminal.effects(), ["stop"], "{entry}");
+        assert_eq!(steps, [], "{entry}");
+        assert_eq!(run["status"], json!("running"), "{entry}");
+        assert_eq!(row["state"], json!("pending"), "{entry}");
+        assert_eq!(row["attempt_generation"], json!(ATTEMPT + 1), "{entry}");
+    }
+}
+
+#[test]
+fn a_run_restarted_before_the_stop_is_neither_stopped_nor_ended() {
+    for (entry, end) in ENTRIES {
+        let fixture = seed_bound();
+        let terminal = FakeTerminal::live().meanwhile(
+            &fixture,
+            "present",
+            format!("UPDATE agent_runs SET started_at = to_timestamp(99) WHERE id = '{RUN}'"),
+        );
+        let (outcome, steps) = end(&fixture, &terminal);
+        let run = stored_run(&fixture, RUN);
+        fixture.teardown();
+        assert!(
+            matches!(outcome, Err(StopFailure::CaptureConflict)),
+            "{entry}: {outcome:?}"
+        );
+        assert_eq!(terminal.effects(), Vec::<&str>::new(), "{entry}");
+        assert_eq!(steps, [], "{entry}");
+        assert_eq!(run["status"], json!("running"), "{entry}");
+    }
+}
+
+/// The caller still passes a host. The run has no attempt to bind, so it ends without one.
+#[test]
+fn an_ending_of_a_run_with_no_terminal_makes_no_host_call() {
+    for (entry, end) in ENTRIES {
+        let fixture = Fixture::new();
+        fixture.seed_run(RUN, "running", None);
+        let terminal = FakeTerminal::live();
+        let (outcome, _) = end(&fixture, &terminal);
+        fixture.teardown();
+        assert_done(
+            &outcome,
+            &EndedRun {
+                effect: StopEffect::AlreadyAbsent,
+                ..ENDED_HERE
+            },
+        );
+        assert_eq!(terminal.calls(), Vec::new(), "{entry}");
+    }
 }
 
 /// A run with no terminal has no attempt to bind, so its retry asks no host anything and
