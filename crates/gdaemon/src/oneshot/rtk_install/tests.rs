@@ -165,3 +165,77 @@ fn incomplete_managed_install_is_preserved_on_retry() -> anyhow::Result<()> {
     assert!(!sidecar.exists());
     Ok(())
 }
+
+#[test]
+fn verified_managed_pair_can_be_replaced() -> anyhow::Result<()> {
+    use gobby_ingress::integrations::rtk::managed_rtk_path;
+    use sha2::{Digest as _, Sha256};
+
+    let directory = tempfile::tempdir()?;
+    let home = directory.path().canonicalize()?;
+    let target = managed_rtk_path(&home);
+    let bin = target.parent().expect("managed target has a parent");
+    std::fs::create_dir_all(bin)?;
+    let old = b"previous release";
+    std::fs::write(&target, old)?;
+    let sidecar = target.with_file_name(super::MANAGED_SIDECAR);
+    std::fs::write(
+        &sidecar,
+        serde_json::to_vec(&serde_json::json!({
+            "path": target,
+            "sha256": format!("{:x}", Sha256::digest(old)),
+            "version": "0.44.0",
+        }))?,
+    )?;
+    let runner = StagedProbe {
+        calls: Default::default(),
+    };
+    super::publish_rtk_release(&home, b"fixture executable", &runner)?;
+    assert_eq!(std::fs::read(&target)?, b"fixture executable");
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(sidecar)?)?;
+    assert_eq!(record["version"], "0.45.0");
+    assert_eq!(
+        record["sha256"],
+        format!("{:x}", Sha256::digest(b"fixture executable"))
+    );
+    assert_eq!(std::fs::read_dir(bin)?.collect::<std::io::Result<Vec<_>>>()?.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn parked_owned_files_are_preserved_when_both_public_names_are_absent() -> anyhow::Result<()> {
+    use std::ffi::OsStr;
+
+    let directory = tempfile::tempdir()?;
+    let home = directory.path().canonicalize()?;
+    let bin = super::managed_bin(&home, true)?;
+    let stage_name = format!("{}{}", super::STAGE_PREFIX, uuid::Uuid::new_v4());
+    let stage = bin.create_edit_stage(OsStr::new(&stage_name))?;
+    stage.create(OsStr::new("old-executable"))?.write_all(b"parked runtime")?;
+    stage.create(OsStr::new("old-ownership-record"))?.write_all(b"parked record")?;
+    let runner = StagedProbe {
+        calls: Default::default(),
+    };
+    let error = super::publish_rtk_release(&home, b"fixture executable", &runner).unwrap_err();
+    assert!(error.to_string().contains(&stage_name));
+    let stage_path = home.join(".gobby/bin").join(stage_name);
+    assert_eq!(std::fs::read(stage_path.join("old-executable"))?, b"parked runtime");
+    assert_eq!(std::fs::read(stage_path.join("old-ownership-record"))?, b"parked record");
+    assert!(runner.calls.borrow().is_empty());
+    assert!(!gobby_ingress::integrations::rtk::managed_rtk_path(&home).exists());
+    Ok(())
+}
+
+#[test]
+fn agent_callers_are_rejected_before_install_operations() {
+    use super::{Caller, Operation, run};
+
+    for operation in [
+        Operation::ReadRuleState,
+        Operation::SetRuleState { enabled: true },
+        Operation::ProbeRuntime,
+        Operation::EnsureRuntime,
+    ] {
+        assert_eq!(run(operation, Caller::with_agent_token(true)), 1);
+    }
+}
