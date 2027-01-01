@@ -118,7 +118,8 @@ fn expansion_annotation_grants_no_plan_access_outside_the_registered_checkout() 
     request.parent_task_id = child;
     let error = fixture
         .run(runtime.start(FIRST, request))
-        .expect_err("an annotation must not admit a plan outside the registered checkout");
+        .err()
+        .expect("an annotation must not admit a plan outside the registered checkout");
     assert_eq!(
         error.to_string(),
         "Plan file is outside the project plan folder"
