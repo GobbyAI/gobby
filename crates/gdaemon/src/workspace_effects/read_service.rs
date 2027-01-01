@@ -96,7 +96,12 @@ impl<O: SpawnOwners + Send + Sync + 'static> ReadService<O> {
         let entry = self.store.entry(&request).await?;
         let moves_panes = matches!(
             request.name,
-            "tab.move" | "tab.reorder" | "tab.rebalance" | "pane.move" | "pane.swap" | "pane.resize"
+            "tab.move"
+                | "tab.reorder"
+                | "tab.rebalance"
+                | "pane.move"
+                | "pane.swap"
+                | "pane.resize"
         );
         let (sweep, _edit) = self.withdraw_pane_map(moves_panes).await;
         if moves_panes && !sweep {
