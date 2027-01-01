@@ -438,7 +438,7 @@ Public surfaces and evidence gates: 1111. Unclassified: 0.
 | `HTTP GET /api/config/effective` | delegated | Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. |
 | `HTTP GET /api/config/prompts` | delegated | Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. |
 | `HTTP GET /api/config/prompts/{path:path}` | delegated | Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. |
-| `HTTP GET /api/config/schema` | delegated | Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. |
+| `HTTP GET /api/config/schema` | delegated | Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`.<br>Waived `runtime.config-schema.native-only-keys` (#27712): Python's registry lacks five public keys that only the Rust daemon reads: `gobby-daemon.node_release_manifest_max_bytes`, `mcp_discovery.failure_suggestion_timeout_ms`, `mcp_discovery.vector_page_size`, `node.enrollment_max_response_bytes` and `node.service_command_timeout_seconds`. Replacement: The same schema plus exactly these five properties. Any other added key or changed common key stays a difference. |
 | `HTTP GET /api/config/secrets` | delegated | Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. |
 | `HTTP GET /api/config/template` | delegated | Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. |
 | `HTTP GET /api/config/tool-approvals/global` | delegated | Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. D84 fixture entries in `tests/contracts/a1_config_parity_waivers.json`: `a1-config.tool-approvals.read-failure`. |

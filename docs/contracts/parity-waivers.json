@@ -490,6 +490,13 @@
       "behaviour": "Python's candidate 422 message is str(exc), which shows the refused input. Case: `tests/contracts/v3/a1_config_import_candidate_422.json`.",
       "decision": "#25968",
       "replacement": "The same 422 with the message in the ConfigMutations._validation_detail form, which shows no input."
+    },
+    {
+      "id": "runtime.config-schema.native-only-keys",
+      "surface": "HTTP GET /api/config/schema",
+      "behaviour": "Python's registry lacks five public keys that only the Rust daemon reads: `gobby-daemon.node_release_manifest_max_bytes`, `mcp_discovery.failure_suggestion_timeout_ms`, `mcp_discovery.vector_page_size`, `node.enrollment_max_response_bytes` and `node.service_command_timeout_seconds`.",
+      "decision": "#27712",
+      "replacement": "The same schema plus exactly these five properties. Any other added key or changed common key stays a difference."
     }
   ]
 }
