@@ -1,9 +1,11 @@
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
-use gobby_core::periodic::NativeStop;
+use gobby_core::family::FamilyContext;
+use gobby_core::periodic::{NativeContext, NativeStop};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::telemetry::{Sample, SampleValue, Telemetry};
@@ -38,6 +40,15 @@ fn oracle() -> Value {
 
 #[test]
 fn overlays_match_the_default_python_slots_and_pipeline_cut() {
+    let family = FamilyContext::unconfigured();
+    let context = NativeContext {
+        database_url: "",
+        home: Path::new("/unused"),
+        fence: None,
+        family: Some(&family),
+        native_families: None,
+        clock: None,
+    };
     let groups = crate::periodic::steps::groups();
     for (group, step) in [
         ("approval-timeout-expiry", "approval-timeout-expiry"),
@@ -60,7 +71,9 @@ fn overlays_match_the_default_python_slots_and_pipeline_cut() {
         assert!(native.hub_only);
         assert!(native.spec.is_none());
         assert_eq!(native.family, Some("pipelines"));
-        assert_eq!(native.cut.as_ref().map(|cut| cut.id), Some("CP-WAVE4-CUT"));
+        let cut = native.cut.as_ref().expect("pipeline cut");
+        assert_eq!(cut.id, "CP-WAVE4-CUT");
+        assert!(!(cut.active)(cut.id, &context));
     }
 }
 
