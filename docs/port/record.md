@@ -12623,7 +12623,8 @@ and explicit `deny` response before the vendor hook times out.
 - PostgreSQL archive commands use the resolved maintenance home for Docker. Native pack reports that it skips Docker volume export. Native unpack refuses Docker volume members unless the operator explicitly chooses `--no-docker`, in which case it reports the skipped members.
 - The archived API key can be published only after the ordinary files have been restored and the archived machine ID matches the destination machine ID. Both checks use the same maintenance claim.
 - The row `full_daemon::archive_client::unpack_replaces_a_running_daemon` runs `unpack --no-postgres` around a real daemon in a private home. It does not cover the check that no service is installed (owed by the installed-service proof of #27373), the managed-services start and the start proof, the start's dependency check, or pack with PostgreSQL while a daemon runs.
-- Before activation, run an isolated archive exercise with the installed gclient and its paired installed gdaemon. Confirm Git hook reinstallation after unpack and decide whether pack should include Docker volumes.
+- A successful full unpack refreshes managed Git hooks and preserves foreign hook bodies. The isolated daemon suite exercise on `2bff6cc8` verified that the full restore replaced a stale managed pre-push hook and preserved a foreign post-merge hook. Pack, dry-run unpack and refused unpack left hooks unchanged.
+- The cutover must exercise the installed gclient and its paired installed gdaemon in isolated state. Docker volume behavior and its validation are tracked in #27723.
 
 ### #27642 Aged attachment sweep on Windows
 
