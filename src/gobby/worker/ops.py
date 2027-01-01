@@ -473,6 +473,7 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
     DomainOp("cron.memory_dream", "gobby.worker.cron_actions:memory_dream", _CRON_CLAIM),
     DomainOp("cron.agent_workspaces", "gobby.worker.cron_actions:agent_workspaces", _CRON_CLAIM),
     DomainOp("cron.feedback_review", "gobby.worker.cron_actions:feedback_review", _CRON_CLAIM),
+    DomainOp("cron.project_purge", "gobby.worker.cron_actions:project_purge", _CRON_CLAIM),
     DomainOp("cron.action_poll", "gobby.worker.cron_actions:action_poll", _CRON_CLAIM),
     DomainOp("cron.pipeline_continue", "gobby.worker.cron_actions:pipeline_continue", _CRON_CLAIM),
     DomainOp("cron.pipeline_poll", "gobby.worker.cron_actions:pipeline_poll", _CRON_CLAIM),
