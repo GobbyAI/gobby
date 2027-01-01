@@ -1382,17 +1382,17 @@ async fn agy_evaluates_each_tool_once_and_reuses_the_approval_decision() {
         ..Setup::default()
     });
     let live = chat.turn("turn").await;
-    assert_eq!(judge(&live.hooks, fetch()).await, "ask");
+    let input = json!({"url": "fixture"});
+    let fetch = call_with_id("tool-1", "WebFetch", input.clone());
+    let pending = ask(&live.hooks, fetch).await;
     assert_eq!(chat.evaluations(), 1);
-    let edit = call("Edit", json!({"file_path": "src/a.rs"}));
+    let edit = call_with_id("tool-2", "Edit", json!({"file_path": "src/a.rs"}));
     assert_eq!(judge(&live.hooks, edit).await, "allow");
     assert_eq!(chat.evaluations(), 2);
-    let tool = soon(
-        "tool_permission",
-        live.hooks.tool_permission("tool-1", "Edit"),
-    )
-    .await;
-    assert_eq!(tool, Ok(()));
+    assert_eq!(
+        soon("confirm", pending.confirm()).await,
+        Ok(ToolInput::Unchanged(input))
+    );
     assert_eq!(chat.evaluations(), 2);
     let permissions = chat.port.seen(LifecycleEvent::ToolPermissionRequest);
     assert_eq!(permissions, Vec::<Value>::new());

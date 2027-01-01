@@ -2156,7 +2156,9 @@ fn workerless_standalone_invalidate() -> Result<()> {
 
 fn select_proxy_memory(home: &Path) -> Result<()> {
     let path = home.join("bootstrap.yaml");
-    let mut bootstrap: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let text = fs::read_to_string(&path)?;
+    let yaml = gobby_runtime::yaml::load(&text).context("parse the seeded fixture bootstrap")?;
+    let mut bootstrap: Value = serde_json::from_str(&gobby_runtime::json::dumps(&yaml))?;
     bootstrap["front_door"]["routes"]["memory"] = json!("proxy");
     fs::write(path, serde_json::to_vec(&bootstrap)?)?;
     Ok(())
