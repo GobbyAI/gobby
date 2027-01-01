@@ -69,7 +69,7 @@ async fn claim_inner(
         )));
     }
     let client = connect(&handles.pool).await?;
-    let task = admitted_task(&client, parts, reference, StatusCode::NOT_FOUND).await?;
+    let task = admitted_task(&client, parts, reference, StatusCode::BAD_REQUEST).await?;
     let task_id = super::id(&task);
     let session = resolve_reference(&client, &session_ref, task["project_id"].as_str())
         .await
@@ -108,8 +108,8 @@ async fn claim_inner(
 
 fn claim_failure(error: WriteError) -> Failure {
     match error {
-        WriteError::NotFound(_) => Failure::value_error(StatusCode::NOT_FOUND, error.to_string()),
-        WriteError::Invalid(_)
+        WriteError::NotFound(_)
+        | WriteError::Invalid(_)
         | WriteError::TaskClosed(_)
         | WriteError::AlreadyClaimed { .. }
         | WriteError::UnadoptedEdits { .. }
