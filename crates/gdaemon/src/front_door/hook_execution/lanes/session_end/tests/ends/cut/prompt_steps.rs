@@ -348,6 +348,49 @@ async fn attention(fixture: &Fixture, run: &str) -> anyhow::Result<Value> {
     Ok(held(fixture, run).await?["attention"].clone())
 }
 
+#[test]
+fn a_loop_prompt_submits_y_once_and_preserves_resume_metadata_and_attention() -> anyhow::Result<()>
+{
+    run(async |fixture| {
+        let rig = Rig::new(&fixture, LOOP).await?;
+        fixture
+            .sql(&format!(
+                "UPDATE agent_runs SET resume_metadata_json = '{{\"fixture\": true}}' WHERE id = '{RUN}'"
+            ))
+            .await?;
+        let entry = crate::periodic::natives::registered()
+            .find(|entry| entry.group == "agent-monitor" && entry.step == "loop-prompts")
+            .expect("missing native loop-prompt entry");
+
+        assert_eq!(rig.pass(&fixture, entry.construct).await?, Some(1));
+        let typed = std::mem::take(&mut *rig.pane.typed.lock().unwrap());
+        let [(terminal, step)] = typed.as_slice() else {
+            panic!("expected one loop prompt submission, found {}", typed.len());
+        };
+        assert_eq!(*terminal, uuid(PANE));
+        assert_eq!(
+            (step.kind, step.payload.as_str(), step.submit),
+            (Kind::Text, "y", true)
+        );
+        assert_eq!(attention(&fixture, RUN).await?, "blocked");
+
+        rig.later(61);
+        assert_eq!(rig.pass(&fixture, entry.construct).await?, Some(0));
+        assert!(rig.pane.typed.lock().unwrap().is_empty());
+        let metadata = fixture
+            .json(
+                "SELECT resume_metadata_json FROM agent_runs WHERE id = $1",
+                RUN,
+            )
+            .await?;
+        assert_eq!(
+            metadata,
+            json!({"fixture": true, "loop_dismissal_count": 1})
+        );
+        Ok(())
+    })
+}
+
 /// T1, T3
 #[test]
 fn a_trust_prompt_is_answered_once_per_run() -> anyhow::Result<()> {

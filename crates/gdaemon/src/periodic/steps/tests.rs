@@ -502,6 +502,56 @@ fn native_cuts_match_the_loop_list() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[test]
+fn loop_prompts_and_daemon_stop_orphans_have_dormant_native_entries() {
+    let steps = ["loop-prompts", "daemon-stop-orphans"];
+    let missing: Vec<_> = steps
+        .iter()
+        .filter(|&&step| {
+            !registered().any(|entry| entry.group == "agent-monitor" && entry.step == step)
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "missing agent-monitor entries: {missing:?}"
+    );
+
+    let family = family_with_serve_pool();
+    let context = NativeContext {
+        database_url: "",
+        home: Path::new("/unused"),
+        fence: None,
+        family: Some(&family),
+        native_families: None,
+        clock: None,
+    };
+    for step in steps {
+        let mut entries =
+            registered().filter(|entry| entry.group == "agent-monitor" && entry.step == step);
+        let entry = entries
+            .next()
+            .unwrap_or_else(|| panic!("missing native entry for {step}"));
+        assert!(
+            entries.next().is_none(),
+            "duplicate native entry for {step}"
+        );
+        assert_eq!(entry.family, Some("agents"), "{step}");
+        assert!(
+            entry.spec.is_none(),
+            "{step} uses the existing monitor group"
+        );
+        let cut = entry
+            .cut
+            .as_ref()
+            .expect("the step declares an activation cut");
+        assert!(!(cut.active)(cut.id, &context), "{step} must stay dormant");
+        assert!(
+            (entry.construct)(&context).is_err(),
+            "{step} requires a lease fence"
+        );
+    }
+}
+
 /// A step that does nothing: only its place in the group is under test.
 struct Idle;
 
