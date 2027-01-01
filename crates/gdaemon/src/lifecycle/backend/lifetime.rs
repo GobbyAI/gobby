@@ -3,10 +3,15 @@
 
 use anyhow::{Context, Result};
 use gobby_core::write_fence::WriteFence;
-use tokio::sync::watch;
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout_at},
+};
 
 use super::monitor::Pulse;
 use super::{BackendStatus, BackendSupervisor, SupervisorExit, shutdown_signal};
+use crate::lease::{LeaseLoss, LeaseState};
+use crate::lifecycle::stop::budget::{StopBudget, T1_JOBS, TEARDOWN};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::startup::gate::GateError;
 use crate::startup::progress::shared;
@@ -139,6 +144,9 @@ impl BackendSupervisor {
             let admitted = match admit(self.fence.clone()).await {
                 Ok(()) => {
                     self.start_serving_chat();
+                    if let Some(control) = &self.pipeline {
+                        control.start_serving();
+                    }
                     self.start_lease_work().await
                 }
                 Err(error) => Err(error),
@@ -154,10 +162,10 @@ impl BackendSupervisor {
                 self.settle_pulse(&mut pulse, None).await;
                 Ok(exit)
             } else {
-                // A failure starting lease work can occur after Chat has been admitted.
+                // A failure starting lease work can occur after serving has been admitted.
                 let mut pulse = Pulse::new(self);
                 pulse
-                    .through(None, self.retire_serving_chat(None, false))
+                    .through(None, self.retire_serving_runtimes(None, false))
                     .await;
                 self.settle_pulse(&mut pulse, None).await;
                 result
@@ -166,13 +174,13 @@ impl BackendSupervisor {
             let mut pulse = Pulse::new(self);
             let result = self.supervise(&mut shutdown, &mut pulse).await;
             let exit = result.as_ref().ok().copied();
-            // A successful worker-only restart stays inside supervise. Other exits retire
-            // Chat while this lifetime still owns the serving fence.
+            // A successful worker-only restart stays inside supervise. Other exits retire the
+            // serving runtimes while this lifetime still owns the fence.
             let budget = *self.stop.exit_intent().borrow();
             pulse
                 .through(
                     exit,
-                    self.retire_serving_chat(budget, exit == Some(SupervisorExit::LeaseLost)),
+                    self.retire_serving_runtimes(budget, exit == Some(SupervisorExit::LeaseLost)),
                 )
                 .await;
             // A committed stop that did not respawn cuts the periodic work under its budget,
@@ -237,6 +245,53 @@ impl BackendSupervisor {
                 release?;
                 Ok(outcome)
             }
+        }
+    }
+
+    pub(super) async fn retire_serving_runtimes(
+        &self,
+        budget: Option<StopBudget>,
+        lease_lost: bool,
+    ) {
+        tokio::join!(
+            self.retire_serving_pipeline(budget, lease_lost),
+            self.retire_serving_chat(budget, lease_lost),
+        );
+    }
+
+    async fn retire_serving_pipeline(&self, budget: Option<StopBudget>, lease_lost: bool) {
+        let Some(control) = &self.pipeline else {
+            return;
+        };
+        control.close_admission();
+        let deadline = budget
+            .unwrap_or_else(|| StopBudget::starting(Instant::now()))
+            .teardown
+            - TEARDOWN;
+        let lease = self.loss.as_ref().map(LeaseLoss::watch);
+        let lost = async {
+            match lease {
+                Some(mut lease) => {
+                    let _ = lease.wait_for(|state| *state != LeaseState::Active).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        // Reserve time for cancelled tasks to leave the retiring lifetime.
+        if !lease_lost {
+            tokio::select! {
+                biased;
+                () = lost => {}
+                outcome = timeout_at(deadline - T1_JOBS, control.stop()) => {
+                    if outcome.is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
+        control.abort_admitted();
+        if timeout_at(deadline, control.stop()).await.is_err() {
+            tracing::warn!(target: "gobby.lifecycle", "pipeline drain reached its serving deadline");
         }
     }
 }

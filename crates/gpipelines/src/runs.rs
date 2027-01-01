@@ -323,7 +323,9 @@ impl RunControl {
     /// Resumes a failed execution from its failure point, on the definition it was launched with.
     /// The current definition decides only whether the pipeline still exists and is enabled.
     pub async fn resume(&self, request: ResumeRequest) -> Result<Value, DomainError> {
-        self.admit_mutation()?.scope(self.resume_bound(request)).await
+        self.admit_mutation()?
+            .scope(self.resume_bound(request))
+            .await
     }
 
     pub(crate) async fn resume_bound(&self, request: ResumeRequest) -> Result<Value, DomainError> {
@@ -435,7 +437,8 @@ impl RunControl {
         approved_by: Option<&str>,
         launcher: LauncherScope,
     ) -> Result<PipelineExecution, ExecError> {
-        let approved = self.admit_mutation()?
+        let approved = self
+            .admit_mutation()?
             .scope(self.approve_bound(token, approved_by, launcher))
             .await?;
         self.wait_for_approval(approved).await
@@ -659,7 +662,8 @@ impl RunControl {
     /// inside that run: it is left to finish its call, after which the executor reads the
     /// cancelled row and stops.
     async fn drop_run(&self, execution_id: Uuid) {
-        self.drop_run_from(execution_id, tokio::task::try_id()).await;
+        self.drop_run_from(execution_id, tokio::task::try_id())
+            .await;
     }
 
     async fn child_session(&self, execution_id: Uuid) -> Result<Option<Uuid>, String> {
