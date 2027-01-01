@@ -10,6 +10,10 @@ use std::time::Duration;
 use assert_cmd::Command;
 use tempfile::TempDir;
 
+#[cfg(unix)]
+#[path = "oneshot_contract/managed_services.rs"]
+mod managed_services;
+
 const SUBCOMMANDS: [&str; 14] = [
     "project-init",
     "content-sync",

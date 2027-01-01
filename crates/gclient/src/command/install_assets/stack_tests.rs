@@ -67,6 +67,7 @@ test "$step" != "$fail"
         let context = OperatorContext {
             cwd: home.clone(),
             gobby_home: home.clone(),
+            config_path: None,
             bin_dir: bin,
             search_path: None,
             session: None,
