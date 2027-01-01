@@ -1772,6 +1772,7 @@ fn the_recorded_calls_of_a_native_tool_replay_with_one_native_dispatch_each() {
     );
     harness.teardown();
 }
+
 const WORKER_ONLY_SERVER: &str = "fixture-probes";
 const WORKER_ONLY_TOOL: &str = "daemon_execution_probe";
 const MIXED_SERVER: &str = "gobby-agents";
@@ -1783,7 +1784,8 @@ fn production_ownership_harness() -> GatewayHarness {
     GatewayHarness::start_production(HarnessOptions {
         configure: Some(Box::new(|context| {
             crate::mcp_gw2_stdio::configure_proxy_hooks(context.home)?;
-            seed_recording_server(context)
+            seed_recording_server(context)?;
+            seed_recording_template(context)
         })),
         backend_script: Some(POLICY_PROBE_BOOTSTRAP),
         native_mount: false,
@@ -1806,7 +1808,10 @@ fn worker_owned_tools_are_called_with_native_external_enabled() {
     let agent = harness.agent_session(SEED_PROJECT_ID);
     let before = mark(&harness);
     let external_calls = harness.recorded_calls().len();
-    assert_completed(&call_recording(&harness, &agent, "reply", "external control"), "external control");
+    assert_completed(
+        &call_recording(&harness, &agent, "reply", "external control"),
+        "external control",
+    );
     assert_eq!(harness.recorded_calls().len(), external_calls + 1);
     assert!(events(&harness, &before, "dispatch").is_empty());
     for (server, tool) in [
@@ -1822,14 +1827,33 @@ fn worker_owned_tools_are_called_with_native_external_enabled() {
         );
         assert_eq!(status, 200, "{server}:{tool} answered {reply}");
         assert_eq!(reply["success"], true, "{server}:{tool} answered {reply}");
-        assert!(reply["result"].to_string().contains("caller_bound"), "{reply}");
+        let result = &reply["result"];
+        let probe = result.get("structuredContent").cloned().or_else(|| {
+            result["content"][0]["text"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        });
+        assert_eq!(
+            probe.as_ref().map(|value| &value["caller_bound"]),
+            Some(&json!(true)),
+            "the worker saw the bound caller: {reply}"
+        );
         let hits = events(&harness, &before, "internal_call");
         assert_eq!(
-            hits.iter().filter(|hit| hit["server_name"] == server && hit["tool_name"] == tool).count(),
+            hits.iter()
+                .filter(|hit| hit["server_name"] == server && hit["tool_name"] == tool)
+                .count(),
             1,
             "expected one worker dispatch for {server}:{tool}: {hits:?}"
         );
     }
+    let (_, unknown) = post(
+        &harness,
+        CALL_PATH,
+        &agent.headers(),
+        &json!({"server_name": "fixture-unknown", "tool_name": WORKER_ONLY_TOOL, "arguments": {}}),
+    );
+    assert_eq!(unknown["error_code"], "SERVER_NOT_FOUND", "{unknown}");
     harness.teardown();
 }
 
