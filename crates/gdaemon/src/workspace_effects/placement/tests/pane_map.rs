@@ -33,23 +33,6 @@ async fn desk_with_held_map(home: &Path) -> Result<(Desk, File)> {
     Ok((desk, held))
 }
 
-/// Every workspace, tab and pane row.
-async fn rows(desk: &Desk) -> Result<String> {
-    Ok(desk
-        .fixture
-        .pool
-        .get()
-        .await?
-        .query_one(
-            "SELECT (SELECT jsonb_agg(to_jsonb(w) ORDER BY w.id) FROM workspaces w)::text
-                 || (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM workspace_tabs t)::text
-                 || (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM workspace_panes p)::text",
-            &[],
-        )
-        .await?
-        .get(0))
-}
-
 #[tokio::test]
 async fn a_layout_change_waits_for_the_local_pane_map() -> Result<()> {
     let home = tempfile::tempdir()?;
@@ -95,7 +78,7 @@ async fn a_held_local_pane_map_refuses_every_layout_change() -> Result<()> {
         .await?;
     let before = rows(&desk).await?;
 
-    let (moved_tab, balanced, moved_pane, swapped, reordered, resized) = tokio::join!(
+    let (moved_tab, balanced, moved_pane, swapped, reordered, resized, closed) = tokio::join!(
         desk.tool(
             "move_tab",
             json!({"tab": TAB, "workspace": SECOND, "position": 0})
@@ -108,8 +91,17 @@ async fn a_held_local_pane_map_refuses_every_layout_change() -> Result<()> {
             json!({"workspace": WORKSPACE, "order": [OTHER_TAB, SIDE_TAB, TAB]})
         ),
         desk.socket("pane.resize", json!({"pane": LEFT, "ratio": 0.25})),
+        async {
+            tokio::join!(
+                desk.tool("close_workspace", json!({"workspace": WORKSPACE})),
+                desk.tool("close_tab", json!({"tab": TAB})),
+                desk.tool("close_pane", json!({"pane": LEFT})),
+            )
+        },
     );
-    for reply in [moved_tab, balanced, moved_pane, swapped] {
+    for reply in [
+        moved_tab, balanced, moved_pane, swapped, closed.0, closed.1, closed.2,
+    ] {
         assert_eq!(
             reply?,
             refusal("busy", "The local pane map is in use; retry")

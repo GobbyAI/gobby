@@ -7,6 +7,8 @@ use crate::workspace_effects::owners::CoexistingOwners;
 use super::*;
 
 pub(super) const PYTHON_PANE: Uuid = Uuid::from_u128(31);
+/// Reported in doubt only when asked for alone, so the doubt first shows at a kill.
+pub(super) const IN_DOUBT: Uuid = Uuid::from_u128(34);
 const DEAD_PANE: Uuid = Uuid::from_u128(32);
 const DEAD_TERMINAL: Uuid = Uuid::from_u128(33);
 
@@ -21,8 +23,12 @@ impl SpawnOwners for PythonReservation {
             .collect())
     }
 
-    async fn terminal_spawns_in_doubt(&self, _: &[Uuid]) -> Result<Vec<Uuid>, Uncertain> {
-        Ok(Vec::new())
+    async fn terminal_spawns_in_doubt(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, Uncertain> {
+        Ok(if ids == [IN_DOUBT] {
+            vec![IN_DOUBT]
+        } else {
+            Vec::new()
+        })
     }
 }
 

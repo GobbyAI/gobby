@@ -8,7 +8,7 @@ use gobby_core::admission::Caller;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::Extensions;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
-use gobby_terminals::ws::{TerminalHandle, TerminalLease};
+use gobby_terminals::ws::{TerminalEffects, TerminalHandle, TerminalLease};
 use gobby_terminals::{
     WorkspaceEventScope, WorkspaceMcp, WorkspaceOpService, WorkspaceOperation, WorkspaceOps,
     WorkspaceRead, WorkspaceReadStore, WorkspaceSubscription,
@@ -25,6 +25,8 @@ use crate::workspace_effects::composition::WorkspaceRoutes;
 use crate::workspace_effects::owners::CoexistingOwners;
 use crate::workspace_effects::read_service::ReadService;
 
+#[path = "closes.rs"]
+mod closes;
 #[cfg(unix)]
 #[path = "pane_map.rs"]
 mod pane_map;
@@ -76,7 +78,14 @@ impl Desk {
     }
 
     async fn with_broker(broker: impl FnOnce(&Arc<Pool>) -> BroadcastBroker) -> Result<Self> {
-        let fixture = Fixture::new().await?;
+        Self::with_host(Fixture::new().await?, Arc::new(NoHost), broker).await
+    }
+
+    async fn with_host(
+        fixture: Fixture,
+        host: Arc<dyn TerminalEffects>,
+        broker: impl FnOnce(&Arc<Pool>) -> BroadcastBroker,
+    ) -> Result<Self> {
         let split = json!({"kind": "split", "axis": "horizontal", "ratio": 0.5,
             "children": [leaf(LEFT), leaf(RIGHT)]});
         fixture
@@ -128,7 +137,7 @@ impl Desk {
         let pool = Arc::new(Fixture::connect(&fixture.db)?);
         let native = Arc::new(ready_owner()?);
         let terminal = Arc::new(TerminalHandle::default());
-        let lease = TerminalLease::new(Arc::new(NoHost));
+        let lease = TerminalLease::new(host);
         terminal.bind(lease.clone());
         let broker = broker(&pool);
         let mut extensions = Extensions::new();
@@ -283,6 +292,23 @@ fn event(kind: &str, workspace: Uuid, project: Option<Uuid>, rows: Value) -> Val
 
 fn refusal(code: &str, reason: impl Into<String>) -> Value {
     json!({"success": false, "code": code, "error": reason.into()})
+}
+
+/// Every workspace, tab and pane row.
+async fn rows(desk: &Desk) -> Result<String> {
+    Ok(desk
+        .fixture
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT (SELECT jsonb_agg(to_jsonb(w) ORDER BY w.id) FROM workspaces w)::text
+                 || (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM workspace_tabs t)::text
+                 || (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM workspace_panes p)::text",
+            &[],
+        )
+        .await?
+        .get(0))
 }
 
 fn ids(rows: &Value) -> Vec<&str> {
