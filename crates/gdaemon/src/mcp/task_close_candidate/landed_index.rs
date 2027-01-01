@@ -18,10 +18,43 @@ const MAX_PATH_BYTES: usize = 64 * 1024;
 /// The owner that re-indexes landed paths: the native edit trigger when serve runs one, else
 /// the Python worker.
 pub(super) fn bind<C: WorkerChannel + Send + 'static>(
-    _trigger: Option<Arc<EditTrigger>>,
+    trigger: Option<Arc<EditTrigger>>,
     worker: WorkerOps<C>,
 ) -> Arc<dyn LandedIndex> {
-    Arc::new(WorkerLandedIndex(worker))
+    match trigger {
+        Some(trigger) => Arc::new(NativeLandedIndex(trigger)),
+        None => Arc::new(WorkerLandedIndex(worker)),
+    }
+}
+
+struct NativeLandedIndex(Arc<EditTrigger>);
+
+impl LandedIndex for NativeLandedIndex {
+    fn refresh<'a>(&'a self, landed: LandedPaths<'a>) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let trigger = Arc::clone(&self.0);
+            let checkout = landed.checkout.to_owned();
+            let paths = landed.paths.clone();
+            // The trigger resolves every path on disk.
+            let queued = tokio::task::spawn_blocking(move || {
+                for path in &paths {
+                    trigger.notify_file_changed(&checkout, Path::new(path));
+                }
+            })
+            .await;
+            if queued.is_err() {
+                warn_incomplete(&landed);
+            }
+        })
+    }
+}
+
+fn warn_incomplete(landed: &LandedPaths<'_>) {
+    tracing::warn!(
+        target: "gobby.tasks",
+        commit = %landed.commit,
+        "Index refresh incomplete after landing"
+    );
 }
 
 struct WorkerLandedIndex<C>(WorkerOps<C>);
@@ -30,11 +63,7 @@ impl<C: WorkerChannel + Send + 'static> LandedIndex for WorkerLandedIndex<C> {
     fn refresh<'a>(&'a self, landed: LandedPaths<'a>) -> BoxFut<'a, ()> {
         Box::pin(async move {
             if !self.queue_batches(&landed).await {
-                tracing::warn!(
-                    target: "gobby.tasks",
-                    commit = %landed.commit,
-                    "Index refresh incomplete after landing"
-                );
+                warn_incomplete(&landed);
             }
         })
     }

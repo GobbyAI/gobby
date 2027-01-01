@@ -3011,6 +3011,7 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 <!-- gport:kept debt:SEAM-CALLERS -->
 - Python's descriptor helpers for files under the files home are unsafe at src/gobby/paths.py:152-407 and src/gobby/servers/chat_attachment_files.py:150-165: they leak descriptors on a refused path component, leave the temp file behind on a write failure, raise a raw FileNotFoundError after a post-rename fsync failure, unlink unconditionally, and accept FIFOs and hard links on attachment reads. The Rust port must use gcore `files_home` (b66f98f529), which refuses each of these: no descriptor leak on refusal, no partial file, `Durability::Uncertain` after a post-rename fsync failure, a conditional unlink through a private capture directory, and regular single-link files only.
 - Python's browser confinement checks request selectors only, never the addressed object, wrongly at src/gobby/servers/middleware/auth.py:117-151 (#24910). The Rust port must fail closed per route: a family declares `browser_scope`, and object routes go through `scoped_get` and `scoped_list` (f4150ef7ac, 3dacafde87). A family that would refuse a confined caller where Python serves one takes that to the port session first (operator, 2026-11-23: no silent feature cuts).
+- Deliberate difference for a confined browser caller on `GET /api/sessions/usage` (#27746): without `project_id`, Python counts every project and native counts the caller's verified project. API-key and unconfined callers get Python's answer (approved 2027-01-01 by the coordinator in message 203e62c8 and the security reader in fcf1fef1).
 - Python's body selector scan for a confined caller passes no session id and reads the body without a bound, wrongly at src/gobby/servers/middleware/auth.py:135 and :148. The Rust port must check session keys too and bound the read; native confinement buffers at most 2 MiB and refuses a larger or unreadable body with 403 "Browser body refused" (8a8d9185c3).
 - Python's cron executor resets the daemon-execution flag before a pipeline's background task is created, wrongly at src/gobby/scheduler/executor.py:212 and :226. The Rust port must not copy the reset; native `Caller::DaemonOwned` scope follows what the corpus records. A note for GW-2 and CRON.
 <!-- gport:end debt:SEAM-CALLERS -->
@@ -3300,6 +3301,11 @@ after the cut. The task-detail case reuses the existing browser recording.
   [shadow waiver manifest](../../tests/contracts/fixtures/b0_read/parity-waivers.json)
   in the differential test. The
   [live waiver manifest](../contracts/parity-waivers.json) names the four case files.
+- The same rule holds for three Sessions reads (#27746): native detail, changes and
+  file diff answer a confined browser caller 404 for a session of another project,
+  where Python serves it. API-key and unconfined callers get Python's answer
+  (approved 2027-01-01 by the coordinator in message 203e62c8 and the security
+  reader in fcf1fef1).
 - An attestation record answers its stored `created_at` text, where Python parses
   the body and writes UTC as `Z`. Only a hand-written body that stores `+00:00`
   differs: every writer stores `TaskAttestation.model_dump_json()`, which writes
