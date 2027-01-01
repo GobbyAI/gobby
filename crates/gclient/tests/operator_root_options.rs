@@ -38,6 +38,8 @@ impl Gobby {
             .env("HOME", self.home.path())
             .env("GOBBY_HOME", self.home.path().join("state"))
             .env("GOBBY_NATIVE_BIN_DIR", self.home.path().join("bin"))
+            // Without a terminal the workspace takes its size from this terminal type.
+            .env("TERM", "xterm-256color")
             .envs(extra.iter().copied())
             .output()
             .expect("run the client");
