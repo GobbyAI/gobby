@@ -257,6 +257,7 @@ pub async fn bind(
         connections,
         lookup,
         turns,
+        None,
         extensions,
         super::store::DEFAULT_WRITE_TIMEOUT,
     )
@@ -268,6 +269,7 @@ pub(super) async fn bind_within(
     connections: Arc<dyn ConnectionFrames>,
     lookup: Option<Arc<dyn ConversationLookup>>,
     turns: Arc<dyn TurnReducer>,
+    questions: Option<Arc<TelegramQuestionController>>,
     extensions: &mut Extensions,
     write_timeout: std::time::Duration,
 ) -> Result<Option<Bound>, StartupExpiryFailed> {
@@ -284,8 +286,12 @@ pub(super) async fn bind_within(
         })?;
     extensions.insert_shared(Arc::clone(&store));
     let frames = PendingToolFrames::new(connections, Some(lookup));
+    let mut interactions = NativeInteractions::new(store, frames);
+    if let Some(questions) = questions {
+        interactions = interactions.with_questions(questions);
+    }
     Ok(Some(Bound {
-        interactions: Arc::new(NativeInteractions::new(store, frames)),
+        interactions: Arc::new(interactions),
         expired,
     }))
 }

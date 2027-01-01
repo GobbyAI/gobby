@@ -7,19 +7,19 @@ pub(super) fn run(caller: Caller) -> i32 {
         logging::raw_stderr("Error: SRT installation requires a local operator.");
         return 1;
     }
-    match restage() {
+    match install() {
         Ok(()) => 0,
         Err(error) => {
-            logging::raw_stderr(&format!("Error: SRT install verification failed: {error}"));
+            logging::raw_stderr(&format!("Error: SRT installation failed: {error}"));
             1
         }
     }
 }
 
-fn restage() -> anyhow::Result<()> {
+fn install() -> anyhow::Result<()> {
     let home = gobby_core::gobby_home()?;
     #[cfg(unix)]
-    runtime::restage_srt_installation(&home)?;
+    runtime::install_srt(&home)?;
     #[cfg(not(unix))]
     runtime::verify_srt_installation(&home)?;
     Ok(())

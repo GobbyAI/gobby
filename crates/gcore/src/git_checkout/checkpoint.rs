@@ -6,7 +6,20 @@ use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
-use super::{Checkout, HeldCheckoutGit, REF_TIMEOUT, STATUS_TIMEOUT, Unavailable, success};
+use super::{
+    Checkout, CheckoutIdentity, HeldCheckoutGit, REF_TIMEOUT, STATUS_TIMEOUT, Unavailable, success,
+};
+
+mod object_import;
+mod refs;
+mod terminal_branch;
+mod terminal_index;
+mod terminal_recovery;
+
+pub use refs::{CheckpointRef, CheckpointRefError};
+pub use terminal_branch::{TerminalBranchError, TerminalBranchUpdate};
+pub use terminal_index::{TerminalIndexError, TerminalIndexOriginal, TerminalIndexReceipt};
+pub use terminal_recovery::{TerminalRecoveryPlan, TerminalRecoveryPreparation};
 
 const STATUS_CAP: u64 = 16 * 1024 * 1024;
 const OBJECT_ID_CAP: u64 = 4 * 1024;
@@ -20,13 +33,63 @@ impl CheckpointTree {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointCommit(String);
 
 impl CheckpointCommit {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+#[derive(Debug)]
+pub struct ImportedCheckpointObjects {
+    checkpoint: CheckpointCommit,
+    inserted: usize,
+    verified_existing: usize,
+    checkout: CheckoutIdentity,
+    object_directory: fs::File,
+    objects: Vec<object_import::ObjectWitness>,
+}
+
+impl ImportedCheckpointObjects {
+    pub fn checkpoint(&self) -> &CheckpointCommit {
+        &self.checkpoint
+    }
+
+    pub fn inserted(&self) -> usize {
+        self.inserted
+    }
+
+    pub fn verified_existing(&self) -> usize {
+        self.verified_existing
+    }
+
+    /// Recheck custody before using this receipt for a later, authorized ref operation.
+    pub fn still_names_store(&self, held: &HeldCheckoutGit) -> bool {
+        held.identity() == &self.checkout
+            && held.open_object_directory().is_ok_and(|current| {
+                object_import::same_directory(&current, &self.object_directory)
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn resample_fixture_witnesses(&mut self) -> std::io::Result<()> {
+        object_import::resample_fixture_witnesses(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectImportFailure {
+    Unavailable,
+    Collision,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("checkpoint object import stopped after {inserted} insertions ({failure:?})")]
+pub struct ObjectImportError {
+    pub inserted: usize,
+    pub failure: ObjectImportFailure,
 }
 
 /// A held checkout with an owned index, object store and ref snapshot.
@@ -176,6 +239,16 @@ impl CheckpointView {
             ],
         )
         .await
+    }
+
+    /// Import locally generated loose objects while the caller retains its checkout write hold.
+    /// This blocking operation must complete under that hold. It changes no refs or index.
+    pub fn import_loose_objects(
+        &mut self,
+        held: &HeldCheckoutGit,
+        checkpoint: &CheckpointCommit,
+    ) -> Result<ImportedCheckpointObjects, ObjectImportError> {
+        object_import::import(&self.checkout, held, checkpoint)
     }
 
     async fn commit_with_options(

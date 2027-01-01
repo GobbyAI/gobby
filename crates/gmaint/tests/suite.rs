@@ -28,6 +28,9 @@ mod hub_backup_stores;
 #[path = "hub_backup_verify.rs"]
 mod hub_backup_verify;
 
+#[path = "managed_falkordb.rs"]
+mod managed_falkordb;
+
 #[path = "managed_services.rs"]
 mod managed_services;
 

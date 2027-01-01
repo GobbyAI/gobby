@@ -5024,9 +5024,10 @@ async fn task_bindings_dispatch_on_boundary_events() {
 // observer kind over a scripted store and return its result, the store after it, and the
 // store calls.
 
-const TASK_BINDING_KEYS: [&str; 5] = [
+const TASK_BINDING_KEYS: [&str; 6] = [
     "task_tool_bindings",
     "task_tool_turn",
+    "task_tool_checkout_maps",
     "git_operation_ownership",
     "claimed_shell_snapshots",
     "worktree_shell_calls",

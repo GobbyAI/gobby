@@ -1,0 +1,121 @@
+{
+  "transcript": {
+    "source": "claude",
+    "external_id": "fixture-run",
+    "transcript_path": "/node/home/.claude/projects/fixture/run.jsonl"
+  },
+  "assistant_record": {
+    "type": "assistant",
+    "timestamp": "2026-08-27T12:00:00+00:00",
+    "message": {
+      "id": "fixture-reply",
+      "role": "assistant",
+      "model": "fixture-model",
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 4
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "fixture response"
+        },
+        {
+          "type": "tool_use",
+          "id": "fixture-call",
+          "name": "fixture_tool",
+          "input": {
+            "path": "example.txt"
+          }
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "command": "transcript.read",
+      "query": {
+        "offset": 0,
+        "length": 32
+      },
+      "result": {
+        "transcript_bytes_b64": "e30K",
+        "next_offset": 3,
+        "eof": true
+      }
+    },
+    {
+      "command": "transcript.window",
+      "query": {
+        "order": "tail",
+        "offset": 0,
+        "limit": 20,
+        "max_span": null
+      }
+    },
+    {
+      "command": "transcript.search",
+      "query": {
+        "query": "fixture",
+        "limit": 5,
+        "full_content": false,
+        "group_start": 2,
+        "group_budget": 20
+      },
+      "result": {
+        "groups_scanned": 20,
+        "resume_group": 22
+      }
+    },
+    {
+      "command": "transcript.status",
+      "query": {},
+      "result": {
+        "transcript_status": {
+          "live_exists": true,
+          "archive_exists": true,
+          "raw_record_count": 1,
+          "parsed_message_count": 1,
+          "detected_source": "claude",
+          "parse_failed": false,
+          "compressed_size": 42,
+          "archive_path": "/node/home/.gobby/session_transcripts/fixture-run.jsonl.gz"
+        }
+      }
+    },
+    {
+      "command": "transcript.restore",
+      "query": {},
+      "result": {
+        "restored_bytes": 3
+      }
+    },
+    {
+      "command": "transcript.compact_boundary",
+      "query": {
+        "source": "codex",
+        "transcript_path": "/node/home/.codex/sessions/rollout-fixture.jsonl",
+        "since": "2026-08-27T11:59:00+00:00",
+        "deadline": "2026-08-27T12:01:00+00:00"
+      },
+      "result": {
+        "compact_boundary": true
+      }
+    },
+    {
+      "command": "transcript.process",
+      "query": {
+        "offset": 0,
+        "timeout_ms": 5000
+      },
+      "invalid_timeouts_ms": [0, 30001],
+      "result": {
+        "transcript_page": {
+          "next_offset": 3,
+          "eof": true,
+          "source_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    }
+  ]
+}

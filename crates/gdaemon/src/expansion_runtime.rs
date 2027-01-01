@@ -246,10 +246,20 @@ impl ExpansionRuntime {
             None
         };
 
-        // Apply and prepared recovery can lock the run and parent. The stale sweep is
-        // a separate transaction so admission never holds both locks.
-        let stale =
-            expansion_runs::cleanup_stale_runs(&self.pool, STALE_MINUTES, Some(parent)).await?;
+        // The sweep locks the parent and then its runs, the order apply uses. It commits before
+        // admission, so that its failures are delivered even when the start is refused later.
+        let stale = self
+            .pool
+            .fenced_transaction(None, async |tx| {
+                store::task_project(tx, parent, true)
+                    .await?
+                    .filter(|locked_project| *locked_project == project)
+                    .ok_or(ExpansionRuntimeError::TaskNotFound)?;
+                Ok::<_, ExpansionRuntimeError>(
+                    expansion_runs::cleanup_stale_runs_in(tx, STALE_MINUTES, Some(parent)).await?,
+                )
+            })
+            .await?;
         for run in stale {
             self.settle(&run).await;
         }
@@ -406,6 +416,8 @@ impl ExpansionRuntime {
     }
 
     async fn cancel_admitted(&self, id: Uuid) -> Result<ExpansionRun, ExpansionRuntimeError> {
+        // The transaction of this call's cancellation, kept in case the commit reply is lost.
+        let mut written = None;
         let result = self
             .pool
             .fenced_transaction(None, async |tx| {
@@ -416,7 +428,7 @@ impl ExpansionRuntime {
                     return Ok((run, false));
                 }
                 let notify = run.completion().is_none();
-                let cancelled = tx
+                let cancelled: ExpansionRun = tx
                     .query_opt_as(
                         "UPDATE expansion_runs SET status = 'cancelled',
                                 error = 'Expansion run cancelled by user',
@@ -426,6 +438,7 @@ impl ExpansionRuntime {
                     )
                     .await?
                     .ok_or(ExpansionRuntimeError::RunNotFound)?;
+                written = Some((store::transaction_id(tx).await?, notify));
                 Ok::<_, ExpansionRuntimeError>((cancelled, notify))
             })
             .await;
@@ -437,7 +450,15 @@ impl ExpansionRuntime {
                 if !run.status.is_terminal() {
                     return Err(ExpansionRuntimeError::OutcomeUnknown);
                 }
-                (run, false)
+                // If this call's own transaction committed, its delivery is still owed. Any other
+                // ending belongs to the writer that stored it.
+                let notify = match &written {
+                    Some((transaction, true)) if run.status == ExpansionStatus::Cancelled => {
+                        store::committed(&self.pool, transaction).await?
+                    }
+                    _ => false,
+                };
+                (run, notify)
             }
             other => other?,
         };

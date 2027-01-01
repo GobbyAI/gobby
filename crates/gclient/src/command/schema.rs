@@ -35,7 +35,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
             &arguments,
             &context,
             || gobby_core::activation::refusal("schema apply", false),
-            capture_native,
+            |path, args| capture_native(path, context.config_path.as_deref(), args),
         )
     })
     .await
@@ -153,6 +153,7 @@ mod tests {
         fs::write(&executable, b"test gdaemon")?;
         fs::set_permissions(&executable, Permissions::from_mode(0o700))?;
         let context = OperatorContext {
+            config_path: None,
             cwd: home.path().to_owned(),
             gobby_home: home.path().to_owned(),
             bin_dir,

@@ -86,16 +86,18 @@ async fn binds_the_dream_jobs_as_one_memory_cohort() -> Result<()> {
     let home = tempfile::tempdir()?;
     let fence = WriteFence::new(TOKEN, 1);
     let family = family(home.path(), LAZY_URL, &fence)?;
-    let native = registry(&family, LAZY_URL, &fence, true, Some(RouteBackend::Native));
-    assert_eq!(
-        job_slots(&native)?,
-        [
-            (PURGE.to_owned(), true),
-            (PRUNE.to_owned(), true),
-            (PROMPTS.to_owned(), false)
-        ],
-        "only the native dream jobs replace their Python slots, in existing order",
-    );
+    for backend in [None, Some(RouteBackend::Native)] {
+        let native = registry(&family, LAZY_URL, &fence, true, backend);
+        assert_eq!(
+            job_slots(&native)?,
+            [
+                (PURGE.to_owned(), true),
+                (PRUNE.to_owned(), true),
+                (PROMPTS.to_owned(), false)
+            ],
+            "only the native dream jobs replace their Python slots, override={backend:?}",
+        );
+    }
 
     let routes = BTreeMap::from([("memory".to_owned(), RouteBackend::Native)]);
     let owners = OwnerSnapshot::resolve(OWNER_TABLE, &activation_plan(FAMILIES, &routes), &family)?;
@@ -130,12 +132,11 @@ async fn binds_the_dream_jobs_as_one_memory_cohort() -> Result<()> {
 }
 
 #[tokio::test]
-async fn code_defaults_proxy_compare_and_node_keep_all_three_worker_slots() -> Result<()> {
+async fn proxy_compare_and_node_keep_all_three_worker_slots() -> Result<()> {
     let home = tempfile::tempdir()?;
     let fence = WriteFence::new(TOKEN, 1);
     let family = family(home.path(), LAZY_URL, &fence)?;
     for (hub, backend) in [
-        (true, None),
         (true, Some(RouteBackend::Proxy)),
         (true, Some(RouteBackend::Compare)),
         (false, Some(RouteBackend::Native)),

@@ -59,7 +59,7 @@ pub struct PostgresRotation<'a> {
 impl PostgresRotation<'_> {
     pub async fn run(&self, cancel: &CancelSignal) -> Result<(), RotationError> {
         local_bootstrap(self.home)?;
-        let path = self.home.join("bootstrap.yaml");
+        let path = gobby_core::bootstrap::runtime_bootstrap_path(self.home);
         let _services = lock::acquire(
             self.home,
             "rotate PostgreSQL credentials",
@@ -263,7 +263,7 @@ fn read(path: &Path) -> Result<Mapping, RotationError> {
 
 /// Refuses a home without a bootstrap file, and one whose hub is on another machine.
 fn local_bootstrap(home: &Path) -> Result<(), RotationError> {
-    let path = home.join("bootstrap.yaml");
+    let path = gobby_core::bootstrap::runtime_bootstrap_path(home);
     let data = read(&path)?;
     if data.is_empty() {
         return failed(format!(

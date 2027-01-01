@@ -111,6 +111,7 @@ fn start(db: &Fixture, turns: &Arc<RecordingTurns>) -> Arc<WebChatStart> {
         Connections::new(false),
         Some(Bindings::new()),
         turns.clone(),
+        None,
     )
 }
 
@@ -356,6 +357,7 @@ async fn serial_db_unconfigured_startup_binds_nothing_and_slot_succeeds() -> Res
         Connections::new(false),
         None,
         turns.clone(),
+        None,
     );
     let harness = Harness::new(registered(&start)?);
     let reached = harness.attempt().await?;

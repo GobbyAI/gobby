@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use gobby_core::local_token::{read_api_key, read_api_key_for};
+use gobby_core::local_token::{read_api_key, read_api_key_for_bootstrap};
 use gobby_terminal::protocol::{
     read_message_async, write_message_async, ClientMessage, FramingError, RenderEncoding,
     ServerMessage, MAX_FRAME_SIZE, PROTOCOL_VERSION,
@@ -265,16 +265,17 @@ impl UnixSocketFrameSource {
         Ok(source)
     }
 
-    pub async fn from_gobby_home(
-        home: &Path,
+    /// Connects with the API key of this bootstrap file.
+    pub async fn from_bootstrap(
+        path: &Path,
         locator: &AttachLocator,
         cols: u16,
         rows: u16,
     ) -> Result<Self, FrameError> {
-        let home = home.to_path_buf();
+        let path = path.to_path_buf();
         let token = timeout(
             CONNECT_TIMEOUT,
-            tokio::task::spawn_blocking(move || read_api_key_for(&home)),
+            tokio::task::spawn_blocking(move || read_api_key_for_bootstrap(&path)),
         )
         .await
         .map_err(|_| FrameError::Io("local token read timed out".into()))?

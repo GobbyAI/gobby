@@ -2,6 +2,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use gobby_core::admission::Caller;
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class};
+use gobby_core::mcp::ToolCaller;
 use gobby_core::postgres_pool::Pool;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -9,7 +10,7 @@ use tokio_postgres::Client;
 use uuid::Uuid;
 
 use crate::admission::ManualAdmission;
-use crate::family::ManualRunner;
+use crate::family::{CRON, ManualRunner};
 use crate::http_output::{self, CaptureState, ReadSpec};
 use crate::jobs::{JobPatch, JobQuery, Jobs};
 use crate::model::{ActionType, CronJob, CronRun};
@@ -46,57 +47,76 @@ pub async fn call_with_runtime(
     arguments: &Value,
     runtime: Runtime<'_>,
 ) -> Result<Value, DomainError> {
-    dispatch(db, project, caller, tool, arguments, runtime)
+    let restricted = restricted_caller(project, caller)?;
+    dispatch(db, project, restricted, tool, arguments, runtime).await
+}
+
+/// Use the live Cron family's services for a call admitted by the daemon's tool gateway.
+pub async fn call_admitted(
+    project: Uuid,
+    caller: &ToolCaller,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Value, DomainError> {
+    let restricted = match caller {
+        ToolCaller::Session { project_id, .. } | ToolCaller::Agent { project_id, .. } => {
+            check_project(project, project_id)?;
+            true
+        }
+        ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. } | ToolCaller::DaemonOwned { .. } => {
+            false
+        }
+    };
+    let db = CRON
+        .pool()
+        .ok_or_else(|| DomainError::new(Class::Unavailable, "Cron service is not available"))?;
+    dispatch(
+        db,
+        project,
+        restricted,
+        tool,
+        arguments,
+        Runtime {
+            manual: CRON.manual(),
+            files: CRON.files(),
+        },
+    )
+    .await
+}
+
+async fn dispatch(
+    db: &Pool,
+    project: Uuid,
+    agent: bool,
+    tool: &str,
+    arguments: &Value,
+    runtime: Runtime<'_>,
+) -> Result<Value, DomainError> {
+    dispatch_tool(db, project, agent, tool, arguments, runtime)
         .await
         .map_err(|error| {
             if crate::write::is_stale(&error) {
                 DomainError::new(Class::Unavailable, error.message())
                     .with_detail(json!({"code": crate::write::SCHEDULER_UNAVAILABLE}))
+            } else if tool == "run_cron_job"
+                && error.class() == Class::Unavailable
+                && error.detail().is_none()
+            {
+                error.with_detail(json!({"code": crate::write::SCHEDULER_UNAVAILABLE}))
             } else {
                 error
             }
         })
 }
 
-async fn dispatch(
+async fn dispatch_tool(
     db: &Pool,
     project: Uuid,
-    caller: &Caller,
+    agent: bool,
     tool: &str,
     arguments: &Value,
     runtime: Runtime<'_>,
 ) -> Result<Value, DomainError> {
-    let agent = match effective_caller(caller) {
-        Caller::BrowserConfined(_) => {
-            return Err(DomainError::new(
-                Class::Forbidden,
-                "Confined browser credentials cannot use Cron tools",
-            ));
-        }
-        Caller::Agent(claims) => {
-            if Uuid::parse_str(&claims.project_id).ok() != Some(project) {
-                return Err(DomainError::new(Class::Missing, "Project not found"));
-            }
-            true
-        }
-        Caller::AgentRenewal(_) => {
-            return Err(
-                DomainError::new(Class::Forbidden, "Agent credential expired")
-                    .with_detail(json!({"code": "capability_expired"})),
-            );
-        }
-        Caller::RuntimeGrant(_) => {
-            return Err(
-                DomainError::new(Class::Forbidden, "Runtime grant cannot use Cron tools")
-                    .with_detail(json!({"code": "route_not_permitted"})),
-            );
-        }
-        Caller::ApiKey { .. }
-        | Caller::BreakGlass
-        | Caller::Browser { .. }
-        | Caller::Internal { .. }
-        | Caller::DaemonOwned { .. } => false,
-    };
     let args = arguments
         .as_object()
         .ok_or_else(|| DomainError::new(Class::Validation, "Invalid cron arguments"))?;
@@ -162,7 +182,7 @@ async fn dispatch(
         "update_cron_job" => {
             let id = job_id(args)?;
             let mut fields = args.clone();
-            fields.remove("job_id");
+            fields.retain(|field, value| field != "job_id" && !value.is_null());
             if fields
                 .get("action_type")
                 .is_some_and(|value| value == "handler")
@@ -211,24 +231,33 @@ async fn dispatch(
                 .await?
             {
                 ManualAdmission::Admitted(claim) => claim.run,
-                ManualAdmission::Missing => return Err(job_missing()),
+                ManualAdmission::Missing => {
+                    return Err(DomainError::new(
+                        Class::Missing,
+                        format!("Cron job not found: {id}"),
+                    )
+                    .with_detail(json!({"code": "cron_job_not_found"})));
+                }
                 ManualAdmission::Active => {
                     return Err(DomainError::new(
                         Class::Conflict,
-                        "Cron job already has an active run",
-                    ));
+                        format!("Cron job already has an active run: {id}"),
+                    )
+                    .with_detail(json!({"code": "cron_job_already_running"})));
                 }
-                ManualAdmission::AtCapacity { .. } => {
+                ManualAdmission::AtCapacity { running, maximum } => {
                     return Err(DomainError::new(
                         Class::Capacity,
-                        "Too many concurrent cron jobs",
-                    ));
+                        format!("Cron scheduler is at max concurrency ({running}/{maximum})"),
+                    )
+                    .with_detail(json!({"code": "cron_max_concurrent_jobs"})));
                 }
-                ManualAdmission::Retired { .. } => {
+                ManualAdmission::Retired { name } => {
                     return Err(DomainError::new(
                         Class::Forbidden,
-                        "Cron job targets retired automation",
-                    ));
+                        format!("Cron job '{name}' targets retired automation"),
+                    )
+                    .with_detail(json!({"code": "cron_job_retired"})));
                 }
             };
             Ok(json!({"success": true, "run": run}))
@@ -240,7 +269,7 @@ async fn dispatch(
                 &client,
                 project,
                 job_id(args)?,
-                optional(args, "limit")?,
+                Some(optional(args, "limit")?.unwrap_or(20)),
                 cursor.as_deref(),
             )
             .await?;
@@ -262,24 +291,45 @@ async fn dispatch(
     }
 }
 
-fn effective_caller(caller: &Caller) -> &Caller {
+fn restricted_caller(project: Uuid, caller: &Caller) -> Result<bool, DomainError> {
     match caller {
         Caller::Internal {
             on_behalf: Some(caller),
             ..
-        } => effective_caller(caller),
+        } => restricted_caller(project, caller),
+        Caller::BrowserConfined(_) => Err(DomainError::new(
+            Class::Forbidden,
+            "Confined browser credentials cannot use Cron tools",
+        )),
+        Caller::Agent(claims) => {
+            check_project(project, &claims.project_id)?;
+            Ok(true)
+        }
+        Caller::AgentRenewal(_) => Err(DomainError::new(
+            Class::Forbidden,
+            "Agent credential expired",
+        )
+        .with_detail(json!({"code": "capability_expired"}))),
+        Caller::RuntimeGrant(_) => Err(DomainError::new(
+            Class::Forbidden,
+            "Runtime grant cannot use Cron tools",
+        )
+        .with_detail(json!({"code": "route_not_permitted"}))),
         Caller::ApiKey { .. }
         | Caller::BreakGlass
         | Caller::Browser { .. }
-        | Caller::BrowserConfined(_)
-        | Caller::Agent(_)
-        | Caller::AgentRenewal(_)
-        | Caller::RuntimeGrant(_)
         | Caller::Internal {
             on_behalf: None, ..
         }
-        | Caller::DaemonOwned { .. } => caller,
+        | Caller::DaemonOwned { .. } => Ok(false),
     }
+}
+
+fn check_project(project: Uuid, requested: &str) -> Result<(), DomainError> {
+    if Uuid::parse_str(requested).ok() != Some(project) {
+        return Err(DomainError::new(Class::Missing, "Project not found"));
+    }
+    Ok(())
 }
 
 fn optional<T: DeserializeOwned>(

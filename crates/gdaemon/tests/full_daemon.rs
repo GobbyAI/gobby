@@ -36,6 +36,10 @@ use tokio_tungstenite::{
 use super::common::rust_serve;
 
 #[cfg(unix)]
+#[path = "full_daemon/archive_client.rs"]
+mod archive_client;
+
+#[cfg(unix)]
 #[path = "full_daemon/codex_window.rs"]
 mod codex_window;
 

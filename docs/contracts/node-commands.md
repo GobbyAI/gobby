@@ -1,6 +1,6 @@
 # Node commands
 
-Version 5 of the hub-node command contract. Spawn and resume carry the trusted
+Version 7 of the hub-node command contract. Spawn and resume carry the trusted
 registered `project_name` separately from the internal `project_id`; agent workspace
 directories use the name. A missing or unsafe name refuses launch. The golden messages live in
 `crates/gdaemon/tests/fixtures/node_commands/corpus.json`. The Rust types in
@@ -14,7 +14,7 @@ gives as "or null" accepts an explicit `null` and fails when it is missing.
 Values are not coerced: a string never parses as a number, and a number never
 parses as a boolean.
 
-Both sides define `CONTRACT_VERSION` as 5: a Rust `pub const` and a Python
+Both sides define `CONTRACT_VERSION` as 7: a Rust `pub const` and a Python
 module constant. Every frame and every node body carries it as `v`; answers
 carry no `v`. A new command or field bumps `v`. Every handler and route
 refuses a `v` other than `CONTRACT_VERSION` with `unsupported_version`: a node
@@ -27,19 +27,19 @@ request rather than fail in the parser.
 Hub to node:
 
 ```json
-{"type":"command","v":5,"request_id":"<uuid>","command":"<name>","payload":{}}
+{"type":"command","v":7,"request_id":"<uuid>","command":"<name>","payload":{}}
 ```
 
 Node to hub, success:
 
 ```json
-{"type":"reply","v":5,"request_id":"<uuid>","ok":true,"result":{}}
+{"type":"reply","v":7,"request_id":"<uuid>","ok":true,"result":{}}
 ```
 
 Node to hub, or gdaemon when it must answer for the node:
 
 ```json
-{"type":"reply","v":5,"request_id":"<uuid>","ok":false,"error":{"code":"<code>","message":"<text>","stage":"none"}}
+{"type":"reply","v":7,"request_id":"<uuid>","ok":false,"error":{"code":"<code>","message":"<text>","stage":"none"}}
 ```
 
 A command frame's fields are `type` (`"command"`), `v`, `request_id`,
@@ -416,6 +416,66 @@ project marker or a nonempty unowned `current`, `workspace_stale` for a fence
 below the stored fence or equal to it from a different session, and
 `workspace_unavailable` for filesystem or containment refusals. An older node
 answers `unknown_command`, which the hub treats as a refused bind.
+
+## v6 checkout transport
+
+The existing `checkout.read` shape travels over the authenticated machine
+channel. The hub selects the machine from the admitted request and uses the
+registered checkout. `cwd` is a lookup operand. The connection owns its pending
+request IDs, and replacement discards its pending requests. A checkout reply
+must match the pending ID and carry the current version. It contains a typed
+checkout result or an error with `stage` set to `"none"`. The hub returns
+`invalid_reply` when a correlated reply fails those checks. Both peers cap a
+WebSocket message at 16 MiB, including JSON and base64 expansion. The existing
+8 MiB checkout content budget still applies.
+
+## v7 transcript commands
+
+The hub selects the session row and sends its `source`, `external_id`, and
+`transcript_path` to the owning node. The channel binds the request to that
+machine. Each command rejects unknown payload fields, including `machine_id`,
+and requires the current wire version when decoded as a typed command.
+An offline owner or a node on an older protocol produces the existing
+owner-unavailable response. Transcript commands remain dormant until the
+native owner route is active.
+
+| Command | Operation | Required reply key |
+| --- | --- | --- |
+| `transcript.read` | Read a byte range from `offset` for up to `length` bytes | `transcript_bytes_b64` |
+| `transcript.window` | Read a rendered page using `order`, `offset`, `limit`, and nullable `max_span` | `transcript_window` |
+| `transcript.search` | Search one transcript with `query`, `limit`, `full_content`, `group_start`, and `group_budget` | `transcript_matches` |
+| `transcript.status` | Inspect the recorded transcript and its archive | `transcript_status` |
+| `transcript.restore` | Restore the archived transcript on its node | `restored_bytes` |
+| `transcript.compact_boundary` | Detect a Codex compaction between `since` and `deadline` | `compact_boundary` |
+| `transcript.process` | Parse a transcript page from `offset` within `timeout_ms` | `transcript_page` |
+
+The search reply includes `groups_scanned` and a `resume_group` that is null
+when the session is exhausted. `groups_scanned` accounts for whole rendered
+windows against the request's remaining budget. The search match's session
+label is node-local. The hub supplies the selected row's session ID in public
+matches and builds the opaque cursor from that ID and the resume group.
+
+The status reply returns `live_exists`, `archive_exists`, `raw_record_count`,
+`parsed_message_count`, nullable `detected_source`, `parse_failed`, and the
+archive's `compressed_size` and `archive_path`. Both archive fields are null
+when the archive is absent. The hub combines these facts with its selected
+session. HTTP uses the full status projection and MCP uses the archive facts.
+
+The processing page carries `next_offset`, `eof`, `source_hash`, message
+statistics, token events, and unmodeled observations. The request requires a
+`timeout_ms` from 1 to 30,000 inclusive, measured per page. At the deadline,
+the node ends the page at the last complete record if it made progress.
+When it made no progress, the node returns a timeout error. The hub binds the
+page to the pending request and selected row. When the source hash changes
+between pages, the hub discards the partial result and starts again from offset zero.
+The node keeps its local transcript cache and archive. The hub owns shared
+rows and supplies session and project IDs when it persists results.
+
+The reply budget is 8 MiB. Byte ranges and processing pages fit that budget,
+including the reply encoding. A reply that cannot fit uses `result_too_large`.
+Channel failures retain their existing codes and stages. A transport refusal,
+timeout, unavailable owner, or stale reply leaves processing pending. Only
+an actual provider file or parse failure consumes a processing retry.
 
 ## Node bodies
 

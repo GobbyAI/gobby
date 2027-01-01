@@ -277,6 +277,8 @@ impl Call<'_> {
         // A Native entry passes its own policy; any other passes the Proxy backend's
         // resolving policy, and relays whole when no Proxy backend is bound.
         let native = matches!(selected, Dispatch::Native(_));
+        let worker_tool =
+            self.native_ticket.is_some() && self.tools.has_worker_tool(&read.server, &read.tool);
         let external = (!direct)
             .then(|| self.tools.external_for(&read.server))
             .flatten();
@@ -297,7 +299,7 @@ impl Call<'_> {
             }
             // A closed tool is never relayed, through the Proxy backend either.
             Dispatch::Proxy
-                if self.native_ticket.is_none()
+                if (self.native_ticket.is_none() || worker_tool)
                     && !direct
                     && !variable_doors::closed_tools(self.tools.table())
                         .iter()
@@ -450,7 +452,7 @@ impl Call<'_> {
         let proxy = self
             .tools
             .proxy()
-            .filter(|_| self.native_ticket.is_none() && !direct);
+            .filter(|_| (self.native_ticket.is_none() || worker_tool) && !direct);
         let routed = if pass_runs {
             policy_route(
                 self.tools.table(),
@@ -464,6 +466,13 @@ impl Call<'_> {
             Ok((call, Target::Native))
         };
         let (call, target) = match routed {
+            Ok((call, Target::Proxy))
+                if worker_tool && !self.tools.has_worker_tool(&call.server, &call.tool) =>
+            {
+                return failure(
+                    "Policy rewrote the call outside the serving worker registry".into(),
+                );
+            }
             Ok(decided) => decided,
             Err(payload) => {
                 // An invalid-call answer's lease derives from the policy's reply, so it is

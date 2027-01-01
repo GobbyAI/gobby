@@ -22,14 +22,20 @@ pub(crate) fn no_such_option(option: &str, long_options: &[&str]) -> String {
     if !option.starts_with("--") {
         return message;
     }
-    let mut matches = close_matches(option, long_options);
+    message + &suggestion(option, long_options)
+}
+
+/// The words that Click adds after its message about an unknown `word`, with their leading space,
+/// or nothing when no possibility is close.
+pub(crate) fn suggestion(word: &str, possibilities: &[&str]) -> String {
+    let mut matches = close_matches(word, possibilities);
     match matches.as_slice() {
-        [] => message,
-        [only] => format!("{message} Did you mean '{only}'?"),
+        [] => String::new(),
+        [only] => format!(" Did you mean '{only}'?"),
         _ => {
             matches.sort_unstable();
             let quoted: Vec<String> = matches.iter().map(|name| format!("'{name}'")).collect();
-            format!("{message} (Did you mean one of: {}?)", quoted.join(", "))
+            format!(" (Did you mean one of: {}?)", quoted.join(", "))
         }
     }
 }

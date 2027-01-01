@@ -15,7 +15,9 @@ mod backup;
 mod dream;
 mod graph_counts;
 mod local_backup;
+mod maintenance;
 mod records;
+mod restore;
 
 const GROUP_USAGE: &str = "Usage: gobby memory [OPTIONS] COMMAND [ARGS]...";
 const STATS_USAGE: &str = "Usage: gobby memory stats [OPTIONS]";
@@ -69,6 +71,12 @@ pub(super) async fn run_operator(
     if let Some(arguments) = backup::arguments(arguments) {
         return backup::run(arguments, context).await;
     }
+    if let Some((_, rest)) = arguments
+        .split_first()
+        .filter(|(command, _)| command.as_str() == "restore")
+    {
+        return restore::run(rest, context).await;
+    }
     match context.client() {
         Ok(client) => run(arguments, &context.cwd, &client).await,
         Err(error) => OperatorOutput::from_error(error),
@@ -112,6 +120,13 @@ async fn execute(
             Ok(dream::run(tail, client).await)
         }
         Some("graph-counts") => graph_counts::run(args, cwd, client).await,
+        Some(
+            command @ ("clear-graph" | "invalidate" | "rebuild-graph" | "rebuild-crossrefs"
+            | "reconcile" | "reindex-embeddings"),
+        ) => {
+            let tail = &arguments[arguments.len() - args.len()..];
+            Ok(maintenance::run(command, tail, cwd, client).await)
+        }
         Some(command @ ("list" | "show")) => {
             let tail = &arguments[arguments.len() - args.len()..];
             Ok(records::run(command, tail, cwd, client).await)

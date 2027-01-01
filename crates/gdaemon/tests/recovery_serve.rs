@@ -38,6 +38,7 @@ def native_row(data):
     routes["startup_progress"] = "native"
     if sys.argv[2] == "proxy-hooks":
         routes["hooks"] = "proxy"
+        routes["memory"] = "proxy"
 
 
 update_bootstrap_yaml(Path(sys.argv[1]) / "bootstrap.yaml", native_row)

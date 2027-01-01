@@ -59,7 +59,7 @@ impl RouteFamily<FrontDoorState> for OperationsFamily {
     }
 
     fn default_backend(&self) -> RouteBackend {
-        RouteBackend::Proxy
+        RouteBackend::Native
     }
 
     fn router(&self) -> Router<FrontDoorState> {

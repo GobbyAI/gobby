@@ -33,8 +33,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::{
-    backup::BackupFile, connect_readwrite_without_grant, context, context_with_extensions,
-    database, execute, pool,
+    backup::{BackupFile, upload_restore},
+    connect_readwrite_without_grant, context, context_with_extensions, database, execute, pool,
 };
 
 const RECORDING: &str = include_str!("fixtures/mem4/mark_due.json");
@@ -527,6 +527,40 @@ async fn run_case(
     };
     mark_due.drain().await;
     subject
+}
+
+#[tokio::test]
+async fn restore_upload_marks_older_related_memories_due_before_replying() {
+    let recording = recording();
+    let case = recording["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "restored_old_anchor")
+        .unwrap();
+    let db = database(false).await;
+    execute(&db, seed_sql(&recording)).await;
+    let mark_due = Arc::new(MarkDue::new(
+        pool(db.url()),
+        recorded_vectors(case),
+        MarkDueConfig {
+            enabled: true,
+            sweep: DreamSweepConfig::default(),
+        },
+    ));
+    let mut extensions = Extensions::new();
+    extensions.insert_shared(mark_due);
+    let mut epoch = ConfigEpoch::unpublished();
+    epoch.revision = 1;
+    let context = context_with_extensions(pool(db.url()), epoch, extensions);
+    let family = MemoryFamily::serve_records(true);
+    RouteFamily::<()>::start(&family, &context).await.unwrap();
+    let restored = restore_record(RESTORED_NEW, case, text(&case["created_at"]));
+    assert_eq!(
+        upload_restore(&family, format!("{restored}\n")).await["restored"],
+        1
+    );
+    assert_eq!(json!(due(&db, RESTORED_NEW).await), case["due"]);
 }
 
 #[tokio::test]

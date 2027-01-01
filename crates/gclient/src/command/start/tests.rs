@@ -6,6 +6,7 @@ use super::{run, OperatorContext};
 
 fn context(home: &Path) -> OperatorContext {
     OperatorContext {
+        config_path: None,
         cwd: home.to_owned(),
         gobby_home: home.to_owned(),
         bin_dir: home.join("bin"),

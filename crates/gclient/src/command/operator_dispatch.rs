@@ -8,9 +8,12 @@
 //! where `arguments` holds the words after the verb. A verb that is not ported yet answers
 //! through [`not_ported`].
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use gobby_core::bootstrap::{self, DaemonEndpoint};
 
 use super::comms::Console;
 use super::feedback;
@@ -18,7 +21,7 @@ use super::gdaemon_exec::Gdaemon;
 use super::observations;
 use super::operator::{projects, tasks, OperatorClient, OperatorOutput};
 use super::plans;
-use super::rollback::python_repr;
+use super::root_options::{self, Invocation};
 use super::{
     comms, config, cron, cutover, datastores, health, hooks, hub_backup, lease, mcp_proxy, memory,
     pack, postgres, postgres_admin, postgres_backup, qdrant, restart, rollback, rules, schema,
@@ -44,6 +47,8 @@ const OPERATOR_PROGRAM: &str = "gobby";
 pub struct OperatorContext {
     pub cwd: PathBuf,
     pub gobby_home: PathBuf,
+    /// The literal root `--config` selection, if supplied.
+    pub config_path: Option<PathBuf>,
     /// The managed binaries that promotions replace, as Python's `native_bin_dir`.
     pub bin_dir: PathBuf,
     /// `PATH`, searched for a `gdaemon` that `bin_dir` does not hold.
@@ -65,6 +70,7 @@ impl OperatorContext {
         Ok(Self {
             cwd: std::env::current_dir().map_err(|error| failed(error.to_string()))?,
             gobby_home: gobby_core::gobby_home().map_err(|error| failed(error.to_string()))?,
+            config_path: None,
             bin_dir: gobby_core::installed_set::native_bin_dir()
                 .ok_or_else(|| failed("cannot determine home directory".into()))?,
             search_path: std::env::var_os("PATH"),
@@ -82,6 +88,24 @@ impl OperatorContext {
         })
     }
 
+    pub fn bootstrap_path(&self) -> Cow<'_, Path> {
+        self.config_path.as_deref().map_or_else(
+            || Cow::Owned(bootstrap::bootstrap_path_in(&self.gobby_home)),
+            Cow::Borrowed,
+        )
+    }
+
+    pub(super) fn daemon_endpoint(&self) -> anyhow::Result<DaemonEndpoint> {
+        match &self.config_path {
+            Some(path) => bootstrap::read_selected_daemon_endpoint(path),
+            None => bootstrap::read_daemon_endpoint_at(&self.bootstrap_path()),
+        }
+    }
+
+    pub(super) fn daemon_api_key(&self) -> Option<String> {
+        gobby_core::local_token::read_api_key_for_bootstrap(&self.bootstrap_path()).ok()
+    }
+
     /// The daemon's address.
     ///
     /// # Errors
@@ -90,8 +114,14 @@ impl OperatorContext {
     pub fn daemon_url(&self) -> Result<String, CommandError> {
         match &self.daemon_url {
             Some(url) => Ok(url.clone()),
-            None => gobby_core::daemon_url::daemon_url()
-                .map_err(|error| CommandError::connection(format!("Error: {error}"))),
+            None => gobby_core::daemon_url::daemon_url_for_bootstrap(
+                &self.bootstrap_path(),
+                self.config_path.is_some(),
+            )
+            .map_err(|error| CommandError {
+                code: if self.config_path.is_some() { 1 } else { 3 },
+                message: format!("Error: {error}"),
+            }),
         }
     }
 
@@ -102,7 +132,11 @@ impl OperatorContext {
     ///
     /// Fails on an unusable daemon address or credential.
     pub fn client(&self) -> Result<OperatorClient, CommandError> {
-        OperatorClient::for_operator_context(&self.daemon_url()?, &self.gobby_home)
+        OperatorClient::for_operator_context(
+            &self.daemon_url()?,
+            &self.gobby_home,
+            &self.bootstrap_path(),
+        )
     }
 
     /// The installed `gdaemon`, for its one-shot subcommands. It is the one that a promotion
@@ -113,6 +147,7 @@ impl OperatorContext {
     /// Exits 3 when there is none.
     pub fn gdaemon(&self) -> Result<Gdaemon, CommandError> {
         Gdaemon::find(&self.bin_dir, self.search_path.as_deref())
+            .map(|daemon| daemon.with_config_path(self.config_path.clone()))
     }
 }
 
@@ -128,10 +163,24 @@ pub fn is_operator_program(program: &OsStr) -> bool {
     name == OPERATOR_PROGRAM
 }
 
+/// The bootstrap file with which these operator words open the workspace: `--config FILE` alone.
+pub fn workspace_bootstrap(arguments: &[String]) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    root_options::config_alone(arguments, &cwd).map(|path| cwd.join(path))
+}
+
 /// Runs `gobby ARGUMENTS`, prints its output and returns its exit code.
 pub fn dispatch(arguments: &[String]) -> i32 {
     let output = OperatorContext::from_process()
         .and_then(|context| {
+            if let Ok(Invocation {
+                verb: "mcp-server",
+                arguments,
+                config: Some(path),
+            }) = root_options::parse(arguments, &context.cwd)
+            {
+                crate::mcp_server::launch(arguments, Some(&context.cwd.join(path)));
+            }
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -148,17 +197,20 @@ pub fn dispatch(arguments: &[String]) -> i32 {
 
 /// Runs one operator command line.
 pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
-    let Some((verb, rest)) = arguments.split_first() else {
-        return not_ported("without a command");
+    let Invocation {
+        verb,
+        arguments: rest,
+        config: config_file,
+    } = match root_options::parse(arguments, &context.cwd) {
+        Ok(invocation) => invocation,
+        Err(answer) => return answer,
     };
-    if verb.starts_with('-') {
-        let option = verb.split_once('=').map_or(verb.as_str(), |(name, _)| name);
-        return match option {
-            "--help" | "--version" | "--config" => not_ported(option),
-            _ => misused(&format!("No such option {}.", python_repr(option))),
-        };
-    }
-    match verb.as_str() {
+    let selected = config_file.map(|path| OperatorContext {
+        config_path: Some(context.cwd.join(path)),
+        ..context.clone()
+    });
+    let context = selected.as_ref().unwrap_or(context);
+    match verb {
         "agents" => super::agents::run(rest, context).await,
         "auth" => super::auth::run(rest, context).await,
         "build-sweep" => super::build_sweep::run(rest, context).await,
@@ -176,9 +228,12 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "lease" => lease::run(rest, context).await,
         "mcp-proxy" => mcp_proxy::run_operator(rest, context).await,
         "memory" => memory::run_operator(rest, context).await,
+        "merge" => super::merge::run(rest, context).await,
         "nodes" => super::nodes::run(rest, context).await,
         "observations" => observations::run(rest, context).await,
         "pack" => pack::run(rest, context).await,
+        "panes" => super::panes::run(rest, context).await,
+        "pipelines" => super::pipelines::run(rest, context).await,
         "plan" => plan_coverage::run(rest, context).await,
         // Three modules answer for this group, so that each has one owner. `postgres` owns the
         // group's own help and usage errors.
@@ -192,6 +247,14 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "qdrant" => qdrant::run(rest, context).await,
         "restart" => restart::run(rest, context).await,
         "rollback" => rollback::run_operator(rest, context).await,
+        "rules"
+            if matches!(
+                rest.first().map(String::as_str),
+                Some("import" | "export" | "audit")
+            ) =>
+        {
+            rules::run_file_verb(rest, context).await
+        }
         "schema" => schema::run(rest, context).await,
         "secrets" => super::secrets::run(rest, context).await,
         "service" => service::run(rest, context).await,
@@ -218,7 +281,8 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
                 Err(error) => OperatorOutput::from_error(error),
             }
         }
-        _ => misused(&format!("No such command {}.", python_repr(verb))),
+        _ if root_options::is_command(verb) => not_ported(verb),
+        _ => root_options::unknown_command(verb),
     }
 }
 
@@ -251,18 +315,6 @@ pub(super) fn not_ported(command: &str) -> OperatorOutput {
     OperatorOutput {
         exit: 1,
         stderr: format!("Error: gobby {command} is not ported yet.\n"),
-        ..OperatorOutput::default()
-    }
-}
-
-/// Click's usage error for the top-level command.
-fn misused(message: &str) -> OperatorOutput {
-    OperatorOutput {
-        exit: 2,
-        stderr: format!(
-            "Usage: gobby [OPTIONS] COMMAND [ARGS]...\n\
-             Try 'gobby --help' for help.\n\nError: {message}\n"
-        ),
         ..OperatorOutput::default()
     }
 }

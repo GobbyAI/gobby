@@ -5,7 +5,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gobby_core::bootstrap::read_daemon_endpoint_at;
 use gobby_core::daemon_url::local_daemon_url;
 use gobby_core::pid_file::{read_checked_daemon, CheckedDaemonIdentity, ProbeState};
 use reqwest::header::HeaderValue;
@@ -173,10 +172,11 @@ async fn stop(
     let identity = singleton(context, &pid_file).await?;
     output.stdout.push_str("Stopping Gobby daemon...\n");
     if let Some(identity) = identity {
-        let (port, client) = local_daemon(context)?;
+        let (port, client) = local_daemon(context, options.checked_only)?;
         let prove = async || prove_serving(&pid_file, port, &identity).await;
         // No route can take this stop. `gdaemon` proves the missing listener again.
         let unheard = options.force
+            && !options.checked_only
             && !options.terminals
             && matches!(serving_daemon(&pid_file, port).await, Ok(None));
         if unheard {
@@ -204,6 +204,8 @@ async fn stop(
         }
         finish_stop(&identity, || remove_service(context, &identity)).await?;
         step(output, "Daemon stopped", false);
+    } else if options.checked_only {
+        return Err("the running service does not have a checked daemon identity".into());
     } else {
         step(output, "Daemon is not running", false);
     }
@@ -215,14 +217,27 @@ async fn stop(
 
 /// The daemon's local port and a client for it. A configured address counts only on loopback,
 /// where the listener can be proved before it gets the operator key.
-fn local_daemon(context: &OperatorContext) -> Result<(u16, OperatorClient), String> {
-    let endpoint = read_daemon_endpoint_at(&context.gobby_home.join("bootstrap.yaml"))
+fn local_daemon(
+    context: &OperatorContext,
+    exact_bootstrap: bool,
+) -> Result<(u16, OperatorClient), String> {
+    let endpoint = context
+        .daemon_endpoint()
         .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
-    let configured = context.daemon_url().map_err(|error| error.message)?;
-    let port = seat_address(&configured).map_or(endpoint.port, |address| address.port());
-    let key = gobby_core::local_token::read_api_key_for(&context.gobby_home).ok();
+    let port = if exact_bootstrap {
+        endpoint.port
+    } else {
+        let configured = context.daemon_url().map_err(|error| error.message)?;
+        seat_address(&configured).map_or(endpoint.port, |address| address.port())
+    };
     let url = local_daemon_url(&endpoint.host, port);
-    OperatorClient::new(&url, key.as_deref().map(str::trim))
+    let client = if exact_bootstrap {
+        OperatorClient::for_local_listener(&url, &context.gobby_home, &context.bootstrap_path())
+    } else {
+        let key = context.daemon_api_key();
+        OperatorClient::new(&url, key.as_deref().map(str::trim))
+    };
+    client
         .map(|client| (port, client))
         .map_err(|error| error.message)
 }

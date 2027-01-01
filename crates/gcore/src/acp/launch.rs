@@ -143,7 +143,9 @@ pub(crate) fn build_argv(options: &AcpLaunchOptions) -> Result<Vec<OsString>, Cl
         }
     };
     let mut selection: Vec<OsString> = Vec::new();
-    if let Some(model) = options.model.as_deref().filter(|model| !model.is_empty()) {
+    if options.cli_name != "agy"
+        && let Some(model) = options.model.as_deref().filter(|model| !model.is_empty())
+    {
         selection.extend(["--model".into(), model.into()]);
     }
     let effort = options.reasoning_effort.as_deref();

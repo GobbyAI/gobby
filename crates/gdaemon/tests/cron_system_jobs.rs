@@ -79,7 +79,10 @@ async fn explicit_worker_bindings_keep_one_schedule_owner() -> Result<()> {
         ("memory.dream", Some(SystemJobAction::MemoryDream)),
         ("agent.workspaces", Some(SystemJobAction::AgentWorkspaces)),
         ("feedback.review", Some(SystemJobAction::FeedbackReview)),
-        ("projects:purge-expired", None),
+        (
+            "projects:purge-expired",
+            Some(SystemJobAction::ProjectPurge),
+        ),
         ("synthetic.unregistered", None),
     ];
     for (handler, endpoint) in cases {

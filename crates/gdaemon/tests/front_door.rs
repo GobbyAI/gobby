@@ -459,6 +459,15 @@ async fn unparsable_keys_skip_resolver_and_are_forwarded_while_revoked_keys_refu
 }
 
 fn authenticated_front_door(target: SocketAddr, resolver: Arc<dyn KeyResolver>) -> FrontDoor {
+    let routes = BTreeMap::from([("mcp-registry".to_owned(), RouteBackend::Proxy)]);
+    authenticated_front_door_with_routes(target, resolver, &routes)
+}
+
+fn authenticated_front_door_with_routes(
+    target: SocketAddr,
+    resolver: Arc<dyn KeyResolver>,
+    routes: &BTreeMap<String, RouteBackend>,
+) -> FrontDoor {
     let state = FrontDoorState::new(
         target,
         BackendState::Down,
@@ -467,7 +476,7 @@ fn authenticated_front_door(target: SocketAddr, resolver: Arc<dyn KeyResolver>) 
                 .expect("auth state"),
         ),
     );
-    let table = RouteTable::new(FAMILIES, &BTreeMap::new(), &state);
+    let table = RouteTable::new(FAMILIES, routes, &state);
     FrontDoor::new(state, table)
 }
 
@@ -637,6 +646,74 @@ fn nominating_request(authorization: Option<&str>) -> Request<Body> {
         request = request.header("connection", nomination);
     }
     request.body(Body::empty()).expect("request")
+}
+
+#[tokio::test]
+async fn native_registry_refuses_when_key_resolver_is_unavailable() {
+    let (backend, mut seen) = header_backend().await;
+    let door =
+        authenticated_front_door_with_routes(backend, Arc::new(FailedResolver), &BTreeMap::new());
+    let request = Request::get("/api/mcp/servers")
+        .header("authorization", format!("Bearer {TEST_API_KEY}"))
+        .body(Body::empty())
+        .expect("request");
+    let response = door
+        .handle(request, "127.0.0.1:1234".parse().expect("peer"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response_json(response).await["code"],
+        "key_resolver_unavailable"
+    );
+    assert!(matches!(
+        seen.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn native_registry_refuses_a_revoked_key() {
+    let (backend, mut seen) = header_backend().await;
+    let resolver = Arc::new(FixedResolver {
+        calls: Mutex::new(Vec::new()),
+        identity: None,
+    });
+    let door = authenticated_front_door_with_routes(backend, resolver.clone(), &BTreeMap::new());
+    let request = Request::get("/api/mcp/servers")
+        .header("authorization", format!("Bearer {TEST_API_KEY}"))
+        .body(Body::empty())
+        .expect("request");
+    let response = door
+        .handle(request, "127.0.0.1:1234".parse().expect("peer"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response_json(response).await["code"], "missing_auth");
+    assert_eq!(resolver.calls.lock().expect("calls").len(), 1);
+    assert!(matches!(
+        seen.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn native_registry_treats_forged_identity_as_anonymous() {
+    let (backend, mut seen) = header_backend().await;
+    let resolver = synthetic_resolver();
+    let door = authenticated_front_door_with_routes(backend, resolver.clone(), &BTreeMap::new());
+    let peer = "127.0.0.1:1234".parse().expect("peer");
+    let request = Request::get("/api/mcp/servers")
+        .body(Body::empty())
+        .expect("request");
+    let anonymous = door.handle(request, peer, false).await;
+    let forged = door.handle(nominating_request(None), peer, false).await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(forged.status(), anonymous.status());
+    assert_eq!(response_json(forged).await, response_json(anonymous).await);
+    assert!(resolver.calls.lock().expect("calls").is_empty());
+    assert!(matches!(
+        seen.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 #[tokio::test]

@@ -9,6 +9,7 @@ from uuid import UUID
 from weakref import WeakKeyDictionary
 
 from gobby.feedback.service import FeedbackReviewService
+from gobby.projects.purge import PROJECT_PURGE_HANDLER_NAME
 from gobby.scheduler.executor import ActionOutcome, CronExecutor
 from gobby.scheduler.scheduler import CronScheduler
 from gobby.utils.project_context import reset_project_context, set_project_context
@@ -238,6 +239,10 @@ def feedback_review(*, claim: NativeCronClaim) -> None:
         "feedback.review",
         service if isinstance(service, FeedbackReviewService) else None,
     )
+
+
+def project_purge(*, claim: NativeCronClaim) -> None:
+    _start(claim, "handler", PROJECT_PURGE_HANDLER_NAME)
 
 
 def _work(executor: CronExecutor, claim: NativeCronClaim) -> _Work:

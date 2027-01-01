@@ -89,6 +89,7 @@ impl FramePublisher for PublishedFrames {
 pub struct Reply {
     pub status: u16,
     pub body: Value,
+    pub raw: Vec<u8>,
 }
 
 pub fn delayed_file_runtime() -> Result<Runtime> {
@@ -531,7 +532,11 @@ impl Fixture {
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
         let body = serde_json::from_slice(&bytes)
             .with_context(|| format!("{uri}: JSON response ({status})"))?;
-        Ok(Reply { status, body })
+        Ok(Reply {
+            status,
+            body,
+            raw: bytes.to_vec(),
+        })
     }
 }
 

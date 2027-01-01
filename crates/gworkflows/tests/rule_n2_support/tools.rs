@@ -612,14 +612,16 @@ fn wrapper_stays_proxied_until_verified_caller_lands() {
         202
     );
 
+    // Use a registered worker-owned tool to exercise the Python wrapper even
+    // when the daemon routes external calls natively.
     let response = post(
         Some(session),
         json!({
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": {
                 "name": "call_tool", "arguments": {"arguments": {
-                    "server_name": "rust-dormancy-fixture", "tool_name": "sample",
-                    "arguments": {"probe": "through-front-door"},
+                    "server_name": "gobby-workflows", "tool_name": "get_pipeline",
+                    "arguments": {"name": "rust-dormancy-fixture-absent"},
                 }},
             },
         }),
@@ -654,8 +656,8 @@ fn wrapper_stays_proxied_until_verified_caller_lands() {
     assert_eq!(
         serde_json::from_slice::<Value>(&receipt).expect("Python receipt"),
         json!({
-            "pid": worker, "server_name": "rust-dormancy-fixture", "tool_name": "sample",
-            "arguments": {"probe": "through-front-door"},
+            "pid": worker, "server_name": "gobby-workflows", "tool_name": "get_pipeline",
+            "arguments": {"name": "rust-dormancy-fixture-absent"},
         })
     );
     assert!(

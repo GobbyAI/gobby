@@ -197,6 +197,7 @@ pub async fn retry_termination(
         // An identical rewrite of the intent (the same action and reason) keeps the first
         // request time, as Python's COALESCE does, so it is the same intent and binds.
         requested_at: Some(requested_at),
+        terminal_attempt: None,
     };
     // A run with no terminal has no attempt to bind, so no call reaches the host.
     let terminal: &dyn RunTerminal = if incarnation.is_some() {

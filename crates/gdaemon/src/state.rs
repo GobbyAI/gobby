@@ -326,6 +326,12 @@ impl RuntimeState {
         {
             supervisor.bind_chat(runtime, serve_pool.clone());
         }
+        if let Some(runtime) = families
+            .ctx
+            .extension::<crate::pipeline_host::PipelineRuntime>()
+        {
+            supervisor.bind_pipeline(Arc::clone(&runtime.control));
+        }
         #[cfg(unix)]
         let spawn_binding = families
             .ctx

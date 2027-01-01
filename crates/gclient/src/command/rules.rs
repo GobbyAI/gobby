@@ -3,9 +3,11 @@
 use std::path::Path;
 
 use reqwest::{Method, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use tokio::{fs, io::AsyncReadExt};
 
 use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
+use super::operator_dispatch::OperatorContext;
 use super::option_suggestion::no_such_option;
 use super::CommandError;
 
@@ -94,6 +96,13 @@ struct Verb {
     takes_name: bool,
 }
 
+const IMPORT: Verb = Verb {
+    help: "Usage: gobby rules import [OPTIONS] FILE\n\n  Import rules from a YAML file.\n\nOptions:\n  --help  Show this message and exit.\n",
+    values: &[],
+    switches: &[],
+    takes_name: true,
+};
+
 const LIST: Verb = Verb {
     help: LIST_HELP,
     values: &[("-e", "--event"), ("-g", "--group")],
@@ -117,13 +126,75 @@ const DISABLE: Verb = Verb {
     ..ENABLE
 };
 
+const EXPORT: Verb = Verb {
+    help: "Usage: gobby rules export [OPTIONS]\n\n  Export rules as YAML.\n\nOptions:\n  -g, --group TEXT  Filter by rule group\n  --help            Show this message and exit.\n",
+    values: &[("-g", "--group")],
+    switches: &[],
+    takes_name: false,
+};
+
+const AUDIT: Verb = Verb {
+    help: "Usage: gobby rules audit [OPTIONS]\n\n  Show rule evaluation audit log.\n\nOptions:\n  -s, --session TEXT   Filter by session ID\n  -n, --limit INTEGER  Maximum entries to show\n  --json               Output as JSON\n  --help               Show this message and exit.\n",
+    values: &[("-s", "--session"), ("-n", "--limit")],
+    switches: &["--json"],
+    takes_name: false,
+};
+
 #[derive(Default)]
 struct Words {
     event: Option<String>,
     group: Option<String>,
+    session: Option<String>,
+    limit: Option<String>,
     enabled: Option<bool>,
     json: bool,
     name: String,
+}
+
+pub(super) async fn run_file_verb(
+    arguments: &[String],
+    context: &OperatorContext,
+) -> OperatorOutput {
+    let Some((verb, rest)) = arguments.split_first() else {
+        return refused(HELP.into());
+    };
+    let spec = match verb.as_str() {
+        "export" => EXPORT,
+        "audit" => AUDIT,
+        "import" => IMPORT,
+        other => return misused(HELP, &format!("No such command '{other}'.")),
+    };
+    let words = match spec.parse(rest) {
+        Ok(words) => words,
+        Err(output) => return output,
+    };
+    if verb == "import" {
+        return import(&words.name, context)
+            .await
+            .unwrap_or_else(OperatorOutput::from_error);
+    }
+    let raw_limit = words.limit.as_deref().unwrap_or("50");
+    let limit = match raw_limit.trim().parse::<i64>() {
+        Ok(limit) if limit >= 0 => limit,
+        _ => {
+            return misused(
+                spec.help,
+                &format!(
+                    "Invalid value for '-n' / '--limit': '{raw_limit}' is not a valid integer."
+                ),
+            )
+        }
+    };
+    let client = match context.client() {
+        Ok(client) => client,
+        Err(error) => return OperatorOutput::from_error(error),
+    };
+    let result = if verb == "export" {
+        export(&words, &client).await
+    } else {
+        audit(&words, limit, &client).await
+    };
+    result.unwrap_or_else(OperatorOutput::from_error)
 }
 
 /// Run the dormant rules group using arguments after `rules`.
@@ -190,10 +261,11 @@ impl Verb {
                         "Error: Option '{option}' requires an argument.\n"
                     )));
                 };
-                if long == "--event" {
-                    words.event = Some(value);
-                } else {
-                    words.group = Some(value);
+                match long {
+                    "--event" => words.event = Some(value),
+                    "--session" => words.session = Some(value),
+                    "--limit" => words.limit = Some(value),
+                    _ => words.group = Some(value),
                 }
                 continue;
             }
@@ -223,9 +295,16 @@ impl Verb {
         }
         let mut names = names.into_iter();
         if self.takes_name {
-            words.name = names
-                .next()
-                .ok_or_else(|| misused(self.help, "Missing argument 'NAME'."))?;
+            words.name = names.next().ok_or_else(|| {
+                misused(
+                    self.help,
+                    if self.help == IMPORT.help {
+                        "Missing argument 'FILE'."
+                    } else {
+                        "Missing argument 'NAME'."
+                    },
+                )
+            })?;
         }
         let extra: Vec<String> = names.collect();
         if !extra.is_empty() {
@@ -397,6 +476,230 @@ async fn toggle(
             Err(CommandError { code: 1, message })
         }
     }
+}
+
+async fn export(words: &Words, client: &OperatorClient) -> Result<OperatorOutput, CommandError> {
+    let mut query = vec![("view", "export")];
+    if let Some(group) = &words.group {
+        query.push(("group", group.as_str()));
+    }
+    let response = client
+        .request(Method::GET, &["api", "rules"], &query, None, None)
+        .await?
+        .into_json()?;
+    let rows = response
+        .get("rules")
+        .and_then(Value::as_array)
+        .filter(|_| response["view"] == "export")
+        .ok_or_else(|| invalid_file_reply("export"))?;
+    if rows.is_empty() {
+        return Ok(printed("No rules to export.\n".into()));
+    }
+    let mut rules = Map::new();
+    for row in rows {
+        let name = row["name"]
+            .as_str()
+            .ok_or_else(|| invalid_file_reply("export"))?;
+        let mut body = row["body"]
+            .as_object()
+            .cloned()
+            .ok_or_else(|| invalid_file_reply("export"))?;
+        if let Some(effect) = body.remove("effect") {
+            body.entry("effects").or_insert_with(|| json!([effect]));
+        }
+        for field in ["description", "priority", "enabled", "sources"] {
+            body.insert(field.into(), row[field].clone());
+        }
+        body.insert(
+            "tags".into(),
+            row["tags"]
+                .as_array()
+                .map_or_else(|| json!([]), |tags| json!(tags)),
+        );
+        if rules.insert(name.into(), Value::Object(body)).is_some() {
+            return Err(command_failure(format!(
+                "Error: Multiple scoped rules named '{}'; export an unambiguous selection.",
+                escape_terminal_text(name)
+            )));
+        }
+    }
+    let yaml = serde_yaml::to_string(&json!({"rules": rules}))
+        .map_err(|_| invalid_file_reply("export"))?;
+    Ok(printed(yaml))
+}
+
+async fn audit(
+    words: &Words,
+    limit: i64,
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    let limit = limit.to_string();
+    let mut query = Vec::new();
+    if let Some(session) = words
+        .session
+        .as_deref()
+        .filter(|session| !session.is_empty())
+    {
+        query.push(("session_id", session));
+    }
+    query.push(("limit", limit.as_str()));
+    let response = client
+        .request(
+            Method::GET,
+            &["api", "rules", "audit", "entries"],
+            &query,
+            None,
+            None,
+        )
+        .await?
+        .into_json()?;
+    let entries = response["entries"]
+        .as_array()
+        .ok_or_else(|| invalid_file_reply("audit"))?;
+    if words.json {
+        return OperatorOutput::json(&response["entries"]);
+    }
+    if entries.is_empty() {
+        return Ok(printed("No audit entries found.\n".into()));
+    }
+    use std::fmt::Write as _;
+    let mut output = String::new();
+    for entry in entries {
+        let timestamp = escape_terminal_text(
+            entry["timestamp"]
+                .as_str()
+                .and_then(|value| value.get(11..19))
+                .unwrap_or("?"),
+        );
+        let result = escape_terminal_text(entry["result"].as_str().unwrap_or("?")).to_uppercase();
+        let event = escape_terminal_text(entry["event_type"].as_str().unwrap_or("?"));
+        let tool = escape_terminal_text(entry["tool_name"].as_str().unwrap_or("None"));
+        let _ = write!(output, "  {timestamp}  {result:6}  {event}  {tool}");
+        if let Some(rule) = entry["rule_id"].as_str().filter(|value| !value.is_empty()) {
+            let _ = write!(output, " [{}]", escape_terminal_text(rule));
+        }
+        if let Some(reason) = entry["reason"].as_str().filter(|value| !value.is_empty()) {
+            let _ = write!(output, " - {}", escape_terminal_text(reason));
+        }
+        output.push('\n');
+    }
+    Ok(printed(output))
+}
+
+fn invalid_file_reply(verb: &str) -> CommandError {
+    command_failure(format!("Invalid rules {verb} response"))
+}
+
+fn command_failure(message: impl Into<String>) -> CommandError {
+    CommandError {
+        code: 1,
+        message: message.into(),
+    }
+}
+
+async fn import(file: &str, context: &OperatorContext) -> Result<OperatorOutput, CommandError> {
+    const BODY_LIMIT: usize = 2 * 1024 * 1024;
+    let path = context.cwd.join(file);
+    let metadata = match fs::metadata(&path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(command_failure(format!(
+                "File not found: {}",
+                escape_terminal_text(file)
+            )));
+        }
+        Err(error) => return Err(command_failure(format!("Error: {error}"))),
+    };
+    let valid_extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| {
+            value.eq_ignore_ascii_case("yaml") || value.eq_ignore_ascii_case("yml")
+        });
+    if !valid_extension {
+        return Err(command_failure(
+            "Rule file must have .yaml or .yml extension.",
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(command_failure("Error: Rule input must be a file."));
+    }
+    let (parent, name) = path
+        .parent()
+        .zip(path.file_name())
+        .ok_or_else(|| command_failure("Error: Unable to resolve rule file path."))?;
+    let path = fs::canonicalize(parent)
+        .await
+        .map_err(|error| command_failure(format!("Error: {error}")))?
+        .join(name);
+    let path = path
+        .to_str()
+        .ok_or_else(|| command_failure("Error: Rule file path must be valid UTF-8."))?;
+    let mut yaml = String::new();
+    fs::File::open(path)
+        .await
+        .map_err(|error| command_failure(format!("Error: {error}")))?
+        .take(BODY_LIMIT as u64 + 1)
+        .read_to_string(&mut yaml)
+        .await
+        .map_err(|error| command_failure(format!("Error: {error}")))?;
+    if yaml.len() > BODY_LIMIT {
+        return Err(command_failure(
+            "Error: Rule file exceeds the definition body limit.",
+        ));
+    }
+    let project = gobby_core::project::find_project_root(&context.cwd)
+        .and_then(|root| gobby_core::project::read_project_id(&root).ok());
+    let machine = gobby_core::machine::read_machine_id_from_home(&context.gobby_home).ok();
+    let request = json!({"yaml": yaml, "path": path, "project_id": project, "machine_id": machine});
+    if request.to_string().len() > BODY_LIMIT {
+        return Err(command_failure(
+            "Error: Rule import exceeds the definition body limit.",
+        ));
+    }
+    let response = context
+        .client()?
+        .request(
+            Method::POST,
+            &["api", "rules", "import"],
+            &[],
+            None,
+            Some(&request),
+        )
+        .await?
+        .into_json()?;
+    let errors = response["errors"]
+        .as_array()
+        .ok_or_else(|| invalid_file_reply("import"))?;
+    if !errors.is_empty() {
+        let stderr = errors
+            .iter()
+            .map(|error| {
+                format!(
+                    "Error: {}\n",
+                    escape_terminal_text(error.as_str().unwrap_or("Invalid rule definition"))
+                )
+            })
+            .collect();
+        return Ok(OperatorOutput {
+            exit: 1,
+            stderr,
+            ..OperatorOutput::default()
+        });
+    }
+    let synced = response["synced"]
+        .as_u64()
+        .ok_or_else(|| invalid_file_reply("import"))?;
+    let updated = response["updated"]
+        .as_u64()
+        .ok_or_else(|| invalid_file_reply("import"))?;
+    let scope = response["project_id"]
+        .as_str()
+        .map(|id| format!("project {}", escape_terminal_text(id)))
+        .unwrap_or_else(|| "global".into());
+    Ok(printed(format!(
+        "Imported rules: {synced} new, {updated} updated ({scope})\n"
+    )))
 }
 
 fn not_found(name: &str) -> CommandError {

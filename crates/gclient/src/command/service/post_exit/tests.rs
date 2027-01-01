@@ -9,14 +9,17 @@ use std::process::{Command, ExitStatus, Output, Stdio};
 use anyhow::Context;
 use gobby_core::pid_file::{
     claim_pid_file, current_boot_id, encode_record, probe_daemon_lock, ProbeState, Role,
+    SERVICE_NONCE_ENV,
 };
 use gobby_core::process_identity::process_birth_identity;
 use serde_json::json;
 
+use super::super::unit_text::UnitHome;
 use super::{post_exit_disposition, Backend, CheckedDaemonIdentity, ServicePaths, UnitDisposition};
 
 fn paths(home: &Path) -> ServicePaths {
     ServicePaths {
+        config_path: None,
         home: home.to_path_buf(),
         config_home: None,
         gobby_home: home.join(".gobby"),
@@ -194,7 +197,33 @@ fn a_loaded_unit_without_its_file_refuses_without_mutation() -> anyhow::Result<(
         })
         .unwrap_err();
         assert_eq!(attempts, 1);
-        assert_ne!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "the Gobby service belongs to another Gobby home"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_relative_unit_home_or_a_foreign_nonce_is_an_invalid_value() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let paths = paths(home.path());
+    let relative = UnitHome::default().assignment("GOBBY_HOME", "another/home".to_owned());
+    let own = paths.gobby_home.to_string_lossy().into_owned();
+    let mut unit = UnitHome::default();
+    unit.assignment("GOBBY_HOME", own)?;
+    unit.assignment(
+        SERVICE_NONCE_ENV,
+        "/another/home/gobby.pid.service-nonce".to_owned(),
+    )?;
+    for error in [relative.unwrap_err(), unit.pid_file(&paths).unwrap_err()] {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "A service path or environment value cannot be represented."
+        );
     }
     Ok(())
 }

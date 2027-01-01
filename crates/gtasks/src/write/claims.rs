@@ -31,7 +31,7 @@ pub(crate) use escalation::{
     escalate_landing,
 };
 pub use pipeline_recovery::{pipeline_session_is_live, release_stale_pipeline_claim};
-pub(crate) use session_claim::{SessionClaim, claim_for_session};
+pub(crate) use session_claim::{SessionClaim, claim_for_session, claim_over_http};
 
 /// How the claim treats a current owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

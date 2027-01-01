@@ -439,11 +439,11 @@ async fn family_shell_and_placement() {
     let node: &dyn RouteFamily<()> = &node;
     node.start(&FamilyContext::unconfigured()).await.unwrap();
     let (parts, _) = request("/api/memories").into_parts();
-    assert_eq!(node.default_backend(), RouteBackend::Proxy);
+    assert_eq!(node.default_backend(), RouteBackend::Native);
     assert!(!node.claims(&parts));
 
     let registered: &dyn RouteFamily<()> = &REGISTERED_MEMORY;
-    assert_eq!(registered.default_backend(), RouteBackend::Proxy);
+    assert_eq!(registered.default_backend(), RouteBackend::Native);
     let response = registered
         .router()
         .oneshot(request("/api/memories"))
@@ -454,7 +454,7 @@ async fn family_shell_and_placement() {
     let hub = MemoryFamily::record_fixture();
     let hub: &dyn RouteFamily<()> = &hub;
     hub.start(&context(Arc::clone(&pool))).await.unwrap();
-    assert_eq!(hub.default_backend(), RouteBackend::Proxy);
+    assert_eq!(hub.default_backend(), RouteBackend::Native);
     assert_eq!(
         pool.status().size,
         0,
@@ -468,7 +468,7 @@ async fn family_shell_and_placement() {
 }
 
 #[tokio::test]
-async fn production_search_stays_proxy_without_active_credential_source() {
+async fn unbound_search_claims_nothing_without_active_credential_source() {
     let db = database(false).await;
     let ctx = context_with_config(
         pool(db.url()),
@@ -494,7 +494,7 @@ async fn production_search_stays_proxy_without_active_credential_source() {
 
     let production: &dyn RouteFamily<()> = &REGISTERED_MEMORY;
     production.start(&ctx).await.unwrap();
-    assert_eq!(production.default_backend(), RouteBackend::Proxy);
+    assert_eq!(production.default_backend(), RouteBackend::Native);
     assert!(!production.claims(&parts));
     let response = production
         .router()

@@ -201,6 +201,7 @@ fn context() -> (tempfile::TempDir, OperatorContext) {
     let root = tempfile::tempdir().expect("private fixture root");
     let cwd = root.path().to_path_buf();
     let context = OperatorContext {
+        config_path: None,
         gobby_home: cwd.join("home"),
         bin_dir: cwd.join("bin"),
         cwd,

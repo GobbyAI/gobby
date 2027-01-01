@@ -36,6 +36,7 @@ use super::routing::Dispatch;
 use crate::front_door::internal_call::VerifiedCredential;
 
 pub mod config;
+pub(crate) mod cron;
 mod decisions;
 pub use decisions::DecisionsFamily;
 mod external_call;
@@ -43,6 +44,7 @@ mod hook_compat;
 pub(crate) use hook_compat::{DEFAULT_CREDENTIAL_TTL, HOOK_NO_CALLER, HookProxyCall};
 mod hook_session;
 pub(crate) use hook_session::call_for_hook_session;
+pub mod machine;
 pub mod memory;
 pub use memory::dispatch_memory_write;
 mod native_binding;

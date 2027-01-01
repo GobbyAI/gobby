@@ -5,6 +5,7 @@ use std::{
 };
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -15,11 +16,51 @@ use crate::{
     write::{
         policy::py_strip,
         projection,
-        store::{RestoreScope, Restored, Scope},
+        store::{RestoreScope, Restored, Scope, restore_backup_records},
     },
 };
 
 use super::{Error, Result};
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct MemoryRestoreError(Error);
+
+impl MemoryRestoreError {
+    pub(crate) fn rejected(&self) -> bool {
+        matches!(self.0, Error::Store(StoreError::Rejected(_)))
+    }
+}
+
+/// A snapshot validated before the one-shot acquires write authority.
+pub struct PreparedMemoryRestore(Vec<Value>);
+
+impl PreparedMemoryRestore {
+    pub fn read(path: &Path) -> std::result::Result<Self, MemoryRestoreError> {
+        load(path).map(Self).map_err(MemoryRestoreError)
+    }
+
+    pub(crate) fn parse(text: &str) -> std::result::Result<Self, MemoryRestoreError> {
+        load_records(text).map(Self).map_err(MemoryRestoreError)
+    }
+
+    pub async fn apply(self, pool: Arc<Pool>) -> std::result::Result<usize, MemoryRestoreError> {
+        let (count, _) = restore_backup_records(pool, &self.0, None)
+            .await
+            .map_err(Error::from)
+            .map_err(MemoryRestoreError)?;
+        Ok(count)
+    }
+
+    pub(crate) async fn apply_live(
+        self,
+        state: Arc<OnceLock<MemoryStore>>,
+    ) -> std::result::Result<usize, MemoryRestoreError> {
+        restore_live(state, RestoreInput::Prepared(self), None)
+            .await
+            .map_err(MemoryRestoreError)
+    }
+}
 
 pub(crate) async fn restore(state: Arc<OnceLock<MemoryStore>>, path: &Path) -> Result<usize> {
     restore_with_scope(state, path, None).await
@@ -30,10 +71,22 @@ pub(crate) async fn restore_with_scope(
     path: &Path,
     scope: Option<RestoreScope>,
 ) -> Result<usize> {
-    let path = path.to_owned();
+    restore_live(state, RestoreInput::File(path.to_owned()), scope).await
+}
+
+enum RestoreInput {
+    File(PathBuf),
+    Prepared(PreparedMemoryRestore),
+}
+
+async fn restore_live(
+    state: Arc<OnceLock<MemoryStore>>,
+    input: RestoreInput,
+    scope: Option<RestoreScope>,
+) -> Result<usize> {
     // A dropped caller must not abandon reconciliation after the SQL commit.
     tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(async move {
-        let result = restore_owned(state, path, scope).await;
+        let result = restore_owned(state, input, scope).await;
         if result.is_err() {
             tracing::warn!("Memory backup restore failed");
         }
@@ -44,13 +97,16 @@ pub(crate) async fn restore_with_scope(
 
 async fn restore_owned(
     state: Arc<OnceLock<MemoryStore>>,
-    path: PathBuf,
+    input: RestoreInput,
     scope: Option<RestoreScope>,
 ) -> Result<usize> {
     let store = state
         .get()
         .ok_or(StoreError::Projection("restore store unavailable"))?;
-    let records = tokio::task::spawn_blocking(move || load(&path)).await??;
+    let records = match input {
+        RestoreInput::File(path) => tokio::task::spawn_blocking(move || load(&path)).await??,
+        RestoreInput::Prepared(prepared) => prepared.0,
+    };
     let (count, winners) = store.restore_records_with_outcomes(&records, scope).await?;
 
     // Each projector can hold a memory lock session and a second pool connection.
@@ -119,6 +175,10 @@ async fn reconcile(
 
 fn load(path: &Path) -> Result<Vec<Value>> {
     let text = std::fs::read_to_string(path)?;
+    load_records(&text)
+}
+
+fn load_records(text: &str) -> Result<Vec<Value>> {
     let mut records = Vec::new();
     let mut seen = HashSet::new();
     for (index, raw) in text.lines().enumerate() {

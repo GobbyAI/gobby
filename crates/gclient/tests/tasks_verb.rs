@@ -118,6 +118,7 @@ async fn tasks_backup_requires_a_value_after_output() {
     let context = crate::command::operator_dispatch::OperatorContext {
         cwd: cwd.path().to_owned(),
         gobby_home: cwd.path().join(".gobby"),
+        config_path: None,
         bin_dir: cwd.path().join("bin"),
         search_path: None,
         session: None,
@@ -171,6 +172,7 @@ async fn tasks_backup_dispatches_defaults_and_explicit_paths_offline() {
     let context = OperatorContext {
         cwd,
         gobby_home,
+        config_path: None,
         bin_dir,
         search_path: None,
         session: None,

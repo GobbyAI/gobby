@@ -19,6 +19,7 @@ use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
+use crate::lifecycle::worker_ops::McpInventory;
 use crate::mcp_client::{
     ConnectionStatus, McpErrorCode, McpOp, McpReply, McpRequest, Pool as ClientPool, PoolConfig,
     ServerSpec,
@@ -72,8 +73,35 @@ pub trait ToolVectors: Send + Sync {
     fn write(&self, project: Uuid, tool: Uuid) -> BoxFut<'_, anyhow::Result<()>>;
 }
 
+#[derive(Debug)]
+pub(crate) struct WorkerInventoryUnavailable;
+
+/// The worker inventory retained for one catalog operation. A backend without
+/// a worker inventory source can build a catalog from its other sources alone.
+#[derive(Clone, Default)]
+pub(crate) struct WorkerInventorySnapshot(Option<(Arc<ExternalBackend>, Arc<McpInventory>)>);
+
+impl WorkerInventorySnapshot {
+    pub(crate) fn inventory(&self) -> Option<&McpInventory> {
+        self.0.as_ref().map(|(_, inventory)| inventory.as_ref())
+    }
+
+    pub(crate) fn check_current(&self) -> Result<(), WorkerInventoryUnavailable> {
+        // Each attachment owns a fresh Arc, even if its inventory is identical.
+        if let Some((backend, inventory)) = &self.0
+            && !backend
+                .worker_inventory()
+                .is_some_and(|current| Arc::ptr_eq(inventory, &current))
+        {
+            return Err(WorkerInventoryUnavailable);
+        }
+        Ok(())
+    }
+}
+
 /// Optional external backend supplied to the native gateway.
 pub struct ExternalBackend {
+    worker_ops: Option<crate::lifecycle::worker_ops::WorkerOps>,
     db: Arc<Pool>,
     secrets: SecretStore,
     clients: Arc<ClientPool>,
@@ -165,6 +193,7 @@ impl ExternalBackend {
     ) -> Self {
         Self {
             secrets: SecretStore::new(Arc::clone(&db), home.to_owned()),
+            worker_ops: None,
             journal: EmbeddingGenerationState::new(Arc::clone(&db)),
             db,
             clients: Arc::new(ClientPool::new(config)),
@@ -177,6 +206,39 @@ impl ExternalBackend {
             #[cfg(feature = "mcp-fixture")]
             inventory_fixture_budget: None,
         }
+    }
+
+    pub(crate) fn with_worker_inventory(
+        mut self,
+        ops: crate::lifecycle::worker_ops::WorkerOps,
+    ) -> Self {
+        self.worker_ops = Some(ops);
+        self
+    }
+
+    pub(super) fn worker_inventory(&self) -> Option<Arc<McpInventory>> {
+        self.worker_ops.as_ref()?.mcp_inventory()
+    }
+
+    pub(super) fn requires_worker_inventory(&self) -> bool {
+        self.worker_ops.is_some()
+    }
+
+    pub(crate) fn worker_inventory_snapshot(
+        self: &Arc<Self>,
+    ) -> Result<WorkerInventorySnapshot, WorkerInventoryUnavailable> {
+        match self.worker_inventory() {
+            Some(inventory) => Ok(WorkerInventorySnapshot(Some((Arc::clone(self), inventory)))),
+            None if self.requires_worker_inventory() => Err(WorkerInventoryUnavailable),
+            None => Ok(WorkerInventorySnapshot::default()),
+        }
+    }
+
+    pub(super) fn owns_external_namespace(&self, name: &str) -> bool {
+        self.worker_ops.is_none()
+            || self
+                .worker_inventory()
+                .is_some_and(|inventory| !inventory.contains_key(name))
     }
 
     /// Gives fixture discovery a budget independent of the caller deadline.
@@ -257,6 +319,9 @@ impl ExternalBackend {
         let row = timeout_at(deadline, self.resolve(project, &call.server))
             .await
             .map_err(|_| PREPARE_TIMEOUT)??;
+        if !self.owns_external_namespace(&row.name) {
+            return Err(REFUSED);
+        }
         Ok(Attempt {
             project,
             fence,
@@ -310,6 +375,9 @@ impl ExternalBackend {
         )
         .await
         .map_err(|_| PREPARE_TIMEOUT)??;
+        if !self.owns_external_namespace(&row.name) {
+            return Err(REFUSED);
+        }
         if !super::intercept::admits_effect(&**self.policy(), context) {
             return Err(FENCED);
         }

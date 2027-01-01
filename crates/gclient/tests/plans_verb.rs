@@ -55,6 +55,7 @@ fn checkout_context(directory: &Path, daemon: &MockDaemon) -> OperatorContext {
     .expect("synthetic project marker");
     std::fs::write(directory.join("README.md"), "# Example checkout\n").expect("checkout README");
     OperatorContext {
+        config_path: None,
         cwd: directory.to_owned(),
         gobby_home: directory.join("home"),
         bin_dir: directory.join("bin"),

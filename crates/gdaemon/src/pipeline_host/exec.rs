@@ -8,6 +8,9 @@ use gobby_core::child::{
 use gobby_pipelines::executor::{BoxFuture, CommandRunner, ExecOutcome, ExecRequest};
 use gobby_pipelines::render::filter_env;
 
+// Keep the start of each stream while the child runner drains the remainder.
+const MAX_EXEC_STREAM_BYTES: usize = 64 * 1024;
+
 /// Runs an exec step in an owned child group with an explicit filtered environment.
 pub struct PipelineCommandRunner {
     environment: ProviderEnvironment,
@@ -56,8 +59,8 @@ impl CommandRunner for PipelineCommandRunner {
             let run = RunSpec {
                 child,
                 stdin: None,
-                stdout: Capture::Uncapped,
-                stderr: Capture::Uncapped,
+                stdout: Capture::Head(MAX_EXEC_STREAM_BYTES),
+                stderr: Capture::Head(MAX_EXEC_STREAM_BYTES),
                 leader_exit: LeaderExit::AwaitEof,
             };
             match child::run(run, deadline, CancelSignal::new()).await {
@@ -90,4 +93,42 @@ fn spawn_failure(error: ChildError) -> ExecOutcome {
         _ => io::ErrorKind::Other,
     };
     ExecOutcome::SpawnFailed(kind.into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use gobby_pipelines::executor::{ChildEnvironment, ChildWorkingDirectory};
+
+    #[tokio::test]
+    async fn high_volume_exec_keeps_only_the_head_of_each_stream() {
+        let runner = PipelineCommandRunner::new(Vec::new());
+        let result = runner
+            .run(ExecRequest {
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    concat!(
+                        "printf stdout && /usr/bin/head -c 1048576 /dev/zero && ",
+                        "printf stderr >&2 && /usr/bin/head -c 1048576 /dev/zero >&2"
+                    )
+                    .into(),
+                ],
+                timeout_seconds: 10.0,
+                environment: ChildEnvironment::Inherit,
+                working_directory: ChildWorkingDirectory::Inherit,
+            })
+            .await;
+        let ExecOutcome::Exited {
+            code: 0,
+            stdout,
+            stderr,
+        } = result
+        else {
+            panic!("high-volume child did not finish successfully: {result:?}");
+        };
+        assert_eq!((stdout.len(), stderr.len()), (64 * 1024, 64 * 1024));
+        assert!(stdout.starts_with(b"stdout"));
+        assert!(stderr.starts_with(b"stderr"));
+    }
 }

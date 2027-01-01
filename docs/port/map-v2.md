@@ -1476,7 +1476,7 @@ Ruling 37 runs the port in parallel. Every unblocked chunk runs at once. Each ru
 - **ledger_selectors:** ^MCP gobby-review-learning:, ^MCP gobby-memory:(review_task_memories|surface_memories)$
 - **engines:** review_learning, memory (surfacing)
 - **depends_on:** MEM-1, MEM-2, AI-1B, SES-1, B0-READ, B0-WRITE, SES-2, MEM-3, GW-1, GW-2
-- **oracle:** REC-MEMORY-COMMS' surfacing cases: the ranked index lines with their when: clauses compared exactly, with ranking ties normalized. review_task_memories adds lineage cases recorded from Python's: a closure by the caller or by a spawned descendant is accepted, and one by an ancestor, an unrelated session or no recorded session is foreign_session_closure unless operator review applies. #25559's harness proofs are memory 8.2.1-8.2.3 (crates/gdaemon/tests/memory_cutover.rs, tests/e2e/test_memory_native.py).
+- **oracle:** REC-MEMORY-COMMS' surfacing cases: the ranked index lines with their when: clauses compared exactly, with ranking ties normalized. review_task_memories adds lineage cases recorded from Python's: a closure by the caller or by a spawned descendant is accepted, and one by an ancestor, an unrelated session or no recorded session is foreign_session_closure (ruling 51: operator review is not ported). #25559's harness proofs are memory 8.2.1-8.2.3 (crates/gdaemon/tests/memory_cutover.rs, tests/e2e/test_memory_native.py).
 - **size:** M, 2 checkpoints (8 rows). Python in scope: review_learning 2.0K, surfacing ~2K.
 - **decision_refs:** D37
 - **seam_gaps:** (none)

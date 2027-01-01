@@ -796,6 +796,9 @@ fn two_cancels_at_once_settle_and_sweep_once() {
         })
     };
     let (rig, id) = held_by(&fx, host, stuck_until(slow_stop));
+    rig.sessions
+        .closed_is_inactive
+        .store(true, Ordering::SeqCst);
     let [first, second] = fx.run(async {
         let first = tokio::spawn({
             let control = rig.control.clone();
@@ -1020,6 +1023,9 @@ fn a_second_cancel_settles_a_row_the_first_could_not_write() {
 fn an_owner_cancels_a_running_execution() {
     let Some(fx) = Fixture::new() else { return };
     let (rig, id, dropped) = held(&fx, local());
+    rig.sessions
+        .closed_is_inactive
+        .store(true, Ordering::SeqCst);
     let reply = fx.run(rig.control.cancel(id, Some(&Owner))).expect("reply");
     let short = &id.to_string()[..8];
     assert_eq!(
@@ -1445,4 +1451,73 @@ fn a_failed_memory_write_says_so_and_an_unresolved_one_is_not_made() {
     assert_eq!(finish(&fx, &rig, id), ExecutionStatus::Failed);
     assert!(tools.called.lock().unwrap().is_empty());
     assert_eq!(audit(&fx, id), Value::Null);
+}
+struct ChangingOwner {
+    lost: Arc<std::sync::atomic::AtomicBool>,
+    refusal: &'static str,
+}
+
+impl MachineOwner for ChangingOwner {
+    fn require_owned(&self, machine: Uuid) -> BoxFuture<'_, Result<(), &'static str>> {
+        Box::pin(async move {
+            if self.lost.load(Ordering::SeqCst) {
+                Err(self.refusal)
+            } else {
+                Owner.require_owned(machine).await
+            }
+        })
+    }
+}
+
+#[test]
+fn cancel_reports_unknown_child_ownership_and_keeps_cleanup_retryable() {
+    let Some(fx) = Fixture::new() else { return };
+    let owner = ChangingOwner {
+        lost: Arc::default(),
+        refusal: "machine_not_found",
+    };
+    let lose = owner.lost.clone();
+    let (rig, id) = held_by(
+        &fx,
+        local(),
+        stuck_until(Arc::new(move || {
+            lose.store(true, Ordering::SeqCst);
+        })),
+    );
+
+    let reply = fx
+        .run(rig.control.cancel(id, Some(&owner)))
+        .expect("cancel reply");
+    assert_eq!(reply["status"], "cancelled", "{reply}");
+    assert_eq!(reply["agents_ownership_unknown"], 1, "{reply}");
+    assert_eq!(reply["session_left_open"], true, "{reply}");
+    assert!(!reply.to_string().contains(&AGENT.to_string()));
+    assert!(rig.host.killed.lock().unwrap().is_empty());
+    assert!(rig.sessions.closed().is_empty());
+}
+
+#[test]
+fn cancel_rechecks_the_pipeline_session_owner_before_close() {
+    let Some(fx) = Fixture::new() else { return };
+    let owner = ChangingOwner {
+        lost: Arc::default(),
+        refusal: "machine_not_owned",
+    };
+    let host = local();
+    host.agents.lock().unwrap().clear();
+    let lose = owner.lost.clone();
+    let (rig, id) = held_by(
+        &fx,
+        host,
+        stuck_until(Arc::new(move || {
+            lose.store(true, Ordering::SeqCst);
+        })),
+    );
+
+    let reply = fx
+        .run(rig.control.cancel(id, Some(&owner)))
+        .expect("cancel reply");
+    assert_eq!(reply["status"], "cancelled", "{reply}");
+    assert_eq!(reply["session_left_open"], true, "{reply}");
+    assert!(rig.sessions.closed().is_empty());
 }

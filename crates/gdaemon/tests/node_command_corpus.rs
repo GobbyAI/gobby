@@ -52,3 +52,31 @@ fn corpus_round_trips() {
         assert!(rejected.is_err(), "{name} accepted an unknown field");
     }
 }
+
+#[test]
+fn checkout_read_requires_current_wire_version() {
+    let mut commands = 0;
+    for message in corpus_messages() {
+        let name = message["name"].as_str().expect("name");
+        if !name.starts_with("command.checkout.read.") {
+            continue;
+        }
+        commands += 1;
+        let kind = message["kind"].as_str().expect("kind");
+        let raw = message["json"].as_str().expect("json");
+        let mut value: serde_json::Value = serde_json::from_str(raw).expect("message json");
+        value["v"] = serde_json::json!(CONTRACT_VERSION);
+        let current = serde_json::to_string(&value).expect("current message json");
+        assert!(
+            round_trip_json(kind, &current).is_ok(),
+            "{name} refused the current version"
+        );
+        value["v"] = serde_json::json!(CONTRACT_VERSION - 1);
+        let old = serde_json::to_string(&value).expect("previous message json");
+        assert!(
+            round_trip_json(kind, &old).is_err(),
+            "{name} accepted the previous version"
+        );
+    }
+    assert_eq!(commands, 2, "both checkout query variants must be tested");
+}

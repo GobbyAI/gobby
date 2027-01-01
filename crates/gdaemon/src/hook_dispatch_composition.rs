@@ -294,6 +294,7 @@ impl HookDispatchComposition<'_> {
             let discovery = self.mcp_registry.map(|registry| ServerInventory {
                 pool: self.pool,
                 registry,
+                worker: None,
             });
             let handlers = worktree_create::WorktreeCreateHandlers {
                 inner: self.handlers,

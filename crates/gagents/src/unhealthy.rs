@@ -332,6 +332,7 @@ impl UnhealthySweep {
             started_at: run.attempt.started_at,
             child_session: Some(run.attempt.child),
             requested_at: Some(admission.requested_at),
+            terminal_attempt: None,
         };
         let intent = TerminationIntent {
             run_id: run.id,

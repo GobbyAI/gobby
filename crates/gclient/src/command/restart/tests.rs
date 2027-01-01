@@ -217,6 +217,7 @@ struct Recorded {
 
 fn context(home: &Path, daemon_url: String) -> OperatorContext {
     OperatorContext {
+        config_path: None,
         cwd: home.to_owned(),
         gobby_home: home.to_owned(),
         bin_dir: home.join("bin"),

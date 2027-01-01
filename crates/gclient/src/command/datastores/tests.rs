@@ -24,6 +24,7 @@ fn machine(code: i32) -> (TempDir, OperatorContext) {
     .expect("gdaemon");
     fs::set_permissions(&gdaemon, fs::Permissions::from_mode(0o755)).expect("mode");
     let context = OperatorContext {
+        config_path: None,
         cwd: root.path().to_path_buf(),
         gobby_home: root.path().to_path_buf(),
         bin_dir,

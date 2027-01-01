@@ -112,7 +112,11 @@ async fn update_in_isolation(fixture: &Fixture, selector: &str, body: &Value) ->
         body.clone(),
     )
     .await;
-    Ok(Reply { status, body })
+    Ok(Reply {
+        status,
+        raw: body.to_string().into_bytes(),
+        body,
+    })
 }
 
 // Only the entry switches to the isolated store in green 4. The S16 tool route
@@ -124,7 +128,11 @@ async fn create_in_isolation(fixture: &Fixture, name: &str, value: &Value) -> Re
         value,
     )
     .await;
-    Ok(Reply { status, body })
+    Ok(Reply {
+        status,
+        raw: body.to_string().into_bytes(),
+        body,
+    })
 }
 
 fn synthetic_template(name: &str) -> Option<EmbeddedVariableTemplate> {

@@ -1060,9 +1060,15 @@ async fn a_failure_in_each_slot_leaves_every_later_slot_run() {
             .collect();
         expected.push(op_event(READY));
         assert_eq!(fx.events.list(), expected, "a failure in {failing:?}");
+        // As in Python, a failed Dream reconcile only degrades memory and never blocks readiness.
+        let blocking: Vec<RecoverySlot> = Some(failing)
+            .filter(|&slot| slot != RecoverySlot::MemoryDreamReconcile)
+            .into_iter()
+            .collect();
+        let names: Vec<&str> = blocking.iter().map(|slot| slot.name()).collect();
         assert_eq!(
             failed_steps(&channel),
-            Some(json!([failing.name()])),
+            Some(json!(names)),
             "a failure in {failing:?}"
         );
         assert_eq!(
@@ -1079,9 +1085,7 @@ async fn a_failure_in_each_slot_leaves_every_later_slot_run() {
         } else {
             assert_eq!(
                 result.ok(),
-                Some(OrderReport {
-                    failed: vec![failing],
-                }),
+                Some(OrderReport { failed: blocking }),
                 "a failure in {failing:?}"
             );
         }

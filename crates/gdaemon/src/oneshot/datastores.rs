@@ -13,7 +13,7 @@ use gobby_maintenance::rotation::{
     FalkorDbStore, PostgresRotation, RotationError, rotate_falkordb,
 };
 use gobby_maintenance::services::environment::Hub;
-use gobby_maintenance::services::{Limits, Services};
+use gobby_maintenance::services::{FALKOR_INSTALL_PORT, Limits, Services};
 use gobby_runtime::config_write::{ConfigWrite, ConfigWriteError, commit_in, locked_snapshot};
 use gobby_runtime::secrets::SecretStore;
 use gobby_runtime::validation::candidate::{ConfigPatch, SecretUpdate, StoredConfig};
@@ -261,34 +261,39 @@ impl SharedEndpoints for DatastoreHub<'_> {
 
 impl FalkorDbStore for DatastoreHub<'_> {
     async fn store_password(&self, password: &str) -> Result<(), String> {
-        self.change(|stored| {
-            let host = match setting(stored, "databases.published_host") {
-                Some(Json::Str(host)) if !host.trim().is_empty() => host.trim(),
-                _ => "127.0.0.1",
-            };
-            Ok(ConfigPatch {
-                values: vec![
-                    (
-                        "databases.falkordb.host".to_owned(),
-                        Json::Str(host.to_owned()),
-                    ),
-                    (
-                        "databases.falkordb.port".to_owned(),
-                        Json::Int("16379".to_owned()),
-                    ),
-                ],
-                unset: BTreeSet::new(),
-                secrets: vec![(
-                    "databases.falkordb.password".to_owned(),
-                    SecretUpdate {
-                        plaintext: password.to_owned(),
-                        name: None,
-                        category: "general".to_owned(),
-                        description: None,
-                    },
-                )],
-            })
-        })
-        .await
+        self.change(|stored| Ok(falkordb_password_patch(falkordb_host(stored), password)))
+            .await
+    }
+}
+
+pub(super) fn falkordb_host(stored: &StoredConfig) -> &str {
+    match setting(stored, "databases.published_host") {
+        Some(Json::Str(host)) if !host.trim().is_empty() => host.trim(),
+        _ => "127.0.0.1",
+    }
+}
+
+pub(super) fn falkordb_password_patch(host: &str, password: &str) -> ConfigPatch {
+    ConfigPatch {
+        values: vec![
+            (
+                "databases.falkordb.host".to_owned(),
+                Json::Str(host.to_owned()),
+            ),
+            (
+                "databases.falkordb.port".to_owned(),
+                Json::Int(FALKOR_INSTALL_PORT.to_string()),
+            ),
+        ],
+        unset: BTreeSet::new(),
+        secrets: vec![(
+            "databases.falkordb.password".to_owned(),
+            SecretUpdate {
+                plaintext: password.to_owned(),
+                name: None,
+                category: "general".to_owned(),
+                description: None,
+            },
+        )],
     }
 }

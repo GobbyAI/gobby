@@ -68,12 +68,17 @@ pub(super) async fn serve(
         return rest_shapes::internal_error();
     };
     let tools = runtime.and_then(NativeRuntime::tools).map(Arc::as_ref);
+    let worker = backend.worker_inventory();
+    if worker.is_none() && backend.requires_worker_inventory() {
+        return state.backend_unavailable();
+    }
     let inventory = RequestInventory {
         state,
         pool: &pool,
         backend,
         project,
         tools,
+        worker: worker.as_deref(),
         session: preflight::pass_runs(Served::RestCall, wrapper, caller)
             .then_some(context.session_id.as_deref())
             .flatten(),
@@ -141,22 +146,39 @@ struct RequestInventory<'a> {
     backend: &'a ExternalBackend,
     project: Uuid,
     tools: Option<&'a NativeTools>,
+    worker: Option<&'a crate::lifecycle::worker_ops::McpInventory>,
     session: Option<&'a str>,
     oauth_operator: bool,
 }
 
 impl RequestInventory<'_> {
     fn internal(&self, name: &str) -> Option<Vec<Value>> {
-        let registry = self.tools?.registry();
-        if !registry.servers().any(|(server, _)| server == name) {
+        let name = self.tools.map_or(name, |tools| tools.internal_alias(name));
+        let worker = self.worker.and_then(|inventory| inventory.get(name));
+        let native = self
+            .tools
+            .filter(|tools| tools.registry().servers().any(|(server, _)| server == name));
+        if worker.is_none() && native.is_none() {
             return None;
         }
-        Some(
-            registry
-                .tools(name)
-                .map(crate::mcp::discovery::entry)
-                .collect(),
-        )
+        let mut entries: BTreeMap<&str, Value> = worker
+            .into_iter()
+            .flatten()
+            .map(|(name, tool)| (name.as_str(), json!({"name": name, "brief": tool["brief"]})))
+            .collect();
+        if let Some(native) = native {
+            for tool in native.registry().tools(name) {
+                if !entries.contains_key(tool.name())
+                    || matches!(
+                        native.table().dispatch(name, tool.name()),
+                        crate::mcp::routing::Dispatch::Native(_)
+                    )
+                {
+                    entries.insert(tool.name(), crate::mcp::discovery::entry(tool));
+                }
+            }
+        }
+        Some(entries.into_values().collect())
     }
 
     async fn refreshed(&self, row: &ServerRow, project: Uuid) -> anyhow::Result<Snapshot> {
@@ -206,24 +228,27 @@ impl RequestInventory<'_> {
     }
 
     async fn passive(&self) -> anyhow::Result<BTreeMap<String, Vec<Value>>> {
-        let mut listed = BTreeMap::new();
-        if let Some(tools) = self.tools {
-            let registry = tools.registry();
-            listed.extend(registry.servers().map(|(name, _)| {
-                let briefs = registry
-                    .tools(name)
-                    .map(crate::mcp::discovery::entry)
-                    .collect();
-                (name.to_owned(), briefs)
-            }));
-        }
         let mut external = inventory::brief_rows(self.pool, Some(self.project)).await?;
         external.sort_by_key(|row| row.project_id.is_some());
+        let mut listed: BTreeMap<_, _> = external
+            .into_iter()
+            .filter(|row| row.enabled)
+            .map(|row| (row.name, row.tools))
+            .collect();
+        let native = self
+            .tools
+            .into_iter()
+            .flat_map(|tools| tools.registry().servers())
+            .map(|(name, _)| name);
+        let worker = self
+            .worker
+            .into_iter()
+            .flat_map(|inventory| inventory.keys())
+            .map(String::as_str);
         listed.extend(
-            external
-                .into_iter()
-                .filter(|row| row.enabled)
-                .map(|row| (row.name, row.tools)),
+            native
+                .chain(worker)
+                .filter_map(|name| self.internal(name).map(|tools| (name.to_owned(), tools))),
         );
         Ok(listed)
     }
@@ -288,25 +313,59 @@ impl RequestInventory<'_> {
     async fn schema(&self, reference: SchemaRef<'_>) -> anyhow::Result<Response<Body>> {
         let SchemaRef { server, id, tool } = reference;
         let proxy_namespace = server == "gobby" && id.is_none();
-        if let Some(registry) = self.tools.map(NativeTools::registry) {
+        let target = self
+            .tools
+            .map_or(server, |tools| tools.internal_alias(server));
+        let worker = id.is_none().then_some(self.worker).flatten();
+        let worker_tool = if proxy_namespace {
+            worker.and_then(|inventory| inventory.values().find_map(|tools| tools.get(tool)))
+        } else {
+            worker.and_then(|inventory| inventory.get(target)?.get(tool))
+        };
+        if let Some(registry) = self
+            .tools
+            .filter(|_| id.is_none())
+            .map(NativeTools::registry)
+        {
             let known = if proxy_namespace {
-                registry
-                    .servers()
-                    .find_map(|(name, _)| registry.tool(name, tool))
+                registry.servers().find_map(|(name, _)| {
+                    registry
+                        .tool(name, tool)
+                        .map(|registered| (name, registered))
+                })
             } else {
-                registry.tool(server, tool)
+                registry
+                    .tool(target, tool)
+                    .map(|registered| (target, registered))
             };
-            if let Some(known) = known {
+            if let Some((name, known)) = known
+                && (worker_tool.is_none()
+                    || self.tools.is_some_and(|tools| {
+                        matches!(
+                            tools.table().dispatch(name, tool),
+                            crate::mcp::routing::Dispatch::Native(_)
+                        )
+                    }))
+            {
                 return Ok(self
                     .leased_schema(server, tool, rest_shapes::described(known, server))
                     .await);
             }
-            if registry.servers().any(|(name, _)| name == server) {
-                return Ok(rest_shapes::refused(
-                    StatusCode::NOT_FOUND,
-                    &format!("Tool '{tool}' not found on server '{server}'"),
-                ));
+        }
+        if let Some(worker_tool) = worker_tool {
+            let mut schema = worker_tool.clone();
+            if let Some(fields) = schema.as_object_mut() {
+                fields.remove("brief");
+                fields.insert("success".into(), Value::Bool(true));
+                fields.insert("server".into(), Value::String(server.to_owned()));
             }
+            return Ok(self.leased_schema(server, tool, schema).await);
+        }
+        if id.is_none() && self.internal(server).is_some() {
+            return Ok(rest_shapes::refused(
+                StatusCode::NOT_FOUND,
+                &format!("Tool '{tool}' not found on server '{server}'"),
+            ));
         }
         let row = if let Some(id) = id {
             match Uuid::try_parse(id) {

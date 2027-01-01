@@ -18,7 +18,8 @@ const CONTAINER_DUMP_PATH: &str = "/var/lib/falkordb/data/dump.rdb";
 const REDIS_LIMIT: Duration = Duration::from_secs(60);
 const COPY_LIMIT: Duration = Duration::from_secs(600);
 const SAVE_POLL: Duration = Duration::from_millis(500);
-const REDIS_COMMAND: &str = r#"export REDISCLI_AUTH="${GOBBY_FALKORDB_PASSWORD:?missing password}"; exec redis-cli --raw "$@""#;
+const REDIS_COMMAND: &str =
+    r#"export REDISCLI_AUTH="${GOBBY_FALKORDB_PASSWORD:?missing password}"; exec redis-cli "$@""#;
 
 /// Force a fresh background save and capture the verified dump in private staging.
 pub async fn capture(
@@ -51,6 +52,20 @@ pub async fn capture(
         container,
         cancel,
     };
+    let before = capture
+        .redis(&["INFO"], Instant::now() + REDIS_LIMIT)
+        .await?;
+    let run_id = field(&before, "run_id")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing FalkorDB run ID"))?;
+    let save_number = field(&before, "rdb_saves")
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid FalkorDB save count"))?
+        .to_string();
+    if save_in_progress(&before)? {
+        return Err(io::Error::other("FalkorDB BGSAVE already in progress"));
+    }
     capture.save(save_limit).await.map_err(|error| {
         if error.kind() == io::ErrorKind::TimedOut {
             io::Error::new(io::ErrorKind::TimedOut, "FalkorDB BGSAVE timed out")
@@ -60,6 +75,20 @@ pub async fn capture(
     })?;
     let details = capture.inventory().await?;
     let artifact = capture.copy_dump().await?;
+    // Only this save may reset the dirty counter or publish an RDB during the copy.
+    let after = capture
+        .redis(&["INFO"], Instant::now() + REDIS_LIMIT)
+        .await?;
+    if field(&after, "run_id") != Some(run_id)
+        || field(&after, "rdb_saves") != Some(save_number.as_str())
+        || field(&after, "rdb_changes_since_last_save") != Some("0")
+        || save_in_progress(&after)?
+        || field(&after, "rdb_last_bgsave_status") != Some("ok")
+    {
+        return Err(io::Error::other(
+            "FalkorDB changed during backup. Retry when writes stop.",
+        ));
+    }
     Ok((vec![artifact], details))
 }
 
@@ -155,21 +184,27 @@ impl Capture<'_> {
 
     async fn graph_count(&self, graph: &str, query: &str) -> io::Result<u64> {
         let reply = self
-            .redis(
-                &["GRAPH.QUERY", graph, query, "--compact"],
+            .redis_with_format(
+                "--json",
+                &["GRAPH.RO_QUERY", graph, query],
                 Instant::now() + REDIS_LIMIT,
             )
             .await?;
-        reply
-            .lines()
-            .rev()
-            .find_map(|line| line.trim().parse().ok())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid FalkorDB graph count")
-            })
+        parse_graph_count(&reply).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid FalkorDB graph count")
+        })
     }
 
     async fn redis(&self, command: &[&str], deadline: Instant) -> io::Result<String> {
+        self.redis_with_format("--raw", command, deadline).await
+    }
+
+    async fn redis_with_format(
+        &self,
+        format: &str,
+        command: &[&str],
+        deadline: Instant,
+    ) -> io::Result<String> {
         let operation = command[0];
         let args = [
             "exec",
@@ -178,6 +213,7 @@ impl Capture<'_> {
             "-c",
             REDIS_COMMAND,
             "falkordb-capture",
+            format,
         ]
         .into_iter()
         .chain(command.iter().copied())
@@ -298,6 +334,12 @@ fn write_dump(
         fs::remove_file(destination)?;
     }
     result
+}
+
+pub(super) fn parse_graph_count(reply: &str) -> Option<u64> {
+    let (_, [[count]], _): ([String; 1], [[u64; 1]; 1], Vec<String>) =
+        serde_json::from_str(reply).ok()?;
+    Some(count)
 }
 
 fn redis_error(line: &str) -> bool {

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use gobby_core::json::{COMPACT, Json, dumps};
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use gobby_core::tool_results::config::resolve;
@@ -40,6 +41,13 @@ use native_after::{ArmedNativeAfter, NativeAfterFailure, NativeAfterOutcome};
 
 /// The error code of a dispatch that ran with a pair other than the authorized one.
 pub const DISPATCH_SCOPE_MISMATCH: &str = "DISPATCH_SCOPE_MISMATCH";
+
+/// The reads every caller may make with the same answer. Only their large results are stored
+/// under the global project when the call has no dispatch project; Python stores every one.
+const PUBLIC_READS: [(&str, &str); 2] = [
+    ("gobby-config", "get_config_schema"),
+    ("gobby-config", "get_config_values"),
+];
 
 /// One dispatched call as completion sees it.
 pub struct CompletionInput<'a> {
@@ -250,7 +258,12 @@ impl ReplyPreparation<'_> {
             }
             OffloadDecision::Store(serialized) => {
                 let total = serialized.text.chars().count();
-                let saved = match input.project_id {
+                let project_id = input.project_id.or_else(|| {
+                    PUBLIC_READS
+                        .contains(&(server, tool))
+                        .then_some(GLOBAL_PROJECT_ID)
+                });
+                let saved = match project_id {
                     Some(project_id) => {
                         let request = SaveRequest {
                             project_id,
