@@ -416,7 +416,7 @@ impl ExpansionRuntime {
     }
 
     async fn cancel_admitted(&self, id: Uuid) -> Result<ExpansionRun, ExpansionRuntimeError> {
-        // What this call wrote, kept in case the commit reply is lost.
+        // The transaction of this call's cancellation, kept in case the commit reply is lost.
         let mut written = None;
         let result = self
             .pool
@@ -428,31 +428,36 @@ impl ExpansionRuntime {
                     return Ok((run, false));
                 }
                 let notify = run.completion().is_none();
-                let cancelled: store::VersionedRun = tx
+                let cancelled: ExpansionRun = tx
                     .query_opt_as(
                         "UPDATE expansion_runs SET status = 'cancelled',
                                 error = 'Expansion run cancelled by user',
                                 completed_at = NOW(), updated_at = NOW()
-                         WHERE id = $1 RETURNING *, xmin::text AS row_version",
+                         WHERE id = $1 RETURNING *",
                         &[&id],
                     )
                     .await?
                     .ok_or(ExpansionRuntimeError::RunNotFound)?;
-                written = Some((cancelled.version, notify));
-                Ok::<_, ExpansionRuntimeError>((cancelled.run, notify))
+                written = Some((store::transaction_id(tx).await?, notify));
+                Ok::<_, ExpansionRuntimeError>((cancelled, notify))
             })
             .await;
         let (run, notify) = match result {
             Err(ExpansionRuntimeError::OutcomeUnknown) => {
-                let store::VersionedRun { run, version } = store::read_versioned(&self.pool, id)
+                let run = store::read(&self.pool, id)
                     .await?
                     .ok_or(ExpansionRuntimeError::RunNotFound)?;
                 if !run.status.is_terminal() {
                     return Err(ExpansionRuntimeError::OutcomeUnknown);
                 }
-                // The same row version proves that this call's cancellation committed, so its
-                // delivery is still owed. Any other version belongs to the writer that stored it.
-                let notify = written.is_some_and(|(written, notify)| notify && written == version);
+                // If this call's own transaction committed, its delivery is still owed. Any other
+                // ending belongs to the writer that stored it.
+                let notify = match &written {
+                    Some((transaction, true)) if run.status == ExpansionStatus::Cancelled => {
+                        store::committed(&self.pool, transaction).await?
+                    }
+                    _ => false,
+                };
                 (run, notify)
             }
             other => other?,

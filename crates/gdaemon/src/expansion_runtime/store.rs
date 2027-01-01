@@ -1,27 +1,11 @@
-use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_plans::expansion_runs::{self, ExpansionRun};
 use serde_json::{Value, json};
-use tokio_postgres::Row;
 use uuid::Uuid;
 
 use crate::expansion_compile::{AdmittedPlan, PLAN_CHECKOUT_OPTION, REPOSITORY_CHECKOUT_OPTION};
 
 use super::StartExpansion;
-
-/// A run with the version of the row it was read from. Equal versions prove the same write.
-pub(super) struct VersionedRun {
-    pub(super) run: ExpansionRun,
-    pub(super) version: String,
-}
-
-impl FromRow for VersionedRun {
-    fn from_row(row: &Row) -> Result<Self, RowError> {
-        Ok(Self {
-            run: ExpansionRun::from_row(row)?,
-            version: row.try_get("row_version")?,
-        })
-    }
-}
 
 pub(super) async fn task_project(
     tx: &Transaction<'_>,
@@ -150,16 +134,24 @@ pub(super) async fn read(pool: &Pool, id: Uuid) -> Result<Option<ExpansionRun>, 
         .await
 }
 
-pub(super) async fn read_versioned(
-    pool: &Pool,
-    id: Uuid,
-) -> Result<Option<VersionedRun>, TransactionError> {
+/// The full ID of the current transaction, which another connection can look up.
+pub(super) async fn transaction_id(tx: &Transaction<'_>) -> Result<String, TransactionError> {
+    let row = tx
+        .query_one("SELECT pg_current_xact_id()::text", &[])
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+/// Whether the server recorded the transaction as committed.
+pub(super) async fn committed(pool: &Pool, id: &str) -> Result<bool, TransactionError> {
     pool.transaction(None, async |tx| {
-        tx.query_opt_as(
-            "SELECT *, xmin::text AS row_version FROM expansion_runs WHERE id = $1",
-            &[&id],
-        )
-        .await
+        let row = tx
+            .query_one(
+                "SELECT COALESCE(pg_xact_status($1::text::xid8) = 'committed', false)",
+                &[&id],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
     })
     .await
 }
