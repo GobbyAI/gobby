@@ -269,7 +269,7 @@ fn replay_groups(
             .output()
             .expect("launch the gateway recorder");
         if !native_tools.is_empty() {
-            assert_session_replay_routes(&daemon, native_tools);
+            differences.extend(session_replay_route_differences(&daemon, native_tools));
         }
         daemon.teardown();
         assert!(
@@ -311,30 +311,46 @@ fn replay_groups(
 }
 
 #[cfg(unix)]
-fn assert_session_replay_routes(daemon: &GatewayHarness, native_tools: &[&str]) {
+fn session_replay_route_differences(daemon: &GatewayHarness, native_tools: &[&str]) -> Vec<Value> {
+    use serde_json::json;
+
+    let mut differences = Vec::new();
+    let compat_calls = daemon
+        .policy_log()
+        .iter()
+        .filter(|event| event["event"] == "call_request")
+        .count();
+    if compat_calls != 0 {
+        differences.push(json!({"unexpected_python_compat_calls": compat_calls}));
+    }
     // Keep a Python call on the same server as a positive control for the probe.
     let control = "/api/mcp/gobby-sessions/tools/query_readonly";
     let (status, reply) = daemon.request(
         "POST",
         control,
-        serde_json::json!({"Authorization": format!("Bearer {}", daemon.operator_key())}),
-        serde_json::json!({"sql": "SELECT 1 AS one"}),
+        json!({"Authorization": format!("Bearer {}", daemon.operator_key())}),
+        json!({"sql": "SELECT 1 AS one"}),
     );
-    assert_eq!(status, 200, "Python control: {reply}");
-    assert_eq!(reply["result"]["rows"], serde_json::json!([{"one": 1}]));
     let backend = daemon.backend_log();
-    assert!(backend.iter().any(|event| event["path"] == control));
+    let control_ran_in_python = backend.iter().any(|event| {
+        event["event"] == "internal_call"
+            && event["server_name"] == "gobby-sessions"
+            && event["tool_name"] == "query_readonly"
+    });
+    if status != 200 || reply["result"]["rows"] != json!([{"one": 1}]) || !control_ran_in_python {
+        differences.push(json!({"python_control": {"status": status, "response": reply,
+            "ran_in_python": control_ran_in_python}}));
+    }
     for key in native_tools {
         let (server, tool) = key.split_once(':').expect("a server:tool key");
         let path = format!("/api/mcp/{server}/tools/{tool}");
-        assert!(
-            backend.iter().all(|event| {
-                event["path"] != path
-                    && !(event["server_name"] == server && event["tool_name"] == tool)
-            }),
-            "{key} reached the Python backend"
-        );
+        if backend.iter().any(|event| {
+            event["path"] == path || (event["server_name"] == server && event["tool_name"] == tool)
+        }) {
+            differences.push(json!({"reached_python_backend": key}));
+        }
     }
+    differences
 }
 
 #[cfg(unix)]
