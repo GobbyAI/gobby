@@ -4,7 +4,12 @@
 //! A fragmented event is rebuilt first, stamped once, and split again. An event that is lost
 //! after it was announced closes the sockets that would have received it, so their clients
 //! read a fresh roster. A malformed frame is dropped and closes nothing.
+//!
+//! A workspace snapshot takes the lease's stamp from before the worker saw its request, so
+//! every event its rows lack is newer than it. An event the rows already hold may be newer
+//! too; applying it again leads to the same rows.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
@@ -15,6 +20,7 @@ use gobby_terminals::ws_protocol::{
     TERMINAL_WS_FRAGMENT_REASSEMBLY_TIMEOUT, decode_message, fragment_event,
 };
 use serde_json::Value;
+use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use super::super::broker::Batch;
@@ -28,6 +34,10 @@ const MAX_FRAGMENTS_PER_SET: u64 = 32;
 const FRAGMENT: &str = "terminal_ws_fragment";
 const TERMINAL_EVENT: &str = "terminal_event";
 const WORKSPACE_EVENT: &str = "workspace_event";
+const WORKSPACE_ATTACH: &str = "workspace_attach";
+/// Both a request and the reply to either workspace read.
+const WORKSPACE_SNAPSHOT: &str = "workspace_snapshot";
+const WORKSPACE_ERROR: &str = "workspace_error";
 
 const NO_LEASE: &str = "no terminal lease";
 const LEASE_CHANGED: &str = "terminal lease changed";
@@ -331,6 +341,20 @@ impl Restamper {
     }
 }
 
+/// One socket's workspace reads that the worker has not answered: request ID and the lease's
+/// stamp from before the worker saw the request.
+#[derive(Default)]
+pub(super) struct WorkspaceReads(VecDeque<(Value, Value)>);
+
+impl WorkspaceReads {
+    /// Takes the stamp of an answered read. The worker answers one socket's workspace
+    /// requests in order, so an older read still open here never gets an answer.
+    fn answered(&mut self, request_id: &Value) -> Option<Value> {
+        let index = self.0.iter().position(|(id, _)| id == request_id)?;
+        self.0.drain(..=index).next_back().map(|(_, stamp)| stamp)
+    }
+}
+
 impl NativeWs {
     /// Restamps Python's terminal and workspace events with the lease `terminal` holds.
     pub(crate) fn with_terminal(mut self, terminal: Option<Arc<TerminalHandle>>) -> Self {
@@ -421,6 +445,66 @@ impl NativeWs {
             subscribers,
             "Terminal event lost; its subscribers must reconnect"
         );
+    }
+
+    /// Keeps the lease's stamp for a workspace read that is about to go to the worker.
+    pub(super) fn note_read(&self, reads: &mut WorkspaceReads, frame: &str) {
+        let Some(terminal) = &self.terminal else {
+            return;
+        };
+        if ![WORKSPACE_ATTACH, WORKSPACE_SNAPSHOT]
+            .iter()
+            .any(|kind| frame.contains(kind))
+        {
+            return;
+        }
+        let Ok(request) = serde_json::from_str::<Value>(frame) else {
+            return;
+        };
+        if request["type"] == WORKSPACE_ATTACH || request["type"] == WORKSPACE_SNAPSHOT {
+            let stamp = terminal
+                .current()
+                .map_or(Value::Null, |lease| lease.inventory_snapshot());
+            reads.0.push_back((request["request_id"].clone(), stamp));
+        }
+    }
+
+    /// The worker's frame, with the stamp of its request when it is a workspace snapshot.
+    /// None when the snapshot has no request under the current lease: its client could never
+    /// tell which events are newer and must reconnect.
+    pub(super) fn stamp_reply(
+        &self,
+        reads: &mut WorkspaceReads,
+        frame: Utf8Bytes,
+    ) -> Option<Utf8Bytes> {
+        let Some(terminal) = &self.terminal else {
+            return Some(frame);
+        };
+        if !frame.contains(WORKSPACE_SNAPSHOT) && !frame.contains(WORKSPACE_ERROR) {
+            return Some(frame);
+        }
+        let Ok(mut reply) = serde_json::from_str::<Value>(&frame) else {
+            return Some(frame);
+        };
+        let snapshot = reply["type"] == WORKSPACE_SNAPSHOT;
+        if !snapshot && reply["type"] != WORKSPACE_ERROR {
+            return Some(frame);
+        }
+        let stamp = reads.answered(&reply["request_id"]);
+        if !snapshot {
+            return Some(frame);
+        }
+        let current = terminal.current().map(|lease| lease.inventory_snapshot());
+        match (stamp, current) {
+            (Some(stamp), Some(current)) if stamp["daemon_epoch"] == current["daemon_epoch"] => {
+                reply["snapshot"] = stamp;
+                Some(reply.to_string().into())
+            }
+            _ => {
+                tracing::warn!("Workspace snapshot outlived its lease; its client must reconnect");
+                None
+            }
+        }
     }
 
     /// Applies the losses of `generation` while it is current.

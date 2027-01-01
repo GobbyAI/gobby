@@ -181,19 +181,31 @@ async fn attach_workspace_selected(
             .expect("workspace attach request");
         assert_eq!(request["type"], "workspace_attach");
         publish(harness, door, json!([subscribe_op(leg.id(), &[selector])])).await;
-        let mut snapshot: Value = serde_json::from_str(include_str!(
-            "../../../../tests/fixtures/terminal_ws_golden/workspace_snapshot.json"
-        ))
-        .expect("workspace snapshot fixture");
-        snapshot["request_id"] = request["request_id"].clone();
-        snapshot["snapshot"] = stamp.clone();
+        let snapshot = python_snapshot(&request["request_id"]);
         leg.send(Message::text(snapshot.to_string())).await;
     };
     let (result, ()) = within("gclient receives the attached-workspace snapshot", async {
         tokio::join!(attach, answer)
     })
     .await;
-    result.expect("workspace attach reply")
+    let snapshot = result.expect("workspace attach reply");
+    assert_eq!(
+        json!(snapshot.snapshot.daemon_epoch),
+        stamp["daemon_epoch"],
+        "the snapshot must carry the epoch of the events that follow it"
+    );
+    snapshot
+}
+
+/// The worker's snapshot reply, stamped by the worker as the real one is.
+fn python_snapshot(request_id: &Value) -> Value {
+    let mut snapshot: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/terminal_ws_golden/workspace_snapshot.json"
+    ))
+    .expect("workspace snapshot fixture");
+    snapshot["request_id"] = request_id.clone();
+    snapshot["snapshot"] = json!({"daemon_epoch": PYTHON_EPOCH, "seq": PYTHON_SEQ - 1});
+    snapshot
 }
 
 fn workspace_publications() -> (WorkspaceEvent, Vec<Value>) {
@@ -511,6 +523,88 @@ async fn lease_only_gap_refuses_admission_and_gclient_recovers_current_inventory
         .await
         .expect("gclient event"),
         DaemonEvent::Message(marker),
+    );
+}
+
+#[tokio::test]
+async fn workspace_replies_are_older_than_events_published_while_they_were_read() {
+    let mut fixture = connect(RouteBackend::Native).await;
+    let epoch = inventory_stamp(&fixture.client).await["daemon_epoch"].clone();
+    let (mut wire, mut leg) = super::admit_at(&mut fixture.harness, fixture.address, DIRECT).await;
+    let selector = format!("workspace_event:workspace_id={WORKSPACE}");
+    publish(
+        &fixture.harness,
+        &fixture.door,
+        json!([subscribe_op(leg.id(), &[&selector])]),
+    )
+    .await;
+    for (kind, sequence) in [
+        ("workspace_attach", PYTHON_SEQ),
+        ("workspace_snapshot", PYTHON_SEQ + 1),
+    ] {
+        for request_id in ["refused", "served"] {
+            let request = json!({"type": kind, "request_id": request_id, "workspace": WORKSPACE});
+            wire.send(Message::text(request.to_string())).await;
+            let forwarded = leg.next("workspace read forwarded to worker").await;
+            assert_eq!(forwarded, Message::text(request.to_string()));
+        }
+        let refusal = json!({
+            "type": "workspace_error", "request_id": "refused", "code": "not_found", "reason": "gone",
+        })
+        .to_string();
+        leg.send(Message::text(refusal.clone())).await;
+        assert_eq!(wire.text("a refusal passes unchanged").await, refusal);
+
+        // The worker has read its rows. This event is news to them.
+        let (_, ops) = workspace_fragments(sequence, 1);
+        publish(&fixture.harness, &fixture.door, Value::Array(ops)).await;
+        let event: Value = serde_json::from_str(&wire.text("event during the read").await)
+            .expect("workspace event");
+        assert_eq!(event["type"], "workspace_event");
+        assert_eq!(event["daemon_epoch"], epoch);
+
+        let mut expected = python_snapshot(&json!("served"));
+        leg.send(Message::text(expected.to_string())).await;
+        let reply: Value = serde_json::from_str(&wire.text("workspace snapshot").await)
+            .expect("workspace snapshot");
+        assert_eq!(reply["snapshot"]["daemon_epoch"], epoch, "{kind}");
+        assert!(
+            reply["snapshot"]["seq"]
+                .as_u64()
+                .expect("snapshot sequence")
+                < event["seq"].as_u64().expect("event sequence"),
+            "{kind} must not claim an event its rows lack"
+        );
+        expected["snapshot"] = reply["snapshot"].clone();
+        assert_eq!(reply, expected, "{kind} changes nothing but the stamp");
+    }
+}
+
+#[tokio::test]
+async fn a_workspace_reply_that_outlives_its_lease_closes_the_socket() {
+    let mut fixture = connect(RouteBackend::Native).await;
+    let (mut wire, mut leg) = super::admit_at(&mut fixture.harness, fixture.address, DIRECT).await;
+    let request =
+        json!({"type": "workspace_attach", "request_id": "crossing", "workspace": WORKSPACE});
+    wire.send(Message::text(request.to_string())).await;
+    leg.next("workspace attach forwarded to worker").await;
+
+    let handle = fixture.handle.as_ref().expect("native lease handle");
+    let retired = handle.retire().expect("retire the native lease");
+    retired.settle().await;
+    let replacement = publish_inventory_state(fixture.backend, &key())
+        .context
+        .extension::<TerminalHandle>()
+        .and_then(|new_handle| new_handle.retire())
+        .expect("replacement lease");
+    handle.bind(replacement);
+
+    let snapshot = python_snapshot(&json!("crossing"));
+    leg.send(Message::text(snapshot.to_string())).await;
+    assert_eq!(
+        wire.close_code("a snapshot of the old lease").await,
+        u16::from(super::CloseCode::Restart),
+        "the client must reconnect and read rows under the new lease"
     );
 }
 

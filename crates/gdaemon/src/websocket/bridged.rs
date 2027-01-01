@@ -18,7 +18,10 @@ use crate::websocket::registry::WsRegistry;
 use crate::websocket::transport_support::{close_frame, close_leg, send_leg};
 
 use super::leg_free::json_text;
-use super::{BRIDGE_GONE, KEEPALIVE, Keepalive, NativeWs, Relay, SHUTDOWN, TOO_BIG, pong_due};
+use super::restamp::WorkspaceReads;
+use super::{
+    BRIDGE_GONE, KEEPALIVE, Keepalive, NativeWs, RESTART, Relay, SHUTDOWN, TOO_BIG, pong_due,
+};
 
 impl NativeWs {
     pub(super) async fn serve_verified(
@@ -203,16 +206,19 @@ impl NativeWs {
         let mut public = stream::iter(early_frames.into_iter().map(Ok)).chain(public);
         let broker = &self.inner.broker;
         let mut keepalive = Keepalive::new(*settings);
+        let mut reads = WorkspaceReads::default();
         loop {
             tokio::select! {
                 message = public.next() => match message {
                     Some(Ok(Message::Text(text))) => {
-                        if broker.receive_bridge(registration, BridgeInput::Text(text.as_str()))
-                            && !claims.take(broker, registration, text.as_bytes()).await
-                            && !send_leg(leg_tx, Message::Text(text)).await
+                        if !broker.receive_bridge(registration, BridgeInput::Text(text.as_str()))
+                            || claims.take(broker, registration, text.as_bytes()).await
                         {
-                            let frame = self.bridge_gone();
-                            broker.close(registration, frame);
+                            continue;
+                        }
+                        self.note_read(&mut reads, &text);
+                        if !send_leg(leg_tx, Message::Text(text)).await {
+                            broker.close(registration, self.bridge_gone());
                             break;
                         }
                     }
@@ -221,11 +227,13 @@ impl NativeWs {
                         if !broker.receive_bridge(registration, BridgeInput::Binary(text.as_deref())) {
                             continue;
                         }
-                        let claimed = match text {
-                            Some(text) => claims.take(broker, registration, text.as_bytes()).await,
-                            None => false,
-                        };
-                        if !claimed && !send_leg(leg_tx, Message::Binary(bytes)).await {
+                        if let Some(text) = text {
+                            if claims.take(broker, registration, text.as_bytes()).await {
+                                continue;
+                            }
+                            self.note_read(&mut reads, &text);
+                        }
+                        if !send_leg(leg_tx, Message::Binary(bytes)).await {
                             broker.close(registration, self.bridge_gone());
                             break;
                         }
@@ -250,14 +258,21 @@ impl NativeWs {
                     }
                 },
                 message = leg_rx.next() => match message {
-                    Some(Ok(Message::Text(text))) => match Batch::text(text) {
-                        Ok(batch) => broker.reply(registration, batch),
-                        Err(_) => {
-                            broker.retire_with(registration, CloseCode::Size, TOO_BIG);
-                            close_leg(leg_tx, close_frame(CloseCode::Size, TOO_BIG)).await;
+                    Some(Ok(Message::Text(text))) => {
+                        let Some(text) = self.stamp_reply(&mut reads, text) else {
+                            broker.retire_with(registration, CloseCode::Restart, RESTART);
+                            close_leg(leg_tx, close_frame(CloseCode::Restart, RESTART)).await;
                             break;
+                        };
+                        match Batch::text(text) {
+                            Ok(batch) => broker.reply(registration, batch),
+                            Err(_) => {
+                                broker.retire_with(registration, CloseCode::Size, TOO_BIG);
+                                close_leg(leg_tx, close_frame(CloseCode::Size, TOO_BIG)).await;
+                                break;
+                            }
                         }
-                    },
+                    }
                     Some(Ok(Message::Binary(bytes))) => match Batch::binary(bytes) {
                         Ok(batch) => broker.reply(registration, batch),
                         Err(_) => {
