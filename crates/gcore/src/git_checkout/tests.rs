@@ -1,9 +1,419 @@
-use super::{AheadBehind, Checkout, HeldCheckoutGit, Unavailable};
-use std::fs::{self, File};
+use super::{
+    AheadBehind, Checkout, CheckpointCommit, CheckpointView, HeldCheckoutGit, ObjectImportFailure,
+    Unavailable,
+};
+use std::collections::BTreeSet;
+use std::fs::{self, File, FileTimes};
 use std::io::{ErrorKind, Read as _};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+#[tokio::test]
+async fn checkpoint_object_import_inserts_private_objects_without_changing_refs_or_index()
+-> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let original_head = git(root, &["rev-parse", "HEAD"])?;
+    let original_refs = git(root, &["for-each-ref"])?;
+    let original_index = fs::read(fixture.worktree_metadata().join("index"))?;
+    let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
+    assert!(git(root, &["cat-file", "-e", checkpoint.as_str()]).is_err());
+
+    let imported = view
+        .import_loose_objects(&held, &checkpoint)
+        .map_err(|error| anyhow::anyhow!("import the prepared private objects: {error}"))?;
+    assert_eq!(imported.checkpoint(), &checkpoint);
+    assert_eq!(imported.inserted(), paths.len());
+    assert_eq!(imported.verified_existing(), 0);
+    assert!(imported.still_names_store(&held));
+    assert_eq!(
+        git(
+            root,
+            &["show", &format!("{}:tracked.txt", checkpoint.as_str())]
+        )?,
+        b"checkpoint import contents\n"
+    );
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, original_head);
+    assert_eq!(git(root, &["for-each-ref"])?, original_refs);
+    assert_eq!(
+        fs::read(fixture.worktree_metadata().join("index"))?,
+        original_index
+    );
+    assert!(!fixture.source.join(".git/objects/info/alternates").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_object_import_keeps_a_matching_collision() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
+    let existing = fixture.source.join(".git/objects").join(&paths[0]);
+    fs::create_dir_all(existing.parent().expect("loose object fanout"))?;
+    let original = fs::read(view.private_git_dir().join("objects").join(&paths[0]))?;
+    fs::write(&existing, &original)?;
+    let inode = fs::metadata(&existing)?.ino();
+
+    let imported = view
+        .import_loose_objects(&held, &checkpoint)
+        .map_err(|error| anyhow::anyhow!("accept an existing matching object: {error}"))?;
+    assert_eq!(imported.inserted(), paths.len() - 1);
+    assert_eq!(imported.verified_existing(), 1);
+    assert_eq!(fs::metadata(&existing)?.ino(), inode);
+    assert_eq!(fs::read(existing)?, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_object_import_reports_mismatch_and_retries_partial_insertion()
+-> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
+    let authoritative = fixture.source.join(".git/objects");
+    let private = view.private_git_dir().join("objects");
+    let (last, earlier) = paths.split_last().expect("prepared loose objects");
+    let collision = authoritative.join(last);
+    fs::create_dir_all(collision.parent().expect("loose object fanout"))?;
+    let other_object = fs::read(private.join(&earlier[0]))?;
+    fs::write(&collision, &other_object)?;
+
+    let error = view
+        .import_loose_objects(&held, &checkpoint)
+        .expect_err("an object at the wrong name must be refused");
+    assert_eq!(error.failure, ObjectImportFailure::Collision);
+    assert_eq!(error.inserted, earlier.len());
+    assert_eq!(fs::read(&collision)?, other_object);
+    for relative in earlier {
+        assert_eq!(
+            fs::read(authoritative.join(relative))?,
+            fs::read(private.join(relative))?
+        );
+    }
+
+    fs::remove_file(&collision)?;
+    let imported = view.import_loose_objects(&held, &checkpoint)?;
+    assert_eq!(imported.checkpoint(), &checkpoint);
+    assert_eq!(imported.inserted(), 1);
+    assert_eq!(imported.verified_existing(), earlier.len());
+    git(&fixture.worktree, &["cat-file", "-e", checkpoint.as_str()])?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_object_import_refuses_replaced_authoritative_store() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
+    let authoritative = fixture.source.join(".git/objects");
+    let moved = fixture.source.join(".git/old-objects");
+    fs::rename(&authoritative, &moved)?;
+    fs::create_dir(&authoritative)?;
+
+    let error = view
+        .import_loose_objects(&held, &checkpoint)
+        .expect_err("the object store must still be held");
+    assert_eq!(error.failure, ObjectImportFailure::Unavailable);
+    assert_eq!(error.inserted, 0);
+    for path in paths {
+        assert!(!authoritative.join(&path).exists());
+        assert!(!moved.join(path).exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_object_import_refuses_truncated_compression() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
+    let first = view.private_git_dir().join("objects").join(&paths[0]);
+    let length = fs::metadata(&first)?.len();
+    assert!(length > 1);
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o600))?;
+    File::options()
+        .write(true)
+        .open(first)?
+        .set_len(length - 1)?;
+
+    let error = view
+        .import_loose_objects(&held, &checkpoint)
+        .expect_err("a truncated zlib stream must not be published");
+    assert_eq!(error.failure, ObjectImportFailure::Unavailable);
+    assert_eq!(error.inserted, 0);
+    for path in paths {
+        assert!(!fixture.source.join(".git/objects").join(path).exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_object_import_preserves_sha256_object_format() -> anyhow::Result<()> {
+    let fixture = Fixture::with_object_format("sha256")?;
+    let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
+    assert_eq!(checkpoint.as_str().len(), 64);
+    let receipt = view.import_loose_objects(&held, &checkpoint)?;
+    assert_eq!(receipt.inserted(), paths.len());
+    assert_eq!(
+        git(&fixture.worktree, &["cat-file", "-t", checkpoint.as_str()])?,
+        b"commit\n"
+    );
+    Ok(())
+}
+
+async fn prepare_checkpoint_objects(
+    fixture: &Fixture,
+) -> anyhow::Result<(
+    HeldCheckoutGit,
+    CheckpointView,
+    CheckpointCommit,
+    Vec<PathBuf>,
+)> {
+    let root = &fixture.worktree;
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    fs::write(root.join("tracked.txt"), "checkpoint import contents\n")?;
+    let mut view = CheckpointView::open(&held).await?;
+    view.stage_tracked().await?;
+    let tree = view.write_tree().await?;
+    let parent = view.head().await?;
+    let checkpoint = view
+        .commit_tree(&tree, &parent, "object import fixture")
+        .await?;
+    let blob = git(
+        view.private_git_dir(),
+        &["rev-parse", &format!("{}:tracked.txt", tree.as_str())],
+    )?;
+    let blob = std::str::from_utf8(blob.trim_ascii_end())?;
+    let mut paths = Vec::new();
+    for oid in [checkpoint.as_str(), tree.as_str(), blob] {
+        let (fanout, name) = oid.split_at(2);
+        let path = Path::new(fanout).join(name);
+        assert!(view.private_git_dir().join("objects").join(&path).is_file());
+        paths.push(path);
+    }
+    paths.sort();
+    Ok((held, view, checkpoint, paths))
+}
+
+#[tokio::test]
+async fn checkpoint_view_keeps_the_index_and_new_objects_private() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let original_index = git(root, &["ls-files", "--stage", "-z"])?;
+    let original_head = git(root, &["rev-parse", "HEAD"])?;
+    fs::write(root.join("tracked.txt"), "checkpoint contents\n")?;
+    fs::write(root.join("untracked.txt"), "leave untracked\n")?;
+    let before = git(root, &["status", "--porcelain=v1", "-z"])?;
+
+    let mut view = CheckpointView::open(&held)
+        .await
+        .map_err(|_| anyhow::anyhow!("open the private checkpoint view"))?;
+    assert_eq!(view.status().await?, before);
+    let parent = view.head().await?;
+    assert_eq!(parent.as_str().as_bytes(), original_head.trim_ascii_end());
+    let old_tree = view.write_tree().await?;
+    view.stage_tracked().await?;
+    assert_eq!(view.status().await?, b"M  tracked.txt\0?? untracked.txt\0");
+    let new_tree = view.write_tree().await?;
+    assert_ne!(new_tree, old_tree);
+    let checkpoint = view
+        .commit_tree(&new_tree, &parent, "local checkpoint")
+        .await?;
+    assert_ne!(checkpoint, parent);
+
+    assert_eq!(git(root, &["ls-files", "--stage", "-z"])?, original_index);
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, original_head);
+    assert_eq!(git(root, &["status", "--porcelain=v1", "-z"])?, before);
+    assert!(git(root, &["cat-file", "-e", new_tree.as_str()]).is_err());
+    assert!(git(root, &["cat-file", "-e", checkpoint.as_str()]).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_carries_autocrlf_for_staging() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    git(root, &["config", "core.autocrlf", "input"])?;
+    fs::write(fixture.source.join("tracked.txt"), "changed\r\n")?;
+    git(&fixture.source, &["add", "--", "tracked.txt"])?;
+    assert_eq!(
+        git(&fixture.source, &["show", ":tracked.txt"])?,
+        b"changed\n"
+    );
+    let expected = git(&fixture.source, &["write-tree"])?;
+    fs::write(root.join("tracked.txt"), "changed\r\n")?;
+
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let mut view = CheckpointView::open(&held).await?;
+    view.stage_tracked().await?;
+    assert_eq!(
+        view.write_tree().await?.as_str().as_bytes(),
+        expected.trim_ascii_end(),
+        "honor CRLF normalization when creating the staged tree"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_carries_trustctime_with_the_preserved_index_mtime() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    git(root, &["config", "core.trustctime", "false"])?;
+    let query = &["config", "--type=bool", "--get", "core.trustctime"];
+    assert_eq!(git(root, query)?, b"false\n");
+    let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    let original_index = fixture.worktree_metadata().join("index");
+    File::open(&original_index)?.set_times(FileTimes::new().set_modified(modified))?;
+
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let view = CheckpointView::open(&held).await?;
+    let git_dir = view.private_git_dir();
+    assert_eq!(fs::metadata(git_dir.join("index"))?.modified()?, modified);
+    assert_eq!(
+        git(git_dir, query)
+            .map_err(|_| anyhow::anyhow!("carry core.trustctime into private Git config"))?,
+        b"false\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_carries_untracked_status_policy() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    fs::create_dir(root.join("nested"))?;
+    fs::write(root.join("nested/new.txt"), "new\n")?;
+    for (policy, expected) in [
+        ("all", b"?? nested/new.txt\0".as_slice()),
+        ("no", b"".as_slice()),
+    ] {
+        git(root, &["config", "status.showUntrackedFiles", policy])?;
+        assert_eq!(git(root, &["status", "--porcelain=v1", "-z"])?, expected);
+
+        let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+        let view = CheckpointView::open(&held).await?;
+        assert_eq!(
+            view.status().await?,
+            expected,
+            "honor {policy} untracked policy"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_terminal_status_includes_untracked_leaves_and_rename() -> anyhow::Result<()>
+{
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    git(root, &["config", "status.showUntrackedFiles", "no"])?;
+    git(root, &["mv", "--", "tracked.txt", "moved.txt"])?;
+    fs::create_dir(root.join("nested"))?;
+    fs::write(root.join("nested/new.txt"), "new\n")?;
+    let expected = b"R  moved.txt\0tracked.txt\0?? nested/new.txt\0";
+    assert_eq!(
+        git(
+            root,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+        )?,
+        expected
+    );
+
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let view = CheckpointView::open(&held).await?;
+    assert_eq!(
+        view.status_all()
+            .await
+            .map_err(|_| anyhow::anyhow!("read terminal status"))?,
+        expected
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_monitor_commit_uses_configured_identity() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    git(root, &["config", "user.name", "Checkpoint Fixture"])?;
+    git(root, &["config", "user.email", "fixture@example.invalid"])?;
+    git(
+        root,
+        &["config", "committer.email", "committer@example.invalid"],
+    )?;
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let mut view = CheckpointView::open(&held).await?;
+    let parent = view.head().await?;
+    let tree = view.write_tree().await?;
+    let commit = view
+        .commit_tree(&tree, &parent, "monitor checkpoint")
+        .await?;
+    let raw = git(
+        view.private_git_dir(),
+        &["cat-file", "commit", commit.as_str()],
+    )?;
+    let raw = std::str::from_utf8(&raw)?;
+    assert!(
+        raw.lines()
+            .any(|line| line.starts_with("author Checkpoint Fixture <fixture@example.invalid> "))
+    );
+    assert!(
+        raw.lines()
+            .any(|line| line
+                .starts_with("committer Checkpoint Fixture <committer@example.invalid> "))
+    );
+    let terminal = view
+        .commit_terminal_tree(&tree, &parent, "terminal checkpoint")
+        .await?;
+    let raw = git(
+        view.private_git_dir(),
+        &["cat-file", "commit", terminal.as_str()],
+    )?;
+    let raw = std::str::from_utf8(&raw)?;
+    for role in ["author", "committer"] {
+        let expected = format!("{role} Gobby Coordinator <gobby-coordinator@localhost> ");
+        assert!(raw.lines().any(|line| line.starts_with(&expected)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_stages_admitted_literals_from_head() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    fs::write(root.join("tracked.txt"), "staged only\n")?;
+    git(root, &["add", "--", "tracked.txt"])?;
+    fs::write(root.join("tracked.txt"), "one\n")?;
+    fs::write(root.join("new[1].txt"), "admitted\n")?;
+    fs::write(root.join("new1.txt"), "outside the admitted set\n")?;
+    let original_index = git(root, &["ls-files", "--stage", "-z"])?;
+
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let mut view = CheckpointView::open(&held).await?;
+    let parent = view.head().await?;
+    let admitted = BTreeSet::from(["new[1].txt".to_owned()]);
+    view.stage_admitted(&parent, &admitted)
+        .await
+        .map_err(|_| anyhow::anyhow!("stage admitted literal paths from HEAD"))?;
+    assert_eq!(view.status().await?, b"A  new[1].txt\0?? new1.txt\0");
+    assert_eq!(git(root, &["ls-files", "--stage", "-z"])?, original_index);
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_refuses_a_replaced_checkout_marker() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let view = CheckpointView::open(&held)
+        .await
+        .map_err(|_| anyhow::anyhow!("open the private view before replacing the marker"))?;
+    let marker = root.join(".git");
+    let bytes = fs::read(&marker)?;
+    fs::rename(&marker, root.join("old-marker"))?;
+    fs::write(marker, bytes)?;
+
+    assert!(view.status().await.is_err());
+    Ok(())
+}
 
 /// A source checkout on `main` with one commit and `origin/main`, and a linked worktree on
 /// `feature` made from it.
@@ -16,12 +426,24 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> anyhow::Result<Self> {
+        Self::with_object_format("sha1")
+    }
+
+    fn with_object_format(format: &str) -> anyhow::Result<Self> {
         let temp = tempfile::tempdir()?;
         let home = temp.path().canonicalize()?;
         let source = home.join("source");
         let worktree = home.join("worktree");
         fs::create_dir(&source)?;
-        git(&source, &["init", "--quiet", "--initial-branch=main"])?;
+        git(
+            &source,
+            &[
+                "init",
+                "--quiet",
+                "--initial-branch=main",
+                &format!("--object-format={format}"),
+            ],
+        )?;
         fs::write(source.join("tracked.txt"), "one\n")?;
         git(&source, &["add", "tracked.txt"])?;
         commit(&source, "first")?;

@@ -29,19 +29,29 @@ impl HeldCheckoutGit {
         fetch_origin_protected: Option<OriginPolicy<'_>>,
     ) -> io::Result<()> {
         let home = std::env::var_os("HOME");
-        let fetch = fetch_origin_protected.map(|protected| {
-            let mut command = config_command(home.as_deref());
-            command.env_remove("GIT_CONFIG_NOSYSTEM");
-            command.env_remove("GIT_CONFIG_GLOBAL");
-            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-                command.env("XDG_CONFIG_HOME", xdg);
-            }
-            (command, protected)
-        });
+        let fetch = fetch_origin_protected
+            .map(|protected| (configured_git_command(home.as_deref()), protected));
         self.write_effective_config_inner(
             destination,
             home.as_deref(),
             fetch,
+            false,
+            #[cfg(test)]
+            || Ok(()),
+        )
+        .await
+    }
+
+    pub(in crate::git_checkout) async fn write_checkpoint_config(
+        &self,
+        destination: &Path,
+    ) -> io::Result<()> {
+        let home = std::env::var_os("HOME");
+        self.write_effective_config_inner(
+            destination,
+            home.as_deref(),
+            None,
+            true,
             #[cfg(test)]
             || Ok(()),
         )
@@ -58,7 +68,7 @@ impl HeldCheckoutGit {
     ) -> io::Result<()> {
         let home = home.map(Path::as_os_str);
         let fetch = fetch_origin_protected.map(|protected| (config_command(home), protected));
-        self.write_effective_config_inner(destination, home, fetch, after_layout)
+        self.write_effective_config_inner(destination, home, fetch, false, after_layout)
             .await
     }
 
@@ -67,6 +77,7 @@ impl HeldCheckoutGit {
         destination: &Path,
         home: Option<&OsStr>,
         fetch: Option<(Command, OriginPolicy<'_>)>,
+        checkpoint: bool,
         #[cfg(test)] after_layout: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         self.confirm()?;
@@ -87,7 +98,9 @@ impl HeldCheckoutGit {
             &["--includes", "--type=bool", "--get-regexp", &keys],
         )
         .await?;
-        let fetch_config = if let Some((command, protected)) = fetch {
+        let extra_config = if checkpoint {
+            Some(checkpoint_config(&root, home, deadline).await?)
+        } else if let Some((command, protected)) = fetch {
             effective_fetch_config(
                 &root,
                 self.identity.root_path(),
@@ -121,8 +134,8 @@ impl HeldCheckoutGit {
             carried.set_boolean(name, flag);
         }
         let mut config = carried.render();
-        if let Some(fetch_config) = fetch_config {
-            config.push_str(&fetch_config);
+        if let Some(extra_config) = extra_config {
+            config.push_str(&extra_config);
         }
         fs::OpenOptions::new()
             .write(true)
@@ -131,6 +144,41 @@ impl HeldCheckoutGit {
             .open(destination)?
             .write_all(config.as_bytes())
     }
+}
+
+async fn checkpoint_config(
+    root: &OwnedFd,
+    home: Option<&OsStr>,
+    deadline: Instant,
+) -> io::Result<String> {
+    // Read configured identity and passive status/staging preferences without projecting
+    // the source config or its includes into the private repository.
+    let output = config_query(
+        root,
+        deadline,
+        configured_git_command(home),
+        &[
+            "--includes",
+            "--get-regexp",
+            r"^(core\.(trustctime|autocrlf)|status\.showuntrackedfiles|(user|author|committer)\.(name|email))$",
+        ],
+    )
+    .await?;
+    let entries: Vec<_> = settings(&output)?.collect();
+    let mut config =
+        String::from("[user]\n\tname = Gobby Coordinator\n\temail = gobby-coordinator@localhost\n");
+    config.push_str(&render_settings(&entries).ok_or_else(refused)?);
+    Ok(config)
+}
+
+fn configured_git_command(home: Option<&OsStr>) -> Command {
+    let mut command = config_command(home);
+    command.env_remove("GIT_CONFIG_NOSYSTEM");
+    command.env_remove("GIT_CONFIG_GLOBAL");
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        command.env("XDG_CONFIG_HOME", xdg);
+    }
+    command
 }
 
 fn config_command(home: Option<&OsStr>) -> Command {
@@ -303,10 +351,10 @@ async fn effective_fetch_config(
     }) {
         return None;
     }
-    render_fetch_settings(&entries)
+    render_settings(&entries)
 }
 
-fn render_fetch_settings(entries: &[(&str, Option<&str>)]) -> Option<String> {
+fn render_settings(entries: &[(&str, Option<&str>)]) -> Option<String> {
     let mut config = String::new();
     for (key, value) in entries {
         let (section, rest) = key.split_once('.')?;
