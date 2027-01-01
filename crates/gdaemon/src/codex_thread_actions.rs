@@ -67,6 +67,8 @@ struct StoredWorker {
 }
 
 trait CheckedWake: CheckedWakeRecovery {
+    fn preflight_add(&mut self) -> impl Future<Output = Result<(), CheckedActionError>> + Send;
+
     fn read_record(&mut self) -> impl Future<Output = anyhow::Result<Option<StoredWake>>> + Send;
 
     fn replace_record(
@@ -266,6 +268,10 @@ fn decode_wake_record(variables: &Map<String, Value>) -> anyhow::Result<Option<S
 }
 
 impl CheckedWake for CheckedWakePort<'_> {
+    async fn preflight_add(&mut self) -> Result<(), CheckedActionError> {
+        self.queue.preflight_add().await
+    }
+
     async fn read_record(&mut self) -> anyhow::Result<Option<StoredWake>> {
         self.mutate_record(|variables| (decode_wake_record(variables), false))
             .await
