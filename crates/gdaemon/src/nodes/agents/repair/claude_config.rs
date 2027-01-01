@@ -21,6 +21,11 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod text;
+
+pub(crate) use text::update_codex_project_config;
+pub use text::update_text;
+
 /// Lock timing. The Python oracle's values are [`PYTHON_TIMING`].
 #[derive(Clone, Copy)]
 struct Timing {
@@ -64,13 +69,6 @@ fn update_with(
         let mut text = serde_json::to_string_pretty(&data)?;
         text.push('\n');
         Ok(text)
-    })
-}
-
-/// Applies a non-JSON provider update with the same lock and atomic-write contract.
-pub fn update_text(path: &Path, change: impl FnOnce(&str) -> Result<String>) -> Result<()> {
-    update_text_with(path, PYTHON_TIMING, |text| {
-        change(text.as_deref().unwrap_or(""))
     })
 }
 

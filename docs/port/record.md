@@ -11663,6 +11663,16 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 - **Native token audit (#26045).** The native one-shot reports a truncated transcript line on stderr with its position and size. Python writes that diagnostic to its parser log. A repair rolls back and reports the skipped session when it moves projects or its session row is busy.
 - **Q27, machine-local token repair (#26045).** Josh answered “Yes” (Telegram 54097290, Dec 28 at about 10:13 PM Central). Preview can still report a foreign-machine session. Native `--fix` requires a readable local machine UUID and refuses repairs for another machine, naming where to run them. A named foreign session exits 1. With `--all`, foreign sessions are reported and skipped while local repairs continue. The repair rolls back if the row changes machines during the audit.
 - **Offline secrets scope (#26045).** When a config setting references a secret by name, Python can replace the global value during a project-scoped save and still report project scope. Native saves at the selected project scope leave the global value and config revision intact. Global saves retain the config writer path.
+- **Dormant Codex worktree hook trust (#27764).** Native setup trusts the exact
+  worktree and the handlers appended from its installed template. A user
+  handler that resembles an installed command receives no new trust. The config
+  writer rechecks its snapshot and retries observed outside edits three times.
+  Codex and Python can write without taking the native lock, so a race remains
+  after the final comparison. The worktree install seeds packaged models only.
+  Native spawn and resume own any active project-policy model additions. The
+  installed-worktree trust writer uses the Unix provider config lock. Windows
+  reports Codex worktree hook trust as unavailable and stays outside native
+  provider activation under #27750.
 <!-- gport:end found:V1B -->
 
 ### V2

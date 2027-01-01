@@ -25,7 +25,10 @@ pub(crate) fn update_codex_project_config(
     verify: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let owner = nix::unistd::geteuid().as_raw();
-    ensure!(fs::metadata(home).context("inspect Codex home")?.uid() == owner, "Codex home has a different owner");
+    ensure!(
+        fs::metadata(home).context("inspect Codex home")?.uid() == owner,
+        "Codex home has a different owner"
+    );
     let directory = home.join(".codex");
     fs::create_dir_all(&directory).context("create Codex config directory")?;
     let path = directory.join("config.toml");
@@ -48,7 +51,11 @@ struct Parent {
 impl Parent {
     fn bind(path: &Path) -> Result<Self> {
         let canonical = path.canonicalize()?;
-        let held = File::from(at::open(&canonical, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
+        let held = File::from(at::open(
+            &canonical,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
         let identity = file_id(&held.metadata()?);
         Ok(Self {
             requested: path.to_path_buf(),
@@ -86,13 +93,20 @@ impl Config {
             .join(path.file_name().context("config path has no file name")?);
         let mut link = None;
         let mut target = alias.clone();
-        if let Some(metadata) = metadata_if_present(&alias)? {
-            if metadata.is_symlink() {
-                let owner = owner.with_context(|| format!("{} must not be a symlink", path.display()))?;
-                ensure!(metadata.uid() == owner, "{} has a different owner", path.display());
-                link = Some(file_id(&metadata));
-                target = alias.canonicalize().with_context(|| format!("resolve {}", path.display()))?;
-            }
+        if let Some(metadata) = metadata_if_present(&alias)?
+            && metadata.is_symlink()
+        {
+            let owner =
+                owner.with_context(|| format!("{} must not be a symlink", path.display()))?;
+            ensure!(
+                metadata.uid() == owner,
+                "{} has a different owner",
+                path.display()
+            );
+            link = Some(file_id(&metadata));
+            target = alias
+                .canonicalize()
+                .with_context(|| format!("resolve {}", path.display()))?;
         }
         let target_parent = Parent::bind(target.parent().context("config target has no parent")?)?;
         Ok(Self {
@@ -121,7 +135,10 @@ impl Config {
     }
 
     fn snapshot(&self) -> Result<Option<Snapshot>> {
-        let name = self.target.file_name().context("config target has no file name")?;
+        let name = self
+            .target
+            .file_name()
+            .context("config target has no file name")?;
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let mut file = match at::openat(&self.target_parent.held, name, flags, Mode::empty()) {
             Ok(file) => File::from(file),
@@ -160,18 +177,22 @@ impl Config {
         for _ in 0..ATTEMPTS {
             self.check()?;
             let before = self.snapshot()?;
-            let original = before.as_ref().map_or("", |snapshot| snapshot.text.as_str());
+            let original = before
+                .as_ref()
+                .map_or("", |snapshot| snapshot.text.as_str());
             let updated = change(original)?;
             let changed = before.is_none() || updated != original;
             let mode = before.as_ref().map_or(0o600, |snapshot| snapshot.mode);
-            let staged = changed.then(|| PendingWrite::new(&self.target_parent, &self.target, &updated, mode)).transpose()?;
+            let staged = changed
+                .then(|| PendingWrite::new(&self.target_parent, &self.target, &updated, mode))
+                .transpose()?;
             let backup = self.stage_backup(before.as_ref().filter(|_| changed))?;
             lock.check()?;
             self.check()?;
-            verify()?;
             if before != self.snapshot()? {
                 continue;
             }
+            verify()?;
             if let Some(backup) = backup {
                 if let Some(metadata) = metadata_if_present(&backup.destination)? {
                     require_owned_file(&metadata, self.owner)?;
@@ -191,10 +212,19 @@ impl Config {
             return Ok(None);
         };
         let destination = self.alias.with_extension("toml.bak");
+        ensure!(
+            destination != self.target,
+            "Codex config link points at its backup path"
+        );
         if let Some(metadata) = metadata_if_present(&destination)? {
             require_owned_file(&metadata, self.owner)?;
         }
-        Ok(Some(PendingWrite::new(&self.alias_parent, &destination, &original.text, original.mode)?))
+        Ok(Some(PendingWrite::new(
+            &self.alias_parent,
+            &destination,
+            &original.text,
+            original.mode,
+        )?))
     }
 }
 
@@ -208,7 +238,10 @@ fn metadata_if_present(path: &Path) -> io::Result<Option<Metadata>> {
 
 fn require_owned_file(metadata: &Metadata, owner: Option<u32>) -> Result<()> {
     ensure!(metadata.is_file(), "expected a regular config file");
-    ensure!(owner.is_none_or(|uid| metadata.uid() == uid), "config file has a different owner");
+    ensure!(
+        owner.is_none_or(|uid| metadata.uid() == uid),
+        "config file has a different owner"
+    );
     Ok(())
 }
 
@@ -223,17 +256,25 @@ struct PendingWrite<'a> {
     parent: &'a Parent,
     temporary: OsString,
     destination: PathBuf,
+    published: bool,
 }
 
 impl<'a> PendingWrite<'a> {
     fn new(parent: &'a Parent, destination: &Path, text: &str, mode: u32) -> Result<Self> {
         let temporary = OsString::from(format!(".gobby-{}.tmp", Uuid::new_v4().simple()));
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut file = File::from(at::openat(&parent.held, &temporary, flags, Mode::RUSR | Mode::WUSR)?);
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut file = File::from(at::openat(
+            &parent.held,
+            &temporary,
+            flags,
+            Mode::RUSR | Mode::WUSR,
+        )?);
         let write = Self {
             parent,
             temporary,
             destination: destination.to_path_buf(),
+            published: false,
         };
         file.write_all(text.as_bytes())?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
@@ -241,15 +282,22 @@ impl<'a> PendingWrite<'a> {
         Ok(write)
     }
 
-    fn publish(self) -> Result<()> {
-        let name: &OsStr = self.destination.file_name().context("config destination has no file name")?;
+    fn publish(mut self) -> Result<()> {
+        let name: &OsStr = self
+            .destination
+            .file_name()
+            .context("config destination has no file name")?;
         at::renameat(&self.parent.held, &self.temporary, &self.parent.held, name)
-            .with_context(|| format!("replace {}", self.destination.display()))
+            .with_context(|| format!("replace {}", self.destination.display()))?;
+        self.published = true;
+        Ok(())
     }
 }
 
 impl Drop for PendingWrite<'_> {
     fn drop(&mut self) {
-        let _ = at::unlinkat(&self.parent.held, &self.temporary, AtFlags::empty());
+        if !self.published {
+            let _ = at::unlinkat(&self.parent.held, &self.temporary, AtFlags::empty());
+        }
     }
 }

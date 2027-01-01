@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use toml_edit::DocumentMut;
 
-use super::{InstallError, install_codex_worktree_hooks, prepare_codex_worktree_trust};
+use super::InstallError;
+use super::codex_trust::{install_codex_worktree_hooks, prepare_codex_worktree_trust};
 
 struct Fixture {
     _temp: TempDir,

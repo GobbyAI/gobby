@@ -12,6 +12,8 @@ use serde_json::{Map, Value, json};
 use crate::nodes::agents::repair::{DROID_HOOK_NAMES, DROID_TEMPLATE};
 
 mod assets;
+#[cfg(unix)]
+mod codex_trust;
 pub(crate) mod files;
 mod support;
 
@@ -133,6 +135,17 @@ pub fn install_installed_project_hooks(
     provider: &str,
     bin_dir: &Path,
 ) -> Result<Vec<PathBuf>, InstallError> {
+    if provider == "codex" {
+        #[cfg(unix)]
+        {
+            let home = std::env::home_dir().context("resolve Codex home")?;
+            return codex_trust::install_codex_worktree_hooks(project_path, bin_dir, &home);
+        }
+        #[cfg(not(unix))]
+        return Err(InstallError::Failed(
+            "Codex worktree hook trust is unavailable on this platform".into(),
+        ));
+    }
     let entries = gobby_assets::BUNDLED
         .under("")
         .chain(gobby_assets::PROVIDER_CONTENT.under(""));
@@ -390,38 +403,6 @@ fn read_shell_word(input: &str) -> Option<String> {
 #[path = "provider_project_hooks/tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "provider_project_hooks/codex_trust_tests.rs"]
 mod codex_trust_tests;
-
-#[cfg(test)]
-fn install_codex_worktree_hooks(
-    project: &Path,
-    bin_dir: &Path,
-    home: &Path,
-) -> Result<Vec<PathBuf>, InstallError> {
-    let (written, trust) = prepare_codex_worktree_trust(project, bin_dir, home)?;
-    trust.publish()?;
-    Ok(written)
-}
-
-#[cfg(test)]
-struct PendingCodexTrust;
-
-#[cfg(test)]
-impl PendingCodexTrust {
-    fn publish(self) -> Result<(), InstallError> {
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-fn prepare_codex_worktree_trust(
-    project: &Path,
-    bin_dir: &Path,
-    _home: &Path,
-) -> Result<(Vec<PathBuf>, PendingCodexTrust), InstallError> {
-    let written =
-        install_project_hooks_from_embedded(project, "codex", bin_dir, std::iter::empty())?;
-    Ok((written, PendingCodexTrust))
-}

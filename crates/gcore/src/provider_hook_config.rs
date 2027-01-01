@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod codex;
+
+pub use codex::{CODEX_EVENTS, codex_hook_hash, codex_trust_key_path};
+
 /// The argument that identifies native hook commands installed by Gobby.
 pub const GOBBY_OWNED: &str = "--gobby-owned";
 const HOOK_PLACEHOLDER: &str = "__GOBBY_HOOK_COMMAND__";
