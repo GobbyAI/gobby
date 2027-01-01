@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpListener;
 
-use super::{OperatorClient, submit_run};
+use super::{submit_run, OperatorClient};
 
 #[tokio::test]
 async fn accepted_run_timeout_reports_progress_after_one_post() {

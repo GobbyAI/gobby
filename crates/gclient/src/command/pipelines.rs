@@ -6,17 +6,20 @@ use std::time::Duration;
 
 use gobby_core::project::{find_project_root, read_project_id};
 use reqwest::{Method, StatusCode};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 use super::click::{Click, ValueOption};
-use super::operator::{OperatorClient, OperatorOutput, OperatorReply, escape_terminal_text};
+use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput, OperatorReply};
 use super::operator_dispatch::OperatorContext;
 
 mod import;
 #[cfg(test)]
 mod tests;
 
-const GROUP: Click<'_> = Click { command: "pipelines", usage: "Usage: gobby pipelines [OPTIONS] COMMAND [ARGS]...\n" };
+const GROUP: Click<'_> = Click {
+    command: "pipelines",
+    usage: "Usage: gobby pipelines [OPTIONS] COMMAND [ARGS]...\n",
+};
 const DEFINITIONS: &[&str] = &["api", "pipelines", "definitions"];
 const RUN_DEADLINE: Duration = Duration::from_secs(300);
 
@@ -31,14 +34,33 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
         "run" => ("[NAME]", "--input", Some("-i"), "Run a pipeline."),
         "approve" => ("TOKEN", "", None, "Approve a waiting pipeline step."),
         "reject" => ("TOKEN", "", None, "Reject a waiting pipeline step."),
-        "import" => ("PATH", "--output", Some("-o"), "Import an external pipeline definition."),
+        "import" => (
+            "PATH",
+            "--output",
+            Some("-o"),
+            "Import an external pipeline definition.",
+        ),
         _ => return GROUP.unknown_command(verb),
     };
     let command = format!("pipelines {verb}");
-    let usage = if position.is_empty() { format!("Usage: gobby {command} [OPTIONS]\n") } else { format!("Usage: gobby {command} [OPTIONS] {position}\n") };
-    let click = Click { command: &command, usage: &usage };
-    let options = [ValueOption { long: option, short }];
-    let options = if option.is_empty() { &options[..0] } else { &options[..] };
+    let usage = if position.is_empty() {
+        format!("Usage: gobby {command} [OPTIONS]\n")
+    } else {
+        format!("Usage: gobby {command} [OPTIONS] {position}\n")
+    };
+    let click = Click {
+        command: &command,
+        usage: &usage,
+    };
+    let options = [ValueOption {
+        long: option,
+        short,
+    }];
+    let options = if option.is_empty() {
+        &options[..0]
+    } else {
+        &options[..]
+    };
     let flags: &[&str] = if verb == "import" { &[] } else { &["--json"] };
     let parsed = match click.parse(arguments, flags, options) {
         Ok(parsed) => parsed,
@@ -49,7 +71,9 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
     }
     let position = match verb {
         "list" => &[][..],
-        "run" if parsed.positions.first().is_none_or(|name| name.is_empty()) => return failure("Pipeline name is required."),
+        "run" if parsed.positions.first().is_none_or(|name| name.is_empty()) => {
+            return failure("Pipeline name is required.")
+        }
         "run" => &["NAME"][..],
         "import" => &["PATH"][..],
         _ => &["TOKEN"][..],
@@ -72,8 +96,7 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
     if matches!(verb, "approve" | "reject") {
         return decide(&client, verb, argument, as_json).await;
     }
-    let project = find_project_root(&context.cwd)
-        .and_then(|root| read_project_id(&root).ok());
+    let project = find_project_root(&context.cwd).and_then(|root| read_project_id(&root).ok());
     let project = project.as_deref();
     let mut query = Vec::new();
     if verb == "list" {
@@ -82,20 +105,37 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
     if let Some(project) = project {
         query.push(("project_id", project));
     }
-    let rows = match client.request(Method::GET, DEFINITIONS, &query, None, None).await {
+    let rows = match client
+        .request(Method::GET, DEFINITIONS, &query, None, None)
+        .await
+    {
         Ok(reply) => match reply.into_json() {
             Ok(body) => body,
-            Err(error) => return failure(&format!("Pipeline catalog request failed in daemon: {}", error.message)),
+            Err(error) => {
+                return failure(&format!(
+                    "Pipeline catalog request failed in daemon: {}",
+                    error.message
+                ))
+            }
         },
         Err(_) => return unavailable(),
     };
-    let Some(rows) = rows["definitions"].as_array().filter(|rows| rows.iter().all(Value::is_object)) else {
+    let Some(rows) = rows["definitions"]
+        .as_array()
+        .filter(|rows| rows.iter().all(Value::is_object))
+    else {
         return failure("Pipeline catalog request failed in daemon: invalid response: expected a definitions array of objects.");
     };
     let mut definitions: BTreeMap<&str, Definition<'_>> = BTreeMap::new();
-    for row in rows.iter().filter_map(|row| Definition::parse(row, project)) {
+    for row in rows
+        .iter()
+        .filter_map(|row| Definition::parse(row, project))
+    {
         if (verb != "list" || row.enabled)
-            && (row.is_project || !definitions.get(row.name).is_some_and(|prior| prior.is_project))
+            && (row.is_project
+                || !definitions
+                    .get(row.name)
+                    .is_some_and(|prior| prior.is_project))
         {
             definitions.insert(row.name, row);
         }
@@ -114,9 +154,13 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
         let Some((key, value)) = input.split_once('=') else {
             return failure(&format!("Input must be in 'key=value' format: {input}"));
         };
-        inputs.insert(key.trim().to_owned(), Value::String(value.trim().to_owned()));
+        inputs.insert(
+            key.trim().to_owned(),
+            Value::String(value.trim().to_owned()),
+        );
     }
-    let body = json!({"name": argument, "inputs": inputs, "project_id": project.unwrap_or_default()});
+    let body =
+        json!({"name": argument, "inputs": inputs, "project_id": project.unwrap_or_default()});
     submit_run(&client, &body, RUN_DEADLINE, as_json).await
 }
 
@@ -142,7 +186,9 @@ impl<'a> Definition<'a> {
         };
         if !body.is_object()
             || body.get("steps").is_some_and(|steps| {
-                !steps.as_array().is_some_and(|steps| steps.iter().all(Value::is_object))
+                !steps
+                    .as_array()
+                    .is_some_and(|steps| steps.iter().all(Value::is_object))
             })
         {
             return None;
@@ -167,10 +213,16 @@ impl<'a> Definition<'a> {
     }
 }
 
-fn render_catalog<'a>(definitions: impl Iterator<Item = Definition<'a>>, tag: Option<&str>, as_json: bool) -> OperatorOutput {
-    let mut rows: Vec<_> = definitions.filter(|row| {
-        tag.is_none_or(|tag| row.tags.iter().any(|value| value.as_str() == Some(tag)))
-    }).collect();
+fn render_catalog<'a>(
+    definitions: impl Iterator<Item = Definition<'a>>,
+    tag: Option<&str>,
+    as_json: bool,
+) -> OperatorOutput {
+    let mut rows: Vec<_> = definitions
+        .filter(|row| {
+            tag.is_none_or(|tag| row.tags.iter().any(|value| value.as_str() == Some(tag)))
+        })
+        .collect();
     rows.sort_by_key(|row| (!row.is_project, row.priority, row.name));
     if as_json {
         let pipelines: Vec<_> = rows.iter().map(|row| json!({
@@ -185,7 +237,12 @@ fn render_catalog<'a>(definitions: impl Iterator<Item = Definition<'a>>, tag: Op
     let mut text = format!("Found {} pipeline(s):\n\n", rows.len());
     for row in rows {
         let marker = if row.is_project { "[project]" } else { "" };
-        let _ = writeln!(text, "  {} ({} steps) {marker}", escape_terminal_text(row.name), row.step_count());
+        let _ = writeln!(
+            text,
+            "  {} ({} steps) {marker}",
+            escape_terminal_text(row.name),
+            row.step_count()
+        );
         if !row.description().is_empty() {
             let description: String = row.description().chars().take(80).collect();
             let _ = writeln!(text, "    {}", escape_terminal_text(&description));
@@ -194,9 +251,23 @@ fn render_catalog<'a>(definitions: impl Iterator<Item = Definition<'a>>, tag: Op
     success(text)
 }
 
-async fn submit_run(client: &OperatorClient, body: &Value, deadline: Duration, as_json: bool) -> OperatorOutput {
+async fn submit_run(
+    client: &OperatorClient,
+    body: &Value,
+    deadline: Duration,
+    as_json: bool,
+) -> OperatorOutput {
     let name = field(body, "name");
-    let response = client.request_with_deadline(Method::POST, &["api", "pipelines", "run"], &[], None, Some(body), deadline).await;
+    let response = client
+        .request_with_deadline(
+            Method::POST,
+            &["api", "pipelines", "run"],
+            &[],
+            None,
+            Some(body),
+            deadline,
+        )
+        .await;
     let result = match response {
         Ok(reply) => match execution_reply(reply) {
             Ok(result) => result,
@@ -214,7 +285,10 @@ async fn submit_run(client: &OperatorClient, body: &Value, deadline: Duration, a
         success(format!("⏸ Pipeline '{name}' waiting for approval\n  Execution ID: {}\n  Step: {}\n  Message: {}\n\nTo approve: gobby pipelines approve {}\nTo reject:  gobby pipelines reject {}\n",
             field(&result, "execution_id"), field(&result, "step_id"), field(&result, "message"), field(&result, "token"), field(&result, "token")))
     } else {
-        success(format!("Pipeline '{name}' {status}\n  Execution ID: {}\n  Status: {status}\n", field(&result, "execution_id")))
+        success(format!(
+            "Pipeline '{name}' {status}\n  Execution ID: {}\n  Status: {status}\n",
+            field(&result, "execution_id")
+        ))
     };
     if matches!(status.as_ref(), "failed" | "cancelled" | "interrupted") {
         output.exit = 1;
@@ -223,7 +297,10 @@ async fn submit_run(client: &OperatorClient, body: &Value, deadline: Duration, a
 }
 
 fn valid_token(token: &str) -> bool {
-    !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 async fn decide(client: &OperatorClient, verb: &str, token: &str, as_json: bool) -> OperatorOutput {
@@ -248,16 +325,33 @@ fn execution_reply(reply: OperatorReply) -> Result<Value, String> {
     if !matches!(reply.status, StatusCode::OK | StatusCode::ACCEPTED) && reply.status.is_success() {
         return Err(format!("unexpected HTTP {}", reply.status.as_u16()));
     }
-    reply.into_json().map_err(|error| error.message).and_then(|value| {
-        if value.is_object() { Ok(value) } else { Err("invalid response".to_owned()) }
-    })
+    reply
+        .into_json()
+        .map_err(|error| error.message)
+        .and_then(|value| {
+            if value.is_object() {
+                Ok(value)
+            } else {
+                Err("invalid response".to_owned())
+            }
+        })
 }
 
 fn redact_token(value: Value, token: &str) -> Value {
     match value {
         Value::String(value) => Value::String(value.replace(token, "[redacted]")),
-        Value::Array(values) => Value::Array(values.into_iter().map(|value| redact_token(value, token)).collect()),
-        Value::Object(values) => Value::Object(values.into_iter().map(|(key, value)| (key.replace(token, "[redacted]"), redact_token(value, token))).collect()),
+        Value::Array(values) => Value::Array(
+            values
+                .into_iter()
+                .map(|value| redact_token(value, token))
+                .collect(),
+        ),
+        Value::Object(values) => Value::Object(
+            values
+                .into_iter()
+                .map(|(key, value)| (key.replace(token, "[redacted]"), redact_token(value, token)))
+                .collect(),
+        ),
         value => value,
     }
 }
@@ -275,9 +369,16 @@ fn unavailable() -> OperatorOutput {
 }
 
 fn failure(message: &str) -> OperatorOutput {
-    OperatorOutput { exit: 1, stderr: format!("{}\n", escape_terminal_text(message)), ..Default::default() }
+    OperatorOutput {
+        exit: 1,
+        stderr: format!("{}\n", escape_terminal_text(message)),
+        ..Default::default()
+    }
 }
 
 fn success(stdout: String) -> OperatorOutput {
-    OperatorOutput { stdout, ..Default::default() }
+    OperatorOutput {
+        stdout,
+        ..Default::default()
+    }
 }
