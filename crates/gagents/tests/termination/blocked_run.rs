@@ -10,6 +10,9 @@ use tokio::sync::Notify;
 
 use super::*;
 
+#[path = "blocked_run/lifetime.rs"]
+mod lifetime;
+
 const REFUSAL: &str = "synthetic third identical refusal";
 const UNAVAILABLE: Result<(), DriverError> = Err(DriverError::SeamUnavailable);
 const MACHINE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0001);

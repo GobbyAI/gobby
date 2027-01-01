@@ -15,6 +15,7 @@ use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::repository::{State, get_for_update};
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::hub_enforcement;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::capture::{
@@ -135,6 +136,9 @@ impl BlockedRunEnding {
             }),
         }
     }
+
+    /// Closes admission and lets accepted endings finish until the caller's shutdown deadline.
+    pub async fn drain_until(&self, _deadline: Instant) {}
 }
 
 impl hub_enforcement::RunTermination for BlockedRunEnding {

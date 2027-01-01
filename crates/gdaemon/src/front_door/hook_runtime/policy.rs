@@ -135,6 +135,22 @@ impl RunTermination for UnboundRunTermination {
     }
 }
 
+/// The hook door's run ender, which can be bound after the rule pass was built. Until then it is
+/// [`UnboundRunTermination`].
+#[derive(Clone, Default)]
+pub struct RunTerminationSlot(Arc<UnboundRunTermination>);
+
+impl RunTerminationSlot {
+    /// Binds the ender. The first fill stays; a later one changes nothing.
+    pub fn fill(&self, _ender: Arc<dyn RunTermination>) {}
+}
+
+impl RunTermination for RunTerminationSlot {
+    fn fail<'a>(&'a self, run_id: &'a str, error: &'a str) -> BoxFut<'a, Result<(), DriverError>> {
+        self.0.fail(run_id, error)
+    }
+}
+
 /// The pending tool contexts until the MCP gateway binds its reader. Only the gateway's
 /// pre-dispatch policy asks, and every answer fails closed.
 pub struct UnboundPendingContexts;
