@@ -194,6 +194,20 @@ impl Target {
         Ok(self.workspace)
     }
 
+    pub(crate) fn into_tab(self, reference: &str) -> Result<Tab, Error> {
+        match self {
+            // workspace_contract.py:145–148
+            Self {
+                tab: Some(tab),
+                pane: None,
+                ..
+            } => Ok(tab),
+            _ => Err(Error::InvalidRef(
+                format!("{} does not name a tab", python_repr(reference)).into(),
+            )),
+        }
+    }
+
     pub(crate) fn into_pane(self, reference: &str) -> Result<Pane, Error> {
         // workspace_contract.py:151–154
         self.pane.ok_or_else(|| {

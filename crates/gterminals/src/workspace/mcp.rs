@@ -165,7 +165,7 @@ impl From<PaneIoError> for WorkspaceOpError {
     }
 }
 
-fn pane_text<'a>(fields: &'a Map<String, Value>, name: &str) -> Result<&'a str, WorkspaceOpError> {
+pub(super) fn pane_text<'a>(fields: &'a Map<String, Value>, name: &str) -> Result<&'a str, WorkspaceOpError> {
     fields
         .get(name)
         .and_then(Value::as_str)

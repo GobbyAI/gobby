@@ -8,8 +8,8 @@ use super::{occupancy::SpawnOwners, ops, ws::WorkspaceOpError};
 
 /// The sweep port shared by workspace WebSocket and MCP reads.
 pub struct WorkspaceReadSweeper<O> {
-    pool: Arc<Pool>,
-    owners: O,
+    pub(super) pool: Arc<Pool>,
+    pub(super) owners: O,
 }
 
 impl<O: SpawnOwners> WorkspaceReadSweeper<O> {

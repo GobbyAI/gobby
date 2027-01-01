@@ -290,10 +290,6 @@ async fn free_ref(tx: &Transaction<'_>, siblings: Siblings, parent: Uuid) -> Res
     Ok(lowest_free_ref(&refs))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
-)]
 pub(crate) async fn create(
     pool: &Pool,
     machine: Uuid,
@@ -503,10 +499,6 @@ async fn write_positions(tx: &Transaction<'_>, order: &[Uuid]) -> Result<LayoutC
     })
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
-)]
 pub(crate) async fn reorder_tabs(
     pool: &Pool,
     workspace: Uuid,
@@ -866,10 +858,6 @@ pub(crate) async fn sweep(
     .await
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
-)]
 pub(crate) async fn set_focus_hints(
     pool: &Pool,
     workspace: Uuid,
@@ -883,10 +871,6 @@ pub(crate) async fn set_focus_hints(
     .await
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
-)]
 pub(crate) async fn select(
     pool: &Pool,
     workspace: Uuid,
