@@ -19,10 +19,11 @@ const BLOCKED_REASON: &str = "reconciliation_blocked_reason";
 const SPAWN_LEASE: &str = "spawn_lease_run_id";
 const PAGE: i64 = 500;
 /// Whether `terminal` is evidence for `run`: the run owns it, or nobody does and no other
-/// live run names it.
+/// unfinished run names it. A proof needs the terminal row locked FOR UPDATE by an earlier
+/// statement. A queued run counts because it becomes pending without touching that row.
 const SPEAKS_FOR_RUN: &str = "COALESCE(terminal.agent_run_id = run.id, NOT EXISTS (
     SELECT 1 FROM agent_runs rival WHERE rival.terminal_id = terminal.id
-      AND rival.id <> run.id AND rival.status IN ('pending', 'running')))";
+      AND rival.id <> run.id AND rival.status IN ('queued', 'pending', 'running')))";
 
 /// Last scanned run in the periodic sweep's `(updated_at, id)` order.
 pub type RunCursor = (DateTime<Utc>, Uuid);

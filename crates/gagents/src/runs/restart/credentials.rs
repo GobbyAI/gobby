@@ -107,13 +107,20 @@ pub(super) async fn revoke_parked(
                 let Some(terminal) = parked.and_then(|row| row.get::<_, Option<Uuid>>(0)) else {
                     return Ok(false);
                 };
+                // A new reference to the terminal takes a key lock on its row. Only FOR UPDATE
+                // excludes that until the revocation commits, and only a later statement sees
+                // a reference that was committed while this one waited.
+                tx.query_opt(
+                    "SELECT 1 FROM terminals WHERE id = $1 FOR UPDATE",
+                    &[&terminal],
+                )
+                .await?;
                 let proof = tx
                     .query_opt(
                         &format!(
                             "SELECT terminal.id FROM terminals terminal, agent_runs run
                  WHERE terminal.id = $1 AND terminal.machine_id = $2 AND run.id = $3
-                   AND {SPEAKS_FOR_RUN} AND terminal.state IN ('exited', 'orphaned')
-                 FOR SHARE OF terminal"
+                   AND {SPEAKS_FOR_RUN} AND terminal.state IN ('exited', 'orphaned')"
                         ),
                         &[&terminal, &machine, &binding.run],
                     )
