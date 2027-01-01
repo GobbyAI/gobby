@@ -9,7 +9,19 @@ use std::sync::Arc;
 use gobby_ai::llm::TextGenerationService;
 use gobby_core::{embedding_generation::EmbeddingServingSlot, family::FamilyContext};
 
-/// The daemon's one text-generation service, so every caller shares its breaker and cold gate.
+/// The service of Memory's graph extraction. While Python serves the AI routes, the daemon's
+/// general service starts no program; this one may start the installed Claude and Codex.
+pub struct GraphGeneration(pub Arc<TextGenerationService>);
+
+/// Without the handle extraction fails as unavailable; it never falls back to the general service.
+pub fn graph_generation(context: &FamilyContext) -> Option<Arc<TextGenerationService>> {
+    context
+        .extension::<GraphGeneration>()
+        .map(|generation| Arc::clone(&generation.0))
+}
+
+/// The daemon's general text-generation service. Every service shares the limit on cold
+/// starts; each has its own breaker.
 pub fn text_generation(context: &FamilyContext) -> Option<Arc<TextGenerationService>> {
     context.extension::<TextGenerationService>()
 }

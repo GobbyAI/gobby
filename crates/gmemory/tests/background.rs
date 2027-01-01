@@ -1057,8 +1057,8 @@ fn queue_context(
     let mut extensions = Extensions::new();
     extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     let state = AiState::new(ai_config, Arc::new(QueueSecrets), host);
-    extensions.insert_shared(Arc::new(gobby_ai::llm::TextGenerationService::new(
-        Arc::clone(&state),
+    extensions.insert(gobby_memory::serve_handles::GraphGeneration(Arc::new(
+        gobby_ai::llm::TextGenerationService::new(Arc::clone(&state)),
     )));
     extensions.insert(state);
     extensions.insert(progress);

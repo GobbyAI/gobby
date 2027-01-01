@@ -18,6 +18,7 @@ use gobby_core::family::{ConfigEpoch, Extensions};
 use gobby_core::grant::GrantBundle;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_memory::serve_handles::GraphGeneration;
 use gobby_runtime::config::ActiveState;
 use gobby_runtime::secrets::{SecretError, SecretStore};
 use tokio::sync::watch;
@@ -268,7 +269,9 @@ pub(super) fn install_native(
     );
     install_summary(extensions, &state, config.clone());
     capabilities::install(extensions, &state, config, secrets, host, home)?;
-    extensions.insert_shared(Arc::new(TextGenerationService::new(Arc::clone(&state))));
+    let service = Arc::new(TextGenerationService::new(Arc::clone(&state)));
+    extensions.insert(GraphGeneration(Arc::clone(&service)));
+    extensions.insert_shared(service);
     extensions.insert(state);
     Ok(Arc::new(ServeConfigSource {
         active: ActiveConfigSource {
@@ -288,7 +291,10 @@ fn install_generation(
     let (source, state) = install_on_host(extensions, pool, home, |config| {
         Arc::new(generation_host::GenerationHost::new(config))
     });
-    install_summary(extensions, &state, source.snapshots.subscribe());
+    let programs = install_summary(extensions, &state, source.snapshots.subscribe());
+    // Its own breaker: failing graph extraction must not stop the summaries.
+    let graph = Arc::new(TextGenerationService::new(programs));
+    extensions.insert(GraphGeneration(graph));
     source
 }
 
@@ -296,14 +302,15 @@ fn install_summary(
     extensions: &mut Extensions,
     state: &AiState,
     config: generation_host::SnapshotReceiver,
-) {
+) -> Arc<AiState> {
     let summary_state = state.with_isolated_generation_host(
         Arc::new(DormantAiHost),
         Arc::new(generation_host::GenerationHost::for_summary(config)),
     );
-    let service = Arc::new(TextGenerationService::new(summary_state));
+    let service = Arc::new(TextGenerationService::new(Arc::clone(&summary_state)));
     extensions.insert(StopConfirmationModel(Arc::clone(&service)));
     extensions.insert(summary_model_port(service));
+    summary_state
 }
 
 /// Installs the shared AI state over a fixture host. Secrets stay dormant.

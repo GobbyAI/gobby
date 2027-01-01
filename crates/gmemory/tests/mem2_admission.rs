@@ -1079,8 +1079,8 @@ mod internal_errors_are_safe_and_waived {
         let (_, receiver) = watch::channel(Some(Arc::new(snapshot)));
         let mut extensions = Extensions::new();
         let state = AiState::new(receiver, Arc::new(KeylessFixture), host);
-        extensions.insert_shared(Arc::new(gobby_ai::llm::TextGenerationService::new(
-            Arc::clone(&state),
+        extensions.insert(gobby_memory::serve_handles::GraphGeneration(Arc::new(
+            gobby_ai::llm::TextGenerationService::new(Arc::clone(&state)),
         )));
         extensions.insert(state);
         context_with(serving_pool(db), settings, 0, extensions)
