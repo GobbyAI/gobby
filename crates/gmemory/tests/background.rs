@@ -1096,8 +1096,30 @@ async fn queue_states(pool: &Pool) -> Vec<(String, bool, i32)> {
         .collect()
 }
 
+struct QueueWarnings(Mutex<Vec<String>>);
+
+static WARNINGS: QueueWarnings = QueueWarnings(Mutex::new(Vec::new()));
+
+impl log::Log for QueueWarnings {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let line = record.args().to_string();
+        if line.starts_with("Graph queue") {
+            self.0.lock().expect("queue warnings").push(line);
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Needs its own process for the logger, as nextest gives every test.
 #[tokio::test]
 async fn graph_queue_matches_python() {
+    log::set_logger(&WARNINGS).expect("install the capturing logger");
+    log::set_max_level(log::LevelFilter::Warn);
     let database = database().await;
     let pool = Arc::new(
         Pool::build(
@@ -1230,5 +1252,20 @@ async fn graph_queue_matches_python() {
             .lock()
             .expect("queue generation replies")
             .is_empty()
+    );
+    let failed = |id: u8, status: &str| {
+        format!(
+            "Graph queue entry failed memory_id=a6000000-0000-4000-8000-00000000000{id} \
+             status=\"{status}\" error_class=\"Graph extraction failed\""
+        )
+    };
+    assert_eq!(
+        *WARNINGS.0.lock().expect("queue warnings"),
+        [
+            failed(3, "deterministic_failure"),
+            failed(3, "deterministic_failure"),
+            failed(2, "retryable_failure"),
+        ],
+        "each failed entry is named once per pass"
     );
 }

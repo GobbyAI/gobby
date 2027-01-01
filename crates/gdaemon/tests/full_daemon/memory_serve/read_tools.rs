@@ -249,7 +249,7 @@ async fn embedding_fixture(body: Json<Value>) -> (StatusCode, Json<Value>) {
     }
 }
 
-fn configure_graph(
+pub(super) fn configure_graph(
     context: &SeedContext<'_>,
     graph: Option<(&FalkorConfig, &str, u16)>,
     embedding_url: Option<&str>,
