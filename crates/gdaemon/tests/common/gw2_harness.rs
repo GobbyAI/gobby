@@ -105,9 +105,14 @@ impl GatewayHarness {
         Self::start_with_native_tools(options, &[])
     }
 
+    /// Start the actual daemon executable with its compiled routing defaults.
+    pub fn start_production(options: HarnessOptions) -> Self {
+        Self::started(Self::launch(options, None, None))
+    }
+
     /// [`GatewayHarness::start`] with each `server:tool` key in `native_tools` compiled Native.
     pub fn start_with_native_tools(options: HarnessOptions, native_tools: &[&str]) -> Self {
-        Self::started(Self::launch(options, native_tools, None))
+        Self::started(Self::launch(options, Some(native_tools), None))
     }
 
     /// [`GatewayHarness::start_with_native_tools`] with `programs` ahead of the daemon's PATH.
@@ -116,7 +121,7 @@ impl GatewayHarness {
         native_tools: &[&str],
         programs: &Path,
     ) -> Self {
-        Self::started(Self::launch(options, native_tools, Some(programs)))
+        Self::started(Self::launch(options, Some(native_tools), Some(programs)))
     }
 
     fn started(harness: Result<Self, FullDaemonError>) -> Self {
@@ -133,12 +138,12 @@ impl GatewayHarness {
         options: HarnessOptions,
         native_tools: &[&str],
     ) -> Result<Self, FullDaemonError> {
-        Self::launch(options, native_tools, None)
+        Self::launch(options, Some(native_tools), None)
     }
 
     fn launch(
         options: HarnessOptions,
-        native_tools: &[&str],
+        native_tools: Option<&[&str]>,
         programs: Option<&Path>,
     ) -> Result<Self, FullDaemonError> {
         if let Some(dir) = std::env::var_os(RECORDING_VARIABLE) {
@@ -149,32 +154,30 @@ impl GatewayHarness {
         }
 
         let launcher = tempfile::tempdir().expect("create the Rust runner launcher directory");
-        let executable = std::env::current_exe().expect("locate the integration test binary");
-        let executable = executable.to_str().expect("test binary path is UTF-8");
-        let quoted = executable.replace('\'', "'\\''");
-        let mount = if options.native_mount {
-            format!("{MOUNT_VARIABLE}=1 ")
-        } else {
-            String::new()
-        };
-        let native_tools = native_tools.join(",");
         let script = launcher.path().join("serve");
-        fs::write(
-            &script,
-            format!(
+        if let Some(native_tools) = native_tools {
+            let executable = std::env::current_exe().expect("locate the integration test binary");
+            let executable = executable.to_str().expect("test binary path is UTF-8");
+            let quoted = executable.replace('\'', "'\\''");
+            let mount = if options.native_mount {
+                format!("{MOUNT_VARIABLE}=1 ")
+            } else {
+                String::new()
+            };
+            let native_tools = native_tools.join(",");
+            let launch = format!(
                 "#!/bin/sh\n{mount}{NATIVE_TOOLS_VARIABLE}='{native_tools}' GOBBY_FIXTURE_RUNNER=1 \
                  exec '{quoted}' --exact {RUNNER_TEST} --nocapture\n"
-            ),
-        )
-        .expect("write the Rust runner launcher");
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))
-            .expect("make the Rust runner launcher executable");
+            );
+            fs::write(&script, launch).expect("write the Rust runner launcher");
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700))
+                .expect("make the Rust runner launcher executable");
+        }
 
         let connect_fixture = options.connect_fixture;
         let database_url = Arc::new(Mutex::new(String::new()));
         let seen_url = Arc::clone(&database_url);
         let mut builder = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
-            .serve_binary(&script)
             .environment(|name| match name {
                 "GOBBY_HUB_REHEARSAL_PROFILE" => None,
                 _ => std::env::var(name).ok(),
@@ -190,6 +193,9 @@ impl GatewayHarness {
                 }
                 Ok(key)
             });
+        if native_tools.is_some() {
+            builder = builder.serve_binary(&script);
+        }
         if let Some(backend_script) = options.backend_script {
             builder = builder.backend_script(backend_script);
         }

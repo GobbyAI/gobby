@@ -44,32 +44,35 @@ const MEMORY: &str = "gobby-memory";
 const RELATED: &str = "get_related_memories";
 
 #[test]
-fn serve_owns_the_external_mcp_dispatch_only_on_explicit_admission() {
-    for (native_tools, proxied_dispatches) in [(&[][..], 1), (&[NATIVE_EXTERNAL_FIXTURE][..], 0)] {
-        let harness = external_harness(native_tools);
-        let agent = harness.agent_session(SEED_PROJECT_ID);
-        let before = mark(&harness);
-        assert_completed(
-            &call_recording(&harness, &agent, "reply", "daemon-owned fixture"),
-            "daemon-owned fixture",
-        );
-        assert_eq!(events(&harness, &before, "op").len(), 1, "one policy pass");
-        assert_eq!(
-            events(&harness, &before, "dispatch").len(),
-            proxied_dispatches,
-            "the worker dispatches only without explicit native admission",
-        );
-        let pid = harness.recording_server_pid();
-        let child = process_birth_identity(pid).expect("the server stays alive for reuse");
-        drop(harness);
-        assert!(
-            poll_fixture(Instant::now() + Duration::from_secs(5), || {
-                (process_birth_identity(pid).as_ref() != Some(&child)).then_some(())
-            })
-            .is_some(),
-            "the daemon shut down the stdio child",
-        );
-    }
+fn production_serve_owns_the_external_mcp_dispatch_by_default() {
+    let harness = GatewayHarness::start_production(HarnessOptions {
+        configure: Some(Box::new(|context| {
+            crate::mcp_gw2_stdio::configure_proxy_hooks(context.home)?;
+            seed_recording_server(context)?;
+            seed_recording_template(context)
+        })),
+        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+        native_mount: false,
+        connect_fixture: false,
+    });
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let before = mark(&harness);
+    assert_completed(
+        &call_recording(&harness, &agent, "reply", "daemon-owned fixture"),
+        "daemon-owned fixture",
+    );
+    assert_eq!(events(&harness, &before, "op").len(), 1, "one policy pass");
+    assert!(events(&harness, &before, "dispatch").is_empty());
+    let pid = harness.recording_server_pid();
+    let child = process_birth_identity(pid).expect("the server stays alive for reuse");
+    drop(harness);
+    assert!(
+        poll_fixture(Instant::now() + Duration::from_secs(5), || {
+            (process_birth_identity(pid).as_ref() != Some(&child)).then_some(())
+        })
+        .is_some(),
+        "the daemon shut down the stdio child",
+    );
 }
 
 fn external_harness(native_tools: &[&str]) -> GatewayHarness {

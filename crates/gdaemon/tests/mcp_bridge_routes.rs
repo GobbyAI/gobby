@@ -97,17 +97,17 @@ async fn json_body(response: axum::response::Response) -> Result<Value> {
 }
 
 #[test]
-fn bridge_routes_are_selectable_and_default_to_proxy() -> Result<()> {
+fn bridge_routes_default_to_native_and_can_be_proxied() -> Result<()> {
     let state = state(ConfigEpoch::unpublished())?;
     let default = RouteTable::new(FAMILIES, &BTreeMap::new(), &state);
-    let selected = RouteTable::new(
+    let proxied = RouteTable::new(
         FAMILIES,
-        &BTreeMap::from([(BRIDGE.into(), RouteBackend::Native)]),
+        &BTreeMap::from([(BRIDGE.into(), RouteBackend::Proxy)]),
         &state,
     );
     for (method, path) in [(Method::GET, TIMEOUTS), (Method::POST, READY)] {
-        assert_eq!(default.claim_owner(&method, path, false), None);
-        assert_eq!(selected.claim_owner(&method, path, false), Some(BRIDGE));
+        assert_eq!(default.claim_owner(&method, path, false), Some(BRIDGE));
+        assert_eq!(proxied.claim_owner(&method, path, false), None);
     }
     Ok(())
 }

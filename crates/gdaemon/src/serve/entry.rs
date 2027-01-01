@@ -272,6 +272,21 @@ mod tests {
     use crate::front_door::registry::{FAMILIES, activation_plan};
 
     #[test]
+    fn production_selects_both_native_evaluation_tools() {
+        for (server, tool) in [
+            ("gobby-workflows", "evaluate_agent"),
+            ("gobby-agents", "evaluate_spawn"),
+        ] {
+            assert!(
+                PRODUCTION_NATIVE_TOOLS
+                    .iter()
+                    .any(|key| key.server == server && key.tool == tool),
+                "{server}:{tool} must use the native evaluation path"
+            );
+        }
+    }
+
+    #[test]
     fn production_selects_all_reviewed_task_reads() {
         let profile: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../tests/contracts/fixtures/b0_read/activation.json"
