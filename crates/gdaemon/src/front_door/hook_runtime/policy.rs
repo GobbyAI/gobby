@@ -2,7 +2,7 @@
 
 mod lending;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
 
 use gobby_core::family::FamilyContext;
@@ -138,16 +138,25 @@ impl RunTermination for UnboundRunTermination {
 /// The hook door's run ender, which can be bound after the rule pass was built. Until then it is
 /// [`UnboundRunTermination`].
 #[derive(Clone, Default)]
-pub struct RunTerminationSlot(Arc<UnboundRunTermination>);
+pub struct RunTerminationSlot {
+    bound: Arc<OnceLock<Arc<dyn RunTermination>>>,
+    unbound: Arc<UnboundRunTermination>,
+}
 
 impl RunTerminationSlot {
     /// Binds the ender. The first fill stays; a later one changes nothing.
-    pub fn fill(&self, _ender: Arc<dyn RunTermination>) {}
+    pub fn fill(&self, ender: Arc<dyn RunTermination>) {
+        // A second fill is refused by design, so its returned value carries nothing.
+        let _ = self.bound.set(ender);
+    }
 }
 
 impl RunTermination for RunTerminationSlot {
     fn fail<'a>(&'a self, run_id: &'a str, error: &'a str) -> BoxFut<'a, Result<(), DriverError>> {
-        self.0.fail(run_id, error)
+        match self.bound.get() {
+            Some(ender) => ender.fail(run_id, error),
+            None => self.unbound.fail(run_id, error),
+        }
     }
 }
 

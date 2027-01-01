@@ -166,21 +166,22 @@ fn an_overdue_ending_keeps_its_intent_for_the_next_start() {
     let binding = Binding::new(&fixture, [on(&held)]);
     let lines = Lines::default();
     let capture = tracing::subscriber::set_default(lines.clone());
-    let (outcome, stopping) = runtime().block_on(async {
+    let ((outcome, answered), (stopping, drained)) = runtime().block_on(async {
         tokio::join!(
             async {
-                tokio::time::timeout(Duration::from_secs(5), binding.fail(RUN))
-                    .await
-                    .ok()
+                let outcome = binding.fail(RUN).await;
+                (outcome, Instant::now())
             },
             async {
                 let stopping = happened(&held.stopping).await;
                 let deadline = Instant::now() + Duration::from_millis(50);
                 binding.ending.drain_until(deadline).await;
-                stopping
+                (stopping, Instant::now())
             }
         )
     });
+    // Without the cut-off the held stop answers only at the host's own, longer deadline.
+    let cut_off_after = answered.saturating_duration_since(drained);
     drop(capture);
     let early_deliveries = binding.deliveries();
     drop(binding);
@@ -193,10 +194,10 @@ fn an_overdue_ending_keeps_its_intent_for_the_next_start() {
     let ended = stored_run(&fixture, RUN);
     fixture.teardown();
     assert!(stopping, "the ending never stopped the terminal");
-    assert_eq!(
-        outcome,
-        Some(UNAVAILABLE),
-        "the overdue ending was not cut off"
+    assert_eq!(outcome, UNAVAILABLE);
+    assert!(
+        cut_off_after < Duration::from_secs(1),
+        "the overdue ending was not cut off: {cut_off_after:?}"
     );
     let overdue = lines.with(OVERDUE);
     assert_eq!(overdue.len(), 1, "{overdue:?}");

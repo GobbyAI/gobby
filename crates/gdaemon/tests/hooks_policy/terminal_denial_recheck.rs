@@ -189,6 +189,8 @@ fn an_ender_bound_after_the_door_was_built_ends_the_run() -> Result<()> {
         coordinator: Arc::new(SessionCoordinator::default()),
     };
     let _door = runtime.block_on(hook_extensions(inputs, &mut extensions));
+    // A pooled connection stays tied to this runtime, which would leave it idle.
+    drop(runtime);
     let pass = extensions.get::<RulePass>().context("the door's pass")?;
     let pass = RulePass {
         driver: Arc::clone(&pass.driver),
