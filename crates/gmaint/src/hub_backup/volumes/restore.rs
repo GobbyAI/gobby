@@ -244,7 +244,6 @@ impl VolumeRestore<'_> {
         archive: Option<&str>,
         cancel: &CancelSignal,
     ) -> Result<Output, Failure> {
-        self.confirm(target, cancel).await?;
         let name = format!("gobby-volume-restore-{}", uuid::Uuid::new_v4());
         let label = format!("{RUN_LABEL}={name}");
         let mount = format!(
@@ -252,7 +251,7 @@ impl VolumeRestore<'_> {
             target.volume
         );
         let mut args = vec![
-            "run",
+            "create",
             "--rm",
             "--name",
             &name,
@@ -299,19 +298,40 @@ impl VolumeRestore<'_> {
         if let Some((_, path)) = &paths {
             args.push(path);
         }
-        let args = args.into_iter().map(OsString::from).collect();
-        let capture = self.capture();
-        let run = capture.run(args, ARCHIVE_LIMIT, cancel).await;
+        let create = args.into_iter().map(OsString::from).collect();
+        let run = self.run(target, &name, create, cancel).await;
         // The end of the client proves nothing about its container, which can still move entries.
-        capture
+        self.capture()
             .remove_owned_container(&name)
             .await
             .map_err(Failure::MayRun)?;
         match run {
-            Ok(output) if output.code == 0 || !cancel.is_cancelled() => Ok(output),
-            Ok(_) => Err(interrupted().into()),
-            Err(error) => Err(docker_error(error).into()),
+            Ok(output) if output.code != 0 && cancel.is_cancelled() => Err(interrupted().into()),
+            run => run,
         }
+    }
+
+    /// Docker removes no volume that a container refers to, a stopped one included. So the
+    /// container is created first, and it starts only on the volume that was checked.
+    async fn run(
+        &self,
+        target: &Target<'_>,
+        name: &str,
+        create: Vec<OsString>,
+        cancel: &CancelSignal,
+    ) -> Result<Output, Failure> {
+        let capture = self.capture();
+        let created = capture
+            .run(create, CONTROL_LIMIT, cancel)
+            .await
+            .map_err(docker_error)?;
+        if created.code != 0 {
+            return Err(io::Error::other("the restore container could not be created").into());
+        }
+        self.confirm(target, cancel).await?;
+        let start = ["start", "--attach", name].map(OsString::from).to_vec();
+        let output = capture.run(start, ARCHIVE_LIMIT, cancel).await;
+        Ok(output.map_err(docker_error)?)
     }
 
     fn capture(&self) -> Capture<'_> {
