@@ -347,6 +347,25 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-workflows".to_owned(),
         pipeline_tools.map(str::to_owned).to_vec(),
     ));
+    let execution_tools = [
+        "run_pipeline",
+        "resume_pipeline",
+        "cancel_pipeline",
+        "fail_pipeline",
+        "approve_pipeline",
+        "reject_pipeline",
+        "get_pipeline_status",
+        "get_step_status",
+        "list_pipeline_executions",
+        "search_pipeline_executions",
+        "clear_pipeline_execution_history",
+        "evaluate_pipeline",
+        "pipeline_eval",
+    ];
+    expected.push((
+        "gobby-workflows".to_owned(),
+        execution_tools.map(str::to_owned).to_vec(),
+    ));
     expected.push(("gobby-workflows".to_owned(), agent_definition_tools()));
     expected.push((
         "gobby".to_owned(),
@@ -465,6 +484,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         .collect();
     let mut listed = RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec();
     listed.extend(pipeline_tools.map(str::to_owned));
+    listed.extend(execution_tools.map(str::to_owned));
     listed.extend(agent_definition_tools());
     assert_eq!(workflows, listed);
     let routed: BTreeMap<ToolKey, Backend> = BackendTable::compiled_default(&registry)

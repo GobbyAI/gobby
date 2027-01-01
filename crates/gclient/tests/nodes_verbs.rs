@@ -11,7 +11,8 @@ const NODE: &str = "21000000-0000-4000-8000-000000000002";
 const SEEN: &str = "2026-01-01T00:00:00+00:00";
 
 fn context(home: &Path, url: &str) -> OperatorContext {
-    std::fs::write(home.join("bootstrap.yaml"), "api_key: fixture-token\n")
+    let bootstrap = json!({"api_key": "fixture-token", "files_home": home});
+    std::fs::write(home.join("bootstrap.yaml"), bootstrap.to_string())
         .expect("write fake bootstrap");
     OperatorContext {
         cwd: home.to_path_buf(),

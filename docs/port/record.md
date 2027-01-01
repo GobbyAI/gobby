@@ -12208,6 +12208,8 @@ The native refusals for a task claimed by another session and for a spawn alread
 
 ### #27521 Native external MCP servers in serve (dormant)
 
+- **#26038 named difference.** While the native external backend owns calls, a break-glass REST body the native reader cannot represent receives a native 400 even when it names an internal tool. Python returns its own JSON error and can serve out-of-range numbers where tool arguments are stringified.
+
 - Serve builds one `ExternalBackend` before the tool registry, so the gateway and the MCP management tools share it. This needs the Rust runner, the Native gateway mount and `NATIVE_EXTERNAL_MCP` (`crates/gdaemon/src/serve/start.rs`), which is false.
 - The isolated harness enters through `run_form_with_native_external_mcp` with its own `PoolConfig`. The daemon always uses the default one: its own executable hosts the child watchdog, and no setting selects another.
 - **Before `NATIVE_EXTERNAL_MCP` is on:** tests on a served daemon show that a management tool reaches the shared backend, and that a published configuration change reaches a tool call. The two `mcp_gw2_native` rows cover neither.
@@ -12263,7 +12265,7 @@ The native refusals for a task claimed by another session and for a spawn alread
 ### #27689 Rule and nested calls of external MCP servers (dormant)
 
 - With the shared `ExternalBackend`, a rule's call (inline or queued) and a native tool's nested call of an external server run on it (`crates/gdaemon/src/mcp/in_process/external_call.rs`). Without it they take the same paths as before.
-- **Not yet ported, required before the external MCP switch of #26038:** a rule's call sends an external tool only the arguments the rule wrote. As in Python, it must read the tool's own input schema from the backend, send the hook's facts (`session_id`, `project_path`, `query`) that the schema declares, and drop the others.
+- #27704 ports schema filtering for external rule calls. The shared backend reads the tool's input schema from the bound server and sends only declared arguments, including available hook facts (`session_id`, `project_path`, `query`). If it cannot obtain the schema, it returns a failure before calling the tool. The route stays dormant while `NATIVE_EXTERNAL_MCP` is false.
 
 ### #27256 Dispatch lease renewal by the agent monitor
 

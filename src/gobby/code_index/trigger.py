@@ -30,6 +30,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _CHECKOUT_MARKERS = (".gobby/isolation.json", ".gobby/project.json")
+_INDEX_BASE_BATCH_FILES = 100
+_INDEX_EXTRA_FILES_PER_TIMEOUT_UNIT = 8
+_INDEX_MAX_TIMEOUT_UNITS = 30
 
 
 def _file_version(root: str, path: str) -> tuple[int, int, int, int, int] | None:
@@ -318,7 +321,13 @@ class CodeIndexTrigger:
                 factory = self._launch_source.launch_factory
             else:
                 factory = self._launch_factory
-            timeout = self._index_timeout_seconds
+            # Large landings need time to finish import resolution without repeatedly
+            # restarting the batch. Keep the subprocess and its managed grant aligned.
+            extra_files = max(0, len(files) - _INDEX_BASE_BATCH_FILES)
+            timeout_units = min(
+                1 + extra_files / _INDEX_EXTRA_FILES_PER_TIMEOUT_UNIT, _INDEX_MAX_TIMEOUT_UNITS
+            )
+            timeout = self._index_timeout_seconds * timeout_units
             if factory is None:
                 result = await self._gcode_gateway.incremental_index(
                     Path(root_key),

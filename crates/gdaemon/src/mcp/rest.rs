@@ -55,6 +55,7 @@ use super::surface::{Read, read_capped_to, resend};
 use crate::front_door::request_path::{self, DecodedPath};
 use crate::front_door::{FrontDoorState, proxy};
 
+pub(super) mod break_glass;
 mod call_payload;
 mod caller_context;
 mod inventory;
@@ -524,8 +525,13 @@ async fn call(
     path: &str,
     start: tokio::time::Instant,
 ) -> Outcome {
+    let break_glass = break_glass::owns_call(ready, parts);
+    if break_glass && let Some(response) = caller_context::break_glass_wrapper_refusal(parts) {
+        rest_shapes::count(&state.context, Counter::Total);
+        return Outcome::Answer(response);
+    }
     let (Some(body), Ok(wrapper)) = (object(bytes), wrapper_version(parts)) else {
-        return Outcome::Relay;
+        return break_glass::unreadable(state, break_glass);
     };
     let Admission::Admitted(caller) = admission::of(parts) else {
         return Outcome::Relay;
@@ -563,9 +569,9 @@ async fn call(
         }
     };
     let Some(rest) = read else {
-        return Outcome::Relay;
+        return break_glass::unreadable(state, break_glass);
     };
-    if rest.native_only && !rest.native_wrapper_candidate(ready.tools) {
+    if rest.native_only && !break_glass && !rest.native_wrapper_candidate(ready.tools) {
         return Outcome::Relay;
     }
     if wrapper.is_some()
@@ -584,9 +590,10 @@ async fn call(
     let scope = Scope::of(parts.extensions.get::<Admission>());
     let call_id = parts.headers.get(CALL_ID_HEADER).map(HeaderValue::to_str);
     let Ok(call_id) = call_id.transpose() else {
-        if EffectAuthority::from_verified(parts, ready.pool)
-            .await
-            .is_err()
+        if !break_glass
+            && EffectAuthority::from_verified(parts, ready.pool)
+                .await
+                .is_err()
         {
             return Outcome::Relay;
         }
@@ -669,6 +676,9 @@ async fn dispatch_call(
     ready: &Ready<'_>,
     request: CallRequest<'_>,
 ) -> Outcome {
+    if break_glass::owns_call(ready, request.parts) {
+        return break_glass::dispatch(state, ready, request).await;
+    }
     let CallRequest {
         mut rest,
         parts,
@@ -836,6 +846,9 @@ async fn dispatch_call(
         // The worker still runs policy for an unbound call. The native gateway policy
         // requires a session, while unmarked direct REST can dispatch without that pass.
         if pass_runs && reply.session_id.is_none() && (external || backend != Backend::Proxy) {
+            if external {
+                return Outcome::Answer(super::surface::session_required(&parts.headers));
+            }
             return Outcome::Relay;
         }
         let context = CallContext::new(
@@ -971,8 +984,7 @@ async fn schema(
     Outcome::Answer(rest_shapes::ok(&rest_shapes::described(registered, server)))
 }
 
-/// The call entry's upstream leg on REST, which sends nothing: a REST call that is not
-/// Native goes through the Proxy backend.
+/// The call entry's inert upstream for native REST and WebSocket dispatch.
 pub(crate) struct NoUpstream;
 
 impl Upstream for NoUpstream {

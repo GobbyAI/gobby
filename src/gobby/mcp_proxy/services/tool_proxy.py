@@ -59,6 +59,7 @@ from .tool_proxy_utils import safe_truncate
 if TYPE_CHECKING:
     from gobby.hooks.events import HookEvent
     from gobby.hooks.hook_manager import HookManager
+    from gobby.mcp_proxy.native_external import NativeExternalOwner
     from gobby.mcp_proxy.services.fallback import ToolFallbackResolver
     from gobby.mcp_proxy.services.result_offload import ToolResultOffloader
     from gobby.mcp_proxy.tools.internal import InternalRegistryManager
@@ -81,6 +82,7 @@ class ToolProxyService:
         hook_manager_resolver: Callable[[], "HookManager | None"] | None = None,
         result_offloader: "ToolResultOffloader | None" = None,
         operation_context_factory: Callable[[], AbstractContextManager[None]] | None = None,
+        native_external_owner: "NativeExternalOwner | None" = None,
     ):
         self._mcp_manager = mcp_manager
         self._internal_manager = internal_manager
@@ -90,6 +92,7 @@ class ToolProxyService:
         self._hook_manager_resolver = hook_manager_resolver
         self._result_offloader = result_offloader
         self._operation_context_factory = operation_context_factory
+        self._native_external_owner = native_external_owner
 
     @property
     def internal_manager(self) -> "InternalRegistryManager | None":
@@ -331,10 +334,17 @@ class ToolProxyService:
         project_id: str | None = None,
         scope: str | None = None,
         server_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Get full schema for a specific tool, pinned to ``server_id`` when given."""
         return await get_tool_schema_impl(
-            self, server_name, tool_name, project_id=project_id, scope=scope, server_id=server_id
+            self,
+            server_name,
+            tool_name,
+            project_id=project_id,
+            scope=scope,
+            server_id=server_id,
+            session_id=session_id,
         )
 
     def find_tool_server(self, tool_name: str, *, project_id: str | None = None) -> str | None:

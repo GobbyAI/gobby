@@ -22,6 +22,7 @@ from gobby.mcp_proxy._call_tool_wrapper import (
 )
 from gobby.mcp_proxy.instructions import build_gobby_instructions
 from gobby.mcp_proxy.manager import MCPClientManager
+from gobby.mcp_proxy.native_external import NativeExternalOwner
 from gobby.mcp_proxy.semantic_search import SemanticToolSearch
 from gobby.mcp_proxy.services.recommendation import RecommendationService, SearchMode
 from gobby.mcp_proxy.services.result_offload import ToolResultOffloader
@@ -70,6 +71,7 @@ class GobbyDaemonTools:
         internal_manager_resolver: Callable[[], Any] | None = None,
         fallback_resolver: Any | None = None,
         hook_manager_resolver: Callable[[], Any | None] | None = None,
+        native_external_owner: NativeExternalOwner | None = None,
     ):
         self._startup_config = startup_config
         self._config_resolver = config_resolver
@@ -127,6 +129,7 @@ class GobbyDaemonTools:
             hook_manager_resolver=hook_manager_resolver,
             result_offloader=result_offloader,
             operation_context_factory=operation_context_factory,
+            native_external_owner=native_external_owner,
         )
         self.server_mgmt = ServerManagementService(
             mcp_manager,

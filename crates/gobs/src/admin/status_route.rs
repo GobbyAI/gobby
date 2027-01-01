@@ -51,7 +51,9 @@ use uuid::Uuid;
 
 use super::{AdminState, Reach, STATUS, reply};
 use crate::hook_runtime;
-use crate::status::{CodeIndexVerification, ExternalMcpStatus, GenerationEndpoints, McpConnection};
+use crate::status::{
+    CodeIndexVerification, ExternalMcpStatus, GenerationEndpoints, InternalMcpStatus, McpConnection,
+};
 
 const BUDGET: Duration = Duration::from_millis(2_250);
 const BUDGET_SECONDS: f64 = 2.25;
@@ -135,20 +137,34 @@ pub(crate) async fn serve(state: &AdminState, parts: &Parts, reach: Reach) -> Re
         }
         let (mut servers, external_tools) =
             mcp_servers(rows.unwrap_or_default(), Some(&port.connections()));
-        // Python's reply still knows its internal servers. Read in place: a removal reorders
-        // the reply.
-        if let Some(Value::Object(previous)) = body.get("mcp_servers") {
-            servers.extend(
-                previous
-                    .iter()
-                    .filter(|(_, row)| row["internal"] == Value::Bool(true))
-                    .map(|(name, row)| (name.clone(), row.clone())),
-            );
-        }
-        let internal_tools = body
-            .get("internal_tools_count")
-            .and_then(Value::as_i64)
-            .unwrap_or_default();
+        let internal_tools = if let Some(internal) = state.ctx.extension::<InternalMcpStatus>() {
+            servers.extend(internal.0.iter().map(|(name, count)| {
+                (
+                    name.clone(),
+                    json!({
+                        "connected": true, "status": "connected", "enabled": true,
+                        "transport": "internal", "health": "healthy", "consecutive_failures": 0,
+                        "last_health_check": null, "response_time_ms": null, "last_error": null,
+                        "internal": true, "tool_count": count,
+                    }),
+                )
+            }));
+            let count: i64 = internal.0.values().copied().sum();
+            body.insert("internal_tools_count".to_owned(), json!(count));
+            count
+        } else {
+            if let Some(Value::Object(previous)) = body.get("mcp_servers") {
+                servers.extend(
+                    previous
+                        .iter()
+                        .filter(|(_, row)| row["internal"] == Value::Bool(true))
+                        .map(|(name, row)| (name.clone(), row.clone())),
+                );
+            }
+            body.get("internal_tools_count")
+                .and_then(Value::as_i64)
+                .unwrap_or_default()
+        };
         body.insert("mcp_servers".to_owned(), Value::Object(servers));
         body.insert(
             "mcp_tools_cached".to_owned(),

@@ -52,6 +52,7 @@ use super::transport_support::{
 use crate::front_door::health::{BackendState, unavailable, unavailable_with_admission};
 use crate::front_door::worker_admission::{self, AdmissionHandle, LegFence};
 use crate::lifecycle::backend::BackendStatus;
+mod worker;
 use crate::nodes::channel::ChannelTiming;
 
 use leg_free::refuse;
@@ -133,6 +134,37 @@ pub struct Settings {
     pub(super) max_message_size: NonZeroUsize,
     ping_interval: NonZeroU64,
     ping_timeout: NonZeroU64,
+}
+
+impl Settings {
+    pub(crate) fn from_epoch(
+        epoch: &gobby_core::family::ConfigEpoch,
+    ) -> anyhow::Result<Option<Self>> {
+        use gobby_core::config::exact_key_default;
+
+        let section = epoch.section("websocket");
+        let get = |field: &str| {
+            section
+                .get(field)
+                .or_else(|| exact_key_default(&format!("websocket.{field}")))
+        };
+        match get("enabled").and_then(Value::as_bool) {
+            Some(false) => return Ok(None),
+            Some(true) => {}
+            None => anyhow::bail!("websocket.enabled must be a boolean"),
+        }
+        let seconds = |field: &str| {
+            get(field)
+                .and_then(Value::as_u64)
+                .and_then(NonZeroU64::new)
+                .ok_or_else(|| anyhow::anyhow!("websocket.{field} must be a positive integer"))
+        };
+        Ok(Some(Self {
+            max_message_size: NonZeroUsize::new(5 * 1024 * 1024).expect("positive message limit"),
+            ping_interval: seconds("ping_interval")?,
+            ping_timeout: seconds("ping_timeout")?,
+        }))
+    }
 }
 
 struct Keepalive {

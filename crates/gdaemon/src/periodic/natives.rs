@@ -365,6 +365,8 @@ impl NativeStep for CompactWorkflowPrune {
     }
 }
 
+pub(crate) const MCP_OAUTH_KEEPALIVE_STEP: &str = oauth_keepalive::ENTRY.step;
+
 /// Every native step that overlays a step of the loop inventory, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     oauth_keepalive::ENTRY,

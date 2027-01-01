@@ -4024,6 +4024,72 @@ fn elected_websocket_stop_replies_before_broadcasting() -> anyhow::Result<()> {
 }
 
 #[test]
+fn leg_free_stop_request_signals_the_native_session() -> anyhow::Result<()> {
+    use crate::native_ws_transport::SeamBridge;
+    use tokio_tungstenite::tungstenite::Message;
+
+    with_sessions_hub(async |_, pool, _, _| {
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+                 VALUES ($1::text::uuid, 'ws-stop-fixture', $2::text::uuid, 'codex', $3::text::uuid, 'active')",
+                &[&SESSION, &MACHINE, &PROJECT],
+            )
+            .await?;
+        let home = tempfile::tempdir()?;
+        let context = context(home.path(), Arc::clone(pool), Extensions::new());
+        let auth = Arc::new(AuthState::new(
+            "ws-stop-fixture".into(),
+            Some(Arc::new(FixtureKey)),
+            home.path().join("bootstrap.yaml"),
+        )?);
+        let mut door = SeamBridge::start(|native, backend| {
+            let mut state = FrontDoorState::new(backend, BackendState::Down, auth);
+            state.context = context;
+            state.native_ws = native.with_leg_free(Some(
+                serde_json::from_value(json!({
+                    "max_message_size": 64 * 1024,
+                    "ping_interval": 30,
+                    "ping_timeout": 10,
+                }))
+                .expect("WebSocket settings"),
+            ));
+            let table = RouteTable::new(
+                FAMILIES,
+                &BTreeMap::from([("sessions".into(), RouteBackend::Native)]),
+                &state,
+            );
+            FrontDoor::new(state, table)
+        })
+        .await;
+        let mut socket = door.open_leg_free(&[("authorization", API_KEY)]).await;
+        let welcome: Value = serde_json::from_str(&socket.text("session socket welcome").await)?;
+        assert_eq!(welcome["type"], "connection_established");
+        socket
+            .send(Message::text(
+                json!({
+                    "type":"stop_request","session_id":SESSION,"reason":"fixture stop",
+                })
+                .to_string(),
+            ))
+            .await;
+        let reply: Value = serde_json::from_str(&socket.text("native stop acknowledgement").await)?;
+        assert_eq!(reply["type"], "stop_response", "{reply}");
+        assert_eq!(reply["session_id"], SESSION, "{reply}");
+        assert_eq!(reply["success"], true, "{reply}");
+        assert!(
+            reply["signaled_at"]
+                .as_str()
+                .is_some_and(|value| value.ends_with("+00:00"))
+        );
+        door.assert_no_leg("native session stop");
+        door.shutdown(1).await;
+        Ok(())
+    })
+}
+
+#[test]
 fn elected_loop_progress_prune_has_one_immediate_daily_registration() {
     use gobby_daemon::periodic::natives::NATIVE_STEPS;
     use gobby_daemon::periodic::steps::groups;
