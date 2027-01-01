@@ -14,10 +14,9 @@ use uuid::Uuid;
 use super::{Monitor, TerminalProbe};
 
 pub(crate) mod binding;
-#[cfg(test)]
 mod events;
-#[cfg(test)]
 mod observer;
+pub(super) mod sweep;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexThreadSeatRead {

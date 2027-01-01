@@ -14,7 +14,7 @@ enum ReaderState<Reader> {
     RetryAt(Instant),
 }
 
-struct WorkerReaders<Reader> {
+pub(super) struct WorkerReaders<Reader> {
     workers: HashMap<WorkerIdentity, ReaderState<Reader>>,
 }
 
@@ -27,7 +27,7 @@ impl<Reader> Default for WorkerReaders<Reader> {
 }
 
 impl<Reader> WorkerReaders<Reader> {
-    async fn reader(
+    pub(super) async fn reader(
         &mut self,
         worker: Seat,
         retry_delay: Duration,
@@ -65,9 +65,15 @@ impl<Reader> WorkerReaders<Reader> {
         }
     }
 
-    fn retain(&mut self, workers: &[Seat]) {
+    /// Keep only `workers`, and hand back the readers of the others to stop.
+    pub(super) fn retain(&mut self, workers: &[Seat]) -> Vec<Reader> {
         self.workers
-            .retain(|key, _| workers.iter().any(|worker| identity(*worker) == *key));
+            .extract_if(|key, _| !workers.iter().any(|worker| identity(*worker) == *key))
+            .filter_map(|(_, state)| match state {
+                ReaderState::Connected(reader) => Some(reader),
+                ReaderState::RetryAt(_) => None,
+            })
+            .collect()
     }
 }
 
