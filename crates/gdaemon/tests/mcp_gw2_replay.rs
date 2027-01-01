@@ -115,7 +115,7 @@ from tests.contracts.pilot_replay import OBSERVED_TAG_PREFIX, group_startup
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3 import RunDatabase, observe_template
 
-url, ws_port, project, pid, scratch, manifest, family, *paths = sys.argv[1:]
+url, ws_port, project, pid, scratch, manifest, family, expectation, *paths = sys.argv[1:]
 manifest = json.loads(Path(manifest).read_text())
 db_url = os.environ["REPLAY_DATABASE_URL"]
 run = RunDatabase(urlsplit(db_url).path.lstrip("/"), db_url, os.environ["DATABASE_URL"])
@@ -146,11 +146,20 @@ for path in paths:
             field: [entry["recorded"] for entry in actual.get(field, [])]
             for field in ("db_delta", "side_effects")
         }
-        verdict = http_corpus.classify_replay(case, actual["response"], {}, observed=observed)
         expected_tags = sorted(tag for tag in case.get("tags", []) if tag.startswith(OBSERVED_TAG_PREFIX))
-        result = {"name": name, "outcome": verdict.outcome, "pointer": verdict.pointer}
-        if verdict.outcome != http_corpus.PASSED:
-            result.update(recorded=case["response"], actual=actual["response"])
+        response = actual["response"]
+        if expectation == "default-root":
+            window = response.get("result", {})
+            empty = response.get("success") is True and window.get("messages") == []
+            empty = empty and window.get("total_count") == 0 and window.get("returned_count") == 0
+            result = {"name": name, "outcome": "Passed" if empty else "unexpected default-root response"}
+            if not empty:
+                result["actual"] = response
+        else:
+            verdict = http_corpus.classify_replay(case, response, {}, observed=observed)
+            result = {"name": name, "outcome": verdict.outcome, "pointer": verdict.pointer}
+            if verdict.outcome != http_corpus.PASSED:
+                result.update(recorded=case["response"], actual=response)
         if sorted(tags) != expected_tags:
             result.update(outcome="observed tags differ", expected_tags=expected_tags, actual_tags=tags)
     except Exception as error:
@@ -233,7 +242,7 @@ fn replay_mount(native_mount: bool) -> usize {
         };
         (options, cases)
     });
-    replay_groups("gateway", groups, &[])
+    replay_groups("gateway", groups, &[], false)
 }
 
 #[cfg(unix)]
@@ -241,6 +250,7 @@ fn replay_groups(
     family: &str,
     groups: impl IntoIterator<Item = (HarnessOptions, Vec<(String, PathBuf)>)>,
     native_tools: &[&str],
+    default_transcript_root: bool,
 ) -> usize {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let python = gobby_test_support::full_daemon::checkout_python(&repo);
@@ -265,6 +275,11 @@ fn replay_groups(
             .arg(scratch.path())
             .arg(v3_manifest())
             .arg(family)
+            .arg(if default_transcript_root {
+                "default-root"
+            } else {
+                "recorded"
+            })
             .args(cases.iter().map(|(_, path)| path))
             .output()
             .expect("launch the gateway recorder");
@@ -293,7 +308,11 @@ fn replay_groups(
             );
             if verdict["outcome"] == "Passed" {
                 compared += 1;
-                println!("replayed {name}");
+                if default_transcript_root {
+                    println!("replayed {name} with the default transcript root");
+                } else {
+                    println!("replayed {name}");
+                }
             } else {
                 differences.push(verdict);
             }
@@ -354,6 +373,34 @@ fn session_replay_route_differences(daemon: &GatewayHarness, native_tools: &[&st
 }
 
 #[cfg(unix)]
+fn session_replay_options(allow_fixture_transcripts: bool) -> HarnessOptions {
+    HarnessOptions {
+        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+        native_mount: true,
+        configure: Some(Box::new(move |context| {
+            seed_startup(context, "sessions_mcp", "sessions_mcp")?;
+            if allow_fixture_transcripts {
+                let run_root = context.home.parent().ok_or("isolated run directory")?;
+                let root = run_root.join(".gobby-home/projects");
+                let value = serde_json::to_string(&root).map_err(|error| error.to_string())?;
+                let mut admin =
+                    gobby_core::postgres::connect_readwrite_without_grant(context.database_url)
+                        .map_err(|error| error.to_string())?;
+                admin
+                    .execute(
+                        "INSERT INTO config_store (key, value) \
+                         VALUES ('session_lifecycle.claude_transcript_dir', $1)",
+                        &[&value],
+                    )
+                    .map_err(|error| format!("seed the fixture transcript root: {error}"))?;
+            }
+            Ok(())
+        })),
+        ..HarnessOptions::default()
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn recorded_session_tools_replay_on_the_native_mount() {
     let suffixes = [
@@ -395,13 +442,26 @@ fn recorded_session_tools_replay_on_the_native_mount() {
         })
         .collect();
     let tools: Vec<_> = tools.iter().map(String::as_str).collect();
-    let options = HarnessOptions {
-        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
-        native_mount: true,
-        configure: Some(Box::new(|context| seed_startup(context, "sessions_mcp", "sessions_mcp"))),
-        ..HarnessOptions::default()
-    };
-    assert_eq!(replay_groups("sessions_mcp", [(options, cases)], &tools), suffixes.len());
+    assert_eq!(
+        replay_groups(
+            "sessions_mcp",
+            [(session_replay_options(true), cases)],
+            &tools,
+            false,
+        ),
+        suffixes.len()
+    );
+    let name = "sessions_mcp_messages".to_owned();
+    let path = corpus.with_file_name(format!("{name}.json"));
+    assert_eq!(
+        replay_groups(
+            "sessions_mcp",
+            [(session_replay_options(false), vec![(name, path)])],
+            &tools,
+            true,
+        ),
+        1
+    );
 }
 
 #[test]

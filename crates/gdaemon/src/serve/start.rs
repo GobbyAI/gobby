@@ -489,6 +489,10 @@ where
         {
             extensions.insert(StartupDefinitions::load(&pool).await?);
         }
+        extensions.insert(gobby_sessions::transcript_service::TranscriptHost::new(
+            Arc::clone(&pool),
+            home.to_owned(),
+        ));
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
@@ -531,10 +535,6 @@ where
         extensions.insert(mcp::runtime::attach_external(tools, &extensions));
         extensions.insert(crate::front_door::sessions::status_worker(
             supervisor.exchange_watch(),
-        ));
-        extensions.insert(gobby_sessions::transcript_service::TranscriptHost::new(
-            Arc::clone(&pool),
-            home.to_owned(),
         ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(gobby_core::bootstrap::DaemonPort(bootstrap.daemon_port));

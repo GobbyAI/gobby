@@ -228,6 +228,9 @@ fn production_families_with_broker(
     let processor = Arc::new(sessions::TranscriptProcessorSlot::default());
     let mut tools =
         sessions::tools(&deps.pool).with_transcript_flusher(processor.status_line_flusher());
+    if let Some(host) = deps.services.get::<gobby_sessions::transcript_service::TranscriptHost>() {
+        tools = tools.with_transcripts(host);
+    }
     deps.services.insert_shared(processor);
     if let Some(port) = deps.composer_release.clone() {
         tools = tools.with_composer_release(port);
