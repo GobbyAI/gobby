@@ -65,9 +65,21 @@ enum Obstacle {
     SessionLocked,
 }
 
+/// What a hook's session header names. A row with one runs through the hook alone.
+#[derive(Clone, Copy, PartialEq)]
+enum Header {
+    /// The hook sends none, and its provider id finds the session.
+    Absent,
+    SessionId,
+    ProviderId,
+    /// A well-formed id that no session has.
+    Unknown,
+}
+
 #[derive(Clone, Copy)]
 struct Row {
     name: &'static str,
+    header: Header,
     spawned: bool,
     /// The run stores the agent's name.
     run_named: bool,
@@ -82,6 +94,7 @@ struct Row {
 /// A spawned agent of a valid definition, named on its run and its session.
 const SPAWNED: Row = Row {
     name: "named-run",
+    header: Header::Absent,
     spawned: true,
     run_named: true,
     typed: true,
@@ -98,8 +111,23 @@ const HELD: Row = Row {
     ..SPAWNED
 };
 
-const ROWS: [Row; 16] = [
+const ROWS: [Row; 19] = [
     SPAWNED,
+    Row {
+        name: "named-run-session-header",
+        header: Header::SessionId,
+        ..SPAWNED
+    },
+    Row {
+        name: "named-run-provider-header",
+        header: Header::ProviderId,
+        ..SPAWNED
+    },
+    Row {
+        name: "named-run-unknown-header",
+        header: Header::Unknown,
+        ..SPAWNED
+    },
     Row {
         name: "nameless-run",
         run_named: false,
@@ -196,6 +224,10 @@ struct Seat {
     run_id: Option<String>,
     headers: Vec<(&'static str, String)>,
     definition: String,
+    /// The session header the seat's hooks send.
+    hook_header: Option<String>,
+    /// The stored definition cannot be read, which the gateway reports in its own words.
+    invalid_definition: bool,
     /// The run does not match the session, so the credential itself may be refused first.
     mismatched_run: bool,
 }
@@ -246,6 +278,9 @@ fn first_events(native: bool) {
     let mut sessions = vec![early.session_id];
     for row in &ROWS {
         for door in [Door::Gateway, Door::Hook] {
+            if door == Door::Gateway && row.header != Header::Absent {
+                continue;
+            }
             let label = format!("{}-{door:?}", row.name).to_lowercase();
             let seat = seat(&harness, row, &label);
             let lock = obstruct(&harness, row.obstacle, &seat);
@@ -306,13 +341,22 @@ fn seat(harness: &GatewayHarness, row: &Row, label: &str) -> Seat {
         row.obstacle,
         Obstacle::NoRun | Obstacle::OtherMachine | Obstacle::OtherChild
     );
+    let invalid_definition = row.definition == Definition::Invalid;
+    let hook_header = |session_id: &str| match row.header {
+        Header::Absent => None,
+        Header::SessionId => Some(session_id.to_owned()),
+        Header::ProviderId => Some(format!("external-{session_id}")),
+        Header::Unknown => Some(uuid::Uuid::new_v4().to_string()),
+    };
     let seat = if row.spawned {
         let agent = harness.agent_session(SEED_PROJECT_ID);
         Seat {
             headers: agent.headers(),
+            hook_header: hook_header(&agent.session_id),
             session_id: agent.session_id,
             run_id: Some(agent.run_id),
             definition,
+            invalid_definition,
             mismatched_run,
         }
     } else {
@@ -323,9 +367,11 @@ fn seat(harness: &GatewayHarness, row: &Row, label: &str) -> Seat {
                 ("x-gobby-caller-project-id", credential.project_id),
                 ("x-gobby-session-id", credential.session_id.clone()),
             ],
+            hook_header: hook_header(&credential.session_id),
             session_id: credential.session_id,
             run_id: None,
             definition,
+            invalid_definition,
             mismatched_run,
         }
     };
@@ -431,6 +477,7 @@ fn check(
     let unavailable = match door {
         Door::Gateway => {
             text.contains("policy evaluation unavailable")
+                || (seat.invalid_definition && text.contains("DefinitionsUnavailable"))
                 || (seat.mismatched_run && matches!(status, 401 | 403))
         }
         Door::Hook => text.contains("blocking tool call for safety"),
@@ -481,15 +528,14 @@ fn hook(harness: &GatewayHarness, seat: &Seat, event: &str, label: &str) -> (u16
             "tool_use_id": id,
         }),
     );
-    post(
-        harness,
-        "/api/hooks/execute",
-        &[
-            ("x-gobby-envelope-id", format!("n-1767225600000-{id}")),
-            ("x-gobby-break-glass", harness.break_glass()),
-        ],
-        &body,
-    )
+    let mut headers = vec![
+        ("x-gobby-envelope-id", format!("n-1767225600000-{id}")),
+        ("x-gobby-break-glass", harness.break_glass()),
+    ];
+    if let Some(named) = &seat.hook_header {
+        headers.push(("x-gobby-session-id", named.clone()));
+    }
+    post(harness, "/api/hooks/execute", &headers, &body)
 }
 
 fn tool_call() -> Value {
