@@ -150,7 +150,8 @@ impl<O: SpawnOwners + Send + Sync + 'static> ReadService<O> {
         lease: &TerminalLease,
         terminal: &Terminal,
     ) -> Result<(), WorkspaceOpError> {
-        if !self.sweeper.in_doubt(terminal.id).await && lease.effects().kill(terminal).await.is_ok()
+        if !self.sweeper.in_doubt(terminal.id).await
+            && lease.effects().kill(terminal).await == Ok(true)
         {
             return Ok(());
         }
@@ -422,6 +423,9 @@ impl<O: SpawnOwners + Send + Sync + 'static> WorkspaceOpService for ReadService<
                     .into_tool());
                 }
                 "create_workspace" => "workspace.create",
+                "close_workspace" => "workspace.close",
+                "close_tab" => "tab.close",
+                "close_pane" => "pane.close",
                 "move_tab" => "tab.move",
                 "move_pane" => "pane.move",
                 "swap_panes" => "pane.swap",

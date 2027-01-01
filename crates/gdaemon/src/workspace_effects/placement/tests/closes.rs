@@ -1,7 +1,7 @@
 //! The three closes as both surfaces serve them: replies, refusals, published events and the
 //! terminals they kill follow `src/gobby/terminals/workspace_ops.py`.
 
-use std::sync::{Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, Ordering}; use std::sync::{Mutex, OnceLock, Weak};
 
 use gobby_terminals::control::Snapshot;
 use gobby_terminals::frames::RenderEncoding;
@@ -38,6 +38,8 @@ struct KillHost {
     kills: Mutex<Vec<Kill>>,
     during: Mutex<Option<String>>,
     fails: bool,
+    /// A failure answers `false`, not an error.
+    unconfirmed: AtomicBool,
 }
 
 impl TerminalEffects for KillHost {
@@ -93,7 +95,7 @@ impl TerminalEffects for KillHost {
                     .await
                     .map_err(|error| error.to_string())?;
             }
-            if self.fails {
+            if self.fails && self.unconfirmed.load(Ordering::Relaxed) { return Ok(false); } if self.fails {
                 return Err("fixture host refused".into());
             }
             Ok(true)
@@ -110,7 +112,7 @@ async fn desk(fails: bool, during: Option<String>) -> Result<(Desk, Arc<KillHost
         lease: OnceLock::new(),
         kills: Mutex::default(),
         during: Mutex::new(during),
-        fails,
+        fails, unconfirmed: AtomicBool::default(),
     });
     let desk = Desk::with_host(fixture, host.clone(), |_| BroadcastBroker::default()).await?;
     host.lease
@@ -435,13 +437,16 @@ async fn a_spawn_in_flight_is_busy_and_access_is_refused_first() -> Result<()> {
 
 #[tokio::test]
 async fn a_failed_kill_leaves_the_close_done_and_the_live_row_orphaned() -> Result<()> {
-    let (desk, host) = desk(true, None).await?;
-    desk.done("close_tab", json!({"tab": TAB})).await?;
-    assert_eq!(killed(&host), [LEFT_TERMINAL, RIGHT_TERMINAL]);
-    for terminal in [LEFT_TERMINAL, RIGHT_TERMINAL] {
-        assert_eq!(state(&desk, terminal).await?, "orphaned");
+    for unconfirmed in [false, true] {
+        let (desk, host) = desk(true, None).await?;
+        host.unconfirmed.store(unconfirmed, Ordering::Relaxed);
+        desk.done("close_tab", json!({"tab": TAB})).await?;
+        assert_eq!(killed(&host), [LEFT_TERMINAL, RIGHT_TERMINAL]);
+        for terminal in [LEFT_TERMINAL, RIGHT_TERMINAL] {
+            assert_eq!(state(&desk, terminal).await?, "orphaned", "{unconfirmed}");
+        }
+        assert_eq!(state(&desk, SIDE_TERMINAL).await?, "live");
     }
-    assert_eq!(state(&desk, SIDE_TERMINAL).await?, "live");
     Ok(())
 }
 
@@ -463,15 +468,21 @@ async fn a_failed_kill_leaves_a_pending_row_to_its_spawn_owner() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_failed_kill_does_not_orphan_a_newer_attempt() -> Result<()> {
-    let newer = format!(
-        "UPDATE terminals SET attempt_generation = attempt_generation + 1
-             WHERE id = '{SIDE_TERMINAL}';"
-    );
-    let (desk, host) = desk(true, Some(newer)).await?;
-    desk.done("close_tab", json!({"tab": SIDE_TAB})).await?;
-    assert_eq!(killed(&host), [SIDE_TERMINAL]);
-    assert_eq!(state(&desk, SIDE_TERMINAL).await?, "live");
+async fn a_failed_kill_does_not_orphan_a_row_that_changed_since() -> Result<()> {
+    for change in [
+        "attempt_generation = attempt_generation + 1".to_owned(),
+        // The same attempt under another session, project, owner or host binding.
+        format!("session_id = '{RELATIVE}'"),
+        format!("project_id = '{OTHER_PROJECT}'"),
+        "ownership = 'external', spawn_key = NULL".to_owned(),
+        "host_epoch = 'another-host-epoch'".to_owned(),
+    ] {
+        let during = format!("UPDATE terminals SET {change} WHERE id = '{SIDE_TERMINAL}';");
+        let (desk, host) = desk(true, Some(during)).await?;
+        desk.done("close_tab", json!({"tab": SIDE_TAB})).await?;
+        assert_eq!(killed(&host), [SIDE_TERMINAL]);
+        assert_eq!(state(&desk, SIDE_TERMINAL).await?, "live", "{change}");
+    }
     Ok(())
 }
 
