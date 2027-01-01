@@ -16,7 +16,6 @@ use std::{net::SocketAddr, path::Path};
 #[cfg(unix)]
 use self::bootstrap_mode::read_bootstrap_file as read_hub_database_bootstrap_file;
 use anyhow::{Context, Result};
-#[cfg(all(test, unix))]
 use gobby_core::bootstrap::RunMode;
 #[cfg(not(unix))]
 use gobby_core::bootstrap::read_hub_database_bootstrap_file;
@@ -28,6 +27,7 @@ use gobby_core::family::FamilyContext;
 #[cfg(any(unix, windows))]
 use gobby_core::mcp::ToolRegistry;
 use gobby_core::route_family::RouteFamily;
+use gobby_ingress::family::HOOKS_FAMILY;
 use tokio::net::TcpListener;
 use tokio_rustls::rustls::ServerConfig;
 
@@ -38,6 +38,7 @@ use crate::front_door::auth::AuthState;
 use crate::front_door::auth::KeyResolver;
 use crate::front_door::compare::CompareLog;
 use crate::front_door::health::BackendState;
+use crate::front_door::registry::activation_plan;
 #[cfg(all(test, unix))]
 use crate::front_door::routes::terminal_route_latch;
 use crate::front_door::routes::{FAMILIES, RouteTable};
@@ -73,6 +74,8 @@ pub use entry::{
 };
 #[cfg(all(unix, feature = "memory-recovery-fixture"))]
 pub use entry::{run_memory_coordination_fixture, run_memory_recovery_fixture};
+#[cfg(all(test, unix))]
+use fd_limit::{NOFILE_TARGET, raise_nofile_limit};
 #[cfg(any(unix, windows))]
 pub(crate) use mcp_runtime::install_mcp_runtime;
 #[cfg(all(test, unix))]
@@ -81,8 +84,6 @@ use owned::{Doors, Owner, serve_owned};
 use routed::{RoutedActivation, routed_backend_command};
 #[cfg(any(unix, windows))]
 use start::run_adopting;
-#[cfg(all(test, unix))]
-use start::{NOFILE_TARGET, raise_nofile_limit};
 
 /// The routed target of the serve path's records.
 const TARGET: &str = "gobby.daemon";
@@ -128,6 +129,22 @@ pub fn backend_table(
         })? = Backend::Native;
     }
     Ok(BackendTable::new(entries, policy)?)
+}
+
+/// `native_tools` with the reviewed Memory tools as one set: all of them when this start binds
+/// Memory, none when Python serves it.
+#[cfg(any(unix, windows))]
+fn with_memory_tools(native_tools: &[ToolKey], bound: bool) -> Vec<ToolKey> {
+    let memory = entry::MEMORY_TOOLS.map(|(server, tool)| ToolKey::new(server, tool));
+    let mut selected: Vec<_> = native_tools
+        .iter()
+        .filter(|key| !memory.contains(key))
+        .cloned()
+        .collect();
+    if bound {
+        selected.extend(memory);
+    }
+    selected
 }
 
 /// `gdaemon serve` as [`run_form_with_runner_and_mount`], with `native_tools` compiled
@@ -208,6 +225,30 @@ pub fn browser_testing_for(
     }
 }
 
+/// Refuses native Memory without native hooks: its tools rely on the hook door's gateway
+/// policy. A node serves neither.
+fn refuse_memory_without_hooks(bootstrap: &HubDatabaseBootstrap) -> Result<()> {
+    let plan = activation_plan(FAMILIES, &bootstrap.front_door.routes);
+    let native = |name: &str| {
+        plan.iter()
+            .any(|entry| entry.family.name() == name && entry.backend == RouteBackend::Native)
+    };
+    anyhow::ensure!(
+        bootstrap.mode == RunMode::Node || !native("memory") || native(HOOKS_FAMILY),
+        "memory_requires_native_hooks: Memory runs in Rust and needs the hooks family in Rust, \
+         but front_door.routes.hooks sends hooks to Python; set front_door.routes.memory to \
+         proxy in bootstrap.yaml"
+    );
+    Ok(())
+}
+
+/// The route refusals of a start, for the proof that runs before a daemon is stopped.
+pub fn check_start_routes(path: &Path) -> Result<()> {
+    read_hub_database_bootstrap_file(path)?
+        .as_ref()
+        .map_or(Ok(()), refuse_memory_without_hooks)
+}
+
 /// Load front-door bootstrap; the contained corpus uses the unsupervised entry.
 /// when the front door is disabled.
 pub fn load_enabled_bootstrap(path: &Path) -> Result<HubDatabaseBootstrap> {
@@ -232,6 +273,7 @@ pub fn load_enabled_bootstrap(path: &Path) -> Result<HubDatabaseBootstrap> {
             path.display()
         );
     }
+    refuse_memory_without_hooks(&bootstrap)?;
     Ok(bootstrap)
 }
 
@@ -374,6 +416,8 @@ pub(crate) mod drain;
 #[cfg(any(unix, windows))]
 pub(crate) mod ending;
 mod entry;
+#[cfg(unix)]
+mod fd_limit;
 #[cfg(any(unix, windows))]
 mod hook_door;
 #[cfg(any(unix, windows))]

@@ -307,6 +307,9 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         deps.services,
     ));
+    if let Some(cron) = deps.services.get::<super::in_process::cron::CronTools>() {
+        families.push(Box::new(*cron));
+    }
     families.push(Box::new(super::results::ResultsTools(Arc::clone(
         &deps.pool,
     ))));

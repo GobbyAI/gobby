@@ -2,6 +2,8 @@
 
 mod task_tools;
 
+#[cfg(unix)]
+use super::fd_limit::{NOFILE_TARGET, raise_nofile_limit};
 use super::{
     ListenerShared, ServeExit, ServingConsumer, ServingRegistration, TARGET, admin_ports, ai,
     backend_table, bind, browser_testing_for,
@@ -12,6 +14,7 @@ use super::{
     owned::{Doors, Owner, serve_owned},
     publish_start_outcome,
     routed::{RoutedActivation, routed_backend_command},
+    with_memory_tools,
 };
 use crate::front_door::{
     FrontDoor,
@@ -19,6 +22,7 @@ use crate::front_door::{
     auth::{AuthState, KeyResolver, PostgresKeyResolver},
     compare::CompareLog,
     internal_call::InternalCaller,
+    registry::{activation_plan, selected_backend},
     routes::terminal_route_latch,
     tls,
 };
@@ -28,8 +32,8 @@ use crate::lifecycle::{
     worker_handshake::RunnerMode,
 };
 use crate::mcp::{
-    self, caller_sessions::HubCallerSessions, intercept::NativeTools, preflight::WorkerHandle,
-    routing::ToolKey, surface::GatewayMount,
+    self, caller_sessions::HubCallerSessions, in_process::cron::CronTools, intercept::NativeTools,
+    preflight::WorkerHandle, routing::ToolKey, surface::GatewayMount,
 };
 use crate::nodes::NativeRoutes;
 use crate::startup::{
@@ -64,39 +68,6 @@ pub(super) struct TemplateFixture {
 
 /// How often the configuration poller reads the active configuration.
 const CONFIG_POLL: Duration = Duration::from_secs(5);
-
-/// Soft `RLIMIT_NOFILE` target, matching the Python runner's `_raise_fd_limit`.
-#[cfg(unix)]
-pub(super) const NOFILE_TARGET: libc::rlim_t = 10240;
-
-/// Raise the soft `RLIMIT_NOFILE` toward `target`, capped by the hard limit.
-/// launchd starts the front door at 256 and every proxied connection holds two
-/// descriptors. Returns the soft limit before and after.
-#[cfg(unix)]
-pub(super) fn raise_nofile_limit(
-    target: libc::rlim_t,
-) -> std::io::Result<(libc::rlim_t, libc::rlim_t)> {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `limit` is a valid, writable rlimit for getrlimit to fill.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let before = limit.rlim_cur;
-    // RLIM_INFINITY is the largest rlim_t, so `min` also covers an unlimited hard limit.
-    let raised = target.min(limit.rlim_max);
-    if before >= raised {
-        return Ok((before, before));
-    }
-    limit.rlim_cur = raised;
-    // SAFETY: `limit` is an initialized rlimit whose soft value does not exceed its hard value.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok((before, raised))
-}
 
 pub(super) enum ServeFixture {
     #[cfg(unix)]
@@ -439,18 +410,13 @@ where
             supervisor.worker_ops(),
             broker.clone(),
         );
-        let memory_http_native =
-            bootstrap.front_door.routes.get("memory") == Some(&RouteBackend::Native);
-        let memory_mcp_native = native_tools
-            .iter()
-            .any(|key| matches!(key.server.as_str(), "gobby-memory" | "gobby-review-learning"));
-        let bind_memory = memory_http_native || memory_mcp_native;
+        // One selection decides the Memory routes, its tools and its recovery.
+        let bind_memory = selected_backend(&gobby_memory::MEMORY, &bootstrap.front_door.routes)
+            == RouteBackend::Native;
         #[cfg(all(unix, feature = "memory-recovery-fixture"))]
         let bind_memory = bind_memory && !matches!(fixture, Some(ServeFixture::MemoryRecords));
         if bind_memory {
-            let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(
-                memory_http_native,
-            )));
+            let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(true)));
             extensions.insert(mcp::registry_hook::ServeMemory(memory));
         }
         let target = SocketAddr::from(([127, 0, 0, 1], backend_http));
@@ -491,6 +457,12 @@ where
         {
             extensions.insert(StartupDefinitions::load(&pool).await?);
         }
+        if activation_plan(&[&gobby_cron::family::CRON], &bootstrap.front_door.routes)
+            .iter()
+            .any(|entry| entry.backend == RouteBackend::Native)
+        {
+            extensions.insert(CronTools);
+        }
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
@@ -509,11 +481,16 @@ where
                 extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
             )
             .with_queue_capacity(supervisor.queue_capacity());
-        let mut selected_tools = native_tools.to_vec();
+        let mut selected = with_memory_tools(native_tools, bind_memory);
         if let Some(keys) = extensions.get::<NativeKeys>() {
-            selected_tools.extend(keys.0.iter().cloned());
+            selected.extend(keys.0.iter().cloned());
         }
-        let table = backend_table(&registry, &selected_tools, policy)?;
+        selected.extend(
+            registry
+                .tools(CronTools::SERVER)
+                .map(|tool| ToolKey::new(CronTools::SERVER, tool.name())),
+        );
+        let table = backend_table(&registry, &selected, policy)?;
         let tools = NativeTools::new(
             registry,
             table,
@@ -714,6 +691,12 @@ where
                         })
                     }
                 })?;
+                // Native cron uses this binding only when Memory HTTP is also native.
+                if let Some(memory) = extensions.get::<mcp::registry_hook::ServeMemory>()
+                    && memory.0.serves_native_http()
+                {
+                    crate::cron_runtime::memory_dream::register(&mut handlers, memory.0)?;
+                }
                 extensions.insert(handlers);
             }
             let activation = crate::front_door::registry::activation_plan(
@@ -734,10 +717,6 @@ where
             &bootstrap.front_door.routes,
             home,
         )?;
-        let mut lifecycle_routes = bootstrap.front_door.routes.clone();
-        if bind_memory {
-            lifecycle_routes.insert("memory".to_owned(), RouteBackend::Native);
-        }
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -748,7 +727,7 @@ where
                 prepare: crate::family_start::PrepareInputs {
                     serve_pool: Some(Arc::clone(&pool)),
                     home: home.to_owned(),
-                    routes: lifecycle_routes,
+                    routes: bootstrap.front_door.routes.clone(),
                     publisher,
                     backend: Some(state.backend.clone()),
                     lease: state.lease_state.clone(),

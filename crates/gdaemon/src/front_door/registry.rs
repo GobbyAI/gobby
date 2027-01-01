@@ -165,6 +165,17 @@ pub fn selectable(
     families
 }
 
+/// The backend `family` runs on: its explicit route, else its own default.
+pub fn selected_backend(
+    family: &dyn RouteFamily<FrontDoorState>,
+    routes: &BTreeMap<String, RouteBackend>,
+) -> RouteBackend {
+    routes
+        .get(family.name())
+        .copied()
+        .unwrap_or_else(|| family.default_backend())
+}
+
 /// The activation entries of `families`: each family with the backend its route resolves
 /// to, as the routing table resolves it. Surfaces are not families and are not activated.
 pub fn activation_plan(
@@ -175,10 +186,7 @@ pub fn activation_plan(
         .iter()
         .map(|&family| ActivationEntry {
             family,
-            backend: routes
-                .get(family.name())
-                .copied()
-                .unwrap_or_else(|| family.default_backend()),
+            backend: selected_backend(family, routes),
         })
         .collect()
 }

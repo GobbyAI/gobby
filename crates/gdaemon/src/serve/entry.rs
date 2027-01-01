@@ -66,6 +66,44 @@ pub(super) const CLOSE_AND_LANDING_TOOLS: [(&str, &str); 9] = [
     ("gobby-tasks-ops", "land_commit"),
 ];
 
+/// The reviewed tools of the two Memory servers, native whenever Memory is. A new tool of either
+/// server needs its own routing decision here.
+#[cfg(any(unix, windows))]
+pub(super) const MEMORY_TOOLS: [(&str, &str); 32] = [
+    ("gobby-memory", "backup_memories"),
+    ("gobby-memory", "create_memory"),
+    ("gobby-memory", "delete_memory"),
+    ("gobby-memory", "demote_memory_from_global"),
+    ("gobby-memory", "densify_knowledge_graph_cooccurrence"),
+    ("gobby-memory", "get_memory"),
+    ("gobby-memory", "get_related_memories"),
+    ("gobby-memory", "list_memories"),
+    ("gobby-memory", "memory_dream"),
+    ("gobby-memory", "memory_dream_decisions"),
+    ("gobby-memory", "memory_dream_revert"),
+    ("gobby-memory", "memory_dream_status"),
+    ("gobby-memory", "memory_stats"),
+    ("gobby-memory", "move_memory"),
+    ("gobby-memory", "promote_memory_to_global"),
+    ("gobby-memory", "rebuild_crossrefs"),
+    ("gobby-memory", "rebuild_knowledge_graph"),
+    ("gobby-memory", "recluster_knowledge_graph_entities"),
+    ("gobby-memory", "reindex_embeddings"),
+    ("gobby-memory", "restore_memories"),
+    ("gobby-memory", "restore_memory"),
+    ("gobby-memory", "review_task_memories"),
+    ("gobby-memory", "search_knowledge_graph"),
+    ("gobby-memory", "search_memories"),
+    ("gobby-memory", "surface_memories"),
+    ("gobby-memory", "update_memory"),
+    ("gobby-review-learning", "list_check_keys"),
+    ("gobby-review-learning", "recall_review_context"),
+    ("gobby-review-learning", "recall_review_lessons_by_class"),
+    ("gobby-review-learning", "recall_review_lessons_for_files"),
+    ("gobby-review-learning", "record_review_lesson"),
+    ("gobby-review-learning", "retire_review_lesson"),
+];
+
 /// The individually reviewed Tasks MCP tools selected by production serve.
 #[cfg(any(unix, windows))]
 static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<Vec<ToolKey>> =
@@ -263,15 +301,18 @@ pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::mcp::ToolRegistry;
     use gobby_core::route_family::RouteFamily;
     use gobby_ingress::family::HOOKS_FAMILY;
     use gobby_runtime::RuntimeFamily;
 
-    use super::PRODUCTION_NATIVE_TOOLS;
+    use super::{MEMORY_TOOLS, PRODUCTION_NATIVE_TOOLS};
     use crate::front_door::registry::{FAMILIES, activation_plan};
+    use crate::mcp::in_process::memory::MemoryToolsFamily;
+    use crate::mcp::in_process::review_learning::ReviewLearningFamily;
 
     #[test]
     fn production_selects_both_native_evaluation_tools() {
@@ -397,6 +438,32 @@ mod tests {
     }
 
     #[test]
+    fn every_registered_memory_tool_has_a_reviewed_routing_decision() {
+        let registry = ToolRegistry::new(vec![
+            Box::new(MemoryToolsFamily::new(&gobby_memory::MEMORY)),
+            Box::new(ReviewLearningFamily::new(&gobby_memory::MEMORY)),
+        ])
+        .expect("the two Memory servers register");
+        let registered: BTreeSet<_> = registry
+            .servers()
+            .flat_map(|(server, _)| {
+                registry
+                    .tools(server)
+                    .map(move |tool| (server.to_owned(), tool.name().to_owned()))
+            })
+            .collect();
+        let reviewed: BTreeSet<_> = MEMORY_TOOLS
+            .map(|(server, tool)| (server.to_owned(), tool.to_owned()))
+            .into();
+        assert_eq!(registered, reviewed);
+        assert_eq!(
+            reviewed.len(),
+            MEMORY_TOOLS.len(),
+            "no tool is listed twice"
+        );
+    }
+
+    #[test]
     fn runtime_family_compiles_native_by_default() {
         let home = tempfile::tempdir().expect("isolated runtime home");
         let family = RuntimeFamily::without_service(home.path().to_owned());
@@ -406,20 +473,19 @@ mod tests {
         );
     }
 
-    /// HOOK-3 C2: the worker preflight answers no tool scope, so a memory tool production
-    /// compiles Native requires the hooks family, and with it the hook door's gateway policy,
-    /// to resolve Native by default.
+    /// HOOK-3 C2: the worker preflight answers no tool scope, so native Memory tools require the
+    /// hooks family, and with it the hook door's gateway policy, to resolve Native by default.
     #[test]
     fn a_native_memory_tool_requires_native_hooks() {
-        let memory_native = PRODUCTION_NATIVE_TOOLS
-            .iter()
-            .any(|key| key.server == "gobby-memory");
-        let hooks_native = activation_plan(FAMILIES, &BTreeMap::new())
-            .iter()
-            .any(|entry| {
-                entry.family.name() == HOOKS_FAMILY && entry.backend == RouteBackend::Native
-            });
-        assert!(!memory_native || hooks_native);
+        let plan = activation_plan(FAMILIES, &BTreeMap::new());
+        for family in ["memory", HOOKS_FAMILY] {
+            assert!(
+                plan.iter().any(|entry| {
+                    entry.family.name() == family && entry.backend == RouteBackend::Native
+                }),
+                "{family} runs natively by default"
+            );
+        }
     }
 
     /// The Tasks family handles explicit close. It takes claim only once its start has bound

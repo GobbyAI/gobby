@@ -98,10 +98,11 @@ async fn dream_routes_use_the_dormant_memory_family() {
         BackendState::Down,
         Arc::new(auth),
     );
-    let default_table = RouteTable::new(&[&MEMORY], &BTreeMap::new(), &state);
+    let proxy = BTreeMap::from([("memory".to_string(), RouteBackend::Proxy)]);
+    let proxy_table = RouteTable::new(&[&MEMORY], &proxy, &state);
     let native = BTreeMap::from([("memory".to_string(), RouteBackend::Native)]);
     let unbound_table = RouteTable::new(&[&MEMORY], &native, &state);
-    assert!(!default_table.native_path(&state, &Method::POST, "/memory/dream", false));
+    assert!(!proxy_table.native_path(&state, &Method::POST, "/memory/dream", false));
     let trigger = || {
         axum::http::Request::post("/memory/dream")
             .body(Body::from("malformed request body"))

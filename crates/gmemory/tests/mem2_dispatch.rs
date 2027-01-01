@@ -78,7 +78,7 @@ fn tool_descriptors_match_python() {
 }
 
 #[test]
-fn default_memory_family_is_dormant() {
+fn unbound_memory_family_claims_no_route() {
     let contract = contract();
     let routes = contract["http_routes"]
         .as_array()
@@ -86,7 +86,7 @@ fn default_memory_family_is_dormant() {
     assert_eq!(routes.len(), 11);
     assert!(matches!(
         <MemoryFamily as RouteFamily<()>>::default_backend(&MEMORY),
-        RouteBackend::Proxy
+        RouteBackend::Native
     ));
 
     for route in routes {
@@ -100,7 +100,7 @@ fn default_memory_family_is_dormant() {
             .into_parts();
         assert!(
             !<MemoryFamily as RouteFamily<()>>::claims(&MEMORY, &parts),
-            "default Memory claimed {method} {path}"
+            "unbound Memory claimed {method} {path}"
         );
     }
 }
