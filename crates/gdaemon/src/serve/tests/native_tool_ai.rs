@@ -406,3 +406,29 @@ fn git(root: &Path, args: &[&str]) -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn serial_db_production_registry_registers_the_eight_python_cron_tools() {
+    with_hub(async |pool, _| {
+        let home = tempfile::tempdir().unwrap();
+        let mut extensions = Extensions::new();
+        let registry = registry(&pool, home.path(), &mut extensions).unwrap();
+        let names = registry
+            .tools("gobby-cron")
+            .map(|tool| tool.name())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            names,
+            std::collections::BTreeSet::from([
+                "create_cron_job",
+                "delete_cron_job",
+                "get_cron_job",
+                "list_cron_jobs",
+                "list_cron_runs",
+                "run_cron_job",
+                "toggle_cron_job",
+                "update_cron_job",
+            ]),
+        );
+    });
+}

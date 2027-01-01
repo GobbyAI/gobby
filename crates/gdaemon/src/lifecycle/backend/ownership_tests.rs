@@ -957,3 +957,15 @@ fn an_active_dream_reconcile_cut_moves_only_a_native_selection() {
         assert_eq!(owners.native_owns(DREAM_RECONCILE), native, "{backend:?}");
     }
 }
+
+#[test]
+fn production_cron_inventory_declares_nightly_repair_and_workspace_handlers() {
+    for handler in ["code-index:nightly-repair", "agent.workspaces"] {
+        let key = OwnerKey::CronHandler(handler);
+        assert_eq!(
+            OWNER_TABLE.iter().filter(|row| row.keys.contains(&key)).count(),
+            1,
+            "the production owner table must select exactly one owner for {handler}",
+        );
+    }
+}
