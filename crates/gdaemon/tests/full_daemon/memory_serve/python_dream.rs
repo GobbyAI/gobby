@@ -4,6 +4,7 @@ use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use gobby_test_support::full_daemon::SeedContext;
 use serde_json::json;
 use uuid::Uuid;
 
