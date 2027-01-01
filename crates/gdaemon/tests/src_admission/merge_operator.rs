@@ -508,8 +508,10 @@ fn merge_operator_finishes_persisted_git_operation_and_reconciles_commit_failure
                 )
             };
             let commit = if verb == APPLY {
+                // Use the fixture owner for DDL only. The request runs as the daemon role.
                 db.batch_execute(
-                    "CREATE FUNCTION fail_merge_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                    "SET LOCAL ROLE NONE;
+                     CREATE FUNCTION fail_merge_commit() RETURNS trigger LANGUAGE plpgsql AS $$
                        BEGIN RAISE EXCEPTION 'fixture finalization failure' USING ERRCODE='23514'; END;
                      $$;
                      CREATE CONSTRAINT TRIGGER fail_merge_commit AFTER UPDATE ON merge_resolutions
@@ -530,7 +532,12 @@ fn merge_operator_finishes_persisted_git_operation_and_reconciles_commit_failure
                     command(&["rev-list", "--parents", "-1", &commit])?,
                     format!("{commit} {head} {target}")
                 );
-                db.batch_execute("DROP TRIGGER fail_merge_commit ON merge_resolutions; DROP FUNCTION fail_merge_commit();").await?;
+                db.batch_execute(
+                    "SET LOCAL ROLE NONE;
+                     DROP TRIGGER fail_merge_commit ON merge_resolutions;
+                     DROP FUNCTION fail_merge_commit();",
+                )
+                .await?;
                 Some(commit)
             } else {
                 None
@@ -627,7 +634,8 @@ fn merge_operator_refusal_and_partial_staging_both_allow_abort() -> Result<()> {
             .await?;
             if partial {
                 db.batch_execute(
-                    "CREATE FUNCTION fail_staging_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                    "SET LOCAL ROLE NONE;
+                     CREATE FUNCTION fail_staging_commit() RETURNS trigger LANGUAGE plpgsql AS $$
                        BEGIN RAISE EXCEPTION 'fixture staging failure' USING ERRCODE='23514'; END;
                      $$;
                      CREATE CONSTRAINT TRIGGER fail_staging_commit AFTER UPDATE ON merge_resolutions
@@ -666,7 +674,12 @@ fn merge_operator_refusal_and_partial_staging_both_allow_abort() -> Result<()> {
                     "combined\n"
                 );
                 assert!(command(&["ls-files", "-u"])?.is_empty());
-                db.batch_execute("DROP TRIGGER fail_staging_commit ON merge_resolutions; DROP FUNCTION fail_staging_commit();").await?;
+                db.batch_execute(
+                    "SET LOCAL ROLE NONE;
+                     DROP TRIGGER fail_staging_commit ON merge_resolutions;
+                     DROP FUNCTION fail_staging_commit();",
+                )
+                .await?;
                 std::fs::write(root.join("conflict"), "independently staged\n")?;
                 command(&["add", "conflict"])?;
                 std::fs::write(root.join("conflict"), "combined\n")?;
