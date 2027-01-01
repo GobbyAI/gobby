@@ -239,12 +239,21 @@ pub async fn resolve(
         if password.is_empty() {
             return Err(format!("FalkorDB SecretStore entry '{name}' is empty"));
         }
-        runtime.hide(&password);
-        runtime.set("GOBBY_FALKORDB_HOST", host)?;
-        runtime.set("GOBBY_FALKORDB_PASSWORD", password)?;
-        runtime.set("GOBBY_FALKORDB_PORT", port.to_string())?;
+        set_falkor(&mut runtime, host, port, &password)?;
     }
     Ok(runtime)
+}
+
+pub(super) fn set_falkor(
+    runtime: &mut ComposeRuntime,
+    host: &str,
+    port: u16,
+    password: &str,
+) -> Result<(), String> {
+    runtime.hide(password);
+    runtime.set("GOBBY_FALKORDB_HOST", host)?;
+    runtime.set("GOBBY_FALKORDB_PASSWORD", password)?;
+    runtime.set("GOBBY_FALKORDB_PORT", port.to_string())
 }
 
 pub(super) fn resolve_qdrant_install(
