@@ -30,7 +30,7 @@ pub use changes::ChangedPath;
 pub use checkpoint::{
     CheckpointCommit, CheckpointRef, CheckpointRefError, CheckpointTree, CheckpointView,
     ImportedCheckpointObjects, ObjectImportError, ObjectImportFailure, TerminalBranchError,
-    TerminalBranchUpdate,
+    TerminalBranchUpdate, TerminalIndexError, TerminalIndexOriginal, TerminalIndexReceipt,
 };
 pub use snapshot::HeldCheckoutGit;
 
