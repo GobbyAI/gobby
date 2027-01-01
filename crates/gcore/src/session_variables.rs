@@ -97,11 +97,14 @@ pub enum SessionVariableError {
 
 /// The scoped read of `_SELECT_SCOPED_VARIABLES_TEXT`: the stored keys of the
 /// scope, from a stored object root (any other root reads as `{}`).
+///
+/// The empty path yields the whole value unpacked, and `OFFSET 0` keeps the planner from
+/// copying that expression into each use, so the state is unpacked once for all keys.
 const SELECT_SCOPED: &str = "SELECT (SELECT COALESCE(jsonb_object_agg(key, stored -> key), \
-     '{}'::jsonb) FROM unnest($1::text[]) AS requested(key) WHERE stored ? key)::text \
-     FROM (SELECT CASE WHEN jsonb_typeof(variables) = 'object' THEN variables \
-     ELSE '{}'::jsonb END AS stored FROM session_variables WHERE session_id = $2) \
-     AS session_state";
+     '{}'::jsonb) FROM unnest($1::text[]) AS requested(key) \
+     WHERE jsonb_typeof(stored) = 'object' AND stored ? key)::text \
+     FROM (SELECT variables #> '{}'::text[] AS stored FROM session_variables \
+     WHERE session_id = $2 OFFSET 0) AS session_state";
 
 /// `get_defaults_map(resolve_session_project_id(session))`: live, enabled
 /// defaults of the session's project and the global ones, by name.
