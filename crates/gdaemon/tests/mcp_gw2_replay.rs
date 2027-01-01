@@ -10,7 +10,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 #[cfg(unix)]
-use crate::common::gw2_harness::{GatewayHarness, HarnessOptions, SEED_MACHINE_ID};
+use crate::common::gw2_harness::{
+    GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_MACHINE_ID,
+};
 use crate::http_replay::corpus::{Case, load_manifest};
 use crate::http_replay::v3_manifest;
 
@@ -266,6 +268,9 @@ fn replay_groups(
             .args(cases.iter().map(|(_, path)| path))
             .output()
             .expect("launch the gateway recorder");
+        if !native_tools.is_empty() {
+            assert_session_replay_routes(&daemon, native_tools);
+        }
         daemon.teardown();
         assert!(
             output.status.success(),
@@ -303,6 +308,33 @@ fn replay_groups(
         "gateway replay differences: {differences:#?}"
     );
     compared
+}
+
+#[cfg(unix)]
+fn assert_session_replay_routes(daemon: &GatewayHarness, native_tools: &[&str]) {
+    // Keep a Python call on the same server as a positive control for the probe.
+    let control = "/api/mcp/gobby-sessions/tools/query_readonly";
+    let (status, reply) = daemon.request(
+        "POST",
+        control,
+        serde_json::json!({"Authorization": format!("Bearer {}", daemon.operator_key())}),
+        serde_json::json!({"sql": "SELECT 1 AS one"}),
+    );
+    assert_eq!(status, 200, "Python control: {reply}");
+    assert_eq!(reply["result"]["rows"], serde_json::json!([{"one": 1}]));
+    let backend = daemon.backend_log();
+    assert!(backend.iter().any(|event| event["path"] == control));
+    for key in native_tools {
+        let (server, tool) = key.split_once(':').expect("a server:tool key");
+        let path = format!("/api/mcp/{server}/tools/{tool}");
+        assert!(
+            backend.iter().all(|event| {
+                event["path"] != path
+                    && !(event["server_name"] == server && event["tool_name"] == tool)
+            }),
+            "{key} reached the Python backend"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -348,6 +380,7 @@ fn recorded_session_tools_replay_on_the_native_mount() {
         .collect();
     let tools: Vec<_> = tools.iter().map(String::as_str).collect();
     let options = HarnessOptions {
+        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
         native_mount: true,
         configure: Some(Box::new(|context| seed_startup(context, "sessions_mcp", "sessions_mcp"))),
         ..HarnessOptions::default()
