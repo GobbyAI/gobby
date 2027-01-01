@@ -590,24 +590,48 @@ async fn merge_refuses_repository_filter_configuration() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn merge_refuses_incoming_attributes_that_hide_conflicts() -> Result<()> {
-    let fixture = Fixture::open(Base::Diverged).await?;
-    std::fs::write(
-        fixture.worktree.join(".gitattributes"),
-        "*.txt merge=union\n",
-    )?;
-    git(&fixture.worktree, &["add", ".gitattributes"])?;
-    git(&fixture.worktree, &["commit", "-m", "Set merge attribute"])?;
-    let before = fixture.git_state()?;
-    let rows = fixture.rows().await?;
-    let reply = fixture.merge(json!({"worktree_id": WORKTREE})).await;
-    assert_eq!(reply["result"]["success"], false, "{reply}");
-    let error = reply["result"]["error"]
-        .as_str()
-        .context("attribute refusal")?;
-    assert!(error.contains("attribute"), "{reply}");
-    assert_eq!(fixture.git_state()?, before);
-    assert_eq!(fixture.rows().await?, rows);
+async fn merge_worktree_matches_python_for_builtin_union() -> Result<()> {
+    for incoming in [false, true] {
+        let fixture = Fixture::open(Base::Diverged).await?;
+        let target = fixture.checkout();
+        let attributes_checkout = if incoming { &fixture.worktree } else { &target };
+        std::fs::write(
+            attributes_checkout.join(".gitattributes"),
+            "*.txt merge=union\n",
+        )?;
+        git(attributes_checkout, &["add", ".gitattributes"])?;
+        git(
+            attributes_checkout,
+            &["commit", "-m", "Set merge attribute"],
+        )?;
+        let head = git(&target, &["rev-parse", "HEAD"])?;
+
+        // The local merge in worktrees/_sync.py runs this Git command.
+        let python = git(
+            &target,
+            &["merge", "existing-worktree", "--no-ff", "--no-edit"],
+        );
+        if python.is_ok() {
+            let expected = git(&target, &["rev-parse", "HEAD:tracked.txt"])?;
+            let bytes = std::fs::read(target.join("tracked.txt"))?;
+            git(&target, &["reset", "--hard", head.trim()])?;
+            let reply = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+            assert_eq!(reply["result"]["success"], true, "{reply}");
+            assert_eq!(git(&target, &["rev-parse", "HEAD:tracked.txt"])?, expected);
+            assert_eq!(std::fs::read(target.join("tracked.txt"))?, bytes);
+        } else {
+            let conflicts = git(&target, &["diff", "--name-only", "--diff-filter=U"])?;
+            assert_eq!(conflicts.trim_end(), "tracked.txt", "{python:?}");
+            git(&target, &["merge", "--abort"])?;
+            let before = fixture.git_state()?;
+            let rows = fixture.rows().await?;
+            let reply = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+            assert_eq!(reply["result"]["has_conflicts"], true, "{reply}");
+            assert_eq!(reply["result"]["conflicted_files"], json!(["tracked.txt"]));
+            assert_eq!(fixture.git_state()?, before);
+            assert_eq!(fixture.rows().await?, rows);
+        }
+    }
     Ok(())
 }
 

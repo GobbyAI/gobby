@@ -21,7 +21,7 @@ impl GuardedCheckout {
         if !std::fs::symlink_metadata(path.join(".git")).is_ok_and(|metadata| metadata.is_dir()) {
             return Err(Error::RefusedCheckout);
         }
-        let checkout = Self::open(path, timeout).await?;
+        let checkout = Self::open_landing(path, timeout).await?;
         if checkout.0.git_dir != path.join(".git") {
             return Err(Error::RefusedCheckout);
         }

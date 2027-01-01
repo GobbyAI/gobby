@@ -73,6 +73,14 @@ impl GuardedCheckout {
         Repository::open(root, timeout).await.map(Self)
     }
 
+    /// Hold a checkout for a local merge with Git's data-only attributes.
+    pub async fn open_landing(
+        root: &Path,
+        timeout: Duration,
+    ) -> Result<Self, GitVerificationError> {
+        Repository::open_landing(root, timeout).await.map(Self)
+    }
+
     /// Require both checkouts to share Git's common repository directory.
     pub fn owns_repository_of(&self, other: &Self) -> bool {
         self.0.owns_repository_of(&other.0)
@@ -245,6 +253,10 @@ impl GuardedCheckout {
         expected_head: Option<&str>,
         reflog: Option<&str>,
     ) -> Result<GitOutput, ChangeError<A::Error>> {
+        let merge_target = match &change {
+            Change::Merge(incoming) | Change::FastForward(incoming) => Some(*incoming),
+            _ => None,
+        };
         let args = self.prepare(change).await.map_err(ChangeError::Refused)?;
         if let Some(expected) = expected_head
             && self.oid("HEAD").await.as_deref() != Ok(expected)
@@ -252,6 +264,12 @@ impl GuardedCheckout {
             return Err(ChangeError::Refused(GitVerificationError::RefusedCheckout));
         }
         authority.check().await.map_err(ChangeError::Denied)?;
+        if let Some(incoming) = merge_target {
+            self.0
+                .recheck_merge_attributes(incoming)
+                .await
+                .map_err(ChangeError::Refused)?;
+        }
         let result = if let Some(marker) = reflog {
             self.0
                 .run_with_env(

@@ -384,8 +384,7 @@ async fn clone_merge_ignores_an_unconfigured_merge_driver() -> Result<()> {
     assert_eq!(reply["step"], "merge", "{reply}");
     assert_eq!(reply["error"], "Merge conflict in 1 files", "{reply}");
     assert_eq!(
-        reply["message"],
-        "Merge conflicts detected in 1 files. Use gobby-merge tools to resolve.",
+        reply["message"], "Merge conflicts detected in 1 files. Use gobby-merge tools to resolve.",
         "{reply}"
     );
     assert_eq!(git(&target, &["rev-parse", "HEAD"])?, head);
@@ -439,7 +438,11 @@ fn python_clone_merge(fixture: &Fixture, target: &Path) -> Result<Result<String>
     git(target, &["pull", "origin", "main"])?;
     Ok(git(
         target,
-        &["merge", "refs/heads/clone-merge/existing-clone", "--no-edit"],
+        &[
+            "merge",
+            "refs/heads/clone-merge/existing-clone",
+            "--no-edit",
+        ],
     ))
 }
 
@@ -515,6 +518,98 @@ async fn clone_merge_applies_the_builtin_union_driver() -> Result<()> {
     assert_eq!(content.lines().count(), 2, "{content:?}");
     assert!(content.lines().any(|line| line == "target"), "{content:?}");
     assert!(content.lines().any(|line| line == "clone"), "{content:?}");
+    Ok(())
+}
+
+const ATTRIBUTE_PROBE: &str = "ag4_checkouts_sync::merge_clone::global_attribute_probe";
+const ATTRIBUTE_MARKER: &str = "GOBBY_CLONE_ATTRIBUTE_MARKER";
+const ATTRIBUTE_KIND: &str = "GOBBY_CLONE_ATTRIBUTE_KIND";
+
+#[tokio::test]
+async fn clone_merge_refuses_helpers_configured_only_in_a_global_include() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let global = config.path().join("gitconfig");
+    let helpers = config.path().join("helpers");
+    let marker = config.path().join("ran-helper");
+    let marker_argument = marker
+        .to_str()
+        .context("marker path")?
+        .replace('\'', "'\\''");
+    let helper = format!("touch '{marker_argument}'");
+    std::fs::write(&global, "[include]\n\tpath = helpers\n")?;
+    for (kind, setting) in [
+        ("filter", format!("[filter \"lfs\"]\n\tsmudge = {helper}\n")),
+        ("merge", format!("[merge \"union\"]\n\tdriver = {helper}\n")),
+    ] {
+        std::fs::write(&helpers, setting)?;
+        let output = tokio::process::Command::new(std::env::current_exe()?)
+            .args(["--ignored", "--exact", ATTRIBUTE_PROBE])
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env(ATTRIBUTE_MARKER, &marker)
+            .env(ATTRIBUTE_KIND, kind)
+            .output()
+            .await?;
+        let log = String::from_utf8(output.stdout)?;
+        assert!(
+            output.status.success() && log.contains("1 passed"),
+            "{kind}: {log}"
+        );
+        assert!(!marker.exists(), "{kind} helper executed");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "launched with a private global Git config by the parent test"]
+async fn global_attribute_probe() -> Result<()> {
+    let kind = std::env::var(ATTRIBUTE_KIND)?;
+    let marker = std::env::var_os(ATTRIBUTE_MARKER).context("fixture marker")?;
+    let fixture = Fixture::open(Base::Unchanged).await?;
+    let target = fixture.root.join("checkout");
+    let path = if kind == "filter" {
+        std::fs::create_dir(fixture.clone.join("nested"))?;
+        commit_file(
+            &fixture.clone,
+            "nested/.gitattributes",
+            "data.txt filter=lfs\n",
+        )?;
+        commit_file(&fixture.clone, "nested/data.txt", "fixture payload\n")?;
+        "nested/data.txt"
+    } else {
+        assert_eq!(kind, "merge");
+        std::fs::create_dir_all(target.join(".git/info"))?;
+        std::fs::write(
+            target.join(".git/info/attributes"),
+            "tracked.txt merge=union\n",
+        )?;
+        commit_file(&fixture.clone, "tracked.txt", "clone\n")?;
+        commit_file(&target, "tracked.txt", "target\n")?;
+        "tracked.txt"
+    };
+    let git_before = fixture.git_state()?;
+    let rows_before = fixture.rows().await?;
+    let bytes_before = target
+        .join(path)
+        .exists()
+        .then(|| std::fs::read(target.join(path)))
+        .transpose()?;
+    let reply = merge(&fixture).await;
+    assert_eq!(reply["success"], false, "{reply}");
+    assert_eq!(
+        reply["error"],
+        format!("Git configuration or attribute refused: {kind} at {path}")
+    );
+    assert_eq!(fixture.git_state()?, git_before);
+    assert_eq!(fixture.rows().await?, rows_before);
+    assert_eq!(target.join(path).exists(), bytes_before.is_some());
+    if let Some(bytes) = bytes_before {
+        assert_eq!(std::fs::read(target.join(path))?, bytes);
+    }
+    assert_no_temporary_refs(&target)?;
+    assert!(!Path::new(&marker).exists());
     Ok(())
 }
 

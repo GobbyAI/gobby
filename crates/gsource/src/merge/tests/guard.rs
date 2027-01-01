@@ -170,7 +170,7 @@ fn attributes_that_run_nothing_are_admitted() -> Result<()> {
 }
 
 #[test]
-fn attributes_that_hide_overlaps_or_convert_text_are_refused() -> Result<()> {
+fn generic_checkout_verification_keeps_its_strict_attribute_guard() -> Result<()> {
     let repo = plain()?;
     let snippets = [
         "*.txt merge=union",
@@ -193,6 +193,51 @@ fn attributes_that_hide_overlaps_or_convert_text_are_refused() -> Result<()> {
         refusals(repo.path(), ".git/info/attributes", &snippets)?,
         refused_attributes(&snippets)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_merge_reads_its_target_and_incoming_attribute_views() -> Result<()> {
+    let repo = plain()?;
+    let root = repo.path().canonicalize()?;
+    let head_path = root.join(".git/refs/heads/main");
+    let initial = fs::read_to_string(&head_path)?;
+    git(&root, &["switch", "-c", "incoming"], 0)?;
+    fs::create_dir_all(root.join(".git/info"))?;
+    fs::write(root.join(".git/info/attributes"), "file.txt merge=union\n")?;
+    fs::create_dir(root.join("nested"))?;
+    fs::write(root.join("nested/file.txt"), "next\n")?;
+    fs::write(root.join("nested/.gitattributes"), "file.txt merge=union\n")?;
+    git(&root, &["add", "nested"], 0)?;
+    git(&root, &["commit", "-m", "Nested attribute"], 0)?;
+    git(&root, &["switch", "main"], 0)?;
+    let held = Repository::open_landing(&root, TIMEOUT).await?;
+    let incoming = held.oid("refs/heads/incoming").await?;
+    held.landing_preflight(&incoming).await?;
+    drop(held);
+
+    use crate::checkout_guard::{Change, ChangeError, CheckoutAuthority, GuardedCheckout};
+
+    struct ChangeAttributes(std::path::PathBuf);
+
+    impl CheckoutAuthority for ChangeAttributes {
+        type Error = std::io::Error;
+
+        async fn check(&self) -> Result<(), Self::Error> {
+            fs::write(&self.0, "file.txt working-tree-encoding=UTF-32\n")
+        }
+    }
+
+    let checkout = GuardedCheckout::open_landing(&root, TIMEOUT).await?;
+    let authority = ChangeAttributes(root.join(".git/info/attributes"));
+    let refused = checkout.change(&authority, Change::Merge(&incoming)).await;
+    assert!(matches!(
+        refused,
+        Err(ChangeError::Refused(GitVerificationError::RefusedSetting(setting)))
+            if setting == "working-tree-encoding at file.txt"
+    ));
+    assert!(!root.join("nested").exists());
+    assert_eq!(fs::read_to_string(head_path)?, initial);
     Ok(())
 }
 

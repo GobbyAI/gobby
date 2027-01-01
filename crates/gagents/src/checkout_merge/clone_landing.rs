@@ -279,14 +279,14 @@ pub(super) async fn merge(
     let target_path = super::worktree_path_for_branch(&root, &name)
         .map(PathBuf::from)
         .unwrap_or_else(|| root.clone());
-    let target = match GuardedCheckout::open(&target_path, TIMEOUT).await {
+    let target = match GuardedCheckout::open_landing(&target_path, TIMEOUT).await {
         Ok(checkout) => checkout,
         Err(error) => return Ok(failure(landing::guard_error(error))),
     };
     let project_checkout = if target_path == root {
         None
     } else {
-        let checkout = match GuardedCheckout::open(&root, TIMEOUT).await {
+        let checkout = match GuardedCheckout::open_landing(&root, TIMEOUT).await {
             Ok(checkout) => checkout,
             Err(error) => return Ok(failure(landing::guard_error(error))),
         };
@@ -602,7 +602,7 @@ async fn advance(
                 restore(authority, operation, &mut effects, stashed_here).await?;
                 switch_back(authority, operation, &mut effects).await?;
                 cleanup(authority, record, operation, &reference, &marker).await?;
-                return Ok(with_stash(reply, operation.stash.as_deref()));
+                return Ok(with_stash(clone_refusal(reply), operation.stash.as_deref()));
             }
             Err(error) => return Err(error),
         }
@@ -723,6 +723,21 @@ async fn switch_back(
     } else {
         Err(Stop::Unsettled)
     }
+}
+
+fn clone_refusal(mut reply: Value) -> Value {
+    if let Some(files) = reply["conflicted_files"].as_array() {
+        let count = files.len();
+        reply = json!({
+            "success": false,
+            "has_conflicts": true,
+            "conflicted_files": reply["conflicted_files"],
+            "error": format!("Merge conflict in {count} files"),
+            "step": reply["step"],
+            "message": format!("Merge conflicts detected in {count} files. Use gobby-merge tools to resolve."),
+        });
+    }
+    reply
 }
 
 fn with_stash(mut reply: Value, oid: Option<&str>) -> Value {
