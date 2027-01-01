@@ -266,7 +266,11 @@ fn recovery_quiesces_before_the_stop() {
 
         world.once().await;
         world.assert_recovered(control, "control run").await;
-        assert_eq!(pane.stops(), 0, "quiesce refusal must prevent recovery stop");
+        assert_eq!(
+            pane.stops(),
+            0,
+            "quiesce refusal must prevent recovery stop"
+        );
         world.assert_untouched(run, "quiesce refused").await;
 
         world.once().await;
