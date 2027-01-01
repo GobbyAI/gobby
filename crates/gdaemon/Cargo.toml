@@ -49,6 +49,7 @@ chrono-tz = "=0.10.4"
 dirs = "6"
 clap = { version = "4", features = ["derive"] }
 gobby-agents = { path = "../gagents" }
+gobby-assets = { path = "../gassets" }
 gobby-chat = { path = "../gchat" }
 gobby-comms = { path = "../gcomms" }
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["acp-client", "break-glass", "child-process", "falkor", "hook-ledger", "mcp-canonical", "postgres", "postgres-pool", "qdrant", "route-family", "search", "tar-reader", "vite-process"] }

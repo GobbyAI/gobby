@@ -3471,6 +3471,7 @@ dependencies = [
  "glob",
  "gobby-agents",
  "gobby-ai",
+ "gobby-assets",
  "gobby-chat",
  "gobby-client",
  "gobby-code",

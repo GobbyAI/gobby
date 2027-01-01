@@ -7,15 +7,49 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::assets::{EmbeddedAssets, Fingerprint, RouterAsset};
 use super::files::Kind;
-use super::{
-    InstallPaths, Object, ProjectFiles, Provider, binary_path, json_bytes, parse_object, path_text,
-};
+use super::{Object, ProjectFiles, Provider, binary_path, json_bytes, parse_object, path_text};
+
+pub(super) enum Content<'a> {
+    None,
+    Explicit {
+        root: &'a Path,
+        router: Option<RouterAsset>,
+    },
+    Embedded(EmbeddedAssets),
+}
 
 pub(super) fn install_content(
     files: &mut ProjectFiles<'_>,
     provider: Provider,
-    paths: &InstallPaths<'_>,
+    content: &Content<'_>,
+) -> Result<()> {
+    let router = match content {
+        Content::None => return Ok(()),
+        Content::Explicit { root, router } => {
+            install_explicit_assets(files, provider, root)?;
+            router.as_ref()
+        }
+        Content::Embedded(embedded) => {
+            for (target, bytes) in &embedded.files {
+                files
+                    .write(target, bytes)
+                    .with_context(|| format!("write provider asset {}", target.display()))?;
+            }
+            Some(&embedded.router)
+        }
+    };
+    if let Some(router) = router {
+        install_router(files, provider, router)?;
+    }
+    Ok(())
+}
+
+fn install_explicit_assets(
+    files: &mut ProjectFiles<'_>,
+    provider: Provider,
+    root: &Path,
 ) -> Result<()> {
     for (source, target, extension) in [
         ("shared/docs", ".gobby/docs", None),
@@ -23,7 +57,7 @@ pub(super) fn install_content(
     ] {
         copy_assets(
             files,
-            &paths.assets_root.join(source),
+            &root.join(source),
             Path::new(target),
             extension,
             false,
@@ -36,14 +70,11 @@ pub(super) fn install_content(
     for directory in ["commands", "prompts"] {
         copy_assets(
             files,
-            &paths.assets_root.join(provider.name()).join(directory),
+            &root.join(provider.name()).join(directory),
             &provider_folder.join(directory),
             None,
             true,
         )?;
-    }
-    if let Some(source) = paths.router_skill {
-        install_router(files, source, provider, paths)?;
     }
     Ok(())
 }
@@ -96,67 +127,70 @@ fn router_target(provider: Provider, name: &OsStr) -> Result<PathBuf> {
 
 fn install_router(
     files: &mut ProjectFiles<'_>,
-    source: &Path,
     provider: Provider,
-    paths: &InstallPaths<'_>,
+    router: &RouterAsset,
 ) -> Result<()> {
-    let current_name = source
-        .parent()
-        .and_then(Path::file_name)
-        .context("router asset must have a named directory")?;
-    let target = router_target(provider, current_name)?;
-    let incoming = fs::read(source).context("read router asset")?;
+    let target = router_target(provider, &router.name)?;
     if files
         .kind(&target)?
         .is_some_and(|kind| !matches!(kind, Kind::File))
     {
+        warn_preserved_router(&target);
         return Ok(());
     }
     match files.read(&target)? {
-        Some(existing) if existing == incoming => {}
-        Some(existing) if !prior_router(&existing, paths) => return Ok(()),
-        _ => files.write(&target, &incoming)?,
+        Some(existing) if existing.as_slice() == router.bytes.as_ref() => {}
+        Some(existing) if !known_fingerprint(&existing, &router.current_digests) => {
+            warn_preserved_router(&target);
+            return Ok(());
+        }
+        _ => files.write(&target, &router.bytes)?,
     }
 
-    for name in paths.retired_router_names {
-        if OsStr::new(name) != current_name {
-            let retired = router_target(provider, OsStr::new(name))?;
-            retire_router(files, &retired, &incoming, paths)?;
+    for (name, fingerprints) in &router.retired {
+        if *name != router.name {
+            let retired = router_target(provider, name)?;
+            retire_if_owned(files, &retired, |bytes| {
+                known_fingerprint(bytes, fingerprints)
+            })?;
         }
     }
     if provider == Provider::Droid {
         let legacy = Path::new(".factory/skills")
-            .join(current_name)
+            .join(&router.name)
             .join("SKILL.md");
-        retire_router(files, &legacy, &incoming, paths)?;
+        retire_if_owned(files, &legacy, |bytes| {
+            bytes == router.bytes.as_ref() || known_fingerprint(bytes, &router.current_digests)
+        })?;
     }
     Ok(())
 }
 
-fn prior_router(bytes: &[u8], paths: &InstallPaths<'_>) -> bool {
-    let hash: [u8; 32] = Sha256::digest(bytes).into();
-    paths.router_history.contains(&hash)
+fn warn_preserved_router(path: &Path) {
+    tracing::warn!(target: "gobby.provider_hooks", path = %path.display(), "preserved custom router carrier");
 }
 
-fn retire_router(
+fn known_fingerprint(bytes: &[u8], fingerprints: &[Fingerprint]) -> bool {
+    fingerprints.contains(&Sha256::digest(bytes).into())
+}
+
+fn retire_if_owned(
     files: &ProjectFiles<'_>,
     path: &Path,
-    incoming: &[u8],
-    paths: &InstallPaths<'_>,
+    owned: impl FnOnce(&[u8]) -> bool,
 ) -> Result<()> {
-    if matches!(files.kind(path)?, Some(Kind::File))
-        && let Some(contents) = files.read(path)?
-        && (contents == incoming || prior_router(&contents, paths))
-    {
+    let Some(kind) = files.kind(path)? else {
+        return Ok(());
+    };
+    if matches!(kind, Kind::File) && files.read(path)?.is_some_and(|bytes| owned(&bytes)) {
         files.remove_file(path)?;
+    } else {
+        warn_preserved_router(path);
     }
     Ok(())
 }
 
-pub(super) fn install_droid_mcp(
-    files: &mut ProjectFiles<'_>,
-    paths: &InstallPaths<'_>,
-) -> Result<()> {
+pub(super) fn install_droid_mcp(files: &mut ProjectFiles<'_>, bin_dir: &Path) -> Result<()> {
     let path = Path::new(".factory/mcp.json");
     let original = files.read(path)?;
     let mut settings = original
@@ -166,7 +200,7 @@ pub(super) fn install_droid_mcp(
     let servers = servers
         .as_object_mut()
         .context("Droid mcpServers must be a JSON object")?;
-    let executable = binary_path(paths.bin_dir, "gmcp");
+    let executable = binary_path(bin_dir, "gmcp");
     let executable = path_text(&executable)?;
     match servers.get_mut("gobby") {
         Some(Value::Object(server)) => {

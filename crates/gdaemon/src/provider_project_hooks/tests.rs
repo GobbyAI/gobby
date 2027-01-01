@@ -144,7 +144,16 @@ fn embedded_content_preserves_python_project_destinations_and_bytes() -> TestRes
         let settings_path = fixture.project.join(settings_path);
         write_json(&settings_path, &json!({"userSetting": true}))?;
 
-        let written = install_embedded(&fixture, provider)?;
+        let written = if provider == "codex" {
+            install_project_hooks_from_embedded(
+                &fixture.project,
+                provider,
+                &fixture.home.join("bin"),
+                std::iter::empty(),
+            )?
+        } else {
+            install_embedded(&fixture, provider)?
+        };
 
         assert!(written.contains(&settings_path));
         let settings = read_json(&settings_path)?;

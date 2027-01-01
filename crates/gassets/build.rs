@@ -17,12 +17,29 @@ fn main() -> io::Result<()> {
     let workspace = cargo_path("CARGO_MANIFEST_DIR")?
         .join("../..")
         .canonicalize()?;
-    let asset_root = Path::new(ASSET_ROOT);
-    let members = asset_members(&workspace, asset_root)?;
+    let output = cargo_path("OUT_DIR")?;
+    let shared = collect_assets(&workspace, Path::new(ASSET_ROOT))?;
+    write_bundle(&output.join("assets.rs"), shared)?;
+
+    let mut providers = Vec::new();
+    for provider in ["claude", "droid"] {
+        let root = Path::new("src/gobby/install").join(provider);
+        providers.extend(collect_assets(&workspace, &root)?.into_iter().filter_map(
+            |(key, target)| {
+                (key.starts_with("commands/") || key.starts_with("prompts/"))
+                    .then(|| (format!("{provider}/{key}"), target))
+            },
+        ));
+    }
+    write_bundle(&output.join("provider_assets.rs"), providers)
+}
+
+fn collect_assets(workspace: &Path, asset_root: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let members = asset_members(workspace, asset_root)?;
     let source_root = workspace.join(asset_root);
     let root = source_root.canonicalize()?;
     watch(&source_root)?;
-    watch_git_inputs(&workspace, asset_root)?;
+    watch_git_inputs(workspace, asset_root)?;
 
     let mut entries = Vec::with_capacity(members.len());
     for member in &members {
@@ -40,6 +57,10 @@ fn main() -> io::Result<()> {
         }
         entries.push((portable_key(member)?, target));
     }
+    Ok(entries)
+}
+
+fn write_bundle(path: &Path, mut entries: Vec<(String, PathBuf)>) -> io::Result<()> {
     entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 
     let mut source = String::from("&[\n");
@@ -48,7 +69,7 @@ fn main() -> io::Result<()> {
         writeln!(source, "    ({key:?}, include_bytes!({file:?})),").map_err(io::Error::other)?;
     }
     source.push_str("]\n");
-    fs::write(cargo_path("OUT_DIR")?.join("assets.rs"), source)
+    fs::write(path, source)
 }
 
 fn watch_git_inputs(workspace: &Path, asset_root: &Path) -> io::Result<()> {
