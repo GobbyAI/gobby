@@ -363,7 +363,8 @@ impl From<io::Error> for Failure {
 fn not_ours(volume: &str) -> io::Error {
     io::Error::other(format!(
         "another program created, replaced or removed the Docker volume {volume} during the \
-         restore, so it was left alone"
+         restore, so it was left alone. If it was removed, Docker may have created an empty volume \
+         of that name; check its content before you remove it"
     ))
 }
 
