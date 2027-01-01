@@ -107,7 +107,14 @@ pub(super) async fn merge(
         Err(TransactionError::Stale(_) | TransactionError::Unfenced) => {
             Ok(partial("write_authority_lost"))
         }
-        Err(error) => Err(DomainError::internal(error)),
+        Err(error) => {
+            tracing::error!(
+                target: "gobby.agents",
+                %error,
+                "Hub settlement failed after a confirmed remote merge"
+            );
+            Ok(partial("workspace_settlement_failed"))
+        }
     }
 }
 
