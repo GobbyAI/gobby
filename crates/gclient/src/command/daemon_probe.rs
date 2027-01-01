@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::io::ErrorKind;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -49,15 +49,29 @@ pub(super) struct LocalOperatorListener {
     pub(super) pid_file: PathBuf,
 }
 
+pub(super) enum LocalListenerError {
+    Refused,
+    Unverified,
+}
+
+impl From<LocalListenerError> for CommandError {
+    fn from(error: LocalListenerError) -> Self {
+        match error {
+            LocalListenerError::Refused => Self::connection("daemon request failed"),
+            LocalListenerError::Unverified => LocalOperatorListener::refusal(),
+        }
+    }
+}
+
 impl LocalOperatorListener {
-    pub(super) async fn verify(&self) -> Result<(), CommandError> {
+    pub(super) async fn verify(&self) -> Result<(), LocalListenerError> {
         if let Some(identity) = self.checked_identity().await {
             match listener_owner(identity.pid, self.address.port()).await {
                 Ok(ListenerOwner::Daemon) if self.checked_identity().await == Some(identity) => {
                     return Ok(());
                 }
                 Ok(ListenerOwner::Unobserved) => {}
-                _ => return Err(Self::refusal()),
+                _ => return Err(LocalListenerError::Unverified),
             }
         }
         // The process table can omit an unreadable owner. A TCP refusal is the only
@@ -68,9 +82,9 @@ impl LocalOperatorListener {
         )
         .await;
         if matches!(connection, Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused) {
-            return Err(CommandError::connection("daemon request failed"));
+            return Err(LocalListenerError::Refused);
         }
-        Err(Self::refusal())
+        Err(LocalListenerError::Unverified)
     }
 
     async fn checked_identity(&self) -> Option<CheckedDaemonIdentity> {
@@ -89,20 +103,24 @@ impl LocalOperatorListener {
     }
 
     pub(super) fn loopback_address(url: &mut reqwest::Url) -> Result<SocketAddr, CommandError> {
-        if url.host_str() == Some("localhost") {
-            url.set_host(Some("127.0.0.1"))
-                .map_err(|_| Self::refusal())?;
-        }
-        let host = url.host_str().ok_or_else(Self::refusal)?;
-        let ip = host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .map_err(|_| Self::refusal())?;
-        if !ip.to_canonical().is_loopback() {
-            return Err(Self::refusal());
-        }
+        let ip = Self::local_listener_ip(url).ok_or_else(Self::refusal)?;
+        url.set_ip_host(ip).map_err(|_| Self::refusal())?;
         let port = url.port_or_known_default().ok_or_else(Self::refusal)?;
         Ok(SocketAddr::new(ip, port))
+    }
+
+    pub(super) fn local_listener_ip(url: &reqwest::Url) -> Option<IpAddr> {
+        let host = url.host_str()?;
+        if matches!(host, "localhost" | "localhost.") {
+            return Some(Ipv4Addr::LOCALHOST.into());
+        }
+        let ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok()?;
+        match ip.to_canonical() {
+            IpAddr::V4(address) if address.is_unspecified() => Some(Ipv4Addr::LOCALHOST.into()),
+            IpAddr::V6(address) if address.is_unspecified() => Some(Ipv6Addr::LOCALHOST.into()),
+            address if address.is_loopback() => Some(ip),
+            _ => None,
+        }
     }
 }
 

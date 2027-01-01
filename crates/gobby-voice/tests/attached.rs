@@ -127,6 +127,7 @@ impl Drop for Speech {
 struct WireLog {
     /// (connection, reply id) for each metadata/PCM pair.
     audio: Vec<(u64, String)>,
+    conversation_ids: Vec<String>,
     receipts: Vec<FrameReceipt>,
     terminal: Vec<(u64, String, ListenerOutcome)>,
 }
@@ -149,6 +150,8 @@ impl ListenerWire for Wire {
             receipt.listener().connection().get(),
             metadata["reply_id"].as_str().unwrap().to_owned(),
         ));
+        log.conversation_ids
+            .push(metadata["conversation_id"].as_str().unwrap().to_owned());
         log.receipts.push(receipt);
         Ok(())
     }
@@ -808,6 +811,53 @@ impl Fixture {
         .expect("speech must be dropped");
         assert_eq!(self.driver.retired(), replies);
     }
+}
+
+#[tokio::test]
+async fn queued_chat_reply_uses_its_conversation_id_and_only_its_session_listeners() {
+    let fixture = Fixture::new();
+    fixture.listen(1, "chat-session").await;
+    fixture.listen(2, "other-session").await;
+    fixture.voice.queue_chat_reply(
+        "chat-session",
+        "web-conversation",
+        "chat-reply",
+        "Scripted reply.",
+    );
+    fixture.driver.wait_started(1).await;
+    assert_eq!(fixture.chunk("chat-reply").await, [1]);
+    assert_eq!(
+        fixture.wire.0.lock().unwrap().conversation_ids,
+        ["web-conversation"]
+    );
+    fixture.voice.stop("chat-session").await;
+    fixture.wait_retired(&["chat-reply"]).await;
+}
+
+#[tokio::test]
+async fn a_queued_chat_reply_leaves_the_terminal_reply_for_terminal_stop() {
+    let fixture = Fixture::new();
+    fixture.listen(1, "session").await;
+    fixture
+        .reply("session", "terminal", "Held terminal reply.")
+        .await;
+
+    fixture
+        .voice
+        .queue_chat_reply("session", "web-conversation", "chat", "Chat reply.");
+    fixture.driver.wait_started(1).await;
+    fixture.driver.step("chat", Step::Finish).await;
+
+    fixture.voice.finish_turn("session", true);
+    fixture.driver.wait_started(2).await;
+    fixture.driver.step("terminal", Step::Finish).await;
+    assert_eq!(
+        fixture.driver.started(),
+        [
+            ("session".to_owned(), "chat".to_owned()),
+            ("session".to_owned(), "terminal".to_owned()),
+        ]
+    );
 }
 
 #[tokio::test]

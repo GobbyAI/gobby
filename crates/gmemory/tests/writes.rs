@@ -22,6 +22,8 @@ use std::{collections::HashMap, path::Path, process::Command, sync::Mutex, time:
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     net::TcpListener,
+    sync::Notify,
+    time::timeout,
 };
 
 const CREATE: &str = include_str!("../../../tests/contracts/v3/memory_create_ok.json");
@@ -762,11 +764,24 @@ impl ProjectionTransport {
     fn embedding_base(&self) -> String {
         format!("{}/v1", self.base)
     }
+
+    fn park_embedding(&self) -> Arc<EmbeddingPause> {
+        let pause = Arc::new(EmbeddingPause::default());
+        *self.on_embed.lock().unwrap() = Some(EmbeddingEffect::Park(Arc::clone(&pause)));
+        pause
+    }
+}
+
+#[derive(Default)]
+struct EmbeddingPause {
+    entered: Notify,
+    release: Notify,
 }
 
 enum EmbeddingEffect {
     WriteSql(String),
     Fence(Arc<EmbeddingServingLease>),
+    Park(Arc<EmbeddingPause>),
 }
 
 impl Drop for ProjectionTransport {
@@ -875,6 +890,10 @@ async fn projection_transport_with_collection(
                     match effect {
                         Some(EmbeddingEffect::WriteSql(sql)) => execute(&db, sql).await,
                         Some(EmbeddingEffect::Fence(lease)) => lease.fence(),
+                        Some(EmbeddingEffect::Park(pause)) => {
+                            pause.entered.notify_one();
+                            pause.release.notified().await;
+                        }
                         None => {}
                     }
                     Json(json!({"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0]}]}))
@@ -1300,6 +1319,100 @@ async fn purge_fence_blocks_vector_writes() {
 }
 
 #[tokio::test]
+async fn parked_embedding_leaves_both_pool_slots_free() {
+    let db = Arc::new(write_database().await);
+    let transport = projection_transport(Arc::clone(&db)).await;
+    let epoch = write_epoch(&db, &transport, None).await;
+    let pool = pool(db.url());
+    let (context, _) =
+        projection_context(Arc::clone(&pool), epoch, transport.embedding_base()).await;
+    let family = MemoryFamily::record_fixture();
+    let family: &dyn RouteFamily<()> = &family;
+    family.start(&context).await.unwrap();
+
+    let pause = transport.park_embedding();
+    let fixture: Value = serde_json::from_str(CREATE).unwrap();
+    let write = write_on(family, &fixture["request"], Caller::BreakGlass);
+    tokio::pin!(write);
+    tokio::select! {
+        reply = &mut write => panic!("write finished before synthetic embedding: {reply:?}"),
+        entered = timeout(WRITE_BUDGET, pause.entered.notified()) => {
+            entered.expect("synthetic embedding is parked");
+        }
+    }
+    let status = pool.status();
+    let checked_out = status.size - status.available;
+    pause.release.notify_one();
+    let (status_code, memory) = timeout(WRITE_BUDGET, &mut write)
+        .await
+        .expect("projection settles after embedding is released");
+
+    assert_eq!(status.max_size, 2);
+    assert_eq!(status_code, StatusCode::CREATED);
+    assert_eq!(memory["vector_needs_reindex"], false);
+    let writes = transport.writes.lock().unwrap();
+    assert_eq!(writes.len(), 1, "current projection writes once");
+    assert_eq!(writes[0].action, "upsert");
+    assert_eq!(writes[0].body["points"][0]["id"], memory["id"]);
+    assert_eq!(
+        checked_out, 0,
+        "pending embedding must leave both native pool slots free"
+    );
+}
+
+#[tokio::test]
+async fn purge_admitted_during_embedding_excludes_vector_write() {
+    let db = Arc::new(write_database().await);
+    execute(
+        &db,
+        include_str!("../../../tests/contracts/v3/seeds/memory_update_ok.sql").to_owned(),
+    )
+    .await;
+    let transport = projection_transport(Arc::clone(&db)).await;
+    let epoch = write_epoch(&db, &transport, None).await;
+    let (context, _) = projection_context(pool(db.url()), epoch, transport.embedding_base()).await;
+    let family = MemoryFamily::record_fixture();
+    let family: &dyn RouteFamily<()> = &family;
+    family.start(&context).await.unwrap();
+
+    let pause = transport.park_embedding();
+    let fixture: Value = serde_json::from_str(UPDATE).unwrap();
+    let write = write_on(family, &fixture["request"], Caller::BreakGlass);
+    tokio::pin!(write);
+    tokio::select! {
+        reply = &mut write => panic!("write finished before synthetic embedding: {reply:?}"),
+        entered = timeout(WRITE_BUDGET, pause.entered.notified()) => {
+            entered.expect("synthetic embedding is parked");
+        }
+    }
+
+    let fence = ProjectWriteFence::new(pool(db.url()));
+    let guarded = fence
+        .exclusive(PROJECT.parse().unwrap(), Duration::from_secs(1), async {
+            pause.release.notify_one();
+            timeout(WRITE_BUDGET, &mut write)
+                .await
+                .expect("native write settles while purge holds admission")
+        })
+        .await;
+    if guarded.is_err() {
+        // Drain the parked request even when the old projection prevents purge admission.
+        pause.release.notify_one();
+        timeout(WRITE_BUDGET, &mut write)
+            .await
+            .expect("projection settles after embedding is released");
+    }
+    let (status, memory) = guarded.expect("purge acquires admission during embedding");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(memory["vector_needs_reindex"], true);
+    assert_eq!(
+        memory_rows(&db).await[0]["content"],
+        fixture["request"]["body"]["content"]
+    );
+    assert!(transport.writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn stale_projection_loses_to_newer_writes() {
     let db = Arc::new(write_database().await);
     let transport = projection_transport(Arc::clone(&db)).await;
@@ -1332,6 +1445,10 @@ async fn stale_projection_loses_to_newer_writes() {
     assert_eq!(
         rows[0]["vector_needs_reindex"], true,
         "the stale projection cannot clear newer repair intent"
+    );
+    assert!(
+        transport.writes.lock().unwrap().is_empty(),
+        "the superseded rationale must never reach the vector store"
     );
 }
 

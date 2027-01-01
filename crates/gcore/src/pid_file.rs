@@ -20,6 +20,8 @@
 
 mod checked_daemon;
 mod inheritance;
+#[cfg(unix)]
+pub mod maintenance_at;
 pub mod platform;
 mod record;
 mod stop_hold;
@@ -172,12 +174,18 @@ fn names_this_process(pid_file: &Path) -> bool {
 }
 
 fn bounded_pid(pid_file: &Path) -> Option<u32> {
-    let regular = |metadata: fs::Metadata| metadata.is_file() && metadata.len() <= PID_RECORD_MAX;
-    if !fs::symlink_metadata(pid_file).is_ok_and(regular) {
+    if !fs::symlink_metadata(pid_file).is_ok_and(is_pid_record) {
         return None;
     }
-    let file = platform::open_regular_read(pid_file).ok()?;
-    if !file.metadata().is_ok_and(regular) {
+    read_bounded_pid(platform::open_regular_read(pid_file).ok()?)
+}
+
+fn is_pid_record(metadata: fs::Metadata) -> bool {
+    metadata.is_file() && metadata.len() <= PID_RECORD_MAX
+}
+
+fn read_bounded_pid(file: File) -> Option<u32> {
+    if !file.metadata().is_ok_and(is_pid_record) {
         return None;
     }
     let mut text = String::new();
@@ -401,9 +409,10 @@ fn other_pid_alive(pid_file: &Path) -> bool {
     if fs::symlink_metadata(pid_file).is_ok_and(|metadata| !metadata.is_file()) {
         return true;
     }
-    let Some(pid) = bounded_pid(pid_file) else {
-        return false;
-    };
+    bounded_pid(pid_file).is_some_and(pid_blocks_claim)
+}
+
+fn pid_blocks_claim(pid: u32) -> bool {
     if i32::try_from(pid).is_err() || pid == std::process::id() {
         return false;
     }
@@ -498,7 +507,24 @@ fn acquire_direct_with(
     reject_unknown: bool,
     stopped: Option<&CheckedDaemonIdentity>,
 ) -> io::Result<DirectClaim> {
-    let mut file = open_lock(pid_file)?;
+    acquire_direct_open(
+        open_lock(pid_file)?,
+        pid_file,
+        role,
+        reject_unknown,
+        stopped,
+        || Ok(other_pid_alive(pid_file)),
+    )
+}
+
+fn acquire_direct_open(
+    mut file: LockFile,
+    pid_file: &Path,
+    role: Role,
+    reject_unknown: bool,
+    stopped: Option<&CheckedDaemonIdentity>,
+    other_pid_alive: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<DirectClaim> {
     if !try_lock(&file)? {
         return Ok(DirectClaim::LockHeld(file));
     }
@@ -528,7 +554,7 @@ fn acquire_direct_with(
     }
     let record = clear_stale(record);
     if reservation_is_live(reservation(&record).as_ref(), now(), current_boot_id())
-        || other_pid_alive(pid_file)
+        || other_pid_alive()?
     {
         return Ok(DirectClaim::Refused);
     }

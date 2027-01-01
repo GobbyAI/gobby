@@ -1,14 +1,15 @@
 //! An agent ending its own run, as `end_agent_run` in
 //! `src/gobby/mcp_proxy/tools/agents_lifecycle_tools.py` does for a managed terminal on this
-//! machine, with Python's answers.
+//! machine, with Python's answers. `self_completions.rs` has the other runs.
 
-use gobby_agents::self_end::{Caller, EndFacts, SelfEnd, SelfEndJobs, end_agent_run};
+use gobby_agents::node_cancel::{CallerUser, NodeAnswer, NodeCancel, NodeStop};
+use gobby_agents::self_end::{Caller, EndFacts, OwnStops, SelfEnd, SelfEndJobs, end_agent_run};
 use serde_json::Map;
 
+use super::execution::Untouched;
 use super::*;
 
 const MACHINE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0001);
-const ELSEWHERE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0002);
 const OTHER_PARENT: Uuid = Uuid::from_u128(303);
 const ATTEMPT: i32 = 3;
 const CANDIDATE: &str = "gobby-gdaemon-self-end-candidate";
@@ -17,7 +18,7 @@ const NEXT_STEP: &str = "synthetic next step";
 const CHANGED: &str = "agent run changed before its termination was recorded";
 
 /// The handoff an agent leaves.
-fn handoff() -> Map<String, Value> {
+pub(super) fn handoff() -> Map<String, Value> {
     let Value::Object(arguments) = json!({"current_state": STATE, "next_steps": [NEXT_STEP]})
     else {
         unreachable!("a literal object")
@@ -26,7 +27,7 @@ fn handoff() -> Map<String, Value> {
 }
 
 /// The run's own session calling.
-fn own_session() -> Caller {
+pub(super) fn own_session() -> Caller {
     Caller {
         run_id: None,
         session_id: Some(session_for(RUN)),
@@ -42,11 +43,29 @@ fn seeded() -> Fixture {
     fixture
 }
 
-/// One call, on `machine_id`, with a clean exit.
-fn end_on(
+/// No run of this file is stopped through a node.
+struct NoNode;
+
+impl NodeCancel for NoNode {
+    fn cancel(&self, stop: NodeStop) -> BoxFut<'_, NodeAnswer> {
+        panic!("sent {stop:?}")
+    }
+}
+
+/// Neither a node nor a process is asked for anything.
+fn no_stops() -> OwnStops {
+    OwnStops {
+        nodes: Arc::new(NoNode),
+        user: CallerUser::Unbound,
+        processes: Arc::new(Untouched),
+        grace: Duration::ZERO,
+    }
+}
+
+/// One call with a clean exit.
+fn end_with(
     fixture: &Fixture,
     terminal: &Arc<FakeTerminal>,
-    machine_id: Uuid,
     caller: Caller,
     arguments: &Map<String, Value>,
 ) -> (Value, Vec<TailStep>) {
@@ -67,13 +86,14 @@ fn end_on(
             admission_closed: false,
         });
         let execution = SelfEnd {
-            pool,
+            pool: Arc::new(pool),
             terminal: terminal.clone(),
             delivery: tail.clone(),
             claims: tail.clone(),
             sessions: ignore_transitions(),
-            machine_id,
+            machine_id: MACHINE,
             held_terminals: Vec::new(),
+            stops: no_stops(),
         };
         let jobs = SelfEndJobs::default();
         let answer = end_agent_run(&jobs, execution, caller, arguments, &facts).await;
@@ -83,11 +103,11 @@ fn end_on(
 }
 
 fn end(fixture: &Fixture, terminal: &Arc<FakeTerminal>, caller: Caller) -> (Value, Vec<TailStep>) {
-    end_on(fixture, terminal, MACHINE, caller, &handoff())
+    end_with(fixture, terminal, caller, &handoff())
 }
 
 /// Handoff records, then delivery receipts.
-fn handoff_rows(fixture: &Fixture) -> [i64; 2] {
+pub(super) fn handoff_rows(fixture: &Fixture) -> [i64; 2] {
     let mut client = connect_readwrite_without_grant(fixture.database.url()).expect("count");
     ["session_handoffs", "session_handoff_deliveries"].map(|table| {
         client
@@ -188,7 +208,7 @@ fn an_invalid_handoff_is_refused_and_nothing_is_written() {
             unreachable!("a literal object")
         };
         let terminal = Arc::new(FakeTerminal::live());
-        let (answer, steps) = end_on(&fixture, &terminal, MACHINE, own_session(), &arguments);
+        let (answer, steps) = end_with(&fixture, &terminal, own_session(), &arguments);
         assert_eq!(
             answer,
             json!({"success": false, "error": error, "error_code": "invalid_handoff"})
@@ -268,43 +288,6 @@ fn a_run_without_its_child_session_is_refused() {
 }
 
 #[test]
-fn a_run_on_another_machine_is_refused_as_not_ported() {
-    let fixture = seeded();
-    let before = stored_run(&fixture, RUN);
-    let terminal = Arc::new(FakeTerminal::live());
-    let (answer, steps) = end_on(&fixture, &terminal, ELSEWHERE, own_session(), &handoff());
-    assert_eq!(
-        answer,
-        json!({
-            "success": false,
-            "error": "Ending an agent's own run on another machine is not ported yet",
-            "error_code": "not_ported",
-        })
-    );
-    assert_untouched(&fixture, &terminal, &before, &steps);
-    fixture.teardown();
-}
-
-#[test]
-fn a_run_without_a_managed_terminal_is_refused_as_not_ported() {
-    let fixture = Fixture::new();
-    fixture.seed_run(RUN, "running", None);
-    let before = stored_run(&fixture, RUN);
-    let terminal = Arc::new(FakeTerminal::live());
-    let (answer, steps) = end(&fixture, &terminal, own_session());
-    assert_eq!(
-        answer,
-        json!({
-            "success": false,
-            "error": "Ending an agent's own run without a managed terminal is not ported yet",
-            "error_code": "not_ported",
-        })
-    );
-    assert_untouched(&fixture, &terminal, &before, &steps);
-    fixture.teardown();
-}
-
-#[test]
 fn a_clean_end_stages_the_handoff_succeeds_and_releases_before_delivering() {
     let fixture = seeded();
     let terminal = Arc::new(FakeTerminal::live());
@@ -360,13 +343,14 @@ fn a_cancelled_call_still_ends_the_run() {
             admission_closed: false,
         });
         let execution = SelfEnd {
-            pool,
+            pool: Arc::new(pool),
             terminal: terminal.clone(),
             delivery: tail.clone(),
             claims: tail.clone(),
             sessions: ignore_transitions(),
             machine_id: MACHINE,
             held_terminals: Vec::new(),
+            stops: no_stops(),
         };
         let (exit, _) = clean_exit(RUN);
         let facts = EndFacts {
@@ -535,6 +519,20 @@ fn a_run_whose_host_fails_the_stop_is_not_ended() {
     fixture.teardown();
 }
 
+/// The intent of an end that was cut short is for the attempt the run ended itself on.
+#[test]
+fn a_retry_of_a_cut_short_end_leaves_a_replacement() {
+    let fixture = seeded();
+    let terminal = Arc::new(FakeTerminal {
+        stop: StopReply::Fails,
+        ..FakeTerminal::live()
+    });
+    let (answer, _) = end(&fixture, &terminal, own_session());
+    assert_eq!(answer, failure(&host_failure().code, "kill_failed"));
+    assert_a_retry_leaves_a_replacement(&fixture, TerminalAction::Complete);
+    fixture.teardown();
+}
+
 /// A terminal that is not bound to the run is not stopped.
 #[test]
 fn a_terminal_of_another_run_is_not_stopped() {
@@ -655,17 +653,6 @@ fn a_replaced_attempt_is_neither_stopped_nor_ended() {
     fixture.teardown();
 }
 
-/// Starts a new pending attempt on the run's terminal, as `bump_attempt_generation` in
-/// `src/gobby/storage/terminal_settlement.py` does for a same-row retry.
-fn retried_attempt() -> String {
-    format!(
-        "UPDATE terminals SET state = 'pending', attempt_generation = attempt_generation + 1,
-             locator = NULL, locator_key = NULL, host_epoch = NULL
-         WHERE id = '{}'",
-        terminal_for(RUN)
-    )
-}
-
 /// The run is still running, and its terminal is the pending replacement, not exited.
 #[track_caller]
 fn assert_replacement_kept(fixture: &Fixture, steps: &[TailStep]) {
@@ -704,19 +691,7 @@ fn an_attempt_replaced_without_a_host_call_is_not_ended() {
         "UPDATE terminals SET state = 'exited' WHERE id = '{}'",
         terminal_for(RUN)
     ));
-    // The retry lands once the intent is stored, after the terminal was read under the lock.
-    connect_readwrite_without_grant(fixture.database.url())
-        .expect("retry connection")
-        .batch_execute(&format!(
-            "CREATE FUNCTION retry_attempt() RETURNS trigger LANGUAGE plpgsql AS
-               $$ BEGIN {}; RETURN NULL; END $$;
-             CREATE TRIGGER retry_attempt AFTER UPDATE ON agent_runs FOR EACH ROW
-               WHEN (OLD.pending_terminal_action IS NULL
-                     AND NEW.pending_terminal_action IS NOT NULL)
-               EXECUTE FUNCTION retry_attempt();",
-            retried_attempt()
-        ))
-        .expect("retry the attempt after the intent");
+    retry_the_attempt_after_the_intent(&fixture);
     let terminal = Arc::new(FakeTerminal::live());
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(answer, failure(CHANGED, "capture_conflict"));

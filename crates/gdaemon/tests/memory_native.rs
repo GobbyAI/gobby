@@ -23,11 +23,6 @@ use gobby_core::falkor::GraphClient;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::FrontDoor;
-use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
-use gobby_daemon::mcp::routing::ToolKey;
-use gobby_daemon::mcp::surface::GatewayMount;
-use gobby_daemon::startup::StartForm;
-use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
 use gobby_daemon::state::NodeServices;
 use gobby_runtime::config_write::{ConfigWrite, commit};
 use gobby_runtime::secrets::SecretStore;
@@ -52,7 +47,6 @@ const MEMORY_LEDGER: &str =
 const REMAINDER_LEDGER: &str =
     include_str!("../../../docs/contracts/parity-ledger-status.d/remainder.json");
 const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts/v3");
-const CHILD_TEST: &str = "memory_native::no_worker_child";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const INLINE_MEMORY: &str = "Saffron kestrel archive review memory fixture";
@@ -209,6 +203,17 @@ def install_tool_steps(database_url, definitions, principals):
             )
     finally:
         database.close()
+
+def missing_definition_outcome(run, exchange):
+    body = exchange.get("body", {})
+    with run.connect() as connection:
+        (runs,) = connection.execute("SELECT count(*) FROM memory_dream_runs").fetchone()
+    passed = (
+        exchange.get("status") == 200 and isinstance(body, dict)
+        and body.get("success") is False and body.get("error_code") == "TOOL_BLOCKED"
+        and "[unresolved-agent-definition]" in str(body.get("error", "")) and runs == 0
+    )
+    return {"outcome": "passed" if passed else "missing_definition_not_blocked", "dream_runs": runs}
 
 signal.alarm(1200)
 url, ws_port, project, pid, *paths = sys.argv[1:]
@@ -400,8 +405,6 @@ for path in paths:
             elif name == "memory_mcp_create_memory_ok":
                 # This replay replaces the recording session with an unbound operator.
                 case["response"]["result"]["memory"]["created_by_agent"] = None
-            elif tool == "surface_memories" and mcp_caller == "cookie:caller":
-                case["response"]["result"].pop("reshow_after_injections", None)
         expected = case["response"]
         refused = (
             expected["status"] >= 400 if case["kind"] == "http" else expected["success"] is False
@@ -427,7 +430,7 @@ for path in paths:
         phase = "compare_case"
         response = actual["response"]
         if missing_definition:
-            result = {"outcome": "missing_definition_not_blocked"}
+            result = missing_definition_outcome(run, evidence.exchange)
         elif surface_id:
             answer = response.get("result", {})
             if (response.get("success") is not True or answer.get("trigger") != "task"
@@ -535,15 +538,7 @@ for path in paths:
             ],
         }
         if missing_definition and isinstance(error, NormalizationError):
-            body = exchange.get("body", {})
-            with run.connect() as connection:
-                (runs,) = connection.execute("SELECT count(*) FROM memory_dream_runs").fetchone()
-            if (
-                exchange.get("status") == 200 and isinstance(body, dict)
-                and body.get("success") is False and body.get("error_code") == "TOOL_BLOCKED"
-                and "[unresolved-agent-definition]" in str(body.get("error", "")) and runs == 0
-            ):
-                result = {"outcome": "passed"}
+            result = missing_definition_outcome(run, exchange)
     finally:
         evidence.close()
     if result["outcome"] != "passed":
@@ -1079,22 +1074,6 @@ fn replay_recorded_cases(
     Ok(failures)
 }
 
-struct IsolatedProbes;
-
-impl ReadinessProbes for IsolatedProbes {
-    async fn postgres(&self) -> Result<bool, ProbeError> {
-        Ok(true)
-    }
-
-    async fn qdrant(&self, _url: &str) -> bool {
-        true
-    }
-
-    async fn falkor(&self, _config: &ReadinessConfig, _graph: &str) -> bool {
-        true
-    }
-}
-
 pub(super) struct MemoryDependencies {
     runtime: tokio::runtime::Runtime,
     server: tokio::task::JoinHandle<()>,
@@ -1437,30 +1416,38 @@ fn dependency_routes(vectors: Arc<Mutex<MemoryCollection>>) -> Router {
 }
 
 #[test]
-#[ignore = "launched by the isolated memory serve acceptance test"]
-fn no_worker_child() -> Result<()> {
-    ensure!(std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"));
-    ensure!(
-        std::env::var_os("GOBBY_HOME").as_deref() == Some(std::env::current_dir()?.as_os_str())
-    );
-    ensure!(Path::new(".memory-no-worker-fixture").is_file());
-    gobby_daemon::logging::install_pre_config();
-    let native_tools: Vec<_> = OWNED_ROWS
-        .iter()
-        .flat_map(|(_, rows)| rows.iter())
-        .filter_map(|row| row.strip_prefix("MCP "))
-        .map(|key| {
-            let (server, tool) = key.split_once(':').expect("memory server and tool key");
-            ToolKey::new(server, tool)
-        })
-        .collect();
-    gobby_daemon::serve::run_form_with_native_tools(
-        StartForm::NoWorker,
-        RunnerMode::Rust,
-        GatewayMount::Native,
-        &native_tools,
-        |_| IsolatedProbes,
-    )?;
+fn no_worker_fixture_rejects_unsafe_homes_before_serving() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let other_home = tempfile::tempdir()?;
+    // Even the regular serve fixture must stop at config parsing in this home.
+    fs::write(home.path().join("bootstrap.yaml"), "[")?;
+    fs::write(other_home.path().join("bootstrap.yaml"), "[")?;
+
+    let fixture = crate::common::rust_serve();
+    let mut unprotected = fixture_command(&fixture, home.path());
+    unprotected.env_remove("GOBBY_TEST_PROTECT");
+    let mut mismatched_home = fixture_command(&fixture, home.path());
+    mismatched_home.env("GOBBY_HOME", other_home.path());
+    let missing_marker = fixture_command(&fixture, home.path());
+
+    for (mut command, diagnostic) in [
+        (
+            unprotected,
+            "Memory no-worker fixture requires test protection",
+        ),
+        (
+            mismatched_home,
+            "Memory no-worker fixture home must match its working directory",
+        ),
+        (missing_marker, "missing Memory no-worker fixture marker"),
+    ] {
+        let output = command.arg("memory-no-worker").output()?;
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "the fixture must refuse before reading the bootstrap: {diagnostic}"
+        );
+    }
     Ok(())
 }
 
@@ -1484,13 +1471,21 @@ impl NoWorker {
         bootstrap["front_door"]["routes"]["memory"] = json!("native");
         fs::write(bootstrap_path, serde_json::to_vec(&bootstrap)?)?;
         fs::write(root.path().join("machine_id"), SEED_MACHINE_ID)?;
-        fs::write(root.path().join(".memory-no-worker-fixture"), [])?;
+        let native_tools: Vec<_> = OWNED_ROWS
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .filter_map(|row| row.strip_prefix("MCP "))
+            .collect();
+        fs::write(
+            root.path().join(".memory-no-worker-fixture"),
+            serde_json::to_vec(&native_tools)?,
+        )?;
         configure(&root)?;
 
-        let mut command = fixture_command(&std::env::current_exe()?, root.path());
+        let mut command = fixture_command(&crate::common::rust_serve(), root.path());
         assert_fixture_isolation(&root, &command);
         let child = command
-            .args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
+            .arg("memory-no-worker")
             .stdin(Stdio::null())
             .stdout(File::create(root.path().join("memory-serve.stdout"))?)
             .stderr(File::create(root.path().join("memory-serve.stderr"))?)
@@ -2017,12 +2012,14 @@ fn replay_workerless_groups(
 
 #[test]
 fn workerless_hub_session() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Matrix(None))
+    assert_workerless_replay(true, ReplayScope::Matrix(None))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_hub_managed_agent() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Matrix(Some("agent_run:caller")))
+    assert_workerless_replay(true, ReplayScope::Matrix(Some("agent_run:caller")))?;
+    Ok(())
 }
 
 fn replay_hub_api_key_group(group: &str) -> Result<Vec<Value>> {
@@ -2055,57 +2052,68 @@ fn workerless_hub_api_key_mcp_stats() -> Result<()> {
 
 #[test]
 fn workerless_hub_cookie() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Matrix(Some("cookie:caller")))
+    assert_workerless_replay(true, ReplayScope::Matrix(Some("cookie:caller")))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_session() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Matrix(None))
+    assert_workerless_replay(false, ReplayScope::Matrix(None))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_managed_agent() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Matrix(Some("agent_run:caller")))
+    assert_workerless_replay(false, ReplayScope::Matrix(Some("agent_run:caller")))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_api_key() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Matrix(Some("api_key:minted")))
+    assert_workerless_replay(false, ReplayScope::Matrix(Some("api_key:minted")))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_cookie() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Matrix(Some("cookie:caller")))
+    assert_workerless_replay(false, ReplayScope::Matrix(Some("cookie:caller")))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_hub_http_dream_start() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Isolated(HTTP_DREAM_START))
+    assert_workerless_replay(true, ReplayScope::Isolated(HTTP_DREAM_START))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_hub_mcp_dream_start() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Isolated(MCP_DREAM_START))
+    assert_workerless_replay(true, ReplayScope::Isolated(MCP_DREAM_START))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_hub_invalidate() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Isolated(INVALIDATE))
+    assert_workerless_replay(true, ReplayScope::Isolated(INVALIDATE))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_http_dream_start() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Isolated(HTTP_DREAM_START))
+    assert_workerless_replay(false, ReplayScope::Isolated(HTTP_DREAM_START))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_mcp_dream_start() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Isolated(MCP_DREAM_START))
+    assert_workerless_replay(false, ReplayScope::Isolated(MCP_DREAM_START))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_invalidate() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Isolated(INVALIDATE))
+    assert_workerless_replay(false, ReplayScope::Isolated(INVALIDATE))?;
+    Ok(())
 }
 
 fn assert_proxy_replay(scope: ReplayScope<'_>) -> Result<()> {
@@ -2120,6 +2128,21 @@ fn assert_proxy_replay(scope: ReplayScope<'_>) -> Result<()> {
         })),
         ..HarnessOptions::default()
     });
+    if matches!(scope, ReplayScope::Isolated(HTTP_DREAM_START)) {
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        loop {
+            let (status, health) = gateway.get("/api/health");
+            let admission = &health["gdaemon"]["admission"];
+            if admission["state"] == "open" {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Proxy worker admission did not open within {BOOT_TIMEOUT:?}: HTTP {status}, admission {admission}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     let (url, ws_port, home, project, pid) = gateway.replay_target();
     let result = replay_recorded_cases(
         ReplayTarget {
@@ -2408,7 +2431,8 @@ impl Drop for RecorderStores {
 
 #[test]
 fn proxy_http_dream_start() -> Result<()> {
-    assert_proxy_replay(ReplayScope::Isolated(HTTP_DREAM_START))
+    assert_proxy_replay(ReplayScope::Isolated(HTTP_DREAM_START))?;
+    Ok(())
 }
 
 #[test]
@@ -2418,14 +2442,9 @@ fn proxy_mcp_dream_start() -> Result<()> {
 }
 
 #[test]
-#[ignore = "standalone seed diagnostic; the Proxy matrix also covers this case"]
-fn proxy_retire_review_lesson() -> Result<()> {
-    assert_proxy_replay(ReplayScope::Isolated("memory_mcp_retire_review_lesson_ok"))
-}
-
-#[test]
 fn proxy_invalidate() -> Result<()> {
-    assert_proxy_replay(ReplayScope::Isolated(INVALIDATE))
+    assert_proxy_replay(ReplayScope::Isolated(INVALIDATE))?;
+    Ok(())
 }
 
 #[tokio::test]

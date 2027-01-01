@@ -556,16 +556,24 @@ impl Daemon for TraceDaemon {
         Daemon::roster(&self.inner).await
     }
 
-    async fn projects(&self) -> Result<Vec<ProjectRow>, DaemonError> {
-        Daemon::projects(&self.inner).await
+    async fn projects(&self, machine: Option<&str>) -> Result<Vec<ProjectRow>, DaemonError> {
+        Daemon::projects(&self.inner, machine).await
     }
 
-    async fn source_status(&self, project: &str) -> Result<SourceStatus, DaemonError> {
-        Daemon::source_status(&self.inner, project).await
+    async fn source_status(
+        &self,
+        project: &str,
+        machine: Option<&str>,
+    ) -> Result<SourceStatus, DaemonError> {
+        Daemon::source_status(&self.inner, project, machine).await
     }
 
-    async fn worktrees(&self, project: &str) -> Result<Vec<WorktreeRow>, DaemonError> {
-        Daemon::worktrees(&self.inner, project).await
+    async fn worktrees(
+        &self,
+        project: &str,
+        machine: Option<&str>,
+    ) -> Result<Vec<WorktreeRow>, DaemonError> {
+        Daemon::worktrees(&self.inner, project, machine).await
     }
 
     async fn init_project(&self, path: &str) -> Result<ProjectRow, DaemonError> {

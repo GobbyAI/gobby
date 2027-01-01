@@ -55,12 +55,13 @@ pub async fn save_apply_result(
 pub async fn append_log(
     tx: &Transaction<'_>,
     id: Uuid,
+    level: &str,
     message: &str,
     extra: Value,
 ) -> Result<(), TransactionError> {
     let entry = json!([{
         "timestamp": timestamp(chrono::Utc::now()),
-        "level": "info",
+        "level": level,
         "message": message,
         "extra": extra,
     }]);

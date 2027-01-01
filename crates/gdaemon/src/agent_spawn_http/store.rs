@@ -6,7 +6,7 @@ use gobby_sessions::register::{
 };
 use gobby_tasks::detail::load_task;
 use gobby_tasks::write::claims::record_successful_claim;
-use gobby_templates::{Definition, resolve_definition};
+use gobby_templates::{Definition, agent_model::builtin_default, resolve_definition};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_postgres::error::SqlState;
@@ -112,7 +112,10 @@ pub(super) async fn preamble(
             Ok(Definition::Found(definition)) if definition.enabled || project.is_none() => {
                 definition
             }
-            Ok(Definition::Missing | Definition::Invalid) if agent == "default" => return Ok(None),
+            Ok(Definition::Missing | Definition::Invalid) if agent == "default" => {
+                let body = builtin_default();
+                return Ok(body["prompts"]["agent"].as_str().map(str::to_owned));
+            }
             _ if project.is_none() => return Ok(None),
             _ => {
                 return Err(Failure::bad(format!(

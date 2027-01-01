@@ -10,16 +10,46 @@ use std::{
 };
 
 /// Refuses a root this node cannot grant. The `Err` text is the message the hub reports.
+/// `hub` holds the credential authorities the hub names.
 pub fn validate_external_write_roots(
     roots: &[String],
     gobby: &Path,
     home: &Path,
     env: &BTreeMap<String, String>,
+    hub: &[PathBuf],
     operator_bootstrap: Option<&Path>,
 ) -> Result<(), String> {
-    roots
-        .iter()
-        .try_for_each(|root| validate_root(root, gobby, home, env, operator_bootstrap).map(drop))
+    roots.iter().try_for_each(|root| {
+        validate_root(root, gobby, home, env, hub, operator_bootstrap).map(drop)
+    })
+}
+
+/// The check for Python's hub, which sends the requested roots among the operator's own paths.
+/// A path meets the rule of the policy compiler here, before the run is accepted.
+#[cfg(unix)]
+pub(crate) fn validate_unmarked_write_paths(
+    write_paths: &[String],
+    gobby: &Path,
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    hub: &[PathBuf],
+    operator_bootstrap: Option<&Path>,
+) -> Result<(), String> {
+    for path in write_paths {
+        let allowed = [paths::text(&resolve_root(path, home)?)];
+        paths::assert_sensitive_path_contract(
+            &[allowed.as_slice()],
+            gobby,
+            home,
+            env,
+            hub,
+            operator_bootstrap,
+        )
+        .map_err(|error| {
+            format!("External write root overlaps a protected root: {path} ({error})")
+        })?;
+    }
+    Ok(())
 }
 
 /// Returns the same canonical paths checked by the node's accept-time validator.
@@ -28,12 +58,13 @@ pub(crate) fn canonical_external_write_roots(
     gobby: &Path,
     home: &Path,
     env: &BTreeMap<String, String>,
+    hub: &[PathBuf],
     operator_bootstrap: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     roots
         .iter()
         .map(|root| {
-            validate_root(root, gobby, home, env, operator_bootstrap)?
+            validate_root(root, gobby, home, env, hub, operator_bootstrap)?
                 .into_os_string()
                 .into_string()
                 .map_err(|_| format!("External write root is not valid UTF-8: {root}"))
@@ -41,13 +72,8 @@ pub(crate) fn canonical_external_write_roots(
         .collect()
 }
 
-fn validate_root(
-    root: &str,
-    gobby: &Path,
-    home: &Path,
-    env: &BTreeMap<String, String>,
-    operator_bootstrap: Option<&Path>,
-) -> Result<PathBuf, String> {
+/// The existing directory `root` names on this node, other than a filesystem or home root.
+fn resolve_root(root: &str, home: &Path) -> Result<PathBuf, String> {
     if !Path::new(root).is_absolute() {
         return Err(format!("External write root must be absolute: {root}"));
     }
@@ -64,17 +90,35 @@ fn validate_root(
             "Filesystem and home roots cannot be granted: {root}"
         ));
     }
-    // The same contract the policy compiler enforces at prepare, applied before acceptance.
-    let allowed = [paths::text(&canonical)];
-    paths::assert_sensitive_path_contract(
-        &[allowed.as_slice()],
+    Ok(canonical)
+}
+
+fn validate_root(
+    root: &str,
+    gobby: &Path,
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    hub: &[PathBuf],
+    operator_bootstrap: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let canonical = resolve_root(root, home)?;
+    // Stricter than the policy compiler: a root inside a protected one is refused as well.
+    let mut protected = paths::sensitive_roots(gobby, home, env, hub, operator_bootstrap);
+    protected.extend(paths::sensitive_write_roots(
         gobby,
         home,
         env,
-        &[],
+        hub,
         operator_bootstrap,
-    )
-    .map_err(|error| format!("External write root overlaps a protected root: {root} ({error})"))?;
+    ));
+    if protected.iter().any(|path| {
+        let path = paths::resolve_nonstrict(Path::new(path));
+        canonical.starts_with(&path) || path.starts_with(&canonical)
+    }) {
+        return Err(format!(
+            "External write root overlaps a protected root: {root}"
+        ));
+    }
     Ok(canonical)
 }
 

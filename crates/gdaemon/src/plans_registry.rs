@@ -1,5 +1,6 @@
 //! Native registrations for the plan registry. Routing selects Python by default.
 
+mod coverage_snapshot;
 mod review_rounds;
 mod service;
 
@@ -165,6 +166,7 @@ impl ToolFamily for PlansTools {
             })
             .read_only(!verb.is_write())
         })
+        .chain(std::iter::once(coverage_snapshot::definition(&self.0)))
         .chain(review_rounds::definitions(&self.0, &self.1))
         .collect();
         ToolServer::new(SERVER, DESCRIPTION, definitions)

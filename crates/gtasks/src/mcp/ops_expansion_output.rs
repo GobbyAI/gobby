@@ -10,7 +10,7 @@ use gobby_plans::expansion_runs::json_truthy;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::ops_expansion::{get_run, missing_run, parse_run_id};
+use super::ops_expansion::{get_run, missing_run, parse_run_id, require_expansion_writer};
 use super::update::caller;
 use super::{
     Arguments, OPS_DESCRIPTION, OPS_SERVER, pool_failure, raised, recorded, scope, tool,
@@ -35,7 +35,7 @@ pub(super) fn wire_tool(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
         "Re-apply affected files from a compiled expansion run using stable task IDs.",
         "Re-apply affected files from a compiled expansion run using stable task IDs. \
          Requires: run_id",
-        |pool, _, arguments| async move { wire(&pool, &arguments).await },
+        |pool, context, arguments| async move { wire(&pool, &context, &arguments).await },
     )]
 }
 
@@ -68,8 +68,10 @@ fn refused(error: impl std::fmt::Display) -> Value {
 
 async fn wire(
     pool: &Pool,
+    context: &ToolContext,
     arguments: &Arguments<WireAffectedFilesFromRun>,
 ) -> Result<Value, ToolError> {
+    require_expansion_writer(pool, context, "wire_affected_files_from_run").await?;
     let run_id = arguments.str("run_id").unwrap_or_default();
     let Some(run) = get_run(pool, run_id).await? else {
         return Ok(missing_run(run_id));

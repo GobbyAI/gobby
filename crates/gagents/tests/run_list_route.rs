@@ -346,6 +346,36 @@ async fn the_project_filter_follows_the_parent_session() -> TestResult {
 }
 
 #[tokio::test]
+async fn the_parent_session_filter_applies_before_the_limit() -> TestResult {
+    let fixture = Fixture::open().await?;
+    let query = format!("session_id={PARENT_Q}&status=pending&limit=1");
+    assert_eq!(ids(&fixture.runs(Some(&query)).await?), listed(&[QUEUED]));
+
+    // The other project's pending run is older than both runs in this project.
+    // Select it even without a status filter to prove filtering happens before the limit.
+    let query = format!("session_id={PARENT_Q}&limit=1");
+    assert_eq!(ids(&fixture.runs(Some(&query)).await?), listed(&[QUEUED]));
+    let query = format!("session_id={PARENT_Q}&status=running&limit=1");
+    assert!(fixture.runs(Some(&query)).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_parent_session_filter_preserves_project_scope_and_ignores_child_links() -> TestResult {
+    let fixture = Fixture::open().await?;
+    let query = format!("project_id={PROJECT_P}&session_id={PARENT_Q}");
+    assert!(fixture.runs(Some(&query)).await?.is_empty());
+    let query = format!("project_id={PROJECT_P}&session_id={CHILD}");
+    assert!(fixture.runs(Some(&query)).await?.is_empty());
+    let query = format!("project_id={PROJECT_P}&session_id={PARENT_P}");
+    assert_eq!(
+        ids(&fixture.runs(Some(&query)).await?),
+        listed(&[LIVE, DONE])
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_limit_caps_the_list() -> TestResult {
     let fixture = Fixture::open().await?;
     assert_eq!(
@@ -382,7 +412,7 @@ async fn a_project_id_that_is_not_a_uuid_is_refused() -> TestResult {
 }
 
 #[test]
-fn the_agents_family_claims_get_on_the_run_and_running_lists_only() {
+fn the_agents_family_claims_the_run_and_running_lists_for_get_only() {
     let claims = <AgentsFamily as RouteFamily<()>>::route_claims(&AGENTS);
     let claimed = |method: &Method, path: &str| {
         claims
@@ -391,7 +421,6 @@ fn the_agents_family_claims_get_on_the_run_and_running_lists_only() {
     };
     assert!(claimed(&Method::GET, "/api/agents/runs"));
     assert!(!claimed(&Method::POST, "/api/agents/runs"));
-    assert!(!claimed(&Method::GET, "/api/agents/runs/one"));
     assert!(claimed(&Method::GET, "/api/agents/running"));
     assert!(!claimed(&Method::POST, "/api/agents/running"));
     assert!(!claimed(&Method::GET, "/api/agents/running/one"));

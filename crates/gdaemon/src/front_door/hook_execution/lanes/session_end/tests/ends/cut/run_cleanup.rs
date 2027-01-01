@@ -2,6 +2,7 @@
 //! the periodic step itself, so they also prove that the step reaches the cleanup.
 
 use std::process::{Child, Command, Stdio};
+use std::time::SystemTime;
 
 use chrono::{TimeDelta, Utc};
 use gobby_agents::attention::{AttentionStore, AttentionTransition};
@@ -21,6 +22,9 @@ use crate::periodic::natives::NativeContext;
 use crate::periodic::unhealthy_agents::step;
 use crate::run_cleanup::{self, RunCleanup};
 
+mod parked;
+mod startup;
+
 pub(super) const OTHER_RUN: &str = "5e5d0000-0000-4000-8000-0000000000b1";
 const OTHER_TASK: &str = "5e5d0000-0000-4000-8000-0000000000b2";
 
@@ -36,13 +40,27 @@ impl CompletionDelivery for Closed {
     }
 }
 
-/// The daemon's own extensions for the sweep, over `delivery`.
+/// The daemon's own extensions for the sweep, over `delivery`. Its boot lies ahead, so the
+/// runners a row starts count as an earlier daemon's.
 pub(super) fn installed(handles: LaneHandles, delivery: Arc<dyn CompletionDelivery>) -> Extensions {
+    installed_since(
+        handles,
+        delivery,
+        SystemTime::now() + Duration::from_secs(60),
+    )
+}
+
+/// [`installed`] for a daemon that started at `boot`.
+fn installed_since(
+    handles: LaneHandles,
+    delivery: Arc<dyn CompletionDelivery>,
+    boot: SystemTime,
+) -> Extensions {
     let mut extensions = Extensions::new();
     extensions.insert(handles);
     extensions.insert::<Arc<dyn CompletionDelivery>>(delivery);
     unhealthy_ports::install(&mut extensions);
-    run_cleanup::install(&mut extensions);
+    run_cleanup::install_since(&mut extensions, boot);
     extensions
 }
 
@@ -52,9 +70,19 @@ pub(super) fn build(
     extensions: Extensions,
     construct: impl Fn(&NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>>,
 ) -> anyhow::Result<Arc<dyn NativeStep>> {
+    build_with(fixture, extensions, ConfigEpoch::unpublished(), construct)
+}
+
+/// `build` under the settings of `config`.
+pub(super) fn build_with(
+    fixture: &Fixture,
+    extensions: Extensions,
+    config: ConfigEpoch,
+    construct: impl Fn(&NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>>,
+) -> anyhow::Result<Arc<dyn NativeStep>> {
     let home = &fixture.homes.home;
     std::fs::write(home.join("machine_id"), HUB)?;
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let (config_publisher, config) = config_channel(config);
     let family = FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
         backend: None,
@@ -374,8 +402,10 @@ impl Runner {
             .join("run/sandbox")
             .join(run)
             .join("assets/settings.json");
+        // On macOS `/bin/sh` starts another shell in its place, and its arguments cannot be
+        // read during that exec.
         Ok(Self(
-            Command::new("/bin/sh")
+            Command::new("/bin/bash")
                 .args(["-c", "read _; exit 0", "runner.mjs"])
                 .arg(settings)
                 .stdin(Stdio::piped())

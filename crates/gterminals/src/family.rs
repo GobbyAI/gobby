@@ -57,6 +57,7 @@ pub enum RouteModeError {
 
 /// The terminal route mode, read once per process. Ownership follows it, and
 /// a later selection of another mode is refused until restart.
+#[derive(Clone)]
 pub struct RouteLatch {
     route: RouteBackend,
 }

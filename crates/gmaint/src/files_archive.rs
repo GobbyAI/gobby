@@ -153,6 +153,7 @@ pub struct HomeClaim {
     gobby_home: PathBuf,
     directory: OwnedFd,
     claim: PidFileClaim,
+    pub(crate) acquisition: uuid::Uuid,
 }
 
 impl HomeClaim {
@@ -201,6 +202,7 @@ pub fn maintenance_claim(gobby_home: &Path) -> Result<HomeClaim, FilesArchiveErr
                 gobby_home,
                 directory,
                 claim,
+                acquisition: uuid::Uuid::new_v4(),
             })
         }
         Ok(MaintenanceAdmission::HeldByThisProcess) | Err(MaintenanceClaimError::Busy(_)) => {

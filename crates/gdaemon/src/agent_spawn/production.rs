@@ -2,7 +2,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use gobby_agents::capture::{Held, RunTerminal, StopOutcome, TerminalIncarnation};
@@ -11,7 +11,7 @@ use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_ai::AiState;
 use gobby_ai::llm::endpoint_prepare::{UNKNOWN, prepare_launch};
 use gobby_ai::providers::capabilities::CapabilityCoordinator;
-use gobby_core::bootstrap::HubDatabaseBootstrap;
+use gobby_core::bootstrap::{HubDatabaseBootstrap, RunMode};
 use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::process_identity::group::System;
@@ -33,20 +33,25 @@ use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceip
 use crate::hub_launch::native::{NativeLaunches, Surroundings, route_launch};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::{registry_hook::NativeToolsSlot, routing::Backend};
-use crate::node_commands::SpawnPayload;
+use crate::node_commands::{ExitReason, SpawnPayload};
 use crate::nodes::agents::code_index;
+use crate::nodes::agents::codex_prompt::PANE_LINES;
 use crate::nodes::agents::commands::SEED_TIMEOUT;
 use crate::nodes::agents::executable::find_on_path;
-use crate::nodes::agents::launch::{LaunchContext, prepare};
+use crate::nodes::agents::launch::{LaunchContext, LaunchFailure, prepare};
 use crate::nodes::agents::repair::{self, RepairEnv};
 use crate::nodes::agents::sandbox::operator_bootstrap_path;
 use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
 use crate::nodes::code_index_warning::append_warning;
 use crate::nodes::{HubNodes, NativeRoutes};
 use crate::run_terminal::{GtermRunHost, RunTerminals};
+use crate::state::TerminalRouteSlot;
 use crate::terminal_tools::terminal_for_session;
 
-use super::{LaunchPlan, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth, dispatch, isolation};
+use super::{
+    LaunchPlan, NoPromptRoute, PromptRoute, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth,
+    dispatch, isolation,
+};
 
 #[derive(Clone)]
 pub(crate) struct Binding {
@@ -82,13 +87,22 @@ impl Binding {
         if !native_spawn {
             return;
         }
-        let NativeRoutes::Hub(nodes) = routes else {
-            tracing::warn!(
-                stage = "activate",
-                reason = "hub_route",
-                "Native spawn host unavailable"
-            );
-            return;
+        let nodes = match (routes, bootstrap.mode) {
+            (NativeRoutes::Hub(nodes), _) => Arc::clone(nodes),
+            // It starts its own agents and has no nodes, so another machine is never connected.
+            (NativeRoutes::Standalone(_), RunMode::Standalone) => Arc::new(HubNodes {
+                db: Arc::clone(pool),
+                registry: Default::default(),
+                timing: Default::default(),
+            }),
+            _ => {
+                tracing::warn!(
+                    stage = "activate",
+                    reason = "run_mode",
+                    "Native spawn host unavailable"
+                );
+                return;
+            }
         };
         let Some(worker) = context.extension::<WorkerOps>() else {
             tracing::warn!(
@@ -161,7 +175,7 @@ impl Binding {
         let io = HostIo {
             worker,
             native: context.extension(),
-            nodes: Arc::clone(nodes),
+            nodes,
             machine,
             home: home.to_owned(),
             pool: Arc::clone(pool),
@@ -179,6 +193,7 @@ impl Binding {
             ai: context.extension::<Arc<AiState>>().as_deref().cloned(),
             fence,
             capabilities: context.extension::<CapabilityCoordinator>(),
+            write_route: context.extension(),
         };
         if let Ok(host) = SpawnHost::new(
             Arc::clone(pool),
@@ -229,6 +244,7 @@ struct HostIo {
     ai: Option<Arc<AiState>>,
     fence: WriteFence,
     capabilities: Option<Arc<CapabilityCoordinator>>,
+    write_route: Option<TerminalRouteSlot>,
 }
 
 fn credential_authority_roots(home: &Path, bound_bootstrap: &Path) -> io::Result<Vec<String>> {
@@ -428,12 +444,12 @@ impl SpawnIo for HostIo {
         &'a self,
         payload: &'a SpawnPayload,
         cwd: &'a str,
-    ) -> BoxFut<'a, Option<LaunchPlan>> {
-        Box::pin(async move {
+    ) -> BoxFut<'a, Result<LaunchPlan, LaunchFailure>> {
+        let plan = async move {
             let (cwd, branch) =
                 isolation::prepare(&self.pool, &self.home, self.machine, payload, cwd)
                     .await
-                    .ok()?;
+                    .map_err(unprepared)?;
             if branch.is_some() {
                 let hooks_dir = self.home.join("hooks");
                 let claude_json = self.launch.home.join(".claude.json");
@@ -452,10 +468,11 @@ impl SpawnIo for HostIo {
                     &repair,
                 )
                 .await
-                .ok()?;
+                .map_err(unprepared)?;
             }
-            let run = payload.run_id.parse().ok()?;
-            let child = payload.session_id.parse().ok()?;
+            let run = payload.run_id.parse::<Uuid>().map_err(unprepared)?;
+            let child = payload.session_id.parse::<Uuid>().map_err(unprepared)?;
+            let project = payload.project_id.parse::<Uuid>().map_err(unprepared)?;
             let runtime = issue_spawn_grant(
                 &self.pool,
                 &self.credentials,
@@ -463,9 +480,9 @@ impl SpawnIo for HostIo {
                     fence: &self.fence,
                     home: &self.home,
                     user_home: &self.launch.home,
-                    workspace: cwd.to_str()?,
+                    workspace: utf8(&cwd)?,
                     machine: self.machine,
-                    project: payload.project_id.parse().ok()?,
+                    project,
                     child,
                     run,
                 },
@@ -473,7 +490,7 @@ impl SpawnIo for HostIo {
             .await;
             let Ok(runtime) = runtime else {
                 tracing::warn!(run_id = %run, stage = "credential_grant", "Agent launch credential unavailable");
-                return None;
+                return Err(unprepared("the launch credential is unavailable"));
             };
             let (home, mut context, mut payload) =
                 (self.home.clone(), self.launch.clone(), payload.clone());
@@ -481,12 +498,12 @@ impl SpawnIo for HostIo {
                 &mut payload.prompt,
                 payload.workspace.mode,
                 branch.as_deref(),
-                cwd.to_str()?,
+                utf8(&cwd)?,
                 &payload.source_root,
             );
             context.cache_env.insert(
                 code_index::BOOTSTRAP.to_owned(),
-                runtime.grant_path.to_str()?.to_owned(),
+                utf8(&runtime.grant_path)?.to_owned(),
             );
             context
                 .cache_env
@@ -499,30 +516,32 @@ impl SpawnIo for HostIo {
                     code_index::warning_body(&payload, warning),
                 )
                 .await
-                .ok()??;
+                .map_err(unprepared)?
+                .ok_or_else(|| unprepared("the run has no child session on this machine"))?;
             }
             let prompt_path = super::launch_prompt_source(&payload)
                 .and_then(|_| runtime.grant_path.parent())
                 .map(|root| root.join("assets/prompt.md"));
             let (plan, socket_root) = tokio::task::spawn_blocking(move || {
                 let (argv, mut env, socket_root) =
-                    prepare(&home, &context, &payload.run_id, &payload, &cwd).ok()?;
+                    prepare(&home, &context, &payload.run_id, &payload, &cwd)?;
                 env.extend(runtime.env);
-                let cwd = cwd.into_os_string().into_string().ok()?;
                 let plan = LaunchPlan {
                     argv,
                     env,
-                    cwd,
+                    cwd: utf8(&cwd)?.to_owned(),
                     prompt_path,
                 };
-                Some((plan, socket_root))
+                Ok::<_, LaunchFailure>((plan, socket_root))
             })
             .await
-            .ok()
-            .flatten()?;
-            record_socket_root(&self.pool, child, socket_root.as_deref()).await?;
-            Some(plan)
-        })
+            .map_err(unprepared)??;
+            record_socket_root(&self.pool, child, socket_root.as_deref())
+                .await
+                .ok_or_else(|| unprepared("the run's socket root was not recorded"))?;
+            Ok(plan)
+        };
+        Box::pin(plan)
     }
 
     fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, bool> {
@@ -609,6 +628,48 @@ impl SpawnIo for HostIo {
             }
         })
     }
+
+    fn prompt_route(&self) -> Result<PromptRoute, NoPromptRoute> {
+        let slot = self
+            .write_route
+            .as_ref()
+            .ok_or(NoPromptRoute::Unpublished)?;
+        let slot = slot.read().unwrap_or_else(PoisonError::into_inner);
+        let route = slot.as_ref().ok_or(NoPromptRoute::Unpublished)?;
+        let fence = route.capture_fence().ok_or(NoPromptRoute::Retired)?;
+        Ok(PromptRoute {
+            coordinator: Arc::clone(route.coordinator()),
+            fence: Some(fence),
+        })
+    }
+
+    fn pane_text(&self, run: Uuid, terminal: Uuid) -> BoxFut<'_, Option<String>> {
+        Box::pin(async move {
+            let row = self
+                .pool
+                .read_snapshot(async |tx| repository::get(tx, terminal).await)
+                .await
+                .ok()??;
+            if row.agent_run_id != Some(run) || row.machine_id != self.machine {
+                return None;
+            }
+            let port = self.terminals.terminal(run, terminal);
+            // A resumed session shows the composer mark in its older output too.
+            match port.capture_tail(&row, PANE_LINES).await {
+                Ok(Held::Attempt(capture)) => capture.map(|capture| capture.text),
+                _ => None,
+            }
+        })
+    }
+}
+
+fn unprepared(error: impl std::fmt::Display) -> LaunchFailure {
+    LaunchFailure::new(ExitReason::PrepareFailed, format!("{error:#}"))
+}
+
+fn utf8(path: &Path) -> Result<&str, LaunchFailure> {
+    path.to_str()
+        .ok_or_else(|| unprepared("a launch path is not valid UTF-8"))
 }
 
 /// `record_run_socket_root`: the child session carries the socket root this launch was granted.

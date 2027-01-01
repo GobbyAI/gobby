@@ -52,9 +52,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         theme_from: Option<&str>,
     ) -> Result<SpawnPrepared, ControlError> {
         if request.clear_env
-            && self.host_epoch.is_some()
+            && self.host_epoch().is_some()
             && !self
-                .capabilities
+                .capabilities()
                 .iter()
                 .any(|capability| capability == "spawn_clear_env_v1")
         {

@@ -40,6 +40,27 @@ fn parse(source: &str) -> Result<Json> {
 }
 
 #[test]
+fn rust_only_defaults_pass_write_validation() -> Result<()> {
+    let registry: Value = serde_json::from_str(include_str!(
+        "../../gcore/assets/config/runtime_config_registry.json"
+    ))?;
+    let rows: Vec<_> = array(&registry, "entries")?
+        .iter()
+        .filter(|row| row["rustOnly"].as_bool() == Some(true))
+        .collect();
+    ensure!(!rows.is_empty(), "registry has no Rust-only keys");
+    for row in rows {
+        let key = text(row, "key")?;
+        let default = row
+            .get("default")
+            .with_context(|| format!("missing default for {key}"))?;
+        validate_value(key, &parse(&default.to_string())?)
+            .with_context(|| format!("write validation rejected the default for {key}"))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn carrier_matches_registry() -> Result<()> {
     let carrier = validation::carrier();
     let corpus = corpus()?;

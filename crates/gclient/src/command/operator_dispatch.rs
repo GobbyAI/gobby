@@ -29,6 +29,13 @@ use super::{
 #[path = "../../tests/plans_verb.rs"]
 mod plans_tests;
 
+#[cfg(test)]
+#[path = "../../tests/plan_coverage_verb.rs"]
+mod plan_coverage_tests;
+
+#[path = "plan_coverage.rs"]
+mod plan_coverage;
+
 /// The program name that reads operator verbs.
 const OPERATOR_PROGRAM: &str = "gobby";
 
@@ -95,8 +102,7 @@ impl OperatorContext {
     ///
     /// Fails on an unusable daemon address or credential.
     pub fn client(&self) -> Result<OperatorClient, CommandError> {
-        let token = gobby_core::local_token::read_api_key_for(&self.gobby_home).ok();
-        OperatorClient::new(&self.daemon_url()?, token.as_deref().map(str::trim))
+        OperatorClient::for_operator_context(&self.daemon_url()?, &self.gobby_home)
     }
 
     /// The installed `gdaemon`, for its one-shot subcommands. It is the one that a promotion
@@ -153,19 +159,26 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         };
     }
     match verb.as_str() {
+        "agents" => super::agents::run(rest, context).await,
         "auth" => super::auth::run(rest, context).await,
+        "build-sweep" => super::build_sweep::run(rest, context).await,
         "config" => config::run(rest, context).await,
         "cutover" => cutover::run(rest, context).await,
+        "files" => super::files::run(rest, context).await,
         "datastores" => datastores::run(rest, context).await,
+        "embeddings" => super::embeddings::run_operator(rest, context).await,
         "feedback" => feedback::run(rest, context).await,
         "health" => health::run(rest, context).await,
+        "hooks" => hooks::run_operator(rest, context).await,
         "hub-backup" => hub_backup::run(rest, context).await,
         "init" => super::init::run(rest, context).await,
         "install" => super::provider_hooks::install(rest, context).await,
         "lease" => lease::run(rest, context).await,
         "mcp-proxy" => mcp_proxy::run_operator(rest, context).await,
+        "nodes" => super::nodes::run(rest, context).await,
         "observations" => observations::run(rest, context).await,
         "pack" => pack::run(rest, context).await,
+        "plan" => plan_coverage::run(rest, context).await,
         // Three modules answer for this group, so that each has one owner. `postgres` owns the
         // group's own help and usage errors.
         "postgres" => match rest.first().map(String::as_str) {
@@ -186,18 +199,23 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "status" => status::run(rest, context).await,
         "stop" => stop::run(rest, context).await,
         "sync" => super::sync::run(rest, context).await,
+        "tasks" if rest.first().is_some_and(|command| command == "backup") => {
+            tasks::backup::run(&rest[1..], context).await
+        }
         "tokens" => super::tokens::run(rest, context).await,
         "ui" => super::ui::run(rest, context).await,
         "uninstall" => super::provider_hooks::uninstall(rest, context).await,
         "unpack" => pack::run_unpack(rest, context).await,
         "variables" => super::variables::run(rest, context).await,
         "wakes" => super::wakes::run(rest, context).await,
+        "webhooks" => super::webhooks::run(rest, context).await,
         "worktrees" => worktrees::run(rest, context).await,
-        "comms" | "cron" | "hooks" | "memory" | "plans" | "projects" | "rules" | "sessions"
-        | "tasks" => match context.client() {
-            Ok(client) => run_with_client(verb, rest, context, &client).await,
-            Err(error) => OperatorOutput::from_error(error),
-        },
+        "comms" | "cron" | "memory" | "plans" | "projects" | "rules" | "sessions" | "tasks" => {
+            match context.client() {
+                Ok(client) => run_with_client(verb, rest, context, &client).await,
+                Err(error) => OperatorOutput::from_error(error),
+            }
+        }
         _ => misused(&format!("No such command {}.", python_repr(verb))),
     }
 }
@@ -218,7 +236,6 @@ async fn run_with_client(
             }
         },
         "cron" => cron::run(arguments, cwd, client).await,
-        "hooks" => hooks::run(arguments, cwd, client).await,
         "memory" => memory::run(arguments, cwd, client).await,
         "plans" => plans::run(arguments, cwd, client).await,
         "projects" => projects::run(arguments, cwd, &context.gobby_home, client).await,

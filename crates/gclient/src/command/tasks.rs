@@ -13,6 +13,9 @@ use super::{
 use crate::command::option_suggestion::no_such_option;
 use crate::command::CommandError;
 
+#[path = "tasks/backup.rs"]
+pub(in crate::command) mod backup;
+
 const TASK_TOOL: &[&str] = &["api", "mcp", "gobby-tasks", "tools", "get_task"];
 const RESOLVE_PATH: &[&str] = &["api", "operator", "tasks", "resolve"];
 
@@ -48,7 +51,7 @@ const PYTHON_COMMANDS: [&str; 25] = [
 
 /// The Python subcommands gclient does not port (map-v2 V2 owns them). Each is refused here
 /// before any request instead of falling into the show usage.
-const UNPORTED_COMMANDS: [&str; 13] = [
+const UNPORTED_COMMANDS: [&str; 12] = [
     "create",
     "update",
     "close",
@@ -56,7 +59,6 @@ const UNPORTED_COMMANDS: [&str; 13] = [
     "delete",
     "de-escalate",
     "reindex",
-    "backup",
     "restore",
     "compact",
     "label",
