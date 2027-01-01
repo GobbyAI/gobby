@@ -163,6 +163,12 @@ pub fn is_operator_program(program: &OsStr) -> bool {
     name == OPERATOR_PROGRAM
 }
 
+/// The bootstrap file with which these operator words open the workspace: `--config FILE` alone.
+pub fn workspace_bootstrap(arguments: &[String]) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    root_options::config_alone(arguments, &cwd).map(|path| cwd.join(path))
+}
+
 /// Runs `gobby ARGUMENTS`, prints its output and returns its exit code.
 pub fn dispatch(arguments: &[String]) -> i32 {
     let output = OperatorContext::from_process()

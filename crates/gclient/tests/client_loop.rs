@@ -429,6 +429,7 @@ fn live_entry_connects_before_running() {
             prefs: gobby_client::ui::settings::ClientPrefs::default(),
             keymap: Keymap::defaults(DEFAULT_PREFIX),
             gobby_home: std::path::PathBuf::new(),
+            bootstrap_path: None,
             launch_dir: std::path::PathBuf::new(),
             attach: gobby_client::startup::AttachTarget::default(),
         },

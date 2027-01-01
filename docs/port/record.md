@@ -12597,7 +12597,7 @@ Owed before the sweep is active on Windows: its Windows tests, and either proof 
 
 - **Chosen difference from Python** (Josh, December 31, 2026, about 8:59 AM Central, over Telegram, answer to Q49): "Open the workspace". `gobby` without arguments opens the terminal workspace, as `gclient` does. Python prints the command's help and exits 2.
 - Both names run the same startup, also in a pipe, a script or a workspace pane. A caller without a terminal therefore gets what `gclient` does there, and no longer the help.
-- Only an empty command line opens the workspace. `gobby --help` and `gobby --version` answer as in Python, and `gobby --` or `gobby --config PATH` without a command stays a usage error.
+- `gobby --config FILE` without a command also opens the workspace. That file supplies the daemon address and the API key, for direct terminal connections too; preferences, keymap and logs stay in the Gobby home. `gobby --help` and `gobby --version` answer as in Python, and `gobby --` alone stays a usage error.
 
 ### #27620 Native stop, kill, cancel and self end of an agent run (dormant)
 

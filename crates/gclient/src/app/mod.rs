@@ -131,6 +131,8 @@ pub struct Workspace<D: Daemon = ScriptedDaemon> {
     sidebar_stamps: SidebarStamps,
     pending_attention: Option<attention::PendingAttention>,
     gobby_home: Option<PathBuf>,
+    /// The file that `gobby --config FILE` names, in place of the home's bootstrap file.
+    selected_bootstrap: Option<PathBuf>,
     /// Where gclient was started; shells of a project with no checkout
     /// here begin in it.
     launch_dir: Option<PathBuf>,
@@ -237,6 +239,7 @@ impl Workspace {
             sidebar_stamps: SidebarStamps::default(),
             pending_attention: None,
             gobby_home: None,
+            selected_bootstrap: None,
             launch_dir: None,
             frame_delivery: FrameDelivery::Auto,
             lifecycle: None,
