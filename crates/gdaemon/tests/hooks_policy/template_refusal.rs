@@ -57,8 +57,11 @@ impl ToolFamily for CountingTool {
     }
 }
 
-/// One gateway call whose rule rewrites `label` to `template`: its answer and the tool's runs.
-fn gateway_call(template: &str) -> Result<(Value, usize, Vec<(String, String)>)> {
+/// A call's answer, how often the tool ran, and the block audit rows.
+type Called = (Value, usize, Vec<(String, String)>);
+
+/// One gateway call whose rule rewrites `label` to `template`.
+fn gateway_call(template: &str) -> Result<Called> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     seed_rule(
