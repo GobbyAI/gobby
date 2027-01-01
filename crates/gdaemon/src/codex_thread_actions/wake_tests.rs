@@ -56,15 +56,15 @@ impl Fixture {
     }
 
     fn finish(&self) {
-        assert!(
-            self.steps.is_empty(),
-            "required wake operation was skipped"
-        );
+        assert!(self.steps.is_empty(), "required wake operation was skipped");
     }
 }
 
 impl CheckedWakeRecovery for Fixture {
-    async fn queue_page(&mut self, cursor: Option<&str>) -> Result<QueuePage, CodexThreadActionError> {
+    async fn queue_page(
+        &mut self,
+        cursor: Option<&str>,
+    ) -> Result<QueuePage, CodexThreadActionError> {
         let Some(Step::Queue {
             cursor: expected,
             next,
@@ -126,7 +126,10 @@ impl CheckedWake for Fixture {
         let Some(Step::Replace { succeeds }) = self.steps.pop_front() else {
             panic!("unexpected record change");
         };
-        assert_eq!(expected, self.record.as_ref().map(|record| record.message_id));
+        assert_eq!(
+            expected,
+            self.record.as_ref().map(|record| record.message_id)
+        );
         anyhow::ensure!(succeeds, "fixture write failed");
         self.record = next.cloned();
         Ok(())
