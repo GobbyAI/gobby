@@ -14,6 +14,7 @@ pub enum SystemJobAction {
     MemoryDream,
     AgentWorkspaces,
     FeedbackReview,
+    ProjectPurge,
 }
 
 impl SystemJobAction {
@@ -27,6 +28,7 @@ impl SystemJobAction {
             "memory.dream" => Some(Self::MemoryDream),
             "agent.workspaces" => Some(Self::AgentWorkspaces),
             "feedback.review" => Some(Self::FeedbackReview),
+            "projects:purge-expired" => Some(Self::ProjectPurge),
             _ => None,
         }
     }
