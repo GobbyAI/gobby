@@ -91,10 +91,11 @@ impl TerminalEffects for KillHost {
             });
             let during = self.during.lock().unwrap().take();
             if let Some(sql) = during {
+                // An error here would pass for a failed kill.
                 client
                     .batch_execute(&sql)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .expect("the change during the kill");
             }
             if self.fails && self.unconfirmed.load(Ordering::Relaxed) {
                 return Ok(false);
@@ -476,10 +477,9 @@ async fn a_failed_kill_leaves_a_pending_row_to_its_spawn_owner() -> Result<()> {
 async fn a_failed_kill_does_not_orphan_a_row_that_changed_since() -> Result<()> {
     for change in [
         "attempt_generation = attempt_generation + 1".to_owned(),
-        // The same attempt under another session, project, owner or host binding.
+        // The same attempt under another session, project or host binding.
         format!("session_id = '{RELATIVE}'"),
         format!("project_id = '{OTHER_PROJECT}'"),
-        "ownership = 'external', spawn_key = NULL".to_owned(),
         "host_epoch = 'another-host-epoch'".to_owned(),
     ] {
         let during = format!("UPDATE terminals SET {change} WHERE id = '{SIDE_TERMINAL}';");

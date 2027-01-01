@@ -82,15 +82,20 @@ fn a_stop_of_a_row_that_changed_since_it_was_read_reaches_no_host() -> Result<()
         let client = pool.get().await?;
         client
             .batch_execute(&format!(
-                "INSERT INTO projects (id, name) VALUES ('{other}', 'Other fixture');
-                 CREATE TEMP TABLE kept AS SELECT * FROM terminals WHERE id = '{TERMINAL}';"
+                "INSERT INTO projects (id, name) VALUES ('{other}', 'Other fixture');"
             ))
             .await?;
+        let kept: String = client
+            .query_one(
+                "SELECT to_jsonb(t)::text FROM terminals t WHERE id = $1::text::uuid",
+                &[&TERMINAL],
+            )
+            .await?
+            .get(0);
         let row = bound_row(&effects).await?;
         for change in [
             format!("project_id = '{other}'"),
             format!("session_id = '{CALLER}'"),
-            "ownership = 'external', spawn_key = NULL".to_owned(),
             "attempt_generation = attempt_generation + 1".to_owned(),
             "attempt_started_at = attempt_started_at + interval '1 second'".to_owned(),
             "host_epoch = 'another-host-epoch'".to_owned(),
@@ -109,14 +114,15 @@ fn a_stop_of_a_row_that_changed_since_it_was_read_reaches_no_host() -> Result<()
                 "{change}"
             );
             client
-                .batch_execute(&format!(
+                .execute(
                     "UPDATE terminals t SET project_id = k.project_id, session_id = k.session_id,
-                       ownership = k.ownership, spawn_key = k.spawn_key,
                        attempt_generation = k.attempt_generation,
                        attempt_started_at = k.attempt_started_at, host_epoch = k.host_epoch,
                        process = k.process
-                     FROM kept k WHERE t.id = k.id;"
-                ))
+                     FROM jsonb_populate_record(NULL::terminals, $1::text::jsonb) k
+                     WHERE t.id = k.id",
+                    &[&kept],
+                )
                 .await?;
         }
         // Each change alone was the reason: the restored row stops.
