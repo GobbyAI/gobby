@@ -136,6 +136,98 @@ fn rule_mode_refuses_the_use_of_an_unsafe_attribute() {
     }
 }
 
+/// Python refuses these uses too, although the undefined value satisfies minijinja's operator or
+/// the access is hidden behind a binding, an argument, a computed name or a filter's path. The
+/// answers are recorded from Python's engine with the same context; only its names for the
+/// context's containers differ (`_ReadOnlyList`, `_ReadOnlyDict`).
+#[test]
+fn rule_mode_allows_an_unsafe_attribute_only_where_python_does() {
+    let renderer = subject();
+    let context = json!({
+        "text": "synthetic",
+        "name": "__class__",
+        "pattern": "{0.__class__.name}",
+        "items": ["a", "b"],
+        "fields": {"update": "own", "remove": "own"},
+    });
+    let context = context.as_object().unwrap();
+    for (source, expected) in [
+        ("{% if text.__class__ %}y{% else %}n{% endif %}", "n"),
+        ("{{ 'y' if text.__class__ else 'n' }}", "n"),
+        ("{{ not text.__class__ }}", "True"),
+        ("{{ text.__class__ or 'z' }}", "z"),
+        ("{{ text.__class__ is defined }}", "False"),
+        ("{{ text.__class__ is undefined }}", "True"),
+        ("{{ text.__class__ == 1 }}", "False"),
+        ("{{ text.__class__ ~ 'a' }}", "a"),
+        ("{{ fields['update'] | upper }}", "OWN"),
+        ("{{ fields.remove | upper }}", "OWN"),
+        ("{{ text | replace('__class__', 'x') }}", "synthetic"),
+        ("{{ absent.append | int }}", "{{ absent.append | int }}"),
+    ] {
+        assert_eq!(
+            renderer.render(Mode::Rule, source, context).as_deref(),
+            Ok(expected),
+            "{source}"
+        );
+    }
+    let mut wrong = Vec::new();
+    for (source, attribute, owner) in [
+        ("{{ text.__class__ | int }}", "__class__", "str"),
+        ("{{ text.__class__ < 1 }}", "__class__", "str"),
+        (
+            "{% set kept = text.__class__ %}{{ kept | int }}",
+            "__class__",
+            "str",
+        ),
+        (
+            "{% macro show(a) %}{{ a | int }}{% endmacro %}{{ show(text.__class__) }}",
+            "__class__",
+            "str",
+        ),
+        (
+            "{{ (text.__class__ or text.__class__).name }}",
+            "__class__",
+            "str",
+        ),
+        ("{{ text[name] | int }}", "__class__", "str"),
+        ("{{ (text | attr(name)).name }}", "__class__", "str"),
+        ("{{ pattern.format(text) }}", "__class__", "str"),
+        (
+            "{{ items | map(attribute='__class__.name') | list }}",
+            "__class__",
+            "str",
+        ),
+        (
+            "{{ items | selectattr('__class__.name') | list }}",
+            "__class__",
+            "str",
+        ),
+        (
+            "{{ items | sum(attribute='__class__') }}",
+            "__class__",
+            "str",
+        ),
+        ("{{ items.append | int }}", "append", "list"),
+        ("{{ items['append'](1) }}", "append", "list"),
+        ("{% set f = items.append %}{{ f(1) }}", "append", "list"),
+        ("{{ fields.update | int }}", "update", "dict"),
+        ("{{ fields['clear'] | int }}", "clear", "dict"),
+    ] {
+        let rendered = renderer.render(Mode::Rule, source, context);
+        let expected = Err(RenderError::Security(format!(
+            "access to attribute '{attribute}' of '{owner}' object is unsafe."
+        )));
+        if rendered != expected {
+            wrong.push((source, rendered));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "these templates were not refused: {wrong:#?}"
+    );
+}
+
 #[test]
 fn prompt_renderer_delimits_untrusted_and_refuses_without_renderer() {
     let fixture: Value =

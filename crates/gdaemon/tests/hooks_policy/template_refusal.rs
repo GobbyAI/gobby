@@ -184,9 +184,11 @@ fn a_refused_template_blocks_the_hooks_tool_in_every_effect() -> Result<()> {
         let mut call = tool("Glob", &hub);
         call["tool_input"]["pattern"] = json!(kind);
         let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, call).header(SESSION);
-        let response = run(&port, &delivery)?
-            .map_err(|error| anyhow::anyhow!("the {kind} delivery failed: {error:?}"))?
-            .response;
+        let response = Value::Object(
+            run(&port, &delivery)?
+                .map_err(|error| anyhow::anyhow!("the {kind} delivery failed: {error:?}"))?
+                .response,
+        );
         let output = &response["hookSpecificOutput"];
         let expected = format!(
             "Workflow evaluation failed; blocking tool call for safety: SecurityError: {REFUSED}"
@@ -260,9 +262,11 @@ fn a_refused_template_lets_a_prompt_and_a_turn_end_continue_without_the_pass() -
             input[key] = value.clone();
         }
         let delivery = Delivery::claude(hook_type, EpochScope::Local, input).header(SESSION);
-        let response = run(&port, &delivery)?
-            .map_err(|error| anyhow::anyhow!("the {hook_type} delivery failed: {error:?}"))?
-            .response;
+        let response = Value::Object(
+            run(&port, &delivery)?
+                .map_err(|error| anyhow::anyhow!("the {hook_type} delivery failed: {error:?}"))?
+                .response,
+        );
         assert_ne!(response["decision"], "block", "{hook_type}: {response}");
         let text = response.to_string();
         for absent in [EARLIER, "__class__"] {
