@@ -435,15 +435,17 @@ pub fn resolve_probe_env_at(
             path.to_path_buf(),
         ),
         None => {
-            let path = args.bootstrap_path.clone().unwrap_or_else(|| {
-                gobby_core::bootstrap::bootstrap_path_in(default_gobby_home)
-            });
-            let token = gobby_core::local_token::read_api_key_for_bootstrap(&path).map_err(
-                |err| StartupError::TokenFile {
-                    path: path.display().to_string(),
-                    detail: err.to_string(),
-                },
-            )?;
+            let path = args
+                .bootstrap_path
+                .clone()
+                .unwrap_or_else(|| gobby_core::bootstrap::bootstrap_path_in(default_gobby_home));
+            let token =
+                gobby_core::local_token::read_api_key_for_bootstrap(&path).map_err(|err| {
+                    StartupError::TokenFile {
+                        path: path.display().to_string(),
+                        detail: err.to_string(),
+                    }
+                })?;
             (token, path)
         }
     };
@@ -694,9 +696,7 @@ pub fn run() -> anyhow::Result<()> {
     {
         let arguments: Vec<String> = std::env::args().skip(1).collect();
         if operator {
-            if let Some(path) =
-                crate::command::operator_dispatch::workspace_bootstrap(&arguments)
-            {
+            if let Some(path) = crate::command::operator_dispatch::workspace_bootstrap(&arguments) {
                 return open_workspace(CliArgs {
                     bootstrap_path: Some(path),
                     ..parse_args(["gobby"])?

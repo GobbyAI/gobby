@@ -415,13 +415,9 @@ impl Workspace<LiveDaemon> {
             let bootstrap = self.bootstrap_path();
             let attempt = Instant::now();
             let retry: RecoveryFuture = Box::pin(async move {
-                let outcome = request_direct_source(
-                    &daemon,
-                    bootstrap.as_deref(),
-                    &terminal_id,
-                    &request_id,
-                )
-                .await;
+                let outcome =
+                    request_direct_source(&daemon, bootstrap.as_deref(), &terminal_id, &request_id)
+                        .await;
                 Recovery {
                     pane_id,
                     generation,
