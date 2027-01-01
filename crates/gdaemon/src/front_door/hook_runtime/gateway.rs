@@ -347,6 +347,10 @@ impl GatewayPolicy {
             Ok(outcome) => outcome.response,
             Err(error) => {
                 let outcome = self.failed(session_id, call, error).await;
+                // The caller may send the same call again, so it gets no lasting refusal.
+                if error == DriverError::AgentLimitsUnknown {
+                    return Err(PolicyError::Unavailable);
+                }
                 if let Some(attempt) = ctx.failure_attempt.get() {
                     let _ = attempt.evaluation_error.set(error);
                 }

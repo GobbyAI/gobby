@@ -364,8 +364,7 @@ impl HookExecution {
             names_session: platform_session_id.is_some(),
             peer: peer.as_ref(),
         };
-        // Python lets a replayed hook's rules call (recorded difference).
-        let matches_no_row = replayed || (caller.agent_run && !caller.verified_run);
+        let run = caller.delivery_run(replayed);
         let mut seat = None;
         let mut launch_run = None;
         let scan = ClearScan::default();
@@ -645,7 +644,7 @@ impl HookExecution {
             header: header.as_deref(),
             proven_header: proven_session_id,
             agent: verified_agent.as_ref(),
-            matches_no_row,
+            run,
             deadline,
         };
         // agy.py:146-204: the start pass leaves the delivery's admission to the original's.
@@ -981,8 +980,7 @@ struct PassBinding<'a> {
     /// The credential alone proves the header's session: the body names no conversation.
     proven_header: bool,
     agent: Option<&'a AgentClaims>,
-    /// The delivery vouches for no row: it is replayed, or it names an agent run nobody verified.
-    matches_no_row: bool,
+    run: session_claim::DeliveryRun,
     deadline: Instant,
 }
 

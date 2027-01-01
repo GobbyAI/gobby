@@ -713,7 +713,7 @@ impl HookExecution {
                             && binding.scope == EpochScope::Local,
                         picked: &picked,
                         agent: binding.agent,
-                        matches_no_row: binding.matches_no_row,
+                        run: binding.run,
                         scope: binding.scope,
                         deadline: binding.deadline,
                         completion: completion.as_deref().map(AsRef::as_ref),

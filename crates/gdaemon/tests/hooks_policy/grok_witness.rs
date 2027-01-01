@@ -95,7 +95,9 @@ fn grok_witness_rewrite_depends_on_rule_selection() -> Result<()> {
         )?;
         admin.execute(
             "INSERT INTO session_variables (session_id, variables)
-             VALUES ($1, jsonb_build_object('_agent_type', $2::text))",
+             VALUES ($1, jsonb_build_object('_agent_type', $2::text,
+                     '_agent_blocked_tools', '[]'::jsonb,
+                     '_agent_blocked_mcp_tools', '[]'::jsonb))",
             &[&session.id, &name],
         )?;
         let passes = rule_pass(Arc::clone(&hub.pool), machine, seams(&hub));

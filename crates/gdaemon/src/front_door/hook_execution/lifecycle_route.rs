@@ -29,6 +29,7 @@ use super::answer::broadcast;
 use super::binding_reads::trusted_row;
 use super::lanes::{DoorPass, SweepMode};
 use super::replay_evidence::AdmittedHookDelivery;
+use super::session_claim::DeliveryRun;
 use super::{HookExecution, RulePass, failed, failed_pass, origin, status_sink, unavailable};
 
 impl AdapterExecution for HookExecution {
@@ -140,7 +141,7 @@ impl HookExecution {
                     adopts: false,
                     picked: &picked,
                     agent: None,
-                    matches_no_row: false,
+                    run: DeliveryRun::default(),
                     scope,
                     deadline,
                     completion: completion.as_deref().map(AsRef::as_ref),

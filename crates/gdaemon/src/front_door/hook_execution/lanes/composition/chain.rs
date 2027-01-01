@@ -38,6 +38,7 @@ use super::super::super::{
     LaunchSubmission, RulePass,
     replay_evidence::{AdmittedHookDelivery, receipt_session},
     row_binding,
+    session_claim::DeliveryRun,
 };
 use super::super::Lanes;
 use super::super::session_start::{DeferredDelivery, deferred_startup};
@@ -182,8 +183,7 @@ pub(in crate::front_door::hook_execution) struct DoorPass<'a> {
     /// Receives the row of the session the dispatcher picked.
     pub picked: &'a OnceLock<SessionRow>,
     pub agent: Option<&'a AgentClaims>,
-    /// The delivery is replayed, or it names an agent run nobody verified.
-    pub matches_no_row: bool,
+    pub run: DeliveryRun,
     pub scope: EpochScope,
     pub deadline: Instant,
     /// Serve's completion hand-off for an ended managed run.
@@ -216,6 +216,8 @@ struct LivePass {
     handler_failed: bool,
     /// The pass began, which takes the marker off the live event.
     ran: bool,
+    /// The session a start of this delivery was reconciled for.
+    reconciled: Option<Uuid>,
     /// The live hook's answer as its observers see it.
     exported: Option<HookResponse>,
 }
@@ -238,6 +240,8 @@ struct HeldEffects<'a> {
     host: HookRuleHost,
     bound: Option<Uuid>,
     adopts: bool,
+    /// An agent run's tool runs only for a session ([`DeliveryRun`]).
+    needs_session: bool,
     picked: &'a OnceLock<SessionRow>,
     /// The live event's [`LIVE_EVENT`] value.
     live_event: &'a Value,
@@ -286,6 +290,28 @@ impl HeldEffects<'_> {
         input.event.metadata.remove("_platform_session_machine");
         Ok(())
     }
+
+    /// Whether the live event's session still needs its one reconcile: the dispatcher picked it,
+    /// so the door ran none, and no start of this delivery did. The repair writes, so it runs
+    /// only within the picked row's own project. In another one the agent's limits stay unknown,
+    /// and the tool check refuses a session that waits for them.
+    fn reconciles_picked(&self, session: Uuid) -> bool {
+        let Some(row) = self.picked.get().filter(|row| row.id == session) else {
+            return false;
+        };
+        if self.bound.is_some() {
+            return false;
+        }
+        if row.project_id != self.project {
+            tracing::warn!(
+                session_id = %session,
+                "Session activation reconcile skipped: the session belongs to another project"
+            );
+            return false;
+        }
+        let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        live.reconciled != Some(session)
+    }
 }
 
 /// A deferred start runs only for a session the live pass would run for.
@@ -321,13 +347,36 @@ impl RuleDriver for HeldEffects<'_> {
                 self.settle_session(&mut input).await?;
             }
             let session = input.session_id;
+            let event_type = input.event.event_type;
+            if live
+                && self.needs_session
+                && session.is_none()
+                && matches!(
+                    event_type,
+                    HookEventType::BeforeTool | HookEventType::PermissionRequest
+                )
+            {
+                return Err(DriverError::AgentLimitsUnknown);
+            }
             // A start reaches its rules only once its handler accepted it and settled its row
             // (ordering.rs refuses a blocked or unbound start first), and Python reconciles that
             // session then, ahead of the rules (hook_manager.py:570-586). Live or replayed, this
-            // is the start's one reconcile; the door runs none before its handler.
-            if input.event.event_type == HookEventType::SessionStart
-                && let Some(session) = session
+            // is the start's one reconcile; the door runs none before its handler. A live prompt
+            // or tool call of a session the dispatcher picked has had none yet either.
+            let start = event_type == HookEventType::SessionStart;
+            if let Some(session) = session
+                && (start
+                    || (live
+                        && matches!(
+                            event_type,
+                            HookEventType::BeforeAgent | HookEventType::BeforeTool
+                        )
+                        && self.reconciles_picked(session)))
             {
+                if start {
+                    let mut pass = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                    pass.reconciled = Some(session);
+                }
                 reconcile_ahead(
                     self.activation,
                     &*input.event,
@@ -533,7 +582,7 @@ impl Lanes {
             adopts,
             picked,
             agent,
-            matches_no_row,
+            run,
             scope,
             deadline,
             completion,
@@ -542,7 +591,7 @@ impl Lanes {
         // Built first: the delivery's blocking budget covers the repair below too.
         let rules = self
             .rule_driver(&*pass.driver, rows, agent)
-            .matching_no_row(matches_no_row);
+            .matching_no_row(run.matches_no_row);
         // Python reconciles only a session with a platform id (session_activation.py:136-142);
         // the repair writes, so it runs only for the bound row's own project. A start is
         // reconciled after its handler instead, by the rules it reaches ([`HeldEffects`]).
@@ -593,6 +642,7 @@ impl Lanes {
             },
             bound: session,
             adopts,
+            needs_session: run.needs_session,
             picked,
             live_event: &live_event,
             classes: pass.tools.tool_classes(),

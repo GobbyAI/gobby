@@ -60,6 +60,26 @@ pub(super) struct HookCaller<'a> {
     pub peer: Option<&'a VerifiedSocketPeer>,
 }
 
+/// What a delivery's agent run means for the session its rules run for.
+#[derive(Clone, Copy, Default)]
+pub(super) struct DeliveryRun {
+    /// The delivery vouches for no row: it is replayed, or it names an agent run nobody verified.
+    pub matches_no_row: bool,
+    /// An agent run sent the hook as it happened, by its credential or by its header alone. Its
+    /// tool runs only for a session, whose row holds the run's own limits.
+    pub needs_session: bool,
+}
+
+impl HookCaller<'_> {
+    /// Python lets a replayed hook's rules call (recorded difference).
+    pub(super) fn delivery_run(&self, replayed: bool) -> DeliveryRun {
+        DeliveryRun {
+            matches_no_row: replayed || (self.agent_run && !self.verified_run),
+            needs_session: !replayed && (self.agent_run || self.verified_run),
+        }
+    }
+}
+
 /// A proven claim, settled once its hook has run.
 pub(super) struct ProvenClaim {
     machine: String,

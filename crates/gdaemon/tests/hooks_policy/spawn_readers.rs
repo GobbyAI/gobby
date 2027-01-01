@@ -273,7 +273,11 @@ fn native_spawn_reads_the_callers_run() -> Result<()> {
             clone_id: None,
             claimed_session_id: None,
             task_lease: None,
-            initial_variables: &Map::from_iter([("_agent_type".into(), json!("fixture-spawner"))]),
+            initial_variables: &Map::from_iter([
+                ("_agent_type".into(), json!("fixture-spawner")),
+                ("_agent_blocked_tools".into(), json!([])),
+                ("_agent_blocked_mcp_tools".into(), json!([])),
+            ]),
             resume_metadata: None,
         },
     ))?;

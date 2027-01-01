@@ -919,7 +919,8 @@ fn rule_pass_resolves_stored_agent_definitions() -> Result<()> {
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     admin.execute(
         "INSERT INTO session_variables (session_id, variables)
-         VALUES ($1::text::uuid, jsonb_build_object('_agent_type', 'fixture-seat'::text))",
+         VALUES ($1::text::uuid, jsonb_build_object('_agent_type', 'fixture-seat'::text,
+                 '_agent_blocked_tools', '[]'::jsonb, '_agent_blocked_mcp_tools', '[]'::jsonb))",
         &[&SESSION],
     )?;
     admin.execute(

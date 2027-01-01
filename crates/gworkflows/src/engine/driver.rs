@@ -94,6 +94,9 @@ pub enum DriverError {
     StopLoadFailure,
     InputUnavailable,
     SeamUnavailable,
+    /// The session's agent names tools it may not call, and its activation has not stored them.
+    /// The same call is answered once it has.
+    AgentLimitsUnknown,
     /// The stored session no longer matches the admitted binding, or none was given.
     SessionBindingRefused,
 }

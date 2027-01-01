@@ -161,7 +161,7 @@ async fn activate_in<B: DefinitionWorkspaceBinding>(
         let Some(run_id) = session.agent_run_id else {
             return Ok(Some(held("spawned_identity_unavailable", current_agent)));
         };
-        let Some(agent) = spawned_identity(tx, &input, run_id).await? else {
+        let Some(agent) = spawned_identity(tx, &input, run_id, current_agent).await? else {
             return Ok(Some(held("spawned_identity_unavailable", current_agent)));
         };
         agent
@@ -335,10 +335,13 @@ async fn configured_default(tx: &Transaction<'_>) -> Result<String, ActivationEr
         .unwrap_or_else(|| "default".to_owned()))
 }
 
+/// The agent a spawned session runs as: the name its own run stores, or for a run stored without
+/// one the agent the session names. Without that run, or with neither name, there is none.
 async fn spawned_identity(
     tx: &Transaction<'_>,
     input: &VerifiedSessionStartActivation,
     run_id: Uuid,
+    session_agent: Option<&str>,
 ) -> Result<Option<String>, ActivationError> {
     let row = tx
         .query_opt(
@@ -348,7 +351,13 @@ async fn spawned_identity(
             &[&run_id, &input.machine_id, &input.session_id],
         )
         .await?;
-    Ok(row
-        .and_then(|row| row.get::<_, Option<String>>(0))
-        .filter(|name| !name.is_empty()))
+    Ok(row.and_then(|row| {
+        row.get::<_, Option<String>>(0)
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                session_agent
+                    .filter(|name| !name.is_empty() && *name != "default")
+                    .map(str::to_owned)
+            })
+    }))
 }

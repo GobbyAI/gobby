@@ -19,6 +19,7 @@ use crate::condition::rule_queries::{
 };
 use crate::condition::{Args, HelperError, HelperFuture};
 
+use super::agent_limits;
 use super::agent_tools::{self, AuthorityQueries};
 use super::definition_binding::unresolved_definition;
 use super::driver::{DriverError, PassProject};
@@ -149,8 +150,9 @@ struct BlockedRun {
 }
 
 impl ToolEnforcement for HubToolEnforcement {
-    /// The unresolved-definition check, then the agent check (`enforcement_checks.py:378-527`).
-    /// Both read outside the session's step-instance lock; only the count of a refusal takes it.
+    /// The unresolved-definition check, then the agent check (`enforcement_checks.py:378-527`),
+    /// which runs only on known limits. All read outside the session's step-instance lock; only
+    /// the count of a refusal takes it.
     fn agent<'a>(
         &'a self,
         input: EnforcementInput<'a>,
@@ -159,6 +161,7 @@ impl ToolEnforcement for HubToolEnforcement {
         Box::pin(async move {
             let mut denial = unresolved_definition(&self.definitions, input).await?;
             if denial.is_none() {
+                agent_limits::known(&self.pool, &self.definitions, input).await?;
                 let mut reads = HubReads {
                     enforcement: self,
                     txn: None,

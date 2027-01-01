@@ -1133,6 +1133,7 @@ fn agent_refusals_are_counted_on_the_active_step() {
         hub.session_variables = object(json!({
             "_agent_type": ROLE,
             "_agent_blocked_tools": ["Write"],
+            "_agent_blocked_mcp_tools": [],
         }));
         hub.definitions.set(Ok(Some(&[])));
         let plain = hub.agent_refusal(write_file()).await.expect("a refusal");
@@ -1383,7 +1384,11 @@ fn native_variable_write_is_judged_on_the_stored_seat() {
         hub.change("UPDATE agent_runs SET status = 'success'").await;
         assert_eq!(hub.agent_refusal(hue()).await, None);
 
-        hub.session_variables = object(json!({"_agent_type": ROLE}));
+        hub.session_variables = object(json!({
+            "_agent_type": ROLE,
+            "_agent_blocked_tools": [],
+            "_agent_blocked_mcp_tools": [],
+        }));
         hub.change(&format!(
             "INSERT INTO session_variables (session_id, variables)
              VALUES ('{SESSION}', '{{\"_agent_type\": \"{ROLE}\"}}')"
