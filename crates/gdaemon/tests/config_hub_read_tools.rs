@@ -12,6 +12,14 @@ const TOOLS: [(&str, &str); 3] = [
     (HUB, "get_machine_id"),
 ];
 const PLAINTEXT: &str = "fixture-read-tool-config-secret";
+/// The settings of the native contract that Python's registry does not have.
+const NATIVE_SETTINGS: [&str; 5] = [
+    "gobby-daemon.node_release_manifest_max_bytes",
+    "mcp_discovery.failure_suggestion_timeout_ms",
+    "mcp_discovery.vector_page_size",
+    "node.enrollment_max_response_bytes",
+    "node.service_command_timeout_seconds",
+];
 
 /// A daemon with the three tools Native, or all left to Python.
 fn harness(native: bool) -> GatewayHarness {
@@ -134,10 +142,33 @@ fn answers(daemon: &GatewayHarness) -> Vec<(String, u16, Value)> {
     answers
 }
 
+/// `answers` without the two differences that are meant: the settings only Rust has, which the
+/// Native schema must list, and each daemon's own socket directory.
+fn comparable(mut answers: Vec<(String, u16, Value)>, native: bool) -> Vec<(String, u16, Value)> {
+    for (case, _, answer) in &mut answers {
+        if native
+            && case.starts_with("get_config_schema by ")
+            && let Some(Value::Object(settings)) = answer.pointer_mut("/result/properties")
+        {
+            for key in NATIVE_SETTINGS {
+                assert!(settings.remove(key).is_some(), "{case} lacks {key}");
+            }
+        }
+        for side in ["desired", "active"] {
+            let path = format!("/result/{side}/terminal_host/socket_dir");
+            if let Some(directory) = answer.pointer_mut(&path) {
+                assert!(directory.as_str().is_some_and(|path| !path.is_empty()));
+                *directory = json!("the daemon's own");
+            }
+        }
+    }
+    answers
+}
+
 #[test]
 fn the_native_config_and_machine_reads_answer_every_case_as_python_does() {
     let proxy = harness(false);
-    let python = answers(&proxy);
+    let python = comparable(answers(&proxy), false);
     assert!(
         python_reads(&proxy) >= TOOLS.len(),
         "Python ran the reads it is the oracle for"
@@ -145,7 +176,7 @@ fn the_native_config_and_machine_reads_answer_every_case_as_python_does() {
     proxy.teardown();
 
     let daemon = harness(true);
-    let native = answers(&daemon);
+    let native = comparable(answers(&daemon), true);
     assert_eq!(python_reads(&daemon), 0, "Python ran a Native read");
     assert_eq!(native.len(), python.len());
     let differing: Vec<String> = native
