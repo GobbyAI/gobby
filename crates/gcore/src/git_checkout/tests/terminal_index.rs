@@ -1,9 +1,12 @@
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
+use uuid::Uuid;
+
 use super::{BTreeSet, File, Fixture, fs, git};
 use crate::git_checkout::{
     CheckpointCommit, CheckpointView, HeldCheckoutGit, ImportedCheckpointObjects,
-    TerminalBranchUpdate, TerminalIndexError, TerminalIndexOriginal,
+    TerminalBranchUpdate, TerminalIndexError, TerminalIndexOriginal, TerminalRecoveryPlan,
+    TerminalRecoveryPreparation,
 };
 
 #[tokio::test]
@@ -203,15 +206,133 @@ async fn assert_index_install_refused(
     Ok(())
 }
 
+#[tokio::test]
+async fn terminal_recovery_prepare_reopens_without_mutating_git() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let own = fixture.worktree_metadata();
+    let original_bytes = fs::read(own.join("index"))?;
+    let head = fs::read(own.join("HEAD"))?;
+    let staged = prepare_staged_index(&fixture).await?;
+    let original = staged.original_tip.clone();
+    let checkpoint = staged.imported.checkpoint().clone();
+    let plan = recovery_plan(&original, &checkpoint);
+    let protected = |path: &std::path::Path| fixture.protected_metadata_fixture(path);
+    prepare_recovery(&fixture, &staged, &plan).await?;
+    let candidate_bytes = staged.bytes.clone();
+    drop(staged);
+
+    let held = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    held.reopen_terminal_recovery(&plan, &protected)?;
+    let journal = own.join(".gobby-terminal-publication");
+    assert_eq!(fs::metadata(&journal)?.mode() & 0o777, 0o700);
+    assert_eq!(fs::read(journal.join("original-index"))?, original_bytes);
+    assert_eq!(fs::read(journal.join("staged-index"))?, candidate_bytes);
+    assert_eq!(fs::read(own.join("index"))?, original_bytes);
+    assert_eq!(fs::read(own.join("HEAD"))?, head);
+    let published = git(&fixture.worktree, &["rev-parse", "refs/heads/feature"])?;
+    assert_eq!(published.trim_ascii_end(), original.as_str().as_bytes());
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_recovery_prepare_keeps_original_absence() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let own = fixture.worktree_metadata();
+    fs::remove_file(own.join("index"))?;
+    let staged = prepare_staged_index(&fixture).await?;
+    let plan = recovery_plan(&staged.original_tip, staged.imported.checkpoint());
+    let protected = |path: &std::path::Path| fixture.protected_metadata_fixture(path);
+    prepare_recovery(&fixture, &staged, &plan).await?;
+    let held = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    held.reopen_terminal_recovery(&plan, &protected)?;
+    assert!(!own.join("index").try_exists()?);
+    assert!(
+        !own.join(".gobby-terminal-publication/original-index")
+            .try_exists()?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_recovery_prepare_protects_the_existing_record() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let staged = prepare_staged_index(&fixture).await?;
+    let plan = recovery_plan(&staged.original_tip, staged.imported.checkpoint());
+    let protected = |path: &std::path::Path| fixture.protected_metadata_fixture(path);
+    prepare_recovery(&fixture, &staged, &plan).await?;
+    let pending = fixture
+        .worktree_metadata()
+        .join(".gobby-terminal-publication/pending.json");
+    let before = fs::read(&pending)?;
+    let journal_inode = fs::metadata(&pending)?.ino();
+    let other = TerminalRecoveryPlan {
+        run_id: Uuid::from_u128(3),
+        ..plan
+    };
+
+    let duplicate = prepare_recovery(&fixture, &staged, &other).await;
+    assert!(matches!(duplicate, Err(TerminalIndexError::Conflict)));
+    assert!(matches!(
+        staged.held.reopen_terminal_recovery(&other, &protected),
+        Err(TerminalIndexError::Conflict)
+    ));
+    staged.held.reopen_terminal_recovery(&plan, &protected)?;
+    assert_eq!(fs::read(&pending)?, before);
+    assert_eq!(fs::metadata(pending)?.ino(), journal_inode);
+    Ok(())
+}
+
+async fn prepare_recovery(
+    fixture: &Fixture,
+    staged: &StagedIndex,
+    plan: &TerminalRecoveryPlan<'_>,
+) -> Result<TerminalRecoveryPreparation, TerminalIndexError> {
+    staged
+        .view
+        .prepare_terminal_recovery(
+            &staged.held,
+            &staged.original,
+            &staged.imported,
+            plan,
+            &|path| fixture.protected_metadata_fixture(path),
+        )
+        .await
+}
+
+fn recovery_plan<'a>(
+    original: &'a CheckpointCommit,
+    checkpoint: &'a CheckpointCommit,
+) -> TerminalRecoveryPlan<'a> {
+    TerminalRecoveryPlan {
+        run_id: Uuid::from_u128(1),
+        worktree_id: Uuid::from_u128(2),
+        reference: "refs/heads/feature",
+        original,
+        checkpoint,
+    }
+}
+
 struct StagedIndex {
     held: HeldCheckoutGit,
     view: CheckpointView,
+    original_tip: CheckpointCommit,
     original: TerminalIndexOriginal,
     imported: ImportedCheckpointObjects,
     bytes: Vec<u8>,
 }
 
 async fn stage_terminal_index(fixture: &Fixture) -> anyhow::Result<StagedIndex> {
+    let staged = prepare_staged_index(fixture).await?;
+    staged.view.advance_terminal_branch(
+        &staged.held,
+        &staged.imported,
+        &TerminalBranchUpdate::new("refs/heads/feature", &staged.original_tip),
+        &|path| fixture.protected_metadata_fixture(path),
+    )?;
+    Ok(staged)
+}
+
+async fn prepare_staged_index(fixture: &Fixture) -> anyhow::Result<StagedIndex> {
     let root = &fixture.worktree;
     let held = HeldCheckoutGit::open(root, File::open(root)?)?;
     let mut view = CheckpointView::open(&held).await?;
@@ -227,15 +348,10 @@ async fn stage_terminal_index(fixture: &Fixture) -> anyhow::Result<StagedIndex> 
         .await?;
     let imported = view.import_loose_objects(&held, &checkpoint)?;
     let bytes = fs::read(view.private_git_dir().join("index"))?;
-    view.advance_terminal_branch(
-        &held,
-        &imported,
-        &TerminalBranchUpdate::new("refs/heads/feature", &expected),
-        &protected,
-    )?;
     Ok(StagedIndex {
         held,
         view,
+        original_tip: expected,
         original,
         imported,
         bytes,
