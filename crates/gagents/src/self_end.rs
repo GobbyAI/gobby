@@ -10,6 +10,7 @@
 //! under that lock, and the ending stores only while the run is still the one admitted.
 //! A managed terminal that is not proven gone keeps the run open. A run without one, or one
 //! that keeps its terminal, ends as a success even when its process could not be stopped.
+//! When another writer ends the run first, that ending stands and is handed off as stored.
 //!
 //! An admitted ending runs in a job of [`SelfEndJobs`], so it finishes when the caller goes away.
 //!
@@ -555,7 +556,9 @@ async fn lock(
             let IntentOutcome::Recorded(state) = store_intent(tx, intent).await? else {
                 return changed();
             };
-            admitted.requested_at = Some(bind_intent(tx, run.id).await?);
+            bind_intent(tx, run.id).await?;
+            // Another writer's ending clears the request time. The terminal is still stopped.
+            admitted.requested_at = None;
             let running = match terminal.state {
                 State::Exited => None,
                 State::Pending | State::Live | State::Orphaned => Some(state),
@@ -689,8 +692,12 @@ async fn finish(
     if matches!(ended.status, RunStatus::Pending | RunStatus::Running) {
         return Err(StopFailure::CaptureConflict);
     }
-    // Another writer ended it first: its ending stands, and nothing is released or delivered.
-    if !ended.ended_here && closed.is_some() {
+    // An ending stored by another writer stands, and is handed off as Python does.
+    let has_ended = matches!(
+        ended.status,
+        RunStatus::Success | RunStatus::Error | RunStatus::Timeout | RunStatus::Cancelled
+    );
+    if !has_ended && closed.is_some() {
         return Err(StopFailure::NotActive {
             status: ended.status,
         });
@@ -708,7 +715,10 @@ async fn finish(
     if let Some(reason) = stored.terminal_reason.as_ref().or(composed) {
         answer["terminal_reason"] = json!(reason);
     }
-    if ended.ended_here {
+    if !ended.ended_here && closed.is_none() {
+        answer["noop"] = json!(true);
+    }
+    if has_ended {
         settle(
             execution.claims.as_ref(),
             execution.delivery.as_ref(),
@@ -719,8 +729,6 @@ async fn finish(
             message,
         )
         .await;
-    } else {
-        answer["noop"] = json!(true);
     }
     Ok(Ended {
         status: ended.status,

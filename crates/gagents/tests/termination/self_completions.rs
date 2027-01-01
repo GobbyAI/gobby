@@ -12,6 +12,9 @@ use super::super::stops::{FakeNode, HUB, OUTSIDER, OWNER, command};
 use super::*;
 use crate::self_end::{handoff, handoff_rows, own_session};
 
+#[path = "self_results.rs"]
+mod self_results;
+
 /// The tool that ends the run.
 enum Tool<'a> {
     Kill {
@@ -366,6 +369,7 @@ fn a_process_that_is_not_the_runs_is_reported_and_never_signalled() {
     fixture.teardown();
 }
 
+/// Python hands the stored ending off again (`src/gobby/agents/run_completion.py:378-417`).
 #[test]
 fn an_own_run_that_already_ended_keeps_its_ending() {
     let (fixture, run) = own_run("error", false);
@@ -378,13 +382,19 @@ fn an_own_run_that_already_ended_keeps_its_ending() {
         node: &node,
         processes: &processes,
     };
+    let stored = ComposedResult {
+        status: "error".to_owned(),
+        error: Some("prior synthetic error".to_owned()),
+        ..clean_exit(RUN).1
+    };
+    let handed = [handed_off(stored, clean_message(RUN), "error")];
     let mut expected = succeeded(ProcessStop::AlreadyDead { pid: PID }.answer());
     expected["noop"] = json!(true);
     expected["status"] = json!("error");
     expected["error"] = json!("prior synthetic error");
     let (answer, steps) = daemon.takes(&fixture, &own_kill(&run, false));
     assert_eq!(answer, expected);
-    assert_eq!(steps, []);
+    assert_eq!(steps, handed);
     let (answer, steps) = daemon.takes(&fixture, &Tool::EndRun(own_session()));
     assert_eq!(
         answer,
@@ -395,7 +405,7 @@ fn an_own_run_that_already_ended_keeps_its_ending() {
             "error": "Self-termination did not complete with success status",
         })
     );
-    assert_eq!(steps, []);
+    assert_eq!(steps, handed);
     assert_eq!(stored_run(&fixture, RUN), before);
     fixture.teardown();
 }
