@@ -73,8 +73,9 @@ impl Desk {
             "children": [leaf(LEFT), leaf(RIGHT)]});
         fixture
             .pool
-            .transaction(None, async |tx| {
-                tx.batch_execute(&format!(
+            .get()
+            .await?
+            .batch_execute(&format!(
                     "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Elsewhere');
                      INSERT INTO machines (id, ref, hostname, owner_user_id)
                          VALUES ('{REMOTE}', 9, 'remote', '{USER}');
@@ -94,6 +95,9 @@ impl Desk {
                     leaf(OTHER),
                 ))
                 .await?;
+        fixture
+            .pool
+            .transaction(None, async |tx| {
                 for (number, pane, tab, reference) in [
                     (201, LEFT, TAB, 1_i32),
                     (202, RIGHT, TAB, 2),
