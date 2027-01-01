@@ -19,8 +19,7 @@ use tokio_postgres::Row;
 use uuid::Uuid;
 
 use super::{production::LegacyWriteGuard, switch::SwitchPointWrites};
-use crate::mcp::intercept::NativeTools;
-use crate::mcp::routing::Backend;
+use crate::mcp::{external::WorkerInventorySnapshot, intercept::NativeTools, routing::Backend};
 
 const CACHE_ROWS: &str = "SELECT tools.id, tools.name, tools.description, tools.input_schema,
                                 mcp_servers.id AS server_id, mcp_servers.name AS server_name,
@@ -69,7 +68,11 @@ impl ToolCollectionRebuild {
     async fn fill(&self, collection: &str, config: &EmbeddingConfig) -> Result<(), Error> {
         let registry = self.catalog.registry();
         let project = Uuid::parse_str(GLOBAL_PROJECT_ID).map_err(|_| Error::InvalidSnapshot)?;
-        let worker = self.catalog.worker_inventory();
+        let inventory = self
+            .catalog
+            .worker_inventory_snapshot()
+            .map_err(|_| Error::Unavailable)?;
+        let worker = inventory.inventory();
         let table = self.catalog.table();
         let mut internal: Vec<_> = worker
             .iter()
@@ -109,14 +112,13 @@ impl ToolCollectionRebuild {
                 })
                 .filter(|tool| {
                     let provided = worker
-                        .as_ref()
                         .and_then(|inventory| inventory.get(&tool.server_name))
                         .is_some_and(|entries| entries.contains_key(&tool.name));
                     !provided || table.backend(&tool.server_name, &tool.name) == Backend::Native
                 }),
         );
         for batch in internal.chunks(DEFAULT_UPSERT_BATCH_SIZE) {
-            self.upsert(collection, config, batch).await?;
+            self.upsert(collection, config, batch, &inventory).await?;
         }
 
         let query = format!(
@@ -138,10 +140,10 @@ impl ToolCollectionRebuild {
                 .map(ToolProjection::from_row)
                 .collect::<Result<Vec<_>, _>>()?;
             let Some(last) = rows.last() else {
-                return Ok(());
+                return inventory.check_current().map_err(|_| Error::Unavailable);
             };
             after = last.source_id;
-            self.upsert(collection, config, &rows).await?;
+            self.upsert(collection, config, &rows, &inventory).await?;
         }
     }
 
@@ -152,8 +154,11 @@ impl ToolCollectionRebuild {
         config: &EmbeddingConfig,
     ) -> Result<(), Error> {
         let id = Uuid::parse_str(source_id).map_err(|_| Error::MissingSourceId)?;
+        // Replay contains only external cache changes. The rebuild's snapshot
+        // governs the internal inventory, which replay does not read or replace.
+        let inventory = WorkerInventorySnapshot::default();
         if let Some(row) = ToolProjection::load(&self.pool, id).await? {
-            return self.upsert(collection, config, &[row]).await;
+            return self.upsert(collection, config, &[row], &inventory).await;
         }
 
         let source = id.to_string();
@@ -161,13 +166,13 @@ impl ToolCollectionRebuild {
             let filter = json!({"must": [term("source_id", &source)]});
             let filtered_collection = collection.clone();
             guard
-                .write(move |qdrant| {
+                .write(&inventory, move |qdrant| {
                     qdrant::delete_points_by_filter(qdrant, &filtered_collection, filter)
                         .map_err(|_| Error::Unavailable)
                 })
                 .await?;
             guard
-                .write(move |qdrant| {
+                .write(&inventory, move |qdrant| {
                     qdrant::delete_points(qdrant, &collection, &[source])
                         .map_err(|_| Error::Unavailable)
                 })
@@ -181,7 +186,9 @@ impl ToolCollectionRebuild {
         collection: &str,
         config: &EmbeddingConfig,
         rows: &[ToolProjection],
+        inventory: &WorkerInventorySnapshot,
     ) -> Result<(), Error> {
+        inventory.check_current().map_err(|_| Error::Unavailable)?;
         let inputs: Vec<_> = rows.iter().map(ToolProjection::embedding_text).collect();
         let embedding_config = config.clone();
         let vectors = tokio::task::spawn_blocking(move || {
@@ -212,20 +219,21 @@ impl ToolCollectionRebuild {
                 .map(ToolProjection::duplicate_filter)
                 .collect();
             let filter = json!({"should": duplicates});
+            let inventory = inventory.clone();
             self.write(
                 Some(project),
                 collection,
                 move |guard, collection| async move {
                     let upsert_collection = collection.clone();
                     guard
-                        .write(move |qdrant| {
+                        .write(&inventory, move |qdrant| {
                             qdrant::upsert(qdrant, &upsert_collection, points)
                                 .map(|_| ())
                                 .map_err(|_| Error::Unavailable)
                         })
                         .await?;
                     guard
-                        .write(move |qdrant| {
+                        .write(&inventory, move |qdrant| {
                             qdrant::delete_points_by_filter(qdrant, &collection, filter)
                                 .map_err(|_| Error::Unavailable)
                         })
@@ -293,11 +301,17 @@ enum ToolWriteGuard {
 impl ToolWriteGuard {
     async fn write(
         &self,
+        inventory: &WorkerInventorySnapshot,
         operation: impl FnOnce(&QdrantConfig) -> Result<(), Error> + Send + 'static,
     ) -> Result<(), Error> {
+        let inventory = inventory.clone();
+        let guarded = move |qdrant: &QdrantConfig| {
+            inventory.check_current().map_err(|_| Error::Unavailable)?;
+            operation(qdrant)
+        };
         match self {
-            Self::Legacy(guard) => guard.write(operation).await,
-            Self::Switch(guard) => guard.write(operation).await,
+            Self::Legacy(guard) => guard.write(guarded).await,
+            Self::Switch(guard) => guard.write(guarded).await,
         }
     }
 }

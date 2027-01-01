@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gobby_core::mcp::ToolRegistry;
 
 use super::dispatch::{NoPostDispatch, PostDispatch};
-use super::external::ExternalBackend;
+use super::external::{ExternalBackend, WorkerInventorySnapshot, WorkerInventoryUnavailable};
 use super::intercept::CallerSessions;
 use super::leases::Leases;
 use super::proxy_backend::ProxyBackend;
@@ -69,6 +69,15 @@ impl NativeTools {
     ) -> Option<Arc<crate::lifecycle::worker_ops::McpInventory>> {
         self.external()
             .and_then(|backend| backend.worker_inventory())
+    }
+
+    pub(crate) fn worker_inventory_snapshot(
+        &self,
+    ) -> Result<WorkerInventorySnapshot, WorkerInventoryUnavailable> {
+        match &self.external {
+            Some(backend) => backend.worker_inventory_snapshot(),
+            None => Ok(WorkerInventorySnapshot::default()),
+        }
     }
 
     pub(super) fn has_worker_tool(&self, server: &str, tool: &str) -> bool {
