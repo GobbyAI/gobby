@@ -376,6 +376,14 @@ def install(home: Path) -> None:
     def with_probes(*args: Any, **kwargs: Any) -> Any:
         manager = original_setup(*args, **kwargs)
         manager.add_registry(_probe_registry())
+        mixed = manager.get_registry("gobby-agents")
+        if mixed is not None:
+            mixed.register(
+                "fixture_worker_probe",
+                "Report the bound worker caller from a mixed registry.",
+                {"type": "object", "properties": {}},
+                _caller,
+            )
         return manager
 
     patch.object(http, "setup_internal_registries", with_probes).start()

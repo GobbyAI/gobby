@@ -1772,3 +1772,115 @@ fn the_recorded_calls_of_a_native_tool_replay_with_one_native_dispatch_each() {
     );
     harness.teardown();
 }
+const WORKER_ONLY_SERVER: &str = "fixture-probes";
+const WORKER_ONLY_TOOL: &str = "daemon_execution_probe";
+const MIXED_SERVER: &str = "gobby-agents";
+const MIXED_WORKER_TOOL: &str = "fixture_worker_probe";
+const MIXED_NATIVE_TOOL: &str = "evaluate_spawn";
+const EXTERNAL_SERVER: &str = crate::common::gw2_harness::RECORDING_SERVER;
+
+fn production_ownership_harness() -> GatewayHarness {
+    GatewayHarness::start_production(HarnessOptions {
+        configure: Some(Box::new(|context| {
+            crate::mcp_gw2_stdio::configure_proxy_hooks(context.home)?;
+            seed_recording_server(context)
+        })),
+        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+        native_mount: false,
+        connect_fixture: false,
+    })
+}
+
+fn assert_listed_once(rows: &Value, name: &str) {
+    let rows = rows.as_array().expect("an inventory array");
+    assert_eq!(
+        rows.iter().filter(|row| row["name"] == name).count(),
+        1,
+        "expected {name} once in {rows:?}"
+    );
+}
+
+#[test]
+fn worker_owned_tools_are_called_with_native_external_enabled() {
+    let harness = production_ownership_harness();
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let before = mark(&harness);
+    let external_calls = harness.recorded_calls().len();
+    assert_completed(&call_recording(&harness, &agent, "reply", "external control"), "external control");
+    assert_eq!(harness.recorded_calls().len(), external_calls + 1);
+    assert!(events(&harness, &before, "dispatch").is_empty());
+    for (server, tool) in [
+        (WORKER_ONLY_SERVER, WORKER_ONLY_TOOL),
+        (MIXED_SERVER, MIXED_WORKER_TOOL),
+    ] {
+        let before = mark(&harness);
+        let (status, reply) = post(
+            &harness,
+            CALL_PATH,
+            &agent.headers(),
+            &json!({"server_name": server, "tool_name": tool, "arguments": {}}),
+        );
+        assert_eq!(status, 200, "{server}:{tool} answered {reply}");
+        assert_eq!(reply["success"], true, "{server}:{tool} answered {reply}");
+        assert!(reply["result"].to_string().contains("caller_bound"), "{reply}");
+        let hits = events(&harness, &before, "internal_call");
+        assert_eq!(
+            hits.iter().filter(|hit| hit["server_name"] == server && hit["tool_name"] == tool).count(),
+            1,
+            "expected one worker dispatch for {server}:{tool}: {hits:?}"
+        );
+    }
+    harness.teardown();
+}
+
+#[test]
+fn worker_owned_servers_are_listed_with_native_external_enabled() {
+    let harness = production_ownership_harness();
+    let (status, reply) = harness.get("/api/mcp/servers");
+    assert_eq!(status, 200, "server listing answered {reply}");
+    for name in [WORKER_ONLY_SERVER, MIXED_SERVER, EXTERNAL_SERVER] {
+        assert_listed_once(&reply["servers"], name);
+    }
+    harness.teardown();
+}
+
+#[test]
+fn worker_owned_tools_are_listed_with_native_external_enabled() {
+    let harness = production_ownership_harness();
+    for (server, expected) in [
+        (WORKER_ONLY_SERVER, &[WORKER_ONLY_TOOL][..]),
+        (MIXED_SERVER, &[MIXED_WORKER_TOOL, MIXED_NATIVE_TOOL][..]),
+    ] {
+        let (status, reply) = harness.get(&format!("/api/mcp/{server}/tools"));
+        assert_eq!(status, 200, "tool listing for {server} answered {reply}");
+        assert_eq!(reply["success"], true, "{reply}");
+        for name in expected {
+            assert_listed_once(&reply["tools"], name);
+        }
+    }
+    harness.teardown();
+}
+
+#[test]
+fn worker_owned_schemas_are_described_with_native_external_enabled() {
+    let harness = production_ownership_harness();
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    for (server, tool) in [
+        (WORKER_ONLY_SERVER, WORKER_ONLY_TOOL),
+        (MIXED_SERVER, MIXED_WORKER_TOOL),
+        (MIXED_SERVER, MIXED_NATIVE_TOOL),
+    ] {
+        let (status, reply) = post(
+            &harness,
+            "/api/mcp/tools/schema",
+            &agent.headers(),
+            &json!({"server_name": server, "tool_name": tool}),
+        );
+        assert_eq!(status, 200, "schema for {server}:{tool} answered {reply}");
+        assert_eq!(reply["success"], true, "{reply}");
+        let schema = reply.get("tool").unwrap_or(&reply);
+        assert_eq!(schema["name"], tool, "{reply}");
+        assert_eq!(schema["inputSchema"]["type"], "object", "{reply}");
+    }
+    harness.teardown();
+}
