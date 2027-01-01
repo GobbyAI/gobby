@@ -92,7 +92,10 @@ async fn terminal_branch_cas_refuses_changed_head_at_the_same_oid() -> anyhow::R
     let (held, mut view, checkpoint, _) = prepare_checkpoint_objects(&fixture).await?;
     let expected = view.head().await?;
     let imported = view.import_loose_objects(&held, &checkpoint)?;
-    git(&fixture.worktree, &["symbolic-ref", "HEAD", "refs/heads/main"])?;
+    git(
+        &fixture.worktree,
+        &["symbolic-ref", "HEAD", "refs/heads/main"],
+    )?;
     let current_head = git(&fixture.worktree, &["rev-parse", "HEAD"])?;
     assert_eq!(current_head.trim_ascii_end(), expected.as_str().as_bytes());
 
@@ -116,7 +119,10 @@ async fn terminal_branch_cas_refuses_symbolic_loose_tip_without_packed_fallback(
     let (held, mut view, checkpoint, _) = prepare_checkpoint_objects(&fixture).await?;
     let expected = view.head().await?;
     let imported = view.import_loose_objects(&held, &checkpoint)?;
-    git(&fixture.worktree, &["symbolic-ref", TARGET, "refs/heads/main"])?;
+    git(
+        &fixture.worktree,
+        &["symbolic-ref", TARGET, "refs/heads/main"],
+    )?;
     let destination = fixture.source.join(".git").join(TARGET);
     let symbolic = fs::read(&destination)?;
     assert_eq!(symbolic, b"ref: refs/heads/main\n");
