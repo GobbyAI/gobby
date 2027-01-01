@@ -28,7 +28,7 @@ use crate::lifecycle::{
     worker_exchange::StopFlag,
     worker_handshake::{
         CONTENT_STEPS, HandshakeOutcome, WorkerCallError, WorkerChannel, WorkerHandshake,
-        WorkerSession, handshake_outcome,
+        WorkerSession, handshake_outcome, perform_invoke,
     },
     worker_ops::WorkerOps,
     worker_phases::{
@@ -231,6 +231,27 @@ impl BackendSupervisor {
         let order = if let WorkerHandshake::Ready(_) = handshake {
             self.initialize_worker(&mut channel, session, progress)
                 .await?;
+            if self
+                .config
+                .environment
+                .get(std::ffi::OsStr::new("GOBBY_NATIVE_EXTERNAL_MCP"))
+                .is_some_and(|value| value == "1")
+            {
+                const OP: &str = "mcp_internal_inventory";
+                let inventory = perform_invoke(&mut channel, session, OP, serde_json::json!({}))
+                    .await
+                    .map_err(|error| {
+                        WorkerStartError::from_exchange(OP, error, WorkerStartError::Initialize)
+                    })?;
+                session.mcp_inventory =
+                    Some(serde_json::from_value(inventory).map_err(|error| {
+                        WorkerStartError::PhaseFailed {
+                            phase: OP,
+                            message: error.to_string(),
+                            error_type: "InvalidMcpInventory".into(),
+                        }
+                    })?);
+            }
             self.refresh_worker_config().await;
             if let Some(focus) = &self.terminal_focus {
                 focus.restore(&mut channel, session).await?;

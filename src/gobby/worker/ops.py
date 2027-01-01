@@ -76,6 +76,11 @@ _TERMINAL_IDENTITY: dict[str, Spec] = {
 _REGISTRATIONS: tuple[DomainOp, ...] = (
     # One DomainOp(name=..., func="module:qualname", params={...}) line per op.
     DomainOp(
+        name="mcp_internal_inventory",
+        func="gobby.worker.mcp_policy:mcp_internal_inventory",
+        params={},
+    ),
+    DomainOp(
         name="mcp_tool_policy",
         func="gobby.worker.mcp_policy:mcp_tool_policy",
         params={"request": JsonObject()},

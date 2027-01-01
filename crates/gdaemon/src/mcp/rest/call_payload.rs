@@ -69,6 +69,7 @@ impl RestCall {
     }
 
     /// An explicit ID must never match a UUID-shaped name, or a row in another project.
+    /// The call dispatches the resulting name with Python's project-over-global precedence.
     pub(super) async fn resolve_id(&mut self, pool: &Pool, project: Option<&str>) -> Result<bool> {
         let Some(raw) = self.server_id.as_deref() else {
             return Ok(true);

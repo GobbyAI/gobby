@@ -23,6 +23,20 @@ use crate::lifecycle::worker_handshake::{ChannelError, WORKER_PROTOCOL_VERSION, 
 #[path = "tests/short_callers.rs"]
 mod short_callers;
 
+#[cfg(unix)]
+pub(crate) fn mcp_inventory_worker(
+    generation: u64,
+    inventory: McpInventory,
+) -> anyhow::Result<(WorkerOpClient, ExchangeDriver, tokio::net::UnixStream)> {
+    let (link, peer) = WorkerLink::test_pair()?;
+    let (retire, _) = mpsc::unbounded_channel();
+    let session = WorkerSession::new(generation).expect("a nonzero fixture generation");
+    let (driver, client) = ExchangeDriver::spawn(link, session, retire.clone());
+    let ops = WorkerOpClient::new(client, generation, StopFlag::new(), retire)
+        .with_mcp_inventory(Some(inventory));
+    Ok((ops, driver, peer))
+}
+
 const GENERATION: u64 = 7;
 const PROBE_OP: &str = "probe.op";
 /// A deadline no test reaches.
