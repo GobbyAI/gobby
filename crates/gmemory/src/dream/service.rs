@@ -15,7 +15,7 @@ use gobby_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Mutex, oneshot},
+    sync::{Mutex, oneshot, watch},
     task::JoinSet,
 };
 use uuid::Uuid;
@@ -48,12 +48,18 @@ pub(crate) trait DreamService: Send + Sync {
         limit: i64,
     ) -> BoxFut<'_, Result<Value, DreamStoreError>>;
     fn revert(self: Arc<Self>, id: Uuid) -> BoxFut<'static, Result<Value, DreamApplyError>>;
-    fn run_nightly(self: Arc<Self>) -> BoxFut<'static, Result<String, super::NightlyDreamError>>;
+    fn run_nightly(
+        self: Arc<Self>,
+        stop: watch::Receiver<bool>,
+    ) -> BoxFut<'static, Result<String, super::NightlyDreamError>>;
 }
 
 impl<P: DreamPlanner + Send + 'static> DreamService for MemoryDreamService<P> {
-    fn run_nightly(self: Arc<Self>) -> BoxFut<'static, Result<String, super::NightlyDreamError>> {
-        Box::pin(async move { MemoryDreamService::run_nightly(&self).await })
+    fn run_nightly(
+        self: Arc<Self>,
+        stop: watch::Receiver<bool>,
+    ) -> BoxFut<'static, Result<String, super::NightlyDreamError>> {
+        Box::pin(async move { self.run_nightly_owned(Some(stop)).await })
     }
 
     fn suspend(&self) -> BoxFut<'_, ()> {
@@ -248,6 +254,13 @@ impl Default for DreamServiceConfig {
     }
 }
 
+impl DreamServiceConfig {
+    /// Build the scheduler action from the same settings the nightly sweep uses.
+    pub fn nightly_action_config(&self) -> Result<Value, super::NightlyDreamError> {
+        super::nightly::action_config(&self.sweep)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DreamServiceError {
     #[error(transparent)]
@@ -336,10 +349,16 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
 
     /// Return the restart-protected action settings for the configured sweep.
     pub fn nightly_action_config(&self) -> Result<Value, super::NightlyDreamError> {
-        super::nightly::action_config(&self.settings().sweep)
+        self.settings().nightly_action_config()
     }
 
-    async fn nightly(&self) -> Result<String, super::NightlyDreamError> {
+    async fn nightly(
+        &self,
+        stop: Option<watch::Receiver<bool>>,
+    ) -> Result<String, super::NightlyDreamError> {
+        if stop.as_ref().is_some_and(|stop| *stop.borrow()) {
+            return Err(super::NightlyDreamError::Stopped);
+        }
         let epoch = self.context.as_ref().map(FamilyContext::config_epoch);
         if epoch.as_ref().is_some_and(|epoch| {
             epoch.revision <= 0
@@ -386,7 +405,23 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
                 ));
             }
         };
-        super::nightly::outcome(&self.execute_with_settings(id, Some(config)).await?)
+        let execute = self.execute_with_settings(id, Some(config));
+        let completed = if let Some(mut stop) = stop {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopping| *stopping) => None,
+                run = execute => Some(run),
+            }
+        } else {
+            Some(execute.await)
+        };
+        match completed {
+            Some(run) => super::nightly::outcome(&run?),
+            None => {
+                self.store.interrupt_cancelled_run(id).await?;
+                Err(super::NightlyDreamError::Stopped)
+            }
+        }
     }
 
     pub fn new(pool: Arc<Pool>, planner: P, mut config: DreamServiceConfig) -> Self {
@@ -708,8 +743,15 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
 
     /// Run the nightly aggregate, or report the run that already owns admission.
     pub async fn run_nightly(self: &Arc<Self>) -> Result<String, super::NightlyDreamError> {
+        self.run_nightly_owned(None).await
+    }
+
+    async fn run_nightly_owned(
+        self: &Arc<Self>,
+        stop: Option<watch::Receiver<bool>>,
+    ) -> Result<String, super::NightlyDreamError> {
         let service = Arc::clone(self);
-        self.own(async move { service.nightly().await })
+        self.own(async move { service.nightly(stop).await })
             .await
             .ok_or(DreamServiceError::ShuttingDown)?
     }

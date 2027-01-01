@@ -311,6 +311,57 @@ impl Jobs {
             .await
     }
 
+    /// Install or repair a daemon-owned handler by its reserved name.
+    /// An enabled definition preserves an existing row's disabled or parked state.
+    pub async fn reconcile_system_handler(
+        db: &Pool,
+        input: NewJob,
+        now: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        if !input.name.starts_with("gobby:") || input.action_type != ActionType::Handler {
+            return Err(validation("A system handler requires a reserved job name"));
+        }
+        let mut desired = job_from_input(input, now, true).await;
+        if desired.enabled {
+            desired.next_run_at = validated_next(&desired, now)?;
+        }
+        write(db, async |tx| {
+            if desired.enabled && insert_job(tx, &desired, true).await?.is_some() {
+                return Ok(());
+            }
+            let Some(row) = tx
+                .query_opt(
+                    "SELECT * FROM cron_jobs WHERE name = $1 FOR UPDATE",
+                    &[&desired.name],
+                )
+                .await
+                .map_err(storage_error)?
+            else {
+                return Ok(());
+            };
+            let existing = CronJob::from_row(&row)?;
+            let id = row.try_get("id").map_err(storage_error)?;
+            if !desired.enabled {
+                if existing.enabled {
+                    let fields = changes([("enabled", json!(false)), ("next_run_at", Value::Null)]);
+                    save(tx, id, fields, now).await?;
+                }
+                return Ok(());
+            }
+            if !existing.is_system {
+                tx.execute("UPDATE cron_jobs SET is_system = TRUE WHERE id = $1", &[&id])
+                    .await
+                    .map_err(storage_error)?;
+            }
+            let fields = definition_changes(&existing, &desired, now);
+            if !fields.is_empty() {
+                save(tx, id, fields, now).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn update_system_bookkeeping(
         db: &Pool,
         id: Uuid,

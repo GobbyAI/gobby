@@ -959,6 +959,7 @@ fn an_active_dream_reconcile_cut_moves_only_a_native_selection() {
 }
 
 #[test]
+#[cfg(unix)]
 fn nightly_dream_cron_ownership_requires_native_cron_and_memory_http() -> anyhow::Result<()> {
     use crate::cron_runtime::memory_dream::HANDLER;
     use crate::mcp::registry_hook::ServeMemory;

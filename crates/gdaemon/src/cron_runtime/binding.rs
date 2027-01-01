@@ -78,6 +78,8 @@ pub struct CronBinding {
     domain_actions: Option<DomainActions>,
     native_pipeline_control: Option<Arc<RunControl>>,
     workspace_maintenance_root: Option<PathBuf>,
+    #[cfg(unix)]
+    dream_job: Option<gobby_core::family::FamilyContext>,
 }
 
 impl CronBinding {
@@ -108,11 +110,21 @@ impl CronBinding {
             domain_actions: None,
             native_pipeline_control: None,
             workspace_maintenance_root: None,
+            #[cfg(unix)]
+            dream_job: None,
         }
     }
 
     pub fn with_output_files(mut self, files: OutputFiles) -> Self {
         self.output_files = Some(files);
+        self
+    }
+
+    #[cfg(unix)]
+    pub(super) fn with_dream_job(mut self, context: gobby_core::family::FamilyContext) -> Self {
+        if self.native_names.contains(&super::memory_dream::HANDLER) {
+            self.dream_job = Some(context);
+        }
         self
     }
 
@@ -330,6 +342,14 @@ impl CronLease {
     }
 
     pub(crate) async fn recover(&self) -> Result<RecoveryReport> {
+        #[cfg(unix)]
+        if let Some(context) = &self.binding.dream_job {
+            self.require_authority()?;
+            self.authority
+                .clone()
+                .scope(super::memory_dream::reconcile_at_start(&self.binding.pool, context))
+                .await?;
+        }
         let mut tries = Tries::new("cron recovery", None);
         loop {
             // Each try needs the lease. A stopped scheduler refuses, so no try after the stop
@@ -547,6 +567,13 @@ impl CronLease {
                 .as_ref()
                 .and_then(|handlers| handlers.get(name));
             Some(match callback {
+                #[cfg(unix)]
+                Some(callback) if name == super::memory_dream::HANDLER => {
+                    self.authority
+                        .clone()
+                        .scope(super::production::run_handler(callback, claim, settings, stop.clone()))
+                        .await
+                }
                 Some(callback) => {
                     super::production::run_handler(callback, claim, settings, stop.clone()).await
                 }

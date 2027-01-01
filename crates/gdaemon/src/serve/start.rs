@@ -694,7 +694,7 @@ where
                         })
                     }
                 })?;
-                // The nightly dream goes native with Memory HTTP, or stays with Python.
+                // Native cron uses this binding only when Memory HTTP is also native.
                 if let Some(memory) = extensions.get::<mcp::registry_hook::ServeMemory>()
                     && memory.0.serves_native_http()
                 {
