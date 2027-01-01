@@ -1373,9 +1373,9 @@ async fn a_port_without_a_usable_session_id_refuses() {
     }
 }
 
-/// Web chat does not own AGY's tool events: the native hook is the authority, so the gate goes on.
+/// Guarded AGY chat evaluates each tool through web lifecycle and reuses its approval.
 #[tokio::test]
-async fn an_event_web_chat_does_not_own_leaves_the_approval_decision() {
+async fn agy_evaluates_each_tool_once_and_reuses_the_approval_decision() {
     let mut chat = Chat::new(Setup {
         provider: "agy",
         metadata: allowing(&["tool:Edit"]),
@@ -1383,15 +1383,17 @@ async fn an_event_web_chat_does_not_own_leaves_the_approval_decision() {
     });
     let live = chat.turn("turn").await;
     assert_eq!(judge(&live.hooks, fetch()).await, "ask");
+    assert_eq!(chat.evaluations(), 1);
     let edit = call("Edit", json!({"file_path": "src/a.rs"}));
     assert_eq!(judge(&live.hooks, edit).await, "allow");
+    assert_eq!(chat.evaluations(), 2);
     let tool = soon(
         "tool_permission",
         live.hooks.tool_permission("tool-1", "Edit"),
     )
     .await;
     assert_eq!(tool, Ok(()));
-    assert_eq!(chat.evaluations(), 0);
+    assert_eq!(chat.evaluations(), 2);
     let permissions = chat.port.seen(LifecycleEvent::ToolPermissionRequest);
     assert_eq!(permissions, Vec::<Value>::new());
 }
