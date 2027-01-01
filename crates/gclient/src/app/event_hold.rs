@@ -135,13 +135,19 @@ mod tests {
         hold.keep(event("a", 5_000));
         hold.attached();
         assert!(hold.holding(), "that attach was sent before the loss");
-        assert!(hold.take_for("a").is_empty(), "lost events are not replayed");
+        assert!(
+            hold.take_for("a").is_empty(),
+            "lost events are not replayed"
+        );
 
         assert!(hold.start_repair());
         assert!(!hold.start_repair(), "one attach per loss");
         hold.events_lost();
         hold.attached();
-        assert!(hold.holding(), "a loss during the repair needs another attach");
+        assert!(
+            hold.holding(),
+            "a loss during the repair needs another attach"
+        );
 
         assert!(hold.start_repair());
         hold.keep(event("a", 6_000));
