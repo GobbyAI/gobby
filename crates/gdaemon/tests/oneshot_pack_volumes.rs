@@ -79,6 +79,8 @@ with tarfile.open(sys.argv[1], "w:gz") as archive:
     add(archive, "gobby/docker-volumes/gobby_falkordb_data.tar.gz", volume(""))
     name = "gobby_postgres_data" if fault == "unknown" else "gobby_qdrant_data"
     add(archive, f"gobby/docker-volumes/{name}.tar.gz", volume(fault))
+    if fault == "compose":
+        add(archive, "gobby/services/docker-compose.yml", b" \n" * 2**20)
 "#;
 
 /// A volume is a directory, a container is a file named by its ID. A run is refused unless
@@ -114,6 +116,7 @@ pull)
     exit 0
     ;;
 volume)
+    if [ "$2" = ls ]; then exec /bin/ls "$FIXTURE_ROOT/volumes"; fi
     name=$(last "$@")
     if [ "$2" = create ]; then mkdir -p "$FIXTURE_ROOT/volumes/$name"; fi
     [ -d "$FIXTURE_ROOT/volumes/$name" ] || exit 1
@@ -141,8 +144,17 @@ start)
     : > "$FIXTURE_ROOT/running/$2"
     exit 0
     ;;
+rm)
+    [ ! -f "$FIXTURE_ROOT/rm-fails" ] || exit 1
+    rm -f "$FIXTURE_ROOT/helpers/$(last "$@")"
+    exit 0
+    ;;
 inspect | container)
     id=$(last "$@")
+    if [ -f "$FIXTURE_ROOT/helpers/$id" ]; then
+        printf '%s\n' "$id"
+        exit 0
+    fi
     if [ ! -f "$FIXTURE_ROOT/containers/$id" ]; then
         printf 'Error: No such container: %s\n' "$id" >&2
         exit 1
@@ -161,7 +173,11 @@ esac
 volume=''
 bind=''
 inside=''
+name=''
+previous=''
 for arg do
+    if [ "$previous" = --name ]; then name=$arg; fi
+    previous=$arg
     case "$arg" in
     type=volume,src=*)
         volume=${arg#type=volume,src=}
@@ -181,6 +197,15 @@ if [ -f "$FIXTURE_ROOT/run-fails" ] && [ "$(cat "$FIXTURE_ROOT/run-fails")" = "$
 fi
 while [ "$1" != -c ]; do shift; done
 script=$2
+if [ -f "$FIXTURE_ROOT/client-lost" ] && [ "$(cat "$FIXTURE_ROOT/client-lost")" = "$volume" ]; then
+    # The client ends during the swap, and its container stays behind.
+    case "$script" in
+    *'undo()'*)
+        : > "$FIXTURE_ROOT/helpers/$name"
+        exit 125
+        ;;
+    esac
+fi
 shift 3
 count=$#
 while [ "$count" -gt 0 ]; do
@@ -259,7 +284,14 @@ impl Machine {
              \x20 hub: {{name: fixture_postgres}}\n"
         ))?;
         let docker = machine.docker();
-        for directory in ["volumes", "containers", "running", "tools", "broken"] {
+        for directory in [
+            "volumes",
+            "containers",
+            "running",
+            "helpers",
+            "tools",
+            "broken",
+        ] {
             fs::create_dir_all(docker.join(directory))?;
         }
         for (path, script) in [
@@ -572,6 +604,39 @@ fn an_incomplete_swap_keeps_both_trees_and_its_service_down() -> anyhow::Result<
 }
 
 #[test]
+fn a_lost_client_keeps_the_service_down_until_its_container_is_gone() -> anyhow::Result<()> {
+    for removable in [false, true] {
+        let machine = Machine::new()?;
+        let (archive, newer) = older_archive(&machine)?;
+        machine.fault("client-lost", FALKORDB)?;
+        if !removable {
+            machine.fault("rm-fails", "")?;
+        }
+        let output = machine.unpack(&archive)?;
+        let shown = text(&output);
+        assert_eq!(output.status.code(), Some(4), "{removable}: {shown}");
+        let graph = machine.docker().join("running").join("a".repeat(64));
+        assert_eq!(graph.exists(), removable, "{shown}");
+        // Nothing judges or cleans the volume while the lost container may still move entries.
+        let calls = machine.calls()?;
+        let (_, after) = calls
+            .split_once("rm -f gobby-volume-restore-")
+            .with_context(|| format!("the container was left alone: {calls}"))?;
+        let mount = format!("src={FALKORDB},");
+        let touched = after
+            .lines()
+            .any(|call| call.starts_with("run ") && call.contains(&mount));
+        assert_eq!(touched, removable, "{after}");
+        if removable {
+            assert_eq!(tree(&machine.volume(FALKORDB))?, newer);
+        } else {
+            assert!(shown.contains(RECOVERY), "{shown}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_container_that_mounts_the_volume_during_extraction_stops_the_swap() -> anyhow::Result<()> {
     let machine = Machine::new()?;
     let (archive, newer) = older_archive(&machine)?;
@@ -674,6 +739,7 @@ fn unsafe_volume_payloads_are_refused_before_anything_changes() -> anyhow::Resul
         ("empty", "0 members"),
         ("truncated", "gobby_qdrant_data"),
         ("unknown", "gobby_postgres_data"),
+        ("compose", "too large"),
     ] {
         let archive = machine.root.path().join(format!("{fault}.tar.gz"));
         python_archive_fixture(UNSAFE_FIXTURE, &archive, fault)?;
@@ -736,19 +802,59 @@ fn compose_volumes_that_are_not_two_own_named_volumes_are_refused() -> anyhow::R
 }
 
 #[test]
-fn an_archived_compose_file_names_the_volumes_that_it_brings() -> anyhow::Result<()> {
+fn an_archived_compose_file_names_only_new_or_own_volumes() -> anyhow::Result<()> {
     let machine = Machine::new()?;
     let before = tree(&machine.volume(FALKORDB))?;
-    let (archive, _) = older_archive(&machine)?;
+    let (archive, newer) = older_archive(&machine)?;
     let compose = machine.home.join("services/docker-compose.yml");
     let archived = fs::read_to_string(&compose)?;
-    machine.compose(&archived.replace("fixture_", "installed_"))?;
+    let installed = archived.replace("fixture_", "installed_");
+    machine.compose(&installed)?;
 
+    // To this installation the archived names are volumes of somebody else.
+    let output = machine.unpack(&archive)?;
+    let shown = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{shown}");
+    assert!(shown.contains(FALKORDB), "{shown}");
+    assert_eq!(fs::read_to_string(&compose)?, installed);
+    assert_eq!(tree(&machine.volume(FALKORDB))?, newer);
+    assert_eq!(machine.running()?, 2);
+
+    for volume in [FALKORDB, QDRANT] {
+        fs::remove_dir_all(machine.volume(volume))?;
+    }
     let output = machine.unpack(&archive)?;
     assert!(output.status.success(), "{}", text(&output));
     assert_eq!(fs::read_to_string(&compose)?, archived);
     assert_eq!(tree(&machine.volume(FALKORDB))?, before);
     assert!(!machine.volume("installed_falkordb").exists());
+    Ok(())
+}
+
+#[test]
+fn an_installed_compose_file_must_be_a_small_regular_file() -> anyhow::Result<()> {
+    let machine = Machine::new()?;
+    let compose = machine.home.join("services/docker-compose.yml");
+    let valid = fs::read_to_string(&compose)?;
+    let other = machine.root.path().join("other.yml");
+    fs::write(&other, &valid)?;
+    for linked in [false, true] {
+        fs::remove_file(&compose)?;
+        if linked {
+            std::os::unix::fs::symlink(&other, &compose)?;
+        } else {
+            fs::write(&compose, format!("{valid}{}", "#\n".repeat(1 << 20)))?;
+        }
+        let (archive, output) = machine.pack()?;
+        let shown = text(&output);
+        assert_eq!(output.status.code(), Some(1), "linked {linked}: {shown}");
+        assert!(
+            shown.contains("docker-compose.yml"),
+            "linked {linked}: {shown}"
+        );
+        assert!(!archive.exists(), "linked {linked}");
+        assert!(!machine.docker().join("calls").exists(), "Docker was asked");
+    }
     Ok(())
 }
 
