@@ -109,7 +109,7 @@ impl StuckOwner {
         let pool = Arc::new(Pool::build(
             "postgresql://fixture@127.0.0.1:1/fixture",
             PoolSettings {
-                max_size: 1,
+                max_size: 2,
                 application_name: "gobby-gdaemon-comms-end-test".into(),
                 acquire_timeout: Duration::from_secs(1),
             },
