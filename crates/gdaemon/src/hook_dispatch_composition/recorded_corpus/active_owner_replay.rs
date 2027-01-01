@@ -1530,7 +1530,7 @@ impl RuleDriver for ObservedRulePass<'_> {
                         .push((event_type, outcome.response.decision));
                     ReplayStep::Pass(event_type)
                 }
-                Err(error) => ReplayStep::RuleError(event_type, *error),
+                Err(error) => ReplayStep::RuleError(event_type, error.clone()),
             };
             self.trace.lock().unwrap().push(step);
             result

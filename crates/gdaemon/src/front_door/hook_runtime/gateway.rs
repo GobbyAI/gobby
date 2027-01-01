@@ -346,7 +346,7 @@ impl GatewayPolicy {
         let response = match evaluated {
             Ok(outcome) => outcome.response,
             Err(error) => {
-                let outcome = self.failed(session_id, call, error).await;
+                let outcome = self.failed(session_id, call, &error).await;
                 if let Some(attempt) = ctx.failure_attempt.get() {
                     let _ = attempt.evaluation_error.set(error);
                 }
@@ -508,14 +508,14 @@ impl GatewayPolicy {
         &self,
         session_id: Uuid,
         call: &CanonicalCall,
-        error: DriverError,
+        error: &DriverError,
     ) -> PolicyOutcome {
         tracing::warn!(
             "Workflow evaluation failed for {}/{}: {error:?}",
             call.server,
             call.tool
         );
-        let reason = format!("Workflow evaluation failed: {error:?}");
+        let reason = format!("Workflow evaluation failed: {}", error.text());
         let tool = format!("{}:{}", call.server, call.tool);
         let row = BlockAuditRow {
             rule_name: "proxy-evaluation-failure",

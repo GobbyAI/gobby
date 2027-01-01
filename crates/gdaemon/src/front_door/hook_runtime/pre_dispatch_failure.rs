@@ -117,7 +117,7 @@ impl FailureAttempt {
 impl FailureKind {
     fn text(&self) -> String {
         match self {
-            Self::Evaluation(error) => format!("Workflow evaluation failed: {error:?}"),
+            Self::Evaluation(error) => format!("Workflow evaluation failed: {}", error.text()),
             Self::Elapsed => "policy evaluation unavailable".to_owned(),
         }
     }

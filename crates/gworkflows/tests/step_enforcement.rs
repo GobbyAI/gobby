@@ -188,7 +188,7 @@ impl RunTermination for Registry {
                 count,
                 locks,
             });
-            *self.ending.lock().expect("ending")
+            self.ending.lock().expect("ending").clone()
         })
     }
 }

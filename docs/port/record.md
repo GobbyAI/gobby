@@ -12638,3 +12638,16 @@ For distinct tasks, native `gobby tasks dep add --type` rejects unknown types wi
 - Outdated graph relations that Python left behind may stay at the cut (Q47, Josh, Dec 31, 2026: "Yes."). Normal rebuilds remove only some of them.
 - Follow-up step after the cut: clear the whole graph and rebuild it completely, after a fresh backup and on Josh's word.
 - Source only. It takes effect with the Memory cut.
+
+### #27778 A rule template the sandbox refuses ends the rule pass
+
+- When a rule template uses an unsafe attribute, the pass ends as in Python: a tool call is refused and never runs, through MCP, REST and the provider hooks. Before, native could keep the template's source text and run the tool. The hook answer names `SecurityError: <detail>`, the gateway answer the detail alone. Log lines hold the rule and the kind only.
+- A template that fails in any other way keeps its source text, as before. An expired deadline, an unreadable tool input and a refusal by the sandbox itself come before this check.
+- Uses that Python lets run stay allowed, such as printing the attribute, `default`, `is defined`, a truth test, `==`, `~`, `length` and `join`.
+- **Differences from Python:**
+  - Python decides while it renders, native by reading the template. Native therefore also refuses an unsafe use in a branch that is not rendered, and a template that fails for another reason and holds such a use.
+  - Every name with two underscores at both ends counts as unsafe, whether or not the value has it, except a key its mapping holds.
+  - A mutating method or a computed name is not refused when the type of the value or the name is unknown before the render, as behind a loop variable, a set or macro name without a known source, or a helper's result. Native answers the same undefined value as for a missing key there, so the template never reaches the real attribute. Python continues for a missing key too.
+  - A condition that is not known beforehand, a list, a filter's result and a helper's argument carry no unsafe value on. A name bound more than once carries one if any of its bindings does.
+  - The message names the containers `dict` and `list` instead of Python's read-only classes, and an owner that is not known beforehand `unknown`.
+  - An agent prompt that holds such a use is not delivered, and the hook is allowed, as in Python. When a session is activated late, Python also ends the activation there; native logs it and finishes the activation without the prompt.

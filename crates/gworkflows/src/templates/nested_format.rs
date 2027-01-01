@@ -8,9 +8,49 @@
 use minijinja::formatting::{FormatStyle, format};
 use minijinja::{Error, ErrorKind, Value};
 
+use super::sandbox::{refusal, unsafe_name};
+
 /// How many replacement fields are nested in the specs of `text`'s fields.
 pub(super) fn nested_fields(text: &str) -> usize {
     fields(text).map(|field| field.matches('{').count()).sum()
+}
+
+/// Jinja2's refusal of the first field of `text` that reads on from an unsafe attribute, as in
+/// `'{0.__class__.name}'`. A field that ends at the attribute formats as an undefined value.
+pub(super) fn refused_field(text: &str, args: &[Value]) -> Option<String> {
+    let mut numbering = Numbering::default();
+    for field in fields(text) {
+        let name = numbering.name(split_field(field).0).ok()?;
+        let name = name.split('!').next().unwrap_or_default();
+        let (argument, mut accessors) = name.split_at(name.find(['.', '[']).unwrap_or(name.len()));
+        let mut owner = match argument.parse::<usize>() {
+            Ok(index) => args.get(index).cloned(),
+            Err(_) => args.last().and_then(|named| named.get_attr(argument).ok()),
+        };
+        while let Some(rest) = accessors.strip_prefix(['.', '[']) {
+            let item = accessors.starts_with('[');
+            let end = rest
+                .find(if item { &[']'][..] } else { &['.', '['][..] })
+                .unwrap_or(rest.len());
+            let (step, tail) = rest.split_at(end);
+            accessors = if item {
+                tail.strip_prefix(']').unwrap_or_default()
+            } else {
+                tail
+            };
+            if unsafe_name(owner.as_ref(), step, item) {
+                if accessors.is_empty() {
+                    break;
+                }
+                return Some(refusal(owner.as_ref(), step));
+            }
+            owner = owner.and_then(|owner| match step.parse::<usize>() {
+                Ok(index) if item => owner.get_item_by_index(index).ok(),
+                _ => owner.get_attr(step).ok(),
+            });
+        }
+    }
+    None
 }
 
 /// `text` with every nested field in a spec replaced by its value's text and every automatic

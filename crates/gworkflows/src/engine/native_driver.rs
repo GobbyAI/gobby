@@ -963,6 +963,7 @@ fn pass_error(error: PassError) -> DriverError {
         PassError::DefinitionsUnavailable => DriverError::DefinitionsUnavailable,
         PassError::DeadlineExceeded => DriverError::DeadlineExceeded,
         PassError::InputUnavailable => DriverError::InputUnavailable,
+        PassError::TemplateRefused(refusal) => DriverError::TemplateRefused(refusal),
     }
 }
 

@@ -103,7 +103,15 @@ pub(super) async fn failed_pass(
             if timed_out {
                 NO_ANSWER.to_owned()
             } else {
-                format!("Workflow evaluation failed; blocking tool call for safety: {error:?}")
+                // Python names the error's type here alone (rule_evaluator.py:192-201).
+                let kind = match &error {
+                    DriverError::TemplateRefused(_) => "SecurityError: ",
+                    _ => "",
+                };
+                format!(
+                    "Workflow evaluation failed; blocking tool call for safety: {kind}{}",
+                    error.text()
+                )
             },
         )
     } else {
@@ -117,7 +125,12 @@ pub(super) async fn failed_pass(
         hook = ?kind,
         %tool,
         rule = rule_name,
-        "refusing the tool: {reason}"
+        "refusing the tool: {}",
+        // A refused template is logged by its kind alone.
+        match &error {
+            DriverError::TemplateRefused(_) => "SecurityError",
+            _ => reason.as_str(),
+        }
     );
     if let Some(session_id) = session_id {
         let row = BlockAuditRow {

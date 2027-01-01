@@ -178,26 +178,57 @@ fn format_output(
         .map_err(|_| Error::new(ErrorKind::WriteFailure, "could not write output"))
 }
 
+/// Every dunder name is a real attribute of Python's builtins, which the sandbox treats as
+/// private.
+fn private(name: &str) -> bool {
+    name.len() > 4 && name.starts_with("__") && name.ends_with("__")
+}
+
+fn mutates(owner: &Value, name: &str) -> bool {
+    match owner.kind() {
+        ValueKind::Seq => LIST_MUTATORS.contains(&name),
+        ValueKind::Map => DICT_MUTATORS.contains(&name),
+        _ => false,
+    }
+}
+
+/// Whether Python answers `name` of `owner` with its unsafe undefined value. A subscript
+/// (`item`) reads a mapping's key first; an attribute finds a method before a key. An unknown
+/// owner can only be judged by a private name.
+pub(super) fn unsafe_name(owner: Option<&Value>, name: &str, item: bool) -> bool {
+    let key = owner.is_some_and(|owner| {
+        owner.kind() == ValueKind::Map
+            && owner
+                .get_attr(name)
+                .is_ok_and(|value| !value.is_undefined())
+    });
+    (private(name) && !key) || (owner.is_some_and(|owner| mutates(owner, name)) && !(item && key))
+}
+
+/// Jinja2's text for an unsafe attribute.
+pub(super) fn refusal(owner: Option<&Value>, name: &str) -> String {
+    format!(
+        "access to attribute {} of {} object is unsafe.",
+        pystr::repr(name),
+        pystr::repr(owner.map_or("unknown", py_type_name))
+    )
+}
+
 pub(super) fn sandboxed_method(
     state: &mut State,
     value: &Value,
     name: &str,
     args: &[Value],
 ) -> Result<Value, Error> {
-    let mutator = match value.kind() {
-        ValueKind::Seq => LIST_MUTATORS.contains(&name),
-        ValueKind::Map => DICT_MUTATORS.contains(&name),
-        _ => false,
-    };
-    // Every dunder name is a real attribute of Python's builtins, which the
-    // sandbox treats as private.
-    let private = name.len() > 4 && name.starts_with("__") && name.ends_with("__");
-    if mutator || private {
-        return Err(security(format!(
-            "access to attribute {} of {} object is unsafe.",
-            pystr::repr(name),
-            pystr::repr(py_type_name(value))
-        )));
+    if private(name) || mutates(value, name) {
+        return Err(security(refusal(Some(value), name)));
+    }
+    if name == "format"
+        && state.undefined_behavior() == UndefinedBehavior::Lenient
+        && let Some(text) = value.as_str()
+        && let Some(detail) = nested_format::refused_field(text, args)
+    {
+        return Err(security(detail));
     }
     // Jinja's StrictUndefined raises its undefined error on any attribute, methods included.
     if value.is_undefined() && state.undefined_behavior() == UndefinedBehavior::Strict {

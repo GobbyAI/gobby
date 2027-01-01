@@ -11,7 +11,7 @@ use minijinja::syntax::SyntaxConfig;
 use super::sandbox::{self, py_type_name};
 use super::{CompileError, LiteralPattern, RegexFilter, RenderError, TemplateMode};
 
-fn parse_source(source: &str) -> Result<Stmt<'_>, CompileError> {
+pub(super) fn parse_source(source: &str) -> Result<Stmt<'_>, CompileError> {
     parse(source, "<template>", SyntaxConfig::default())
         .map_err(|error| CompileError::Syntax(error.to_string()))
 }
@@ -21,7 +21,7 @@ fn offsets(span: Span) -> Range<usize> {
 }
 
 /// Visit every expression in source order, parents before children.
-fn walk_stmt<'a>(stmt: &'a Stmt<'a>, visit: &mut impl FnMut(&'a Expr<'a>)) {
+pub(super) fn walk_stmt<'a>(stmt: &'a Stmt<'a>, visit: &mut impl FnMut(&'a Expr<'a>)) {
     match stmt {
         Stmt::Template(node) => walk_body(&node.children, visit),
         Stmt::EmitExpr(node) => walk_expr(&node.expr, visit),
@@ -119,7 +119,7 @@ fn walk_args<'a>(args: &'a [CallArg<'a>], visit: &mut impl FnMut(&'a Expr<'a>)) 
     }
 }
 
-fn walk_expr<'a>(expr: &'a Expr<'a>, visit: &mut impl FnMut(&'a Expr<'a>)) {
+pub(super) fn walk_expr<'a>(expr: &'a Expr<'a>, visit: &mut impl FnMut(&'a Expr<'a>)) {
     visit(expr);
     match expr {
         Expr::Var(_) | Expr::Const(_) => {}
@@ -268,8 +268,20 @@ pub(super) fn call_names(source: &str) -> Result<CallNames, CompileError> {
             push_callee(&call.expr, &mut calls);
         }
     });
-    let mut stack = vec![&root];
+    each_stmt(&root, &mut |stmt| match stmt {
+        Stmt::Macro(node) => macros.push(node.name.to_owned()),
+        Stmt::CallBlock(node) => push_callee(&node.call.expr, &mut calls),
+        Stmt::Do(node) => push_callee(&node.call.expr, &mut calls),
+        _ => {}
+    });
+    Ok(CallNames { calls, macros })
+}
+
+/// Visit every statement, parents before children, in no particular order otherwise.
+pub(super) fn each_stmt<'a>(root: &'a Stmt<'a>, visit: &mut impl FnMut(&'a Stmt<'a>)) {
+    let mut stack = vec![root];
     while let Some(stmt) = stack.pop() {
+        visit(stmt);
         let bodies: [&[Stmt<'_>]; 2] = match stmt {
             Stmt::Template(node) => [&node.children, &[]],
             Stmt::ForLoop(node) => [&node.body, &node.else_body],
@@ -279,23 +291,12 @@ pub(super) fn call_names(source: &str) -> Result<CallNames, CompileError> {
             Stmt::AutoEscape(node) => [&node.body, &[]],
             Stmt::FilterBlock(node) => [&node.body, &[]],
             Stmt::Block(node) => [&node.body, &[]],
-            Stmt::Macro(node) => {
-                macros.push(node.name.to_owned());
-                [&node.body, &[]]
-            }
-            Stmt::CallBlock(node) => {
-                push_callee(&node.call.expr, &mut calls);
-                [&node.macro_decl.body, &[]]
-            }
-            Stmt::Do(node) => {
-                push_callee(&node.call.expr, &mut calls);
-                [&[], &[]]
-            }
+            Stmt::Macro(node) => [&node.body, &[]],
+            Stmt::CallBlock(node) => [&node.macro_decl.body, &[]],
             _ => [&[], &[]],
         };
         stack.extend(bodies.into_iter().flatten());
     }
-    Ok(CallNames { calls, macros })
 }
 
 /// String-literal patterns of the workflow regex filters, ordered by position.

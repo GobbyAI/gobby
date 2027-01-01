@@ -149,6 +149,9 @@ fn rule_mode_allows_an_unsafe_attribute_only_where_python_does() {
         "pattern": "{0.__class__.name}",
         "items": ["a", "b"],
         "fields": {"update": "own", "remove": "own"},
+        "names": ["__class__"],
+        "rows": [{"remove": "own"}],
+        "none": [],
     });
     let context = context.as_object().unwrap();
     for (source, expected) in [
@@ -164,6 +167,30 @@ fn rule_mode_allows_an_unsafe_attribute_only_where_python_does() {
         ("{{ fields.remove | upper }}", "OWN"),
         ("{{ text | replace('__class__', 'x') }}", "synthetic"),
         ("{{ absent.append | int }}", "{{ absent.append | int }}"),
+        ("{% for x in text.__class__ %}y{% endfor %}end", "end"),
+        ("{{ text.__class__ | length }}", "0"),
+        ("{{ text.__class__ | list }}", "[]"),
+        ("{{ text.__class__ | join }}", ""),
+        ("{{ text.__class__ | string }}", ""),
+        ("{{ text.__class__ | upper }}", ""),
+        ("{{ text.__class__ | lower }}", ""),
+        ("{{ text.__class__ | trim }}", ""),
+        ("{{ text.__class__ | replace('a', 'b') }}", ""),
+        ("{{ 1 in text.__class__ }}", "False"),
+        ("{% set kept = text.__class__ %}{{ kept }}", ""),
+        ("{% set kept = text.__class__ or 1 %}{{ kept | int }}", "1"),
+        ("{{ (text.__class__ if 0 else 2) | int }}", "2"),
+        ("{{ none | sum(attribute='__class__') }}", "0"),
+        (
+            "{% for row in rows %}{{ row.remove | upper }}{% endfor %}",
+            "OWN",
+        ),
+        // A difference: Python refuses this name, which is not known before the render. The
+        // value is undefined, as for a missing key, so no attribute is read.
+        (
+            "{% for name in names %}{{ text[name] | int }}{% endfor %}",
+            "0",
+        ),
     ] {
         assert_eq!(
             renderer.render(Mode::Rule, source, context).as_deref(),
@@ -213,6 +240,16 @@ fn rule_mode_allows_an_unsafe_attribute_only_where_python_does() {
         ("{% set f = items.append %}{{ f(1) }}", "append", "list"),
         ("{{ fields.update | int }}", "update", "dict"),
         ("{{ fields['clear'] | int }}", "clear", "dict"),
+        (
+            "{% set key = name %}{{ text[key] | int }}",
+            "__class__",
+            "str",
+        ),
+        (
+            "{% macro show(a) %}{{ a.append | int }}{% endmacro %}{{ show(items) }}",
+            "append",
+            "list",
+        ),
     ] {
         let rendered = renderer.render(Mode::Rule, source, context);
         let expected = Err(RenderError::Security(format!(
