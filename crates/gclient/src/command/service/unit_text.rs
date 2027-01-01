@@ -181,14 +181,10 @@ impl UnitHome {
             return Err(invalid_value());
         }
         if resolve(&configured)? != resolve(&paths.gobby_home)? {
-            return Err(if configured.is_absolute() {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "the Gobby service belongs to another Gobby home",
-                )
-            } else {
-                invalid_value()
-            });
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the Gobby service belongs to another Gobby home",
+            ));
         }
         let Some(nonce) = self.nonce_file else {
             return Ok(configured.join("gobby.pid"));

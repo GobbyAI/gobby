@@ -209,17 +209,15 @@ fn a_loaded_unit_without_its_file_refuses_without_mutation() -> anyhow::Result<(
 fn a_relative_unit_home_or_a_foreign_nonce_is_an_invalid_value() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let paths = paths(home.path());
+    let relative = UnitHome::default().assignment("GOBBY_HOME", "another/home".to_owned());
     let own = paths.gobby_home.to_string_lossy().into_owned();
-    for (gobby_home, nonce) in [
-        ("another/home", None),
-        (own.as_str(), Some("/another/home/gobby.pid.service-nonce")),
-    ] {
-        let mut unit = UnitHome::default();
-        unit.assignment("GOBBY_HOME", gobby_home.to_owned())?;
-        if let Some(nonce) = nonce {
-            unit.assignment(SERVICE_NONCE_ENV, nonce.to_owned())?;
-        }
-        let error = unit.pid_file(&paths).unwrap_err();
+    let mut unit = UnitHome::default();
+    unit.assignment("GOBBY_HOME", own)?;
+    unit.assignment(
+        SERVICE_NONCE_ENV,
+        "/another/home/gobby.pid.service-nonce".to_owned(),
+    )?;
+    for error in [relative.unwrap_err(), unit.pid_file(&paths).unwrap_err()] {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(
             error.to_string(),
