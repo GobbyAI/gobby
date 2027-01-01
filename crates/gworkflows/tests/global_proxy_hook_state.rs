@@ -133,6 +133,10 @@ fn missing_global_proxy_handler_is_distinct_from_disabled() {
 #[test]
 fn a_failed_matching_rule_edit_rolls_back_the_group() {
     let database = migrated_database().expect("disposable migrated database");
+    assert!(
+        database.name().is_some(),
+        "fault injection requires an owned test database"
+    );
     let pool = fixture_pool(database.url());
     fixture_runtime().block_on(async {
         seed(&pool)
@@ -144,8 +148,15 @@ fn a_failed_matching_rule_edit_rolls_back_the_group() {
                 .unwrap()
         );
         pool.transaction(None, async |txn| {
+            // Use the fixture's login role only for DDL in this transaction.
+            txn.execute("SET LOCAL ROLE NONE", &[]).await?;
             txn.execute("CREATE SEQUENCE fixture_first_proxy_update", &[])
                 .await?;
+            txn.execute(
+                "GRANT USAGE, SELECT ON SEQUENCE fixture_first_proxy_update TO gobby_daemon_runtime",
+                &[],
+            )
+            .await?;
             txn.execute(
                 "CREATE FUNCTION observe_first_fixture_update() RETURNS trigger LANGUAGE plpgsql \
                  AS $$ BEGIN PERFORM nextval('fixture_first_proxy_update'); RETURN NEW; END; $$",
