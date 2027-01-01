@@ -3,7 +3,6 @@
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::num::NonZeroU64;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use gix_lock::{File as RefLock, acquire::Fail};
