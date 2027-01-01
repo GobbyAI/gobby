@@ -76,7 +76,7 @@ async fn checkout_accepts_a_body_above_axum_default_and_at_the_node_cap() {
 
 #[tokio::test]
 async fn wrong_integer_version_precedes_model_validation() {
-    for version in ["0", "-1", "5", "7", "18446744073709551616"] {
+    for version in ["0", "-1", "6", "8", "18446744073709551616"] {
         let raw = format!(r#"{{"v":{version},"unknown":null}}"#);
         assert_eq!(
             read_report(Body::from(raw.clone()), CAP).await.unwrap_err(),
@@ -88,7 +88,7 @@ async fn wrong_integer_version_precedes_model_validation() {
         );
     }
     assert_eq!(
-        read_report(Body::from(r#"{"v":6,"v":7}"#), CAP)
+        read_report(Body::from(r#"{"v":7,"v":8}"#), CAP)
             .await
             .unwrap_err(),
         UNSUPPORTED
@@ -102,9 +102,9 @@ async fn malformed_and_noninteger_versions_are_invalid_bodies() {
         "[]",
         "{}",
         r#"{"v":false}"#,
-        r#"{"v":"6"}"#,
-        r#"{"v":6.0}"#,
-        r#"{"v":6,"unknown":null}"#,
+        r#"{"v":"7"}"#,
+        r#"{"v":7.0}"#,
+        r#"{"v":7,"unknown":null}"#,
     ] {
         assert_eq!(
             read_report(Body::from(raw), CAP).await.unwrap_err(),

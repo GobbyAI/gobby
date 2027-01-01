@@ -177,6 +177,13 @@ impl CommandReceiver {
                 CommandFrame::SkillsLocal(frame) => Ok(frame.request_id),
                 CommandFrame::SkillsCancel(frame) => Ok(frame.request_id),
                 CommandFrame::WorkspaceBind(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptRead(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptWindow(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptSearch(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptStatus(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptRestore(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptCompactBoundary(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptProcess(frame) => Ok(frame.request_id),
             };
             let Ok(id) = id else {
                 continue;

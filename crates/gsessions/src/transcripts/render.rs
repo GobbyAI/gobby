@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::parser::CliFormat;
@@ -10,7 +10,8 @@ use super::render_blocks::{
     ContentKey, block, classify_role, content_key, pair_result, process_block, skip_render,
 };
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RenderedBlock {
     #[serde(rename = "type")]
     pub kind: String,
@@ -24,7 +25,8 @@ pub struct RenderedBlock {
     pub block_type: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RenderedMessage {
     pub id: String,
     pub role: String,

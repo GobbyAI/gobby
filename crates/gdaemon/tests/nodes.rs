@@ -1409,7 +1409,7 @@ async fn malformed_node_reply_warning_omits_the_rejected_value() -> Result<()> {
 
         let malformed = serde_json::json!({
             "type": "reply",
-            "v": 6,
+            "v": 7,
             "request_id": "fixture-request",
             "ok": false,
             "error": {"code": "fixture", "message": "fixture", "stage": MARKER},

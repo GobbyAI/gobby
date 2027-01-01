@@ -11,7 +11,7 @@ use super::*;
 const ROOT: &str = "/srv/fixture";
 const NESTED_CWD: &str = "/srv/fixture/src";
 const FILE: &str = "/srv/fixture/src/lib.rs";
-const CHECKOUT_WIRE_VERSION: u64 = 6;
+const CHECKOUT_WIRE_VERSION: u64 = 7;
 
 fn sender(hub: &ChannelHub) -> AgentEffects {
     AgentEffects::new(
@@ -262,7 +262,7 @@ async fn checkout_read_effect_refuses_a_previous_version_reply() -> Result<()> {
         let (read, frame) = pending_git(&hub, db, &mut peer, 2_000).await?;
         let result = git_result(ROOT);
         let old = json!({
-            "type": "reply", "v": 5, "request_id": frame["request_id"],
+            "type": "reply", "v": CHECKOUT_WIRE_VERSION - 1, "request_id": frame["request_id"],
             "ok": true, "result": result,
         });
         peer.send(Message::Text(old.to_string().into())).await?;

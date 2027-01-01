@@ -250,7 +250,7 @@ fn invalid_mismatch(message: &serde_json::Value, expect: &str) -> Option<String>
 #[test]
 fn workspace_bind_round_trips() {
     let messages = read_corpus_list("workspace_bind.json", "messages");
-    assert_eq!(CONTRACT_VERSION, 6);
+    assert_eq!(CONTRACT_VERSION, 7);
     assert_eq!(messages.len(), 8);
     let mismatches: Vec<_> = messages.iter().filter_map(round_trip_mismatch).collect();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
