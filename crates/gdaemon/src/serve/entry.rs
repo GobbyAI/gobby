@@ -407,9 +407,10 @@ mod tests {
         assert!(!memory_native || hooks_native);
     }
 
-    /// The Tasks family handles explicit close and proxies assignment-dependent claim.
+    /// The Tasks family handles explicit close. It takes claim only once its start has bound
+    /// the assignment notifier, so a family that has not started leaves claim to the proxy.
     #[test]
-    fn production_tasks_claims_close_and_leaves_assigned_claim_to_proxy() {
+    fn production_tasks_claims_close_and_leaves_claim_to_proxy_before_start() {
         use axum::http::{Method, Request};
 
         let tasks = activation_plan(FAMILIES, &BTreeMap::new())
