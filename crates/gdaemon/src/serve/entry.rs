@@ -23,7 +23,8 @@ use crate::startup::StartForm;
 use crate::startup::readiness::ReadinessProbes;
 
 #[cfg(any(unix, windows))]
-pub(super) const TASK_WRITE_TOOLS: [(&str, &str); 25] = [
+pub(super) const TASK_WRITE_TOOLS: [(&str, &str); 27] = [
+    ("gobby-tasks", "add_dependency"),
     ("gobby-tasks", "add_label"),
     ("gobby-tasks", "backup_tasks"),
     ("gobby-tasks", "claim_task"),
@@ -35,6 +36,7 @@ pub(super) const TASK_WRITE_TOOLS: [(&str, &str); 25] = [
     ("gobby-tasks", "hand_off_task_claim"),
     ("gobby-tasks", "link_task_to_session"),
     ("gobby-tasks", "release_task_claim"),
+    ("gobby-tasks", "remove_dependency"),
     ("gobby-tasks", "remove_label"),
     ("gobby-tasks", "reopen_task"),
     ("gobby-tasks", "update_observed_files"),
@@ -64,12 +66,11 @@ pub(super) const CLOSE_AND_LANDING_TOOLS: [(&str, &str); 9] = [
     ("gobby-tasks-ops", "land_commit"),
 ];
 
-/// The individually reviewed MCP tools selected by production serve.
+/// The individually reviewed Tasks MCP tools selected by production serve.
 #[cfg(any(unix, windows))]
 static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<Vec<ToolKey>> =
     std::sync::LazyLock::new(|| {
         [
-            ("gobby-agents", "evaluate_spawn"),
             ("gobby-hub", "list_cross_project_tasks"),
             ("gobby-tasks-ops", "find_file_overlaps"),
             ("gobby-tasks-ops", "get_affected_files"),
@@ -85,7 +86,6 @@ static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<Vec<ToolKey>> =
             ("gobby-tasks", "list_tasks"),
             ("gobby-tasks", "search_tasks"),
             ("gobby-tasks", "suggest_next_task"),
-            ("gobby-workflows", "evaluate_agent"),
         ]
         .into_iter()
         .chain(TASK_WRITE_TOOLS)
@@ -336,6 +336,7 @@ mod tests {
             (
                 "gobby-tasks",
                 &[
+                    "add_dependency",
                     "add_label",
                     "auto_link_commits",
                     "backup_tasks",
@@ -352,6 +353,7 @@ mod tests {
                     "list_attestations",
                     "record_attestation",
                     "release_task_claim",
+                    "remove_dependency",
                     "remove_label",
                     "reopen_task",
                     "repair_closed_candidate",

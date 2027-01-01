@@ -697,6 +697,7 @@ fn binding_with_summary_model<D: RuleDriver + 'static>(
             driver,
             tools: Arc::new(parts.tools.clone()),
             activation,
+            composer: None,
         });
     }
     if let Some(port) = parts.codex {

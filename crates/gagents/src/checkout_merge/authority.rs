@@ -13,7 +13,8 @@ use gobby_source::checkout_guard::CheckoutAuthority;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
-use super::{Kind, Located, Principal, checkout_root, locate};
+use super::{Kind, Located, Principal, checkout_root};
+use crate::checkout_sync::locate;
 
 type RepositoryLocks = HashMap<PathBuf, Weak<AsyncMutex<()>>>;
 static REPOSITORY_LOCKS: LazyLock<Mutex<RepositoryLocks>> = LazyLock::new(Mutex::default);

@@ -158,6 +158,7 @@ impl Harness {
                 driver: Arc::clone(&passes.hook.driver),
                 tools: Arc::clone(&passes.hook.tools),
                 activation: Arc::clone(&passes.hook.activation),
+                composer: passes.hook.composer.clone(),
             },
         )?);
         Ok(Self {

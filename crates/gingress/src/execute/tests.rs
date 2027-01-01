@@ -15,6 +15,56 @@ use crate::adapter_execution::{HTTP_HOOK_TIMING, HookTiming};
 const BOUND: Duration = Duration::from_secs(5);
 const MACHINE: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 
+#[tokio::test(start_paused = true)]
+async fn admission_cutoff_identifies_the_current_holder_and_its_age() {
+    let admission = Arc::new(Admission::default());
+    let start = Instant::now();
+    let first = admission
+        .acquire_for("same", BOUND, start + BOUND, "native_mcp_policy")
+        .await
+        .expect("initial holder");
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let cutoff = Instant::now() + Duration::from_millis(150);
+    let Err(report) = admission
+        .acquire_for("same", BOUND, cutoff, "post_tool_use")
+        .await
+    else {
+        panic!("the waiting operation must hit its admission cutoff");
+    };
+
+    drop(first);
+    let now = Instant::now();
+    let Err(idle_report) = admission
+        .acquire_for("same", BOUND, now, "post_tool_use")
+        .await
+    else {
+        panic!("the expired request must not acquire an idle slot");
+    };
+    assert_eq!(idle_report.holder_operation_and_age(), None);
+
+    let successor = admission
+        .acquire_for("same", BOUND, Instant::now() + BOUND, "owed_replay")
+        .await
+        .expect("successor holder");
+    let cutoff = Instant::now() + Duration::from_millis(25);
+    let Err(successor_report) = admission
+        .acquire_for("same", BOUND, cutoff, "post_tool_use")
+        .await
+    else {
+        panic!("the waiting operation must time out behind the successor");
+    };
+    assert_eq!(
+        successor_report.holder_operation_and_age(),
+        Some(("owed_replay", 25)),
+    );
+    assert_eq!(
+        report.holder_operation_and_age(),
+        Some(("native_mcp_policy", 350)),
+    );
+    drop(successor);
+}
+
 #[tokio::test]
 async fn hook_worker_timing_is_scoped_to_the_delivery() {
     let admission_started_at = Instant::now().into_std();

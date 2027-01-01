@@ -153,6 +153,9 @@ impl Fixture {
         .with_machine(Some(self.machine.to_string()));
         parts.extensions.insert(tools);
         parts.extensions.insert(NativeToolsSlot::default());
+        parts
+            .extensions
+            .insert(gobby_pipelines::mcp::executions::RunControlSlot::default());
         parts.extensions.insert(GatewaySlot::default());
         parts.extensions.insert(self.broker.clone());
         parts.extensions.insert(lifecycle);

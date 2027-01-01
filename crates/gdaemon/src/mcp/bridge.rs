@@ -59,7 +59,7 @@ impl RouteFamily<FrontDoorState> for BridgeFamily {
     }
 
     fn default_backend(&self) -> RouteBackend {
-        RouteBackend::Native
+        RouteBackend::Proxy
     }
 
     fn router(&self) -> Router<FrontDoorState> {

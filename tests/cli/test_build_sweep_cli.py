@@ -314,6 +314,11 @@ def test_apply_removes_real_cargo_profile_without_following_links(
     target.parent.mkdir(parents=True)
     source = tmp_path / "crate"
     (source / "src").mkdir(parents=True)
+    # Use the checkout's Cargo layout even when CI defaults to a newer toolchain.
+    shutil.copyfile(
+        Path(__file__).resolve().parents[2] / "rust-toolchain.toml",
+        source / "rust-toolchain.toml",
+    )
     (source / "Cargo.toml").write_text(
         '[package]\nname = "sweep-fixture"\nversion = "0.1.0"\nedition = "2021"\n'
     )

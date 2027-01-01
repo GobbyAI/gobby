@@ -46,7 +46,7 @@ impl ToolFamily for Candidate {
             &self.pool,
             "update_observed_files",
             "Annotate a task's affected files from its linked commits. Runs git diff-tree on each commit to discover actually-changed files and stores them as 'observed' annotations for conflict detection.",
-            "Annotate a task's affected files from its linked commits.",
+            "Annotate a task's affected files from its linked commits. Requires: task_id",
             move |pool, context, arguments| {
                 update(
                     pool,

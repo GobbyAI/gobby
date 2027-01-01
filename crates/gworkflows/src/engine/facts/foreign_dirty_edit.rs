@@ -1,5 +1,8 @@
 //! Dirty edit ownership. The lifecycle binds this fact once the required reads are served.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gobby_core::shell_credit::ShellCredit;
 use serde_json::{Map, Value};
 
 use super::FactReads;
@@ -73,6 +76,7 @@ async fn inspect_dirty_edits(
     let mut conflicts = Vec::new();
     let mut unowned = Paths::new();
     let mut overlapped = Paths::new();
+    let mut credit_pending = false;
     for (root, paths) in checkouts {
         let paths = reads.git_backed_targets(&root, &paths).await?;
         if paths.is_empty() {
@@ -193,11 +197,44 @@ async fn inspect_dirty_edits(
                 }
             } else if !has_owner && !claimed.paths.iter().any(|carrier| covers(carrier, &path)) {
                 unowned.insert(path);
+                credit_pending |= canonical_root.as_deref().is_some_and(|canonical| {
+                    earlier_call_is_unsettled(variables, canonical, input.execution_id)
+                });
             }
         }
     }
 
-    Ok(format_dirty_edit_reason(conflicts, unowned, overlapped))
+    Ok(format_dirty_edit_reason(
+        conflicts,
+        unowned,
+        overlapped,
+        credit_pending,
+    ))
+}
+
+/// Whether another call of this session in the checkout may still credit its files. Without the id
+/// of the current call its own entries cannot be told apart, so the answer is no.
+fn earlier_call_is_unsettled(
+    variables: &Map<String, Value>,
+    root: &str,
+    execution_id: Option<&str>,
+) -> bool {
+    let (Some(own), Some(calls), Ok(now)) = (
+        execution_id,
+        variables
+            .get("worktree_shell_calls")
+            .and_then(Value::as_object),
+        SystemTime::now().duration_since(UNIX_EPOCH),
+    ) else {
+        return false;
+    };
+    let own_edit = format!("edit:{own}:{root}");
+    calls.iter().any(|(id, call)| {
+        *id != own
+            && *id != own_edit
+            && call.get("root").and_then(Value::as_str) == Some(root)
+            && ShellCredit::may_follow(call, now.as_secs_f64())
+    })
 }
 
 fn write_paths(data: &Map<String, Value>) -> Vec<&str> {
@@ -251,6 +288,7 @@ fn format_dirty_edit_reason(
     mut conflicts: Vec<ForeignPathOwner>,
     unowned: Paths,
     overlapped: Paths,
+    credit_pending: bool,
 ) -> String {
     if conflicts.is_empty() && unowned.is_empty() && overlapped.is_empty() {
         return String::new();
@@ -279,6 +317,9 @@ fn format_dirty_edit_reason(
     lines.extend(overlapped.iter().map(|path| format!("- {path} — overlapped with another session's Bash call in this worktree; it stays foreign while that call is in flight")));
     if !conflicts.is_empty() {
         lines.push("Ask each owner with `gobby-agents:send_message` to commit its work.".into());
+    }
+    if credit_pending {
+        lines.push("An earlier call from this session is still unsettled in this checkout. Edit credit may be pending. Retry once after that call settles. If the edit is still blocked, report the path.".into());
     }
     if !unowned.is_empty() {
         lines.push("Unowned paths may come from an opaque write, such as an interpreter script run outside a task worktree. Do not revert or approve them: send to your report target the path and the command that wrote it.".into());

@@ -7,10 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use gobby_agents::effects::{
-    CheckoutRead, CheckoutReadReply, CheckoutStatus, CheckoutStatusRequest, EffectFailure,
-    InspectedCheckout, LocalCheckoutInspection, LocalRemovalSurface, LocalRemoveOutcome,
-    LocalWorkspaceRemove, MachineEffects, MergeOutcome, RemoveOutcome, WorkspaceMerge,
-    WorkspaceMode, WorkspaceRemove,
+    CheckoutRead, CheckoutReadReply, EffectFailure, InspectedCheckout, LocalCheckoutInspection,
+    LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects, MergeOutcome,
+    RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
 };
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -2067,14 +2066,6 @@ impl MachineEffects for RemoteRemovals {
 
     fn local_checkout_removal_guard(&self, _path: PathBuf) -> BoxFut<'_, Option<Box<dyn Send>>> {
         Box::pin(async { Some(Box::new(()) as Box<dyn Send>) })
-    }
-
-    fn checkout_status(
-        &self,
-        _machine: Uuid,
-        _request: CheckoutStatusRequest,
-    ) -> BoxFut<'_, Result<CheckoutStatus, EffectFailure>> {
-        panic!("the owning node checks work before its guarded removal");
     }
 
     fn checkout_read(

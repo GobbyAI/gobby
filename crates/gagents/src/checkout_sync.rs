@@ -115,19 +115,36 @@ pub(crate) async fn locate(
     local: Uuid,
     reference: &str,
 ) -> Result<Result<Checkout, Value>, DomainError> {
+    let row = locate_row(pool, kind, project, caller, local, reference, false).await?;
+    Ok(row.and_then(|row| checkout(kind, &row, local)))
+}
+
+pub(crate) async fn locate_row(
+    pool: &Pool,
+    kind: Kind,
+    project: Uuid,
+    caller: &Principal,
+    local: Uuid,
+    reference: &str,
+    allow_remote: bool,
+) -> Result<Result<tokio_postgres::Row, Value>, DomainError> {
     let Ok((owner, confined)) = caller_owner(caller, project) else {
         return Ok(Err(route_refusal("machine_not_owned")));
     };
     let conn = pool.get().await.map_err(DomainError::internal)?;
-    let Some(machine) = conn
+    let local_refusal = match conn
         .query_opt("SELECT owner_user_id FROM machines WHERE id=$1", &[&local])
         .await
         .map_err(DomainError::internal)?
-    else {
-        return Ok(Err(route_refusal("machine_not_found")));
+    {
+        None => Some(route_refusal("machine_not_found")),
+        Some(row) if owner.is_some() && row.get::<_, Option<Uuid>>(0) != owner => {
+            Some(route_refusal("machine_not_owned"))
+        }
+        Some(_) => None,
     };
-    if owner.is_some() && machine.get::<_, Option<Uuid>>(0) != owner {
-        return Ok(Err(route_refusal("machine_not_owned")));
+    if !allow_remote && let Some(refusal) = local_refusal {
+        return Ok(Err(refusal));
     }
     let reference = match kind {
         Kind::Worktree => reference.trim(),
@@ -149,15 +166,16 @@ pub(crate) async fn locate(
         Kind::Clone => failure(format!("Clone not found: {reference}")),
     };
     if exact.is_none() && prefix.is_none() {
-        return Ok(Err(missing()));
+        return Ok(Err(local_refusal.unwrap_or_else(missing)));
     }
     let (table, path_column) = table(kind);
     let scope = confined.then_some(project);
     let rows = conn
         .query(
             &format!(
-                "SELECT w.id, w.machine_id, w.branch_name, w.{path_column}, w.base_branch,
-                      m.owner_user_id, w.status, w.xmin::text AS checkout_version
+                "SELECT w.id, w.machine_id, w.branch_name, w.{path_column} AS checkout_path,
+                      w.base_branch, m.owner_user_id, w.status, w.xmin::text AS checkout_version,
+                      w.project_id
                       FROM {table} w JOIN machines m ON m.id=w.machine_id
                       WHERE ($3::uuid IS NULL OR w.project_id=$3)
                       AND (w.id=$1 OR starts_with(w.id::text,$2)) ORDER BY w.id LIMIT 2"
@@ -166,29 +184,36 @@ pub(crate) async fn locate(
         )
         .await
         .map_err(DomainError::internal)?;
-    let row = match rows.as_slice() {
-        [row] => row,
-        [] => return Ok(Err(missing())),
-        [first, second, ..] => {
-            if first.get::<_, Uuid>(1) != local || second.get::<_, Uuid>(1) != local {
-                return Ok(Err(json!({
-                    "success": false,
-                    "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
-                    "error_code": "ambiguous_reference",
-                    "stage": "none",
-                })));
-            }
-            let first: Uuid = first.get(0);
-            let second: Uuid = second.get(0);
-            return Ok(Err(failure(format!(
-                "Ambiguous worktree reference '{reference}' matches: {first}, {second}. Pass the full worktree UUID to disambiguate."
-            ))));
-        }
+    // A unique remote merge is authorized by the owner of that row's machine. The hub
+    // ownership gate still applies to local calls and to references with no unique owner.
+    if let Some(refusal) = local_refusal
+        && (rows.len() != 1 || rows[0].get::<_, Uuid>("machine_id") == local)
+    {
+        return Ok(Err(refusal));
+    }
+    let mut rows = rows.into_iter();
+    let Some(row) = rows.next() else {
+        return Ok(Err(missing()));
     };
+    if let Some(second) = rows.next() {
+        if row.get::<_, Uuid>(1) != local || second.get::<_, Uuid>(1) != local {
+            return Ok(Err(json!({
+                "success": false,
+                "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
+                "error_code": "ambiguous_reference",
+                "stage": "none",
+            })));
+        }
+        let first: Uuid = row.get(0);
+        let second: Uuid = second.get(0);
+        return Ok(Err(failure(format!(
+            "Ambiguous worktree reference '{reference}' matches: {first}, {second}. Pass the full worktree UUID to disambiguate."
+        ))));
+    }
     if owner.is_some() && row.get::<_, Option<Uuid>>(5) != owner {
         return Ok(Err(route_refusal("machine_not_owned")));
     }
-    Ok(checkout(kind, row, local))
+    Ok(Ok(row))
 }
 
 fn table(kind: Kind) -> (&'static str, &'static str) {
@@ -199,7 +224,11 @@ fn table(kind: Kind) -> (&'static str, &'static str) {
 }
 
 /// The located row, or the machine-ownership refusal when another machine holds it.
-fn checkout(kind: Kind, row: &tokio_postgres::Row, local: Uuid) -> Result<Checkout, Value> {
+pub(crate) fn checkout(
+    kind: Kind,
+    row: &tokio_postgres::Row,
+    local: Uuid,
+) -> Result<Checkout, Value> {
     let id: Uuid = row.get(0);
     let machine: Uuid = row.get(1);
     if machine != local {

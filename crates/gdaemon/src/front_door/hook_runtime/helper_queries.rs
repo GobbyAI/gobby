@@ -37,6 +37,14 @@ impl SessionQueries for HookRuleHelperQueries<'_> {
         self.sessions.session(reference, project_id)
     }
 
+    fn named_session<'a>(
+        &'a mut self,
+        reference: &'a str,
+        project_id: Option<&'a str>,
+    ) -> QueryFuture<'a, Option<SessionRecord>> {
+        self.sessions.named_session(reference, project_id)
+    }
+
     fn has_pending_messages<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
         self.sessions.has_pending_messages(session_id)
     }

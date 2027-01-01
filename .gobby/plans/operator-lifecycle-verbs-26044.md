@@ -1049,7 +1049,7 @@ hub-backup restore (section 6.7 until 2026-12-25):
 - The manifest gate runs first, then the target check with 4.3's three targets. Globals are replayed without passwords, and restored run principals are removed.
 - A URL given on the command line is visible in the process list, as it is in Python. Accept it from `GOBBY_DATABASE_URL` too, and never print it. gclient passes it on through the child's environment only (D1).
 - A running daemon refuses the restore, and the one-shot holds the maintenance claim until its last write (D12).
-- 6.4 delivers only the merged bootstrap result. This leaf publishes it, last, under its lock and by an atomic replace. No restored value appears in output or errors, and the operator-only path text never goes to a log.
+- No restored value appears in output or errors, and the operator-only path text never goes to a log.
 - The caller opens the files_home archive once, without following a link, and passes that handle to the restore. An archive output that exists already stays refused, which differs from Python (recorded with #27365).
 - Goldens: `cli_v1a_hub_backup_restore_missing_backup`, `cli_v1a_hub_backup_restore_missing_database_url`. Security read required.
 
@@ -1060,7 +1060,7 @@ hub-backup restore (section 6.7 until 2026-12-25):
 - 6.6.3 - A failed run starts the daemon again and exits nonzero. test: `crates/gclient/src/command/hub_backup/tests.rs::the_daemon_returns_after_a_failure`.
 - 6.6.4 - An unverified backup is kept and marked. test: `crates/gmaint/tests/hub_backup_run.rs::an_unverified_backup_is_marked`.
 - 6.6.5 - For `run` and `restore`, a seat and an unmarked caller without the operator credential are refused before the hub or docker is opened. test: `crates/gdaemon/tests/oneshot_hub_backup.rs::callers_are_admitted_first`.
-- 6.6.6 - A daemon start is refused until the backup's last write is done. test: `crates/gmaint/tests/hub_backup_run.rs::no_daemon_starts_during_a_backup`.
+- 6.6.6 - A daemon start is refused until the backup's last write is done. test: `crates/gmaint/src/hub_backup/run.rs::tests::no_daemon_starts_during_a_backup`.
 - 6.6.7 - The two restore goldens replay. test: `crates/gclient/src/command/hub_backup/tests.rs::restore_goldens_replay`.
 - 6.6.8 - A backup that Python wrote restores into the isolated target with equal counts. test: `crates/gmaint/tests/hub_backup_restore.rs::a_python_backup_restores`.
 - 6.6.9 - An unverified manifest and an unnamed target are refused before any write. test: `crates/gmaint/tests/hub_backup_restore.rs::an_ungated_restore_writes_nothing`.
@@ -1068,11 +1068,12 @@ hub-backup restore (section 6.7 until 2026-12-25):
 - 6.6.11 - A running daemon refuses the restore, and no daemon starts before its last write. test: `crates/gmaint/tests/hub_backup_restore.rs::no_daemon_runs_during_a_restore`.
 - 6.6.12 - The database URL is absent from the child's arguments and from all output. test: `crates/gclient/src/command/hub_backup/tests.rs::the_url_stays_in_the_environment`.
 - 6.6.13 - The staging directory and the destination's parent are refused unless they are trusted, and nothing else can change them between validation and the rename. test: `crates/gmaint/tests/hub_backup_run.rs::publishing_needs_trusted_parents`.
-- 6.6.14 - After a failed sync of the parent the published directory stays, and its manifest, artifacts and parent are verified again. test: `crates/gmaint/tests/hub_backup_run.rs::a_failed_parent_sync_keeps_the_backup`.
+- 6.6.14 - After a failed sync of the parent the published directory stays, and its manifest, artifacts and parent are verified again. test: `crates/gmaint/src/hub_backup/run.rs::tests::a_failed_parent_sync_keeps_the_backup`.
 - 6.6.15 - A live PID, a claim that another process holds and a malformed PID file each refuse, through the real record and lock. The operation's own valid maintenance claim admits it, and a daemon start is refused while that claim is held. test: `crates/gmaint/tests/hub_backup_restore.rs::a_restore_needs_a_proven_absence`.
 - 6.6.16 - The manifest gate refuses a backup that is too old, names another source, has one store without `restore_verified`, has a changed artifact, or has a `created_at` more than 300 seconds in the future; it accepts a sound one, and one that is exactly 300 seconds ahead. The last refusal is an intended difference from Python. test: `crates/gmaint/tests/hub_backup_restore.rs::the_manifest_gate_names_each_refusal`.
 - 6.6.17 - A target with another port, user, database or system identifier is refused. test: `crates/gmaint/tests/hub_backup_restore.rs::the_database_target_must_match`.
-- 6.6.18 - After a restore the published `bootstrap.yaml` is 0600 and keeps the destination's files_home, and it is unchanged when the restore fails. test: `crates/gmaint/tests/hub_backup_restore.rs::the_bootstrap_is_published_last`.
+- 6.6.18 - A restore, whether it succeeds or fails, leaves the destination's `bootstrap.yaml` byte-equal with the same mode, and a native backup holds no copy of it. test: `crates/gmaint/tests/hub_backup_restore.rs::the_bootstrap_is_unchanged`.
+- 6.6.19 - A files_home restore that stops partway keeps the files it already restored. The command reports it as a failure, exits nonzero and never reports it as done. test: `crates/gclient/src/command/hub_backup/tests.rs::a_partial_restore_is_a_failure`.
 
 ### 6.8 pack and unpack (depends: 1.3, 2.1, 2.2, 3.2, 3.3, 4.3, 6.4)
 `kind: deliverable`
@@ -1114,6 +1115,7 @@ Targets:
 - 6.8.7 - A swapped directory receives no write outside the base, special mode bits are stripped, and a duplicate member is refused. test: `crates/gmaint/tests/pack.rs::unpack_writes_through_held_directories`.
 - 6.8.8 - No daemon starts before unpack's last write. test: `crates/gmaint/tests/pack.rs::no_daemon_starts_during_an_unpack`.
 - 6.8.9 - The archive and its staging directory are private from their creation. test: `crates/gmaint/tests/pack.rs::archives_are_created_private`.
+- 6.8.10 - After unpack the published `bootstrap.yaml` is 0600 and keeps exactly the destination fields that Python's `merge_bootstrap_preserving_files_home` keeps, with and without `--restore-identity`, the API key included. It is published under its lock by an atomic replace, and it is unchanged when the merge or the publish fails. test: `crates/gmaint/tests/pack.rs::the_bootstrap_is_published_atomically`.
 
 ## P7: New verbs, documentation and the gate
 `kind: framing`

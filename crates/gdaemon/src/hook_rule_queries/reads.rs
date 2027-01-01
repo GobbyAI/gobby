@@ -84,32 +84,39 @@ pub(crate) fn enclosing_project(path: &Path) -> Option<(PathBuf, Map<String, Val
 pub(super) async fn project_context(path: &str) -> Read<Option<Map<String, Value>>> {
     let path = PathBuf::from(path);
     tokio::task::spawn_blocking(move || {
-        let (root, mut context) = enclosing_project(&path)?;
-        context.insert("project_path".into(), json!(root));
-        // Only the sidecar names a parent; keys tracked in the project file do not.
-        context.remove("parent_project_path");
-        context.remove("parent_project_id");
-        if let Some(marker) = read_isolation_marker(&root)
-            && let (Some(parent), Some(id)) = (marker.parent_project_path, marker.parent_project_id)
-        {
-            context.insert("parent_project_path".into(), json!(parent));
-            context.insert("parent_project_id".into(), json!(id));
-            if let Some(pin) = marker.pin {
-                context.insert("base_commit".into(), json!(pin.base_commit));
-                context.insert(
-                    "ancestor_checkout_path".into(),
-                    json!(pin.ancestor_checkout_path),
-                );
-                context.insert(
-                    "ancestor_checkout_identity".into(),
-                    json!(pin.ancestor_checkout_identity),
-                );
-            }
-        }
-        Some(context)
+        let (root, context) = enclosing_project(&path)?;
+        Some(project_context_fields(&root, context))
     })
     .await
     .map_err(seam)
+}
+
+pub(super) fn project_context_fields(
+    root: &Path,
+    mut context: Map<String, Value>,
+) -> Map<String, Value> {
+    context.insert("project_path".into(), json!(root));
+    // Only the sidecar names a parent; keys tracked in the project file do not.
+    context.remove("parent_project_path");
+    context.remove("parent_project_id");
+    if let Some(marker) = read_isolation_marker(root)
+        && let (Some(parent), Some(id)) = (marker.parent_project_path, marker.parent_project_id)
+    {
+        context.insert("parent_project_path".into(), json!(parent));
+        context.insert("parent_project_id".into(), json!(id));
+        if let Some(pin) = marker.pin {
+            context.insert("base_commit".into(), json!(pin.base_commit));
+            context.insert(
+                "ancestor_checkout_path".into(),
+                json!(pin.ancestor_checkout_path),
+            );
+            context.insert(
+                "ancestor_checkout_identity".into(),
+                json!(pin.ancestor_checkout_identity),
+            );
+        }
+    }
+    context
 }
 
 /// `assigned_run_checkout` (agents/agent_workspaces.py:183, storage/worktrees.py:279).
