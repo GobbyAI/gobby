@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_sessions::mutate::{RunSessionOutcome, StatusSink, transition_run_sessions_in};
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
-use gobby_terminals::repository::{State, exit_run_terminal_in, get_for_update};
+use gobby_terminals::repository::{State, exit_run_terminal_in, get, get_for_update};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -481,12 +481,7 @@ pub(crate) async fn store_intent(
     if !matches!(status, RunStatus::Pending | RunStatus::Running) {
         return Ok(IntentOutcome::NotActive { status });
     }
-    let action = match intent.action {
-        TerminalAction::Complete => "complete",
-        TerminalAction::Fail => "fail",
-        TerminalAction::Timeout => "timeout",
-        TerminalAction::Cancel => "cancel",
-    };
+    let action = stored_action(intent.action);
     let prefix = intent.result_prefix.filter(|prefix| !prefix.is_empty());
     let row = tx
         .query_one(
@@ -509,6 +504,15 @@ pub(crate) async fn store_intent(
         capture_id: row.get(1),
         capture_revision: row.get(2),
     }))
+}
+
+const fn stored_action(action: TerminalAction) -> &'static str {
+    match action {
+        TerminalAction::Complete => "complete",
+        TerminalAction::Fail => "fail",
+        TerminalAction::Timeout => "timeout",
+        TerminalAction::Cancel => "cancel",
+    }
 }
 
 /// The attempt that `run` and its terminal are on now, with the request time of the stored
@@ -608,6 +612,7 @@ pub(crate) struct Admitted {
     pub child_session: Option<Option<Uuid>>,
     /// `None` leaves the request time unbound; `Some(None)` requires the run to have none.
     pub requested_at: Option<Option<SystemTime>>,
+    pub terminal_attempt: Option<i32>,
 }
 
 impl Admitted {
@@ -638,10 +643,7 @@ pub(crate) async fn superseded(
 /// Clears the fail `intent` its driver stored at `requested_at`, and returns whether it did.
 /// With `superseded_only` it clears only once the run is another instance than `admitted`;
 /// without it, as when the host holds another attempt of the terminal, the unchanged run's
-/// intent clears too. The action, reason and request time must still be the ones stored, so an
-/// intent another writer stored or rewrote stays. An identical rewrite (the same action and
-/// reason) keeps the first request time, as Python's COALESCE does, so it is the same intent
-/// and clears.
+/// intent clears too. The action, reason and request time must still match the recorded intent.
 pub(crate) async fn release_intent(
     pool: &Pool,
     intent: &TerminationIntent<'_>,
@@ -650,6 +652,9 @@ pub(crate) async fn release_intent(
     superseded_only: bool,
 ) -> Result<bool, RunReadError> {
     pool.fenced_transaction(None, async |tx| {
+        if superseded_only && !superseded_in(tx, intent.run_id, admitted, true).await? {
+            return Ok(false);
+        }
         let released = tx
             .execute(
                 "UPDATE agent_runs
@@ -659,21 +664,14 @@ pub(crate) async fn release_intent(
                      updated_at = statement_timestamp()
                  WHERE id = $1
                    AND status IN ('pending', 'running')
-                   AND pending_terminal_action = 'fail'
-                   AND pending_terminal_reason = $2
-                   AND termination_requested_at = $3
-                   AND (NOT $7
-                        OR started_at IS DISTINCT FROM $4
-                        OR child_session_id IS DISTINCT FROM $5
-                        OR terminal_id IS DISTINCT FROM $6)",
+                   AND pending_terminal_action = $2
+                   AND pending_terminal_reason IS NOT DISTINCT FROM $3
+                   AND termination_requested_at = $4",
                 &[
                     &intent.run_id,
+                    &stored_action(intent.action),
                     &intent.reason,
                     &requested_at,
-                    &admitted.started_at,
-                    &admitted.child_session,
-                    &admitted.terminal_id,
-                    &superseded_only,
                 ],
             )
             .await?;
@@ -712,7 +710,21 @@ pub(crate) async fn superseded_in(
             ],
         )
         .await?;
-    Ok(row.is_none_or(|row| row.get(0)))
+    if row.is_none_or(|row| row.get(0)) {
+        return Ok(true);
+    }
+    let Some(attempt) = admitted.terminal_attempt else {
+        return Ok(false);
+    };
+    let Some(terminal_id) = admitted.terminal_id else {
+        return Ok(true);
+    };
+    let terminal = if lock {
+        get_for_update(tx, terminal_id).await?
+    } else {
+        get(tx, terminal_id).await?
+    };
+    Ok(terminal.is_none_or(|terminal| terminal.attempt_generation != attempt))
 }
 
 /// [`store_capture`], which with `admitted` also stores nothing once the run is another
@@ -755,6 +767,12 @@ pub(crate) async fn store_capture_as(
         capture.text,
     );
     pool.fenced_transaction(None, async |tx| {
+        if let Some(admitted) = admitted
+            && admitted.terminal_attempt.is_some()
+            && superseded_in(tx, run_id, admitted, true).await?
+        {
+            return Ok(None);
+        }
         let row = tx
             .query_opt(
                 "UPDATE agent_runs

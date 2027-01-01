@@ -24,6 +24,7 @@ pub(crate) mod run_lease;
 pub mod run_recovery;
 pub mod runtime_rotation;
 pub mod steps;
+pub(crate) mod stuck_steps;
 pub mod sweep;
 pub(crate) mod unhealthy_agents;
 

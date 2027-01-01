@@ -360,6 +360,7 @@ async fn admit(
         started_at: row.get(3),
         child_session: Some(row.get(4)),
         requested_at: None,
+        terminal_attempt: None,
     };
     let locked = match terminal_id {
         Some(terminal_id) => get_for_update(tx, terminal_id).await?,

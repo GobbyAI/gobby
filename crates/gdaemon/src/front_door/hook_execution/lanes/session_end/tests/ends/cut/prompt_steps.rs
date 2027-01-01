@@ -24,6 +24,9 @@ use crate::periodic::prompt_steps::{
 use crate::run_terminal::{RunHost, RunHostControl};
 use crate::wake_host::{ResolvedRoute, TerminalRoute};
 
+#[path = "stuck_steps.rs"]
+mod stuck_steps;
+
 const OTHER_PANE: &str = "5e5d0000-0000-4000-8000-0000000000b3";
 
 const TRUST: &str = "fixture-trust\n\n\u{276f} 1. Yes, I trust this folder\n  2. No, exit\n";
@@ -138,6 +141,29 @@ impl Runtime for Pane {
             self.typed.lock().unwrap().push((terminal.id, step.clone()));
             let answer = self.deliveries.lock().unwrap().pop_front();
             answer.unwrap_or(Ok(Delivery::Delivered))
+        })
+    }
+
+    fn write_with_input_revision<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+        ledger: Arc<tokio::sync::Mutex<gobby_terminals::composer_ledger::ComposerLedger>>,
+        revision: u64,
+    ) -> BoxFut<'a, Result<Delivery, WriteFailure>> {
+        Box::pin(async move {
+            let current = ledger.lock().await.input_revision(
+                &terminal.id.to_string(),
+                terminal.host_epoch.as_deref().unwrap_or_default(),
+            );
+            if current != Some(revision) {
+                return Err(WriteFailure {
+                    stage: gobby_terminals::write::Stage::None,
+                    code: "composer_input_changed".into(),
+                    detail: "fixture input revision changed".into(),
+                });
+            }
+            self.write(terminal, step).await
         })
     }
 }

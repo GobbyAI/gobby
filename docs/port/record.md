@@ -12272,6 +12272,12 @@ The native refusals for a task claimed by another session and for a spawn alread
 - Difference from Python: a stagnant session is quiet while it has a stored subscription to an agent run, pipeline or expansion that can still end, or that ended at most 600 seconds ago. Python asks its in-memory registry, which forgets the wait at the notice and after a restart. The 600 seconds are the stagnation threshold, counted from the end. They cover a notice that has not arrived yet, and one whose subscription was not deleted after it was stored; a leftover subscription protects no longer than that.
 - `find_stuck` takes the host's awake seconds from its caller, because Rust has no clock yet that leaves out host sleep (Python #23772). The step must supply it.
 
+### #27256 Provider-stall checkpoints
+
+- The native provider-stall monitor skips the checkpoint if the run's linked worktree or clone belongs to another machine or project. It does not fall back to another checkout in that case.
+- The native monitor uses the child's registered project checkout as a fallback only while that session belongs to the selected run. If the child moved to another run, the fallback is skipped. An eligible worktree or clone linked by the run still takes precedence.
+- The run still ends when checkpoint selection is refused or checkpointing fails. The real checkpoint effect remains dormant pending the held Git launch boundary in #26062.
+
 ### #27256 Startup reaping of sandbox leftovers
 
 - `SandboxReaping` in crates/gdaemon/src/run_cleanup/startup.rs ports `_reap_orphaned_srt_runners_on_startup` and `sweep_sandbox_run_roots`. Serve registers it for the recovery slot `sandbox_reaping`. It is dormant: the owner row's cut is off, so the worker still does this work.

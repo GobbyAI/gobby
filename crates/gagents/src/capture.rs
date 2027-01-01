@@ -829,9 +829,10 @@ async fn end_run(
         TerminalAction::Fail => (
             RunStatus::Error,
             Some(error),
-            request
-                .terminal_reason
-                .filter(|_| admission.classified_provider_error),
+            request.terminal_reason.filter(|_| {
+                matches!(admission.binding, EndBinding::Sweep { .. })
+                    || admission.classified_provider_error
+            }),
         ),
         TerminalAction::Timeout => (RunStatus::Timeout, Some(error), None),
         TerminalAction::Cancel => (RunStatus::Cancelled, None, intent.reason),

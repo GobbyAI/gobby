@@ -549,6 +549,7 @@ async fn lock(
         started_at,
         child_session: Some(Some(child)),
         requested_at: Some(row.get("termination_requested_at")),
+        terminal_attempt: None,
     };
     let here = run.machine_id == execution.machine_id;
     let way = match closing {

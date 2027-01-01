@@ -47,6 +47,8 @@ pub mod idle_activity;
 pub mod init_timeout;
 pub mod mcp;
 pub mod messaging;
+pub mod monitor_checkout;
+pub mod monitor_end;
 pub mod node_cancel;
 mod operator_cleanup_preview;
 mod operator_run_reads;
