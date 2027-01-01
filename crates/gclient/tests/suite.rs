@@ -44,6 +44,9 @@ mod hooks_run_operator;
 #[path = "webhook_verbs.rs"]
 mod webhook_verbs;
 
+#[path = "rules_file_verbs.rs"]
+mod rules_file_verbs;
+
 #[path = "feedback_verbs.rs"]
 mod feedback_verbs;
 
