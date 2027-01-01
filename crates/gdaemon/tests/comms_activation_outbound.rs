@@ -7,6 +7,7 @@ mod channel_http;
 mod channel_recovery;
 mod channel_secrets;
 mod channel_tools;
+mod drain;
 mod fixtures;
 mod send_http;
 mod send_tools;

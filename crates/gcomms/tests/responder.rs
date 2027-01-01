@@ -880,6 +880,47 @@ async fn an_answer_still_queued_when_the_lease_changes_runs_once_under_the_new_o
     Ok(())
 }
 
+/// A restart of the terminals ends the services and starts them again under the same lease.
+#[tokio::test(start_paused = true)]
+async fn an_answer_interrupted_before_a_restart_under_the_same_lease_is_in_doubt() -> Result<()> {
+    let rig = Rig::new(Rig::open())?;
+    rig.bind(1).await;
+    let owed = rig.answers.owe(answer("approve", "pending", 1));
+    rig.backend.hold("approve");
+    rig.responder.handle_message(owed.clone()).await;
+    rig.pass().await;
+    assert_eq!(rig.answers.outcome(owed.id), "started");
+
+    rig.responder.lose_lease().await;
+    rig.bind(1).await;
+    rig.responder.drain().await;
+    assert_eq!(rig.answers.outcome(owed.id), "in_doubt");
+    assert_eq!(rig.comms.shown(), ["1:in_doubt"]);
+    assert_eq!(rig.backend.turns(), ["approve"], "it does not run again");
+    Ok(())
+}
+
+/// The daemon revokes the pool's fence only after its services have ended, so the fence alone
+/// would still admit a message here.
+#[tokio::test(start_paused = true)]
+async fn between_two_leases_no_message_starts_anything() -> Result<()> {
+    let rig = Rig::new(Rig::open())?;
+    rig.bind(1).await;
+    rig.responder.lose_lease().await;
+    rig.responder.handle_message(message("early")).await;
+    rig.responder.handle_message(message("/status")).await;
+    rig.pass().await;
+    assert!(rig.backend.turns().is_empty());
+    assert!(rig.backend.commands().is_empty());
+    assert!(rig.comms.sent().is_empty());
+
+    rig.bind(1).await;
+    rig.responder.handle_message(message("later")).await;
+    rig.responder.drain().await;
+    assert_eq!(rig.backend.turns(), ["later"]);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_repeated_sweep_leaves_the_current_leases_turn_alone() -> Result<()> {
     let rig = Rig::new(Rig::open())?;

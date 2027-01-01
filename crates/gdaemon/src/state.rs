@@ -455,6 +455,7 @@ impl RuntimeState {
             let stopped = crate::state_services::end_services(
                 services,
                 &supervisor,
+                crate::comms_activation::lifetime::LeaseEnd::of(&outcome),
                 drain,
                 native_ws,
                 uncommitted_end,

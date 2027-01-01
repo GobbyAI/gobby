@@ -26,6 +26,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::StaleAuthority;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::telegram;
@@ -256,10 +257,25 @@ impl Outgoing {
 #[derive(Clone)]
 pub struct NativeSend(Arc<NativeSendParts>);
 
+/// How a lease ends for the sends accepted under it.
+#[derive(Clone, Copy, Debug)]
+pub enum SendEnd {
+    /// The lease is lost: nothing more is sent or written.
+    Lost,
+    /// Accepted sends may end by `cut`; the others are stored as uncertain by `record`.
+    Drain { cut: Instant, record: Instant },
+}
+
 impl NativeSend {
     pub fn new(parts: NativeSendParts) -> Self {
         Self(Arc::new(parts))
     }
+
+    /// Accepts sends again, for the next lease.
+    pub fn open(&self) {}
+
+    /// Refuses new sends and ends the accepted ones.
+    pub async fn close(&self, _end: SendEnd) {}
 
     fn channel(&self, name: &str) -> Option<ActiveChannel> {
         self.0

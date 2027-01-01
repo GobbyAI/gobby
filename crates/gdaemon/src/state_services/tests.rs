@@ -1,3 +1,4 @@
+pub(crate) mod comms_end;
 mod exit_budget;
 #[cfg(unix)]
 mod restart;
@@ -321,6 +322,7 @@ pub(crate) fn services(
         liveness: None,
         bm25_repair: None,
         config_publication: None,
+        comms: None,
         terminals,
         #[cfg(unix)]
         composer: None,

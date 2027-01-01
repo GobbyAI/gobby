@@ -9,6 +9,7 @@ pub mod chat_sessions;
 pub mod chat_transport;
 mod inbound_store;
 pub mod ingress;
+pub mod lifetime;
 mod native_actions;
 pub mod operator_directory;
 mod operator_io;

@@ -6,6 +6,7 @@ mod teardown;
 pub(crate) mod terminal_effects;
 mod terminal_ws;
 
+use crate::comms_activation::lifetime::{CommsLease, LeaseEnd};
 use crate::family_start::{FAMILY_STOP_BUDGET, ProcessFamilies};
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::backend::BackendSupervisor;
@@ -46,6 +47,8 @@ pub(crate) struct ActiveServices {
     liveness: Option<crate::session_liveness::Lease>,
     bm25_repair: Option<JoinHandle<()>>,
     config_publication: Option<crate::active_config::PublishingTask>,
+    /// The native communications owner's work under this lease, when this daemon owns it.
+    comms: Option<CommsLease>,
     terminals: Option<TerminalFamily>,
     #[cfg(unix)]
     composer: Option<composer::ComposerOwner>,
@@ -84,6 +87,7 @@ impl ActiveServices {
             liveness: None,
             bm25_repair: None,
             config_publication: None,
+            comms: None,
             terminals: None,
             #[cfg(unix)]
             composer: None,
@@ -341,12 +345,14 @@ impl ActiveServices {
 /// For an uncommitted exit, all stages share the deadline set when the process began ending.
 /// A later commit can shorten the relevant deadline during any wait.
 pub(crate) async fn end_services(
-    services: Option<ActiveServices>,
+    mut services: Option<ActiveServices>,
     supervisor: &BackendSupervisor,
+    _lease: LeaseEnd,
     drain: bool,
     native_ws: Option<&NativeWs>,
     uncommitted_end: Option<Instant>,
 ) -> Result<()> {
+    drop(services.as_mut().and_then(|services| services.comms.take()));
     if let Some(native_ws) = native_ws {
         native_ws.begin_shutdown();
     }

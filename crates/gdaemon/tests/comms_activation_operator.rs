@@ -62,7 +62,7 @@ const WEBHOOK_REFERENCE: &str = "$secret:tg_hook";
 const FIRST_AUDIO: &[u8] = b"first admitted";
 
 struct Rig {
-    activation: CommsActivation,
+    activation: Arc<CommsActivation>,
     actions: Arc<Actions>,
     pool: Arc<Pool>,
     machine: Uuid,
@@ -178,7 +178,7 @@ impl Rig {
         .map_err(|error| anyhow::anyhow!("compose operator owner: {error}"))?
         .context("native owner enabled")?;
         Ok(Self {
-            activation,
+            activation: Arc::new(activation),
             actions,
             pool,
             machine,

@@ -1378,6 +1378,7 @@ mod leg_free {
             end_services(
                 Some(services(None, Some(task))),
                 &supervisor,
+                crate::comms_activation::lifetime::LeaseEnd::Ended,
                 true,
                 Some(&native),
                 None,
@@ -1395,6 +1396,38 @@ mod leg_free {
         assert_eq!(seen.try_recv(), Ok("finished"));
         assert_at_t4(start.elapsed() - worked);
         close(&mut client, CloseCode::Away, SHUTDOWN).await;
+        step(socket, "socket finished")
+            .await
+            .expect("socket driver");
+    }
+
+    /// The communications owner ends before the sockets, which still carry its last events.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_communications_owner_ends_before_the_sockets() {
+        use crate::state_services::tests::comms_end::{StuckOwner, with_comms};
+        let native = unbound();
+        let (mut client, socket, work, _seen) = holding(&native).await;
+        work.release.notify_one();
+        let home = tempfile::tempdir().expect("home");
+        let (owner, comms) = StuckOwner::start().await.expect("the started owner");
+        let supervisor = stopping_since(home.path(), Instant::now());
+        let (stopped, ended_first) = tokio::join!(
+            end_services(
+                Some(with_comms(comms, services(None, None))),
+                &supervisor,
+                crate::comms_activation::lifetime::LeaseEnd::Ended,
+                true,
+                Some(&native),
+                None,
+            ),
+            async {
+                close(&mut client, CloseCode::Away, SHUTDOWN).await;
+                owner.disconnects()
+            }
+        );
+        stopped.expect("the services stop");
+        assert!(ended_first, "a socket closed before the channels ended");
         step(socket, "socket finished")
             .await
             .expect("socket driver");
@@ -1439,6 +1472,7 @@ mod leg_free {
         let stop = end_services(
             Some(services(Some(family), Some(task))),
             &supervisor,
+            crate::comms_activation::lifetime::LeaseEnd::Ended,
             true,
             Some(&native),
             None,

@@ -100,6 +100,7 @@ pub mod node_setup;
 pub mod nodes;
 pub mod oneshot;
 pub mod pane_detection;
+pub mod panic_line;
 pub mod periodic;
 pub mod pipeline_host;
 #[cfg(unix)]
