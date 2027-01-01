@@ -1,0 +1,74 @@
+//! Checked effects for quiescing one shared Codex seat.
+
+#[cfg(test)]
+async fn prove_descendant(
+    _root: &str,
+    _target: &str,
+    _read_parent: impl AsyncFnMut(&str) -> Option<String>,
+    _prove_unclaimed: impl AsyncFnMut(&str) -> bool,
+) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prove_descendant;
+
+    const ROOT: &str = "fixture-root";
+    const PARENT: &str = "fixture-parent";
+    const TARGET: &str = "fixture-child";
+
+    async fn prove(target: &str, parents: &[(&str, &str)], claimed: Option<&str>) -> bool {
+        prove_descendant(
+            ROOT,
+            target,
+            async |thread: &str| {
+                parents
+                    .iter()
+                    .find(|(child, _)| *child == thread)
+                    .map(|(_, parent)| (*parent).to_owned())
+            },
+            async |thread: &str| Some(thread) != claimed,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn quiesce_ancestry_requires_a_fresh_chain_to_the_exact_root() {
+        assert!(
+            prove(TARGET, &[(TARGET, PARENT), (PARENT, ROOT)], None).await,
+            "an unclaimed descendant with complete ancestry must be eligible"
+        );
+        assert!(!prove(TARGET, &[(TARGET, PARENT)], None).await);
+        assert!(!prove(TARGET, &[(TARGET, PARENT), (PARENT, "other-root")], None).await);
+        assert!(!prove(ROOT, &[], None).await);
+    }
+
+    #[tokio::test]
+    async fn quiesce_ancestry_stops_at_a_competing_seat() {
+        let parents = [(TARGET, PARENT), (PARENT, ROOT)];
+        assert!(
+            prove(TARGET, &parents, None).await,
+            "ownership refusal must be distinguished from the valid chain"
+        );
+        assert!(!prove(TARGET, &parents, Some(TARGET)).await);
+        assert!(!prove(TARGET, &parents, Some(PARENT)).await);
+    }
+
+    #[tokio::test]
+    async fn quiesce_ancestry_stops_reading_when_a_parent_repeats() {
+        let mut visited = Vec::new();
+        let proof = prove_descendant(
+            ROOT,
+            TARGET,
+            async |thread: &str| {
+                visited.push(thread.to_owned());
+                Some(if thread == TARGET { PARENT } else { TARGET }.to_owned())
+            },
+            async |_: &str| true,
+        )
+        .await;
+        assert!(!proof);
+        assert_eq!(visited, [TARGET, PARENT], "stop at the cycle");
+    }
+}
