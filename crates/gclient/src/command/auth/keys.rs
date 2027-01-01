@@ -26,7 +26,7 @@ pub(in crate::command) fn node_upload_request(
     context: &OperatorContext,
     path: &str,
 ) -> Result<Option<reqwest::RequestBuilder>> {
-    let data = read_regular_bootstrap(&context.gobby_home.join("bootstrap.yaml"))
+    let data = read_regular_bootstrap(&context.bootstrap_path())
         .map_err(|_| anyhow!("could not read bootstrap.yaml for memory restore"))?;
     if is_local(&data) {
         return Ok(None);

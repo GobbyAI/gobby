@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use gobby_core::{
-    bootstrap::{RunMode, read_hub_database_bootstrap_file},
+    bootstrap::{RunMode, read_hub_database_bootstrap_file, runtime_bootstrap_path},
     deployment::deployment_token,
     machine::read_machine_id_from_home,
     postgres_pool::{Pool, PoolSettings},
@@ -48,7 +48,7 @@ fn restore(options: Options) -> Result<usize> {
     );
     let backup = PreparedMemoryRestore::read(&options.input)?;
     let home = gobby_core::gobby_home().context("the Gobby home cannot be found")?;
-    let bootstrap = read_hub_database_bootstrap_file(&home.join("bootstrap.yaml"))
+    let bootstrap = read_hub_database_bootstrap_file(&runtime_bootstrap_path(&home))
         .ok()
         .flatten()
         .context("the local hub bootstrap could not be read")?;

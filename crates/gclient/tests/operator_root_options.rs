@@ -458,6 +458,8 @@ async fn root_config_routes_operator_reads() {
         &["sessions", "list"],
         &["skills", "search", "sample"],
         &["mcp-proxy", "status"],
+        &["hooks", "test", "PreToolUse"],
+        &["agents", "status", "#1"],
     ] {
         let counts = (default.http_request_count(), selected.http_request_count());
         let default_output = gobby.run(arguments);
@@ -470,6 +472,44 @@ async fn root_config_routes_operator_reads() {
         assert_eq!(default.http_request_count(), counts.0 + 1, "{arguments:?}");
         assert_eq!(selected.http_request_count(), counts.1 + 1, "{arguments:?}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn root_config_controls_the_workspace_node_guard() {
+    use crate::mock_daemon::MockDaemon;
+
+    let gobby = Gobby::new();
+    let daemon = MockDaemon::start("").await;
+    gobby.write_bootstrap(
+        "state/bootstrap.yaml",
+        &serde_json::json!({
+            "datastore_mode": "local",
+            "daemon_url": daemon.url(),
+            "files_home": gobby.home.path().join("files"),
+        })
+        .to_string(),
+    );
+    gobby.write_bootstrap(
+        "selection.yaml",
+        &format!(
+            "datastore_mode: remote\nhub_daemon_url: https://hub.invalid\ndaemon_url: {}\n",
+            daemon.url()
+        ),
+    );
+    let _claim = gobby.claim_mock_listener();
+
+    let (_, _, stderr) = gobby.run(&["workspaces", "list"]);
+    let default_requests = daemon.http_request_count();
+    assert!(default_requests > 0, "{stderr}");
+
+    let (exit, _, stderr) = gobby.run(&["--config", "selection.yaml", "workspaces", "list"]);
+    assert_eq!(exit, 1, "{stderr}");
+    assert!(
+        stderr.contains("workspace and pane verbs do not run on a node"),
+        "{stderr}"
+    );
+    assert_eq!(daemon.http_request_count(), default_requests);
 }
 
 #[cfg(unix)]
