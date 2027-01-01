@@ -16,6 +16,8 @@ use crate::mcp::rest_shapes::unknown_server_reply;
 use crate::mcp::routing::{Backend, BackendTable};
 use crate::mcp::{registry, resolve};
 
+use super::{CallContext, FrontDoorState, Outcome, Ready, Scope, cancelled, tombstoned};
+
 pub(super) struct RestCall {
     pub(super) server: String,
     /// The server name passed to tool routing before aliases or policy rewrites.
@@ -86,6 +88,33 @@ impl RestCall {
         self.caller_server.clone_from(&row.name);
         self.server = row.name;
         Ok(true)
+    }
+
+    /// The REST route checks its visible server scope before dispatch checks its own scope.
+    pub(super) async fn route_scope_refusal(
+        &self,
+        state: &FrontDoorState,
+        ready: &Ready<'_>,
+        context: &CallContext,
+        scope: Option<&Scope>,
+        call_id: Option<&str>,
+        external_call_route: bool,
+    ) -> Option<Outcome> {
+        if !external_call_route || self.server_id.is_some() {
+            return None;
+        }
+        let Ok(project) = project_uuid(context.project_id.as_deref()) else {
+            return Some(Outcome::ContextUnavailable(state.backend_unavailable()));
+        };
+        let resolved = resolve::resolve_external(ready.pool, project, &self.server).await;
+        if tombstoned(ready.cancel, scope, call_id) {
+            return Some(cancelled(&self.server, &self.tool));
+        }
+        match resolved {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(Outcome::Answer(unknown_server_reply(&self.server))),
+            Err(_) => Some(Outcome::ContextUnavailable(state.backend_unavailable())),
+        }
     }
 
     /// Resolve argument guidance through the registry or a scoped cache read only.
@@ -268,7 +297,7 @@ fn read_argument_object(text: &str) -> Option<ArgumentObject> {
         .then_some(ArgumentObject::Relay)
 }
 
-pub(super) fn project_uuid(project: Option<&str>) -> Result<Uuid> {
+fn project_uuid(project: Option<&str>) -> Result<Uuid> {
     project
         .context("REST caller context has no project")?
         .parse()
