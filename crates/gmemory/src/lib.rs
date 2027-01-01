@@ -39,7 +39,7 @@ use gobby_core::{
         lifecycle::{Activation, FamilyMode, HookError, StopFailure, StopMode},
     },
     mcp::{ToolContext, ToolError},
-    route_family::{BoxFut, RouteFamily},
+    route_family::{BoxFut, RouteFamily, boxed},
 };
 use projection_repair::Gate;
 use serde_json::Value;
@@ -308,16 +308,28 @@ impl MemoryFamily {
         use mcp::read_requests::ReadTool;
         let store = self.record_store()?;
         if tool == mcp::review_tools::LIST_CHECK_KEYS {
-            return Some(mcp::review_tools::list_check_keys(store, project_id?, arguments).await);
+            let project = project_id?;
+            return Some(
+                boxed(|| mcp::review_tools::list_check_keys(store, project, arguments)).await,
+            );
         }
         if tool == mcp::review_tools::RECALL_BY_CLASS {
-            return Some(mcp::review_tools::recall_by_class(store, project_id?, &arguments).await);
+            let project = project_id?;
+            return Some(
+                boxed(|| mcp::review_tools::recall_by_class(store, project, &arguments)).await,
+            );
         }
         if tool == mcp::review_files::RECALL_FOR_FILES {
-            return Some(mcp::review_files::recall_for_files(store, project_id?, &arguments).await);
+            let project = project_id?;
+            return Some(
+                boxed(|| mcp::review_files::recall_for_files(store, project, &arguments)).await,
+            );
         }
         if tool == mcp::review_context::RECALL_CONTEXT {
-            return Some(mcp::review_context::recall_context(store, project_id?, &arguments).await);
+            let project = project_id?;
+            return Some(
+                boxed(|| mcp::review_context::recall_context(store, project, &arguments)).await,
+            );
         }
         let tool = match tool {
             "list_memories" => ReadTool::List,
@@ -325,7 +337,7 @@ impl MemoryFamily {
             "memory_stats" => ReadTool::Stats,
             _ => return None,
         };
-        mcp::reads::invoke(store, tool, project_id, arguments).await
+        boxed(|| mcp::reads::invoke(store, tool, project_id, arguments)).await
     }
 
     /// Serve memory cross-references within the caller's verified scope.
@@ -369,34 +381,43 @@ impl MemoryFamily {
     ) -> Option<serde_json::Value> {
         let store = self.record_store()?;
         if tool == mcp::review_record::RECORD_LESSON {
-            return Some(mcp::review_record::record_lesson(store, context, &arguments).await);
+            return Some(
+                boxed(|| mcp::review_record::record_lesson(store, context, &arguments)).await,
+            );
         }
         if tool == mcp::review_retire::RETIRE_LESSON {
-            return Some(mcp::review_retire::retire_lesson(store, context, &arguments).await);
+            return Some(
+                boxed(|| mcp::review_retire::retire_lesson(store, context, &arguments)).await,
+            );
         }
         if tool == mcp::surface::SURFACE_MEMORIES {
-            return Some(mcp::surface::surface_memories(store, context, &arguments).await);
+            return Some(
+                boxed(|| mcp::surface::surface_memories(store, context, &arguments)).await,
+            );
         }
         if tool == mcp::get::GET_MEMORY {
-            return Some(mcp::get::get_memory(store, context, arguments).await);
+            return Some(boxed(|| mcp::get::get_memory(store, context, arguments)).await);
         }
         if tool == mcp::review_closure::REVIEW_TASK_MEMORIES {
             return Some(
-                mcp::review_closure::review_task_memories(store, context, &arguments).await,
+                boxed(|| mcp::review_closure::review_task_memories(store, context, &arguments))
+                    .await,
             );
         }
         if let Some(tool) = mcp::backup_tools::BackupTool::from_name(tool) {
             let response = if matches!(self.records, Records::Serve { .. }) {
-                tool.serve(
-                    self.state(),
-                    store,
-                    context,
-                    arguments,
-                    self.startup_directory.as_deref(),
-                )
+                boxed(|| {
+                    tool.serve(
+                        self.state(),
+                        store,
+                        context,
+                        arguments,
+                        self.startup_directory.as_deref(),
+                    )
+                })
                 .await
             } else {
-                tool.invoke(self.backup_fixture.as_ref(), self.state(), store, arguments)
+                boxed(|| tool.invoke(self.backup_fixture.as_ref(), self.state(), store, arguments))
                     .await
             };
             return Some(response);
@@ -428,7 +449,12 @@ impl MemoryFamily {
     ) -> Option<serde_json::Value> {
         let tool = mcp::write_tools::WriteTool::from_name(tool)?;
         let store = self.record_store()?;
-        Some(mcp::write_tools::invoke(store, tool, context, arguments, policy, before_write).await)
+        Some(
+            boxed(|| {
+                mcp::write_tools::invoke(store, tool, context, arguments, policy, before_write)
+            })
+            .await,
+        )
     }
 
     /// Resolve a memory reference in an isolated record fixture.

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use gobby_core::admission::{DispatchAuthority, InProcessDispatchError};
 use gobby_core::mcp::ToolCaller;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::boxed;
 use gobby_workflows::engine::driver::SessionBinding;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -124,13 +125,15 @@ pub(crate) async fn call_for_hook_session(
             Dispatch::Native(_)
         );
     if !native_write {
-        return dispatch(
-            Some(tools),
-            Some(db),
-            (server, tool),
-            args,
-            bound.authority(),
-        )
+        return boxed(|| {
+            dispatch(
+                Some(tools),
+                Some(db),
+                (server, tool),
+                args,
+                bound.authority(),
+            )
+        })
         .await;
     }
     // The handler's own inject is then a no-op, so the classified call is the call it runs.
@@ -180,13 +183,15 @@ pub(crate) async fn call_for_hook_session(
         Arc::downgrade(&bound.receipt),
         Some((call, tool_scope)),
     ));
-    invoke_native(
-        &tools,
-        Some(db),
-        (&routed, tool),
-        args,
-        &bound.receipt,
-        bound.authority().clone(),
-    )
+    boxed(|| {
+        invoke_native(
+            &tools,
+            Some(db),
+            (&routed, tool),
+            args,
+            &bound.receipt,
+            bound.authority().clone(),
+        )
+    })
     .await
 }

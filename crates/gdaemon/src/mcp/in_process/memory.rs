@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use gobby_core::domain_error::DomainErrorClass;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
-use gobby_core::route_family::BoxFut;
+use gobby_core::route_family::{BoxFut, boxed};
 use gobby_memory::{MemoryFamily, mcp::descriptors::descriptors};
 use gobby_pipelines::executor::MemoryStepAudit;
 use serde_json::Value;
@@ -189,37 +189,33 @@ async fn call(
     arguments: Value,
 ) -> Result<Value, ToolError> {
     if MemoryFamily::dream_tool_read_only(tool).is_some() {
-        return memory.dispatch_dream_tool(tool, context, arguments).await;
+        return boxed(|| memory.dispatch_dream_tool(tool, context, arguments)).await;
     }
     if MemoryFamily::is_write_tool(tool) {
-        return write(memory, tool, context, arguments).await;
+        return boxed(|| write(memory, tool, context, arguments)).await;
     }
     let reply = match tool {
         "get_related_memories" => {
-            return memory.dispatch_related_memories(context, arguments).await;
+            return boxed(|| memory.dispatch_related_memories(context, arguments)).await;
         }
         "search_knowledge_graph" => {
-            return memory.dispatch_mem2_read(tool, context, arguments).await;
+            return boxed(|| memory.dispatch_mem2_read(tool, context, arguments)).await;
         }
         "densify_knowledge_graph_cooccurrence"
         | "rebuild_crossrefs"
         | "rebuild_knowledge_graph"
         | "recluster_knowledge_graph_entities"
         | "reindex_embeddings" => {
-            return memory
-                .dispatch_mem2_maintenance(tool, context, arguments)
-                .await;
+            return boxed(|| memory.dispatch_mem2_maintenance(tool, context, arguments)).await;
         }
         // These take the whole verified context, not only the caller's project.
         "get_memory"
         | "review_task_memories"
         | "surface_memories"
         | "backup_memories"
-        | "restore_memories" => memory.write_tool_fixture(tool, context, arguments).await,
+        | "restore_memories" => boxed(|| memory.write_tool_fixture(tool, context, arguments)).await,
         "list_memories" | "search_memories" | "memory_stats" => {
-            memory
-                .read_tool_fixture(tool, context.project_id.as_deref(), arguments)
-                .await
+            boxed(|| memory.read_tool_fixture(tool, context.project_id.as_deref(), arguments)).await
         }
         _ => None,
     };
