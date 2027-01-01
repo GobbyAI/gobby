@@ -135,8 +135,10 @@ volume)
         done
         if [ -f "$FIXTURE_ROOT/unheld" ]; then
             # Docker removes no volume that a container refers to, a stopped one included.
+            # Only the check of that volume counts: after its restore anybody may replace it.
             volume=$(cat "$FIXTURE_ROOT/unheld")
-            if ! cat "$FIXTURE_ROOT/created"/*/volume 2>/dev/null | grep -qx "$volume"; then
+            if [ "label=$(cat "$FIXTURE_ROOT/labels/$volume" 2>/dev/null)" = "$name" ] &&
+                ! cat "$FIXTURE_ROOT/created"/*/volume 2>/dev/null | grep -qx "$volume"; then
                 rm "$FIXTURE_ROOT/unheld"
                 replace "$volume"
             fi
