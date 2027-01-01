@@ -1780,17 +1780,27 @@ const MIXED_WORKER_TOOL: &str = "fixture_worker_probe";
 const MIXED_NATIVE_TOOL: &str = "evaluate_spawn";
 const EXTERNAL_SERVER: &str = crate::common::gw2_harness::RECORDING_SERVER;
 
-fn production_ownership_harness() -> GatewayHarness {
-    GatewayHarness::start_production(HarnessOptions {
-        configure: Some(Box::new(|context| {
-            crate::mcp_gw2_stdio::configure_proxy_hooks(context.home)?;
-            seed_recording_server(context)?;
-            seed_recording_template(context)
-        })),
-        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
-        native_mount: false,
-        connect_fixture: false,
-    })
+fn ownership_harness() -> GatewayHarness {
+    GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            configure: Some(Box::new(|context| {
+                crate::mcp_gw2_stdio::configure_proxy_hooks(context.home)?;
+                let path = context.home.join("bootstrap.yaml");
+                let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+                let mut bootstrap: Value =
+                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                bootstrap["front_door"]["routes"]["mcp-registry"] = json!("native");
+                std::fs::write(path, bootstrap.to_string()).map_err(|error| error.to_string())?;
+                seed_project(context, OTHER_PROJECT, "fixture-other")?;
+                seed_recording_server(context)?;
+                seed_recording_template(context)
+            })),
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            connect_fixture: false,
+        },
+        &[NATIVE_EXTERNAL_FIXTURE, "gobby-agents:evaluate_spawn"],
+    )
 }
 
 fn assert_listed_once(rows: &Value, name: &str) {
@@ -1804,16 +1814,8 @@ fn assert_listed_once(rows: &Value, name: &str) {
 
 #[test]
 fn worker_owned_tools_are_called_with_native_external_enabled() {
-    let harness = production_ownership_harness();
+    let harness = ownership_harness();
     let agent = harness.agent_session(SEED_PROJECT_ID);
-    let before = mark(&harness);
-    let external_calls = harness.recorded_calls().len();
-    assert_completed(
-        &call_recording(&harness, &agent, "reply", "external control"),
-        "external control",
-    );
-    assert_eq!(harness.recorded_calls().len(), external_calls + 1);
-    assert!(events(&harness, &before, "dispatch").is_empty());
     for (server, tool) in [
         (WORKER_ONLY_SERVER, WORKER_ONLY_TOOL),
         (MIXED_SERVER, MIXED_WORKER_TOOL),
@@ -1858,8 +1860,34 @@ fn worker_owned_tools_are_called_with_native_external_enabled() {
 }
 
 #[test]
+fn worker_inventory_preserves_scoped_native_external_dispatch() {
+    let harness = ownership_harness();
+    assert_eq!(
+        harness.execute(
+            "UPDATE mcp_servers SET project_id = $1::text::uuid WHERE name = $2",
+            &[&SEED_PROJECT_ID, &EXTERNAL_SERVER],
+        ),
+        1,
+    );
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let foreign = harness.agent_session(OTHER_PROJECT);
+    let before = mark(&harness);
+    let external_calls = harness.recorded_calls().len();
+    let (_, refused) = call_recording(&harness, &foreign, "foreign", "must not dispatch");
+    assert_eq!(refused["error_code"], "SERVER_NOT_FOUND", "{refused}");
+    assert_eq!(harness.recorded_calls().len(), external_calls);
+    assert_completed(
+        &call_recording(&harness, &agent, "owned", "external control"),
+        "external control",
+    );
+    assert_eq!(harness.recorded_calls().len(), external_calls + 1);
+    assert!(events(&harness, &before, "dispatch").is_empty());
+    harness.teardown();
+}
+
+#[test]
 fn worker_owned_servers_are_listed_with_native_external_enabled() {
-    let harness = production_ownership_harness();
+    let harness = ownership_harness();
     let (status, reply) = harness.get("/api/mcp/servers");
     assert_eq!(status, 200, "server listing answered {reply}");
     for name in [WORKER_ONLY_SERVER, MIXED_SERVER, EXTERNAL_SERVER] {
@@ -1870,7 +1898,7 @@ fn worker_owned_servers_are_listed_with_native_external_enabled() {
 
 #[test]
 fn worker_owned_tools_are_listed_with_native_external_enabled() {
-    let harness = production_ownership_harness();
+    let harness = ownership_harness();
     for (server, expected) in [
         (WORKER_ONLY_SERVER, &[WORKER_ONLY_TOOL][..]),
         (MIXED_SERVER, &[MIXED_WORKER_TOOL, MIXED_NATIVE_TOOL][..]),
@@ -1887,7 +1915,7 @@ fn worker_owned_tools_are_listed_with_native_external_enabled() {
 
 #[test]
 fn worker_owned_schemas_are_described_with_native_external_enabled() {
-    let harness = production_ownership_harness();
+    let harness = ownership_harness();
     let agent = harness.agent_session(SEED_PROJECT_ID);
     for (server, tool) in [
         (WORKER_ONLY_SERVER, WORKER_ONLY_TOOL),
