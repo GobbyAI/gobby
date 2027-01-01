@@ -58,7 +58,7 @@ pub(super) async fn dispatch(
     if !owns_call(ready, parts) {
         return Outcome::Relay;
     }
-    let internal = |server: &str| ready.tools.registry().tools(server).next().is_some();
+    let internal = |server: &str| ready.tools.is_internal_server(server);
     if rest.server_id.is_none() && internal(&rest.server) {
         return Outcome::Relay;
     }
@@ -94,6 +94,9 @@ pub(super) async fn dispatch(
     }
     if internal(&rest.server) {
         return Outcome::Relay;
+    }
+    if ready.tools.external_for(&rest.server).is_none() {
+        return Outcome::ContextUnavailable(state.backend_unavailable());
     }
     let timeout = Some(super::tool_timeout(ready.pool).await);
     let encoded = rest.outbound(&body, cli_internal, timeout);

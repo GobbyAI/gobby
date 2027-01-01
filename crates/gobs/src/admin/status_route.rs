@@ -138,7 +138,8 @@ pub(crate) async fn serve(state: &AdminState, parts: &Parts, reach: Reach) -> Re
         let (mut servers, external_tools) =
             mcp_servers(rows.unwrap_or_default(), Some(&port.connections()));
         let internal_tools = if let Some(internal) = state.ctx.extension::<InternalMcpStatus>() {
-            servers.extend(internal.0.iter().map(|(name, count)| {
+            let counts = (internal.0)();
+            servers.extend(counts.iter().map(|(name, count)| {
                 (
                     name.clone(),
                     json!({
@@ -149,7 +150,7 @@ pub(crate) async fn serve(state: &AdminState, parts: &Parts, reach: Reach) -> Re
                     }),
                 )
             }));
-            let count: i64 = internal.0.values().copied().sum();
+            let count: i64 = counts.values().copied().sum();
             body.insert("internal_tools_count".to_owned(), json!(count));
             count
         } else {

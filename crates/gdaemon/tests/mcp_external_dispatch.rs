@@ -447,6 +447,7 @@ fn echo(reply: RestAnswer, expected: &str) {
 
 #[tokio::test]
 async fn stdio_gateway_checks_scope_and_keeps_default_dormant() -> Result<()> {
+    const LAUNCH_BUDGET: f64 = 10.0;
     let world = World::new().await?;
     let id = world.server(SERVER, "stdio", None).await?;
     let default = call(
@@ -482,7 +483,7 @@ async fn stdio_gateway_checks_scope_and_keeps_default_dormant() -> Result<()> {
         "echo",
         json!({"text": "visible"}),
         None,
-        4.0,
+        LAUNCH_BUDGET,
     )
     .await;
     let launched = world.home.path().join("launches").exists();

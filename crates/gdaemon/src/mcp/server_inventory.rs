@@ -1,6 +1,7 @@
 //! Passive MCP inventory for admitted first-turn discovery.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
 use gobby_core::{
     mcp::ToolRegistry, postgres_pool::Pool, project::GLOBAL_PROJECT_ID, route_family::BoxFut,
@@ -17,6 +18,7 @@ use uuid::Uuid;
 pub(crate) struct ServerInventory<'a> {
     pub pool: &'a Pool,
     pub registry: &'a ToolRegistry,
+    pub worker: Option<Arc<crate::lifecycle::worker_ops::McpInventory>>,
 }
 
 impl DiscoveryResults for ServerInventory<'_> {
@@ -65,11 +67,20 @@ impl HookDiscovery for ServerInventory<'_> {
                 .ok()?;
             // Python's compact listing (mcp_proxy/server_list.py): every row names its state, and
             // a row that is not connected is also an issue.
-            let mut servers: Vec<Value> = self
+            let internal: BTreeSet<&str> = self
                 .registry
                 .servers()
-                .filter(|(name, _)| fnmatchcase(name, name_filter))
-                .map(|(name, _)| json!({"name": name, "state": "connected", "enabled": true}))
+                .map(|(name, _)| name)
+                .chain(
+                    self.worker
+                        .iter()
+                        .flat_map(|inventory| inventory.keys().map(String::as_str)),
+                )
+                .collect();
+            let mut servers: Vec<Value> = internal
+                .iter()
+                .filter(|name| fnmatchcase(name, name_filter))
+                .map(|name| json!({"name": name, "state": "connected", "enabled": true}))
                 .collect();
             let mut issues = Vec::new();
             for row in rows {
@@ -79,7 +90,7 @@ impl HookDiscovery for ServerInventory<'_> {
                         tracing::warn!("MCP server inventory row invalid");
                     })
                     .ok()?;
-                if fnmatchcase(name, name_filter) {
+                if !internal.contains(name) && fnmatchcase(name, name_filter) {
                     // Configured rows carry no native connection-health information.
                     servers.push(json!({"name": name, "state": "unknown", "enabled": true}));
                     issues.push(json!({"name": name, "state": "unknown"}));

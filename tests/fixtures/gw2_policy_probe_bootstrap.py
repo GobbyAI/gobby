@@ -60,6 +60,7 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -99,15 +100,20 @@ def _caller() -> dict[str, Any]:
     }
 
 
-def _probe_registry() -> Any:
+def _ownership_probe(home: Path, server: str, tool: str) -> Callable[[], dict[str, Any]]:
+    def invoke() -> dict[str, Any]:
+        _append(home, {"event": "ownership_probe", "server_name": server, "tool_name": tool})
+        return _caller()
+
+    return invoke
+
+
+def _probe_registry(home: Path) -> Any:
     from gobby.hub.caller_scope import require_machine_owned
     from gobby.hub.node_client import NodeCommandError
     from gobby.mcp_proxy.tools.internal import InternalToolRegistry
 
     registry = InternalToolRegistry(PROBES, "Synthetic probes for the gateway harness")
-
-    def daemon_execution_probe() -> dict[str, Any]:
-        return _caller()
 
     def machine_owned_probe(machine_id: str) -> dict[str, Any]:
         seen = _caller()
@@ -121,7 +127,7 @@ def _probe_registry() -> Any:
         "daemon_execution_probe",
         "Report the daemon-execution flag and the bound caller.",
         {"type": "object", "properties": {}},
-        daemon_execution_probe,
+        _ownership_probe(home, PROBES, "daemon_execution_probe"),
     )
     registry.register(
         "machine_owned_probe",
@@ -375,7 +381,15 @@ def install(home: Path) -> None:
     @functools.wraps(original_setup)
     def with_probes(*args: Any, **kwargs: Any) -> Any:
         manager = original_setup(*args, **kwargs)
-        manager.add_registry(_probe_registry())
+        manager.add_registry(_probe_registry(home))
+        mixed = manager.get_registry("gobby-agents")
+        if mixed is not None:
+            mixed.register(
+                "fixture_worker_probe",
+                "Report the bound worker caller from a mixed registry.",
+                {"type": "object", "properties": {}},
+                _ownership_probe(home, "gobby-agents", "fixture_worker_probe"),
+            )
         return manager
 
     patch.object(http, "setup_internal_registries", with_probes).start()

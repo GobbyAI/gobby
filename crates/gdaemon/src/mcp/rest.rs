@@ -722,13 +722,12 @@ async fn dispatch_call(
     if tombstoned(ready.cancel, scope, call_id) {
         return cancelled(&rest.server, &rest.tool);
     }
-    // A Native registry server is the gateway's own, which Python's checks never cover. For
-    // any other, the call route asks even for an unmarked Proxy call, for Python's server
-    // checks alone (staging); the name they resolve, maybe a Native entry, is classified anew.
+    // A known internal server needs no external resolution check. For any other Proxy target,
+    // the staged call route asks Python to resolve the server even without wrapper preflight.
     let checked = !rest.native_only
         && !external
         && !per_tool
-        && ready.tools.registry().tools(&rest.server).next().is_none();
+        && !ready.tools.is_internal_server(&rest.server);
     let native_context = native || external || can_resolve_id;
     let contextual = native_context || backend != Backend::Proxy || pass_runs;
     let operator_store = native_context
@@ -798,13 +797,7 @@ async fn dispatch_call(
         let project = request_project
             .as_deref()
             .or_else(|| reply.as_ref().and_then(|reply| reply.project_id.as_deref()));
-        let named_internal = !rest.caller_server.is_empty()
-            && ready
-                .tools
-                .registry()
-                .tools(&rest.caller_server)
-                .next()
-                .is_some();
+        let named_internal = ready.tools.is_internal_server(&rest.caller_server);
         match rest.resolve_id(ready.pool, project).await {
             Ok(false) if !named_internal => {
                 return Outcome::Answer(rest_shapes::unknown_server_reply(
