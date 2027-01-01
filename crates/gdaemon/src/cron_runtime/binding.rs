@@ -345,7 +345,8 @@ impl CronLease {
         #[cfg(unix)]
         if let Some(context) = &self.binding.dream_job {
             self.require_authority()?;
-            if let Err(error) = self.authority
+            if let Err(error) = self
+                .authority
                 .clone()
                 .scope(super::memory_dream::reconcile_at_start(
                     &self.binding.pool,

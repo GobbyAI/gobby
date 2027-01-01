@@ -702,7 +702,8 @@ async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
 }
 
 #[tokio::test]
-async fn unusable_dream_settings_leave_the_job_untouched_and_other_cron_runs_recovered() -> Result<()> {
+async fn unusable_dream_settings_leave_the_job_untouched_and_other_cron_runs_recovered()
+-> Result<()> {
     use gobby_cron::jobs::{Jobs, NewJob};
     use gobby_cron::schedule::ScheduleType;
     use serde_json::Map;
@@ -714,13 +715,23 @@ async fn unusable_dream_settings_leave_the_job_untouched_and_other_cron_runs_rec
     let token = Uuid::new_v4().to_string();
     let mut owner = Owner::start(&fixture, machine, &token).await?;
     owner.cron.recover().await?;
-    memory_dream::reconcile_job(&owner.pool, fixture.project, true, "15 3 * * *", &owner.job_config)
-        .await?;
+    memory_dream::reconcile_job(
+        &owner.pool,
+        fixture.project,
+        true,
+        "15 3 * * *",
+        &owner.job_config,
+    )
+    .await?;
     let dream_row = async || {
-        fixture.client.query_one(
-            "SELECT to_jsonb(j) FROM cron_jobs AS j WHERE name = $1",
-            &[&memory_dream::JOB_NAME],
-        ).await.map(|row| row.get::<_, Value>(0))
+        fixture
+            .client
+            .query_one(
+                "SELECT to_jsonb(j) FROM cron_jobs AS j WHERE name = $1",
+                &[&memory_dream::JOB_NAME],
+            )
+            .await
+            .map(|row| row.get::<_, Value>(0))
     };
     let before = dream_row().await?;
     let unrelated = Jobs::create(
@@ -745,7 +756,10 @@ async fn unusable_dream_settings_leave_the_job_untouched_and_other_cron_runs_rec
     let unrelated = unrelated.id.parse()?;
     let invalid = ConfigEpoch {
         revision: 2,
-        active_values: Arc::new(Map::from_iter([("memory.dream.schedule_cron".into(), "invalid".into())])),
+        active_values: Arc::new(Map::from_iter([(
+            "memory.dream.schedule_cron".into(),
+            "invalid".into(),
+        )])),
     };
     for epoch in [invalid, ConfigEpoch::unpublished()] {
         let run = owner.admit(fixture.project, unrelated).await?;
@@ -754,7 +768,10 @@ async fn unusable_dream_settings_leave_the_job_untouched_and_other_cron_runs_rec
 
         owner = Owner::start_with_dream_job(&fixture, machine, &token, Some(epoch)).await?;
         assert_eq!(owner.cron.recover().await?.interrupted, 1);
-        assert_eq!(cron_run(&fixture, run).await?.status, RunStatus::Interrupted);
+        assert_eq!(
+            cron_run(&fixture, run).await?.status,
+            RunStatus::Interrupted
+        );
         assert_eq!(dream_row().await?, before);
         assert!(owner.context.degraded().contains("memory_dream_cron"));
     }
