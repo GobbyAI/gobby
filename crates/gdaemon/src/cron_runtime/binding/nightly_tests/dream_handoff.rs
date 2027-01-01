@@ -603,7 +603,7 @@ async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
     } else {
         "UTC"
     };
-    let definition = |project_id, timezone: &str| -> Result<NewJob> {
+    let definition = |project_id, timezone: &str, config: &Value| -> Result<NewJob> {
         Ok(NewJob {
             project_id,
             name: memory_dream::JOB_NAME.into(),
@@ -621,7 +621,7 @@ async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
     };
     Jobs::reconcile_system_definition(
         &owner.pool,
-        definition(fixture.project, stale_zone)?,
+        definition(fixture.project, stale_zone, config)?,
         Utc::now(),
     )
     .await?;
@@ -673,7 +673,7 @@ async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
     let mut legacy = Owner::start(&legacy_db, machine, &Uuid::new_v4().to_string()).await?;
     let existing = Jobs::create(
         &legacy.pool,
-        definition(legacy_db.other_project, stale_zone)?,
+        definition(legacy_db.other_project, stale_zone, &legacy.job_config)?,
         Utc::now(),
     )
     .await?;
