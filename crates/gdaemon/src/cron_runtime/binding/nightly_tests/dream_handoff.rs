@@ -461,3 +461,108 @@ async fn the_next_lease_owner_resumes_the_nightly_dream() -> Result<()> {
     next.end().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn timed_out_nightly_dream_resumes_without_restarting_the_daemon() -> Result<()> {
+    use gobby_cron::jobs::{Jobs, NewJob};
+    use gobby_cron::schedule::ScheduleType;
+
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated PostgreSQL hub required")?;
+    let machine = tests::machine(&fixture).await?;
+    seed(&fixture).await?;
+    let mut owner = Owner::start(&fixture, machine, &Uuid::new_v4().to_string()).await?;
+    owner.cron.recover().await?;
+    owner.reconcile_dreams().await?;
+
+    let mut action_config = owner.job_config.as_object().context("handler config")?.clone();
+    action_config.insert("timeout_seconds".into(), 5.into());
+    let job = Jobs::create(
+        &owner.pool,
+        NewJob {
+            project_id: fixture.project,
+            name: "nightly timeout fixture".into(),
+            display_name: None,
+            description: None,
+            schedule_type: ScheduleType::Cron,
+            cron_expr: Some("0 2 * * *".into()),
+            interval_seconds: None,
+            run_at: None,
+            timezone: "UTC".into(),
+            action_type: ActionType::Handler,
+            action_config,
+            enabled: true,
+        },
+        Utc::now(),
+    )
+    .await?;
+    let job = job.id.parse()?;
+
+    let timed_out = owner.admit(fixture.project, job).await?;
+    owner.planner_entered(&fixture, timed_out).await?;
+    let active_dreams = aggregates(&fixture, "running").await?;
+    let [dream] = active_dreams[..] else {
+        anyhow::bail!("expected one active dream: {active_dreams:?}");
+    };
+    let timed_out = settled(&fixture, timed_out).await?;
+    assert_eq!(timed_out.status, RunStatus::Failed, "{timed_out:?}");
+    assert_eq!(aggregates(&fixture, "interrupted").await?, [dream]);
+    assert!(aggregates(&fixture, "running").await?.is_empty());
+
+    owner.pause.release.notify_one();
+    let resumed = owner.admit(fixture.project, job).await?;
+    assert_eq!(settled(&fixture, resumed).await?.status, RunStatus::Completed);
+    assert_eq!(aggregates(&fixture, "completed").await?, [dream]);
+    owner.end().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated PostgreSQL hub required")?;
+    let machine = tests::machine(&fixture).await?;
+    let mut owner = Owner::start(&fixture, machine, &Uuid::new_v4().to_string()).await?;
+    let job = async |enabled, schedule, config: &Value| {
+        memory_dream::reconcile_job(&owner.pool, fixture.project, enabled, schedule, config).await
+    };
+    let read = async || {
+        fixture
+            .client
+            .query_opt(
+                "SELECT id, cron_expr, enabled, is_system, action_config FROM cron_jobs \
+                 WHERE project_id = $1 AND name = 'gobby:memory-dream'",
+                &[&fixture.project],
+            )
+            .await
+    };
+    let config = &owner.job_config;
+    job(false, "0 2 * * *", config).await?;
+    assert!(read().await?.is_none(), "disabled startup must not create a job");
+
+    job(true, "0 2 * * *", config).await?;
+    let created = read().await?.context("enabled startup creates the job")?;
+    let id: Uuid = created.get("id");
+    assert!(created.get::<_, bool>("enabled"));
+    assert!(created.get::<_, bool>("is_system"));
+    assert_eq!(created.get::<_, String>("cron_expr"), "0 2 * * *");
+    assert_eq!(created.get::<_, Value>("action_config"), *config);
+
+    let mut changed = config.clone();
+    changed["timeout_seconds"] = 701.into();
+    job(true, "15 3 * * *", &changed).await?;
+    let repaired = read().await?.context("updated job")?;
+    assert_eq!(repaired.get::<_, Uuid>("id"), id);
+    assert!(repaired.get::<_, bool>("enabled"));
+    assert_eq!(repaired.get::<_, String>("cron_expr"), "15 3 * * *");
+    assert_eq!(repaired.get::<_, Value>("action_config"), changed);
+
+    job(false, "15 3 * * *", &changed).await?;
+    assert!(!read().await?.context("disabled job exists")?.get::<_, bool>("enabled"));
+    job(true, "15 3 * * *", &changed).await?;
+    assert!(!read().await?.context("disabled job survives repair")?.get::<_, bool>("enabled"));
+    owner.end().await?;
+    Ok(())
+}

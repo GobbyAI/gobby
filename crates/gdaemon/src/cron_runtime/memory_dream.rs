@@ -33,3 +33,14 @@ pub(crate) fn register(
         }
     })
 }
+
+#[cfg(test)]
+pub(crate) async fn reconcile_job(
+    _pool: &gobby_core::postgres_pool::Pool,
+    _project: uuid::Uuid,
+    _enabled: bool,
+    _schedule: &str,
+    _action_config: &serde_json::Value,
+) -> Result<()> {
+    Ok(())
+}
