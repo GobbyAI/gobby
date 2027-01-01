@@ -126,6 +126,7 @@ pub mod task_candidates;
 #[cfg(unix)]
 pub mod task_checkout_probe;
 pub mod task_session_activity;
+mod terminal_actor;
 #[cfg(unix)]
 mod terminal_tools;
 pub mod transcript_mirror_ops;

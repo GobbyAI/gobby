@@ -18,6 +18,7 @@ use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 use crate::state_services::terminal_effects::{TargetGate, TerminalToolEffects};
+use crate::terminal_actor;
 use gobby_core::session_ref;
 
 mod caller_scope;
@@ -277,12 +278,6 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
             ],
         )
     }
-}
-
-/// A session actor for terminal effects.
-struct Actor {
-    id: Uuid,
-    project_id: Option<Uuid>,
 }
 
 struct Session {
@@ -718,9 +713,9 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                     "Terminal termination requires an agent credential's session",
                 );
             }
-            Some(reference) => match self.actor(reference).await {
+            Some(reference) => match terminal_actor::actor(&self.pool, reference).await {
                 Ok(actor) => Some(actor),
-                Err(refusal) => return refusal,
+                Err((code, reason)) => return refused(code, reason),
             },
         };
         let project = actor
@@ -738,12 +733,9 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         };
         let id = terminal.id;
         if let Some(actor) = &actor
-            && !self.admits(actor, &terminal).await
+            && let Err(reason) = terminal_actor::admit(&self.pool, actor, &terminal).await
         {
-            return refused(
-                "forbidden",
-                format!("Terminal {id} is outside the actor's project and agent tree"),
-            );
+            return refused("forbidden", reason);
         }
         if !matches!(terminal.state, State::Live | State::Orphaned) {
             return refused("not_live", format!("Terminal {id} is not live"));
@@ -768,61 +760,6 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                 format!("Failed to terminate terminal {id}: {}", worker_error(error)),
             ),
         }
-    }
-
-    /// Load the calling session; a missing or autonomous caller cannot act on terminals.
-    async fn actor(&self, reference: &str) -> Result<Actor, Value> {
-        let Ok(id) = Uuid::parse_str(reference) else {
-            return Err(refused(
-                "forbidden",
-                format!("Caller session {reference} not found"),
-            ));
-        };
-        let row = async {
-            let client = self.pool.get().await?;
-            let row = client
-                .query_opt(
-                    "SELECT project_id, agent_run_id IS NOT NULL FROM sessions WHERE id = $1",
-                    &[&id],
-                )
-                .await?;
-            anyhow::Ok(match row {
-                Some(row) => Some((id, row.try_get(0)?, row.try_get::<_, bool>(1)?)),
-                None => None,
-            })
-        }
-        .await;
-        match row {
-            Ok(Some((_, _, true))) => Err(refused(
-                "forbidden",
-                "Autonomous agent sessions cannot act on terminals",
-            )),
-            Ok(Some((id, project_id, false))) => Ok(Actor { id, project_id }),
-            Ok(None) => Err(refused(
-                "forbidden",
-                format!("Caller session {reference} not found"),
-            )),
-            // A failed read confirms nothing about the caller: refuse it as the service
-            // being unavailable, never as an absent session.
-            Err(_) => Err(refused(
-                "terminal_service_unavailable",
-                "Daemon-tracked terminal service is unavailable",
-            )),
-        }
-    }
-
-    /// actor_scope.py `admits`: the caller's project, the caller itself, or its agent tree.
-    async fn admits(&self, actor: &Actor, terminal: &Terminal) -> bool {
-        if actor.project_id == Some(terminal.project_id) {
-            return true;
-        }
-        let Some(bound) = terminal.session_id else {
-            return false;
-        };
-        if bound == actor.id {
-            return true;
-        }
-        self.related(actor.id, bound).await.unwrap_or(false)
     }
 
     async fn resolve_terminal(

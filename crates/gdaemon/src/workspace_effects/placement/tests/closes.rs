@@ -503,3 +503,46 @@ async fn a_terminal_adopted_again_before_its_kill_is_still_killed() -> Result<()
     assert_eq!(bound, [false, true]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_pane_that_joined_after_the_check_stops_the_close() -> Result<()> {
+    let (desk, host) = desk(false, None).await?;
+    for (name, field, id) in [
+        ("tab.close", "tab", SIDE_TAB),
+        ("workspace.close", "workspace", WORKSPACE),
+    ] {
+        let joined = Uuid::new_v4();
+        let arguments = Map::from_iter([(field.to_owned(), json!(id))]);
+        let request = WorkspaceOperation { name, arguments };
+        let sweeper = &desk.service.sweeper;
+        let Ok(closing) = sweeper.closing(&desk.service.store, &request).await else {
+            anyhow::bail!("{name} could not be checked");
+        };
+        sql(
+            &desk,
+            &format!(
+                "INSERT INTO workspace_panes (id, tab_id, ref, owns_terminal)
+                 VALUES ('{joined}', '{SIDE_TAB}', 7, true);"
+            ),
+        )
+        .await?;
+        let Err(refused) = sweeper.close(closing).await else {
+            anyhow::bail!("{name} deleted a pane it never checked");
+        };
+        assert_eq!(refused.code, "busy", "{name}");
+        let client = desk.fixture.pool.get().await?;
+        let checked = client
+            .query(
+                "SELECT 1 FROM workspace_panes WHERE id = ANY($1)",
+                &[&vec![LEFT, RIGHT, SIDE]],
+            )
+            .await?;
+        assert_eq!(checked.len(), 3, "{name}");
+        let left = client
+            .execute("DELETE FROM workspace_panes WHERE id = $1", &[&joined])
+            .await?;
+        assert_eq!(left, 1, "{name}");
+    }
+    assert!(killed(&host).is_empty());
+    Ok(())
+}

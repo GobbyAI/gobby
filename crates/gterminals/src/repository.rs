@@ -325,6 +325,26 @@ pub async fn record_dimensions(
     Ok(())
 }
 
+/// Mark the captured attempt's live row orphaned after a kill that was not proven. A pending row
+/// and a newer attempt stay as they are (`terminal_settlement.py` `mark_kill_failed`).
+pub(crate) async fn mark_kill_failed_in(
+    tx: &Transaction<'_>,
+    captured: &Terminal,
+) -> Result<(), RepositoryError> {
+    tx.execute(
+        "UPDATE terminals SET state='orphaned', updated_at=now()
+         WHERE id=$1::text::uuid AND state='live' AND attempt_generation=$2
+         AND attempt_started_at=$3::text::timestamptz",
+        &[
+            &captured.id.to_string(),
+            &captured.attempt_generation,
+            &captured.attempt_started_at.to_rfc3339(),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Write only settlement-owned columns, fenced by the captured row identity.
 /// Callers hold `get_for_update` and commit paired run evidence through this same transaction.
 pub(crate) async fn settle(

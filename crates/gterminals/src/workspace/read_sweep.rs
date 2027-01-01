@@ -18,6 +18,10 @@ impl<O: SpawnOwners> WorkspaceReadSweeper<O> {
         (ws_native && mcp_native).then_some(Self { pool, owners })
     }
 
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
     /// Sweep a resolved local workspace after read admission. Return the layout
     /// change for the caller's publication path when sweeping is allowed.
     pub async fn sweep(

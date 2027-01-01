@@ -9,6 +9,7 @@ use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 use uuid::Uuid;
 
 use super::layout::Layout;
+use crate::repository::RepositoryError;
 
 // Match the quote selection and Python printability rules in gruntime/src/pystr.rs.
 pub(super) fn python_repr(value: &str) -> String {
@@ -81,6 +82,15 @@ impl From<TransactionError> for Error {
             return Self::NotFound("A referenced workspace row does not exist".into());
         }
         Self::Database(Box::new(error))
+    }
+}
+
+impl From<RepositoryError> for Error {
+    fn from(error: RepositoryError) -> Self {
+        match error {
+            RepositoryError::Database(error) => error.into(),
+            RepositoryError::Encoding(error) => error.into(),
+        }
     }
 }
 

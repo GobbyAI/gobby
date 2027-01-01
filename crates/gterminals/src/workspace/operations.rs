@@ -1,5 +1,8 @@
-//! The workspace, tab and pane operations that change rows alone
-//! (`src/gobby/terminals/workspace_ops.py`). The service sweeps before one and publishes after it.
+//! The rows the workspace, tab and pane operations change
+//! (`src/gobby/terminals/workspace_ops.py`). The service sweeps before one, publishes after it and
+//! then kills the terminals a close leaves.
+
+use std::collections::BTreeSet;
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -7,13 +10,14 @@ use uuid::Uuid;
 
 use super::layout::Axis;
 use super::mcp::pane_text;
-use super::model::{Error, LayoutChange, Tab, Workspace, python_repr};
-use super::occupancy::SpawnOwners;
+use super::model::{Error, ExpectedPanes, LayoutChange, Tab, Workspace, python_repr};
+use super::occupancy::{self, Scope, SpawnOwners};
 use super::read_store::WorkspaceReadStore;
 use super::read_sweep::WorkspaceReadSweeper;
 use super::repository::{self, rows};
 use super::ws::{WorkspaceOpError, WorkspaceOperation};
 use super::{ops, snapshot};
+use crate::repository::{self as terminals, State, Terminal};
 
 /// One event an operation announces; its tabs name the project it is published for.
 pub struct WorkspaceChange {
@@ -66,6 +70,24 @@ pub struct WorkspaceOutcome {
     pub changes: Vec<WorkspaceChange>,
     /// The workspace to sweep after the changes: a create has none to sweep before.
     pub sweep: Option<Uuid>,
+    /// The terminals a close left behind, to kill once its changes are announced.
+    pub doomed: Vec<Terminal>,
+}
+
+/// A close before any row changes: the panes it read and every terminal it will kill, owned and
+/// adopted alike.
+pub struct WorkspaceClosing {
+    name: &'static str,
+    home: Uuid,
+    id: Uuid,
+    expected: ExpectedPanes,
+    doomed: Vec<Terminal>,
+}
+
+impl WorkspaceClosing {
+    pub fn doomed(&self) -> &[Terminal] {
+        &self.doomed
+    }
 }
 
 impl WorkspaceOutcome {
@@ -74,6 +96,7 @@ impl WorkspaceOutcome {
             reply,
             changes,
             sweep: None,
+            doomed: vec![],
         }
     }
 
@@ -132,9 +155,10 @@ impl WorkspaceReadStore {
             "workspace.rename"
             | "workspace.set_focus_hints"
             | "workspace.select"
+            | "workspace.close"
             | "tab.reorder" => "workspace",
-            "tab.rename" | "tab.move" | "tab.rebalance" => "tab",
-            "pane.swap" | "pane.move" | "pane.resize" | "pane.rename" => "pane",
+            "tab.rename" | "tab.move" | "tab.rebalance" | "tab.close" => "tab",
+            "pane.swap" | "pane.move" | "pane.resize" | "pane.rename" | "pane.close" => "pane",
             _ => return Err(WorkspaceOpError::unavailable()),
         };
         let target = self
@@ -187,6 +211,16 @@ impl WorkspaceReadStore {
 
     async fn tab(&self, reference: &str, node: Option<&str>) -> Result<Tab, WorkspaceOpError> {
         Ok(self.target(reference, node).await?.into_tab(reference)?)
+    }
+
+    /// The pane a `pane.close` names.
+    pub async fn closing_pane(
+        &self,
+        request: &WorkspaceOperation,
+    ) -> Result<Uuid, WorkspaceOpError> {
+        let fields = &request.arguments;
+        self.pane_id(pane_text(fields, "pane")?, text(fields, "node"))
+            .await
     }
 
     async fn pane_id(&self, reference: &str, node: Option<&str>) -> Result<Uuid, WorkspaceOpError> {
@@ -347,6 +381,123 @@ impl<O: SpawnOwners> WorkspaceReadSweeper<O> {
             }
             _ => return Err(WorkspaceOpError::unavailable()),
         })
+    }
+
+    /// Reads what `request` closes. The caller checks its access to every doomed terminal before it
+    /// hands the result to [`Self::close`].
+    pub async fn closing(
+        &self,
+        store: &WorkspaceReadStore,
+        request: &WorkspaceOperation,
+    ) -> Result<WorkspaceClosing, WorkspaceOpError> {
+        let (fields, name) = (&request.arguments, request.name);
+        let node = text(fields, "node");
+        let (home, id, expected) = match name {
+            "workspace.close" => {
+                let id = store.workspace(pane_text(fields, "workspace")?, node).await?.id;
+                (id, id, occupancy::read_panes(&self.pool, Scope::Workspace(id)).await?)
+            }
+            "tab.close" => {
+                let tab = store.tab(pane_text(fields, "tab")?, node).await?;
+                let expected = occupancy::read_panes(&self.pool, Scope::Tab(tab.id)).await?;
+                (tab.workspace_id, tab.id, expected)
+            }
+            "pane.close" => {
+                let reference = pane_text(fields, "pane")?;
+                let target = store.target(reference, node).await?;
+                let home = target.workspace.id;
+                let id = target.into_pane(reference)?.id;
+                (home, id, occupancy::read_panes(&self.pool, Scope::Panes(&[id])).await?)
+            }
+            _ => return Err(WorkspaceOpError::unavailable()),
+        };
+        let doomed = self
+            .pool
+            .transaction(None, async |tx| -> Result<_, Error> {
+                // A refusal names the first terminal in this order. The terminals come from
+                // `expected`, which the delete compares with the rows again.
+                let panes: Vec<Uuid> = expected.keys().copied().collect();
+                let ordered = tx
+                    .query(
+                        "SELECT p.id FROM workspace_panes p
+                         JOIN workspace_tabs t ON t.id = p.tab_id
+                         WHERE p.id = ANY($1) ORDER BY t.position, t.ref, p.ref",
+                        &[&panes],
+                    )
+                    .await?;
+                let mut doomed = Vec::new();
+                for row in ordered {
+                    let pane: Uuid = row.get(0);
+                    if let Some(id) = expected[&pane]
+                        && let Some(terminal) = terminals::get(tx, id).await?
+                        && terminal.state != State::Exited
+                    {
+                        doomed.push(terminal);
+                    }
+                }
+                Ok(doomed)
+            })
+            .await?;
+        Ok(WorkspaceClosing {
+            name,
+            home,
+            id,
+            expected,
+            doomed,
+        })
+    }
+
+    /// Deletes the panes that were read, or nothing when one of them changed since.
+    pub async fn close(
+        &self,
+        closing: WorkspaceClosing,
+    ) -> Result<WorkspaceOutcome, WorkspaceOpError> {
+        let (pool, owners) = (self.pool.as_ref(), &self.owners);
+        let (home, id, expected) = (closing.home, closing.id, &closing.expected);
+        let mut outcome = match closing.name {
+            "workspace.close" => {
+                let closed = ops::close_workspace(pool, owners, id, expected).await?;
+                WorkspaceOutcome::workspace("workspace.closed", &closed)?
+            }
+            "tab.close" => {
+                let change = ops::close_tab(pool, owners, id, expected).await?;
+                let tabs = encode_all(change.removed_tabs.iter())?;
+                let panes = encode_all(change.removed_panes.iter())?;
+                let closed = WorkspaceChange::new("tab.closed", home, tabs, panes);
+                WorkspaceOutcome::new(WorkspaceReply::Rows(encode(&change)?), vec![closed])
+            }
+            _ => {
+                let change = ops::remove_pane(pool, owners, id, expected).await?;
+                let tabs = encode_all(change.tabs.iter())?;
+                let panes = encode_all(change.removed_panes.iter())?;
+                let mut changes = vec![WorkspaceChange::new("pane.removed", home, tabs, panes)];
+                if !change.removed_tabs.is_empty() {
+                    let tabs = encode_all(change.removed_tabs.iter())?;
+                    changes.push(WorkspaceChange::new("tab.removed", home, tabs, vec![]));
+                }
+                WorkspaceOutcome::new(WorkspaceReply::Rows(encode(&change)?), changes)
+            }
+        };
+        outcome.doomed = closing.doomed;
+        Ok(outcome)
+    }
+
+    /// Whether a spawn owner holds `terminal`, or cannot say.
+    pub async fn in_doubt(&self, terminal: Uuid) -> bool {
+        let asked = BTreeSet::from([terminal]);
+        occupancy::subset(self.owners.terminal_spawns_in_doubt(&[terminal]), &asked)
+            .await
+            .map_or(true, |held| !held.is_empty())
+    }
+
+    /// Keeps a live terminal whose kill was not proven listed as orphaned.
+    pub async fn kill_failed(&self, terminal: &Terminal) -> Result<(), WorkspaceOpError> {
+        self.pool
+            .transaction(None, async |tx| -> Result<_, Error> {
+                Ok(terminals::mark_kill_failed_in(tx, terminal).await?)
+            })
+            .await?;
+        Ok(())
     }
 
     async fn move_pane(
