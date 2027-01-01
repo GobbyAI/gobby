@@ -391,7 +391,10 @@ fn a_stop_clears_its_own_session_even_without_a_matching_session_row() -> Result
         Ok(())
     };
     source("codex")?;
-    fixture.evaluate(fixture.event(HookEventType::Stop, json!({})))?;
+    // This fixture admits no session binding, so the pass refuses to merge the Stop's task
+    // claims, as the door's pass does for such a row. The contexts are cleared all the same.
+    let refused = fixture.evaluate(fixture.event(HookEventType::Stop, json!({})));
+    assert!(refused.is_err(), "the Stop's claims are not merged");
     source("claude")?;
     assert!(!fixture.marked("a")?, "the turn that ended is cleared");
     assert!(
