@@ -796,6 +796,7 @@ fn two_cancels_at_once_settle_and_sweep_once() {
         })
     };
     let (rig, id) = held_by(&fx, host, stuck_until(slow_stop));
+    rig.sessions.closed_is_inactive.store(true, Ordering::SeqCst);
     let [first, second] = fx.run(async {
         let first = tokio::spawn({
             let control = rig.control.clone();

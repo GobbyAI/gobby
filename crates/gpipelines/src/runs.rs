@@ -37,6 +37,7 @@ use crate::executor::{
 };
 use crate::model;
 
+mod cancel;
 mod scheduled;
 pub use scheduled::{LaunchLink, ScheduledPipeline};
 
@@ -504,129 +505,9 @@ impl RunControl {
             Ok(lease) => lease,
             Err(error) => return Ok(refused(error.to_string())),
         };
-        lease.scope(self.cancel_bound(execution_id, caller)).await
-    }
-
-    async fn cancel_bound(
-        &self,
-        execution_id: Uuid,
-        caller: Option<&dyn MachineOwner>,
-    ) -> Result<Value, DomainError> {
-        // A run never holds its own turn, so it can be joined below while this one is held.
-        let _turn = self.turn(execution_id).await;
-        let Some(execution) = self.store.get_execution(execution_id).await? else {
-            return Ok(refused(format!("Execution '{execution_id}' not found")));
-        };
-        if terminal(execution.status) {
-            return Ok(already_ended(execution.status));
-        }
-        let (child, mut agents) = match self.targets(execution_id).await {
-            Ok(targets) => targets,
-            Err(error) if caller.is_some() => return Err(internal(error)),
-            Err(_) => (None, Vec::new()),
-        };
-        if let Some(caller) = caller {
-            let owned = self
-                .require_owned(caller, execution.session_id, child, &agents)
-                .await?;
-            if let Err(code) = owned {
-                return Ok(json!({
-                    "success": false,
-                    "error": format!("Pipeline cancel refused: {code}"),
-                    "error_code": code,
-                }));
-            }
-        }
-
-        // The run is gone before its rows are written, so it cannot write over the cancel.
-        if let Err(error) = self.store.check_run_lease() {
-            return Ok(refused(error.to_string()));
-        }
-        self.drop_run(execution_id).await;
-        // Best effort, as in Python: the execution's own status decides.
-        if let Ok(steps) = self.store.get_steps_for_execution(execution_id).await {
-            for step in steps {
-                if matches!(step.status, StepStatus::Running | StepStatus::Pending) {
-                    let update = StepUpdate {
-                        status: Some(StepStatus::Cancelled),
-                        ..StepUpdate::default()
-                    };
-                    let _ = self.store.update_step_execution(step.id, update).await;
-                }
-            }
-        }
-        match self
-            .store
-            .update_execution_status(execution_id, ExecutionStatus::Cancelled, None, None)
+        lease
+            .scope(self.cancel_bound(execution_id, caller, tokio::task::try_id()))
             .await
-        {
-            Ok(Some(_)) => {}
-            // The run ended first. Dropping it may have cut off its notice.
-            Ok(None) => {
-                self.deliver_if_ended(execution_id).await?;
-                let status = self
-                    .store
-                    .get_execution(execution_id)
-                    .await?
-                    .map_or(execution.status, |row| row.status);
-                return Ok(already_ended(status));
-            }
-            Err(error) => {
-                return Ok(refused(format!(
-                    "Failed to update execution status: {error}"
-                )));
-            }
-        }
-        // Read again: the run may have registered its child session, or spawned an agent, after the
-        // first read. It is too late to refuse, so what the caller does not own is left alone.
-        let mut not_owned = 0_usize;
-        let mut left_open = false;
-        if let Ok(Some(session)) = self.child_session(execution_id).await {
-            for late in self.host.child_runs(session).await.unwrap_or_default() {
-                if agents.iter().any(|agent| agent.id == late.id) {
-                    continue;
-                }
-                match caller {
-                    Some(caller) if caller.require_owned(late.machine_id).await.is_err() => {
-                        not_owned += 1;
-                    }
-                    _ => agents.push(late),
-                }
-            }
-            let owned = match caller {
-                // A session of the first read has passed the check above.
-                Some(caller) if child != Some(session) => self.owns_session(caller, session).await,
-                _ => true,
-            };
-            left_open = !owned || self.sessions.close(session).await.is_err();
-        }
-        let mut not_killed = Vec::new();
-        for agent in agents {
-            self.store.check_run_lease()?;
-            if self.host.kill(agent.id).await.is_err() {
-                not_killed.push(agent.id.to_string());
-            }
-        }
-        let mut reply = json!({
-            "success": true,
-            "status": "cancelled",
-            "execution_id": execution_id.to_string(),
-            "message": format!(
-                "Pipeline '{}' execution {} has been cancelled.",
-                execution.pipeline_name,
-                &execution_id.to_string()[..8]
-            ),
-        });
-        if not_owned > 0 {
-            reply["agents_not_owned"] = json!(not_owned);
-        }
-        if !not_killed.is_empty() {
-            reply["agents_not_killed"] = json!(not_killed);
-        }
-        if left_open {
-            reply["session_left_open"] = json!(true);
-        }
-        Ok(reply)
     }
 
     /// Subscribes a session and its ancestors to an execution's completion. An execution that
@@ -747,18 +628,7 @@ impl RunControl {
     /// inside that run: it is left to finish its call, after which the executor reads the
     /// cancelled row and stops.
     async fn drop_run(&self, execution_id: Uuid) {
-        let run = lock(&self.active).get(&execution_id).cloned();
-        if let Some(run) = run.filter(|run| Some(run.task.id()) != tokio::task::try_id()) {
-            run.task.abort();
-            run.gone().await;
-        }
-    }
-
-    async fn owns_session(&self, caller: &dyn MachineOwner, session_id: Uuid) -> bool {
-        match self.host.session_machine(session_id).await {
-            Ok(Some(machine)) => caller.require_owned(machine).await.is_ok(),
-            _ => false,
-        }
+        self.drop_run_from(execution_id, tokio::task::try_id()).await;
     }
 
     async fn child_session(&self, execution_id: Uuid) -> Result<Option<Uuid>, String> {
