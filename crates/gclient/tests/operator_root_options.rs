@@ -38,6 +38,8 @@ impl Gobby {
             .env("HOME", self.home.path())
             .env("GOBBY_HOME", self.home.path().join("state"))
             .env("GOBBY_NATIVE_BIN_DIR", self.home.path().join("bin"))
+            // Without a terminal the workspace takes its size from this terminal type.
+            .env("TERM", "xterm-256color")
             .envs(extra.iter().copied())
             .output()
             .expect("run the client");
@@ -161,7 +163,7 @@ fn misused_root_options_match_click() {
 }
 
 #[test]
-fn the_config_path_must_exist_and_needs_a_command() {
+fn the_config_path_must_exist() {
     let gobby = Gobby::new();
     for (arguments, shown) in [
         (&["--config", "missing.yaml"][..], "'missing.yaml'"),
@@ -191,18 +193,88 @@ fn the_config_path_must_exist_and_needs_a_command() {
             "{arguments:?}"
         );
     }
+    assert_eq!(
+        gobby.run(&["--"]),
+        (2, String::new(), usage("Missing command."))
+    );
+}
+
+/// The workspace has no terminal here. It reports the daemon that it cannot reach and ends, so
+/// its errors show which file named the address and which file it asked for the key.
+#[cfg(unix)]
+#[test]
+fn a_config_without_a_command_opens_the_workspace_with_that_file() {
+    let gobby = Gobby::new();
+    // Both ports are reserved together, so they differ, and then refuse connections.
+    let urls = [(); 2]
+        .map(|()| std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a port"))
+        .map(|listener| format!("http://{}", listener.local_addr().expect("its address")));
+    let [default, selected] = &urls;
+    gobby.write_bootstrap(
+        "state/bootstrap.yaml",
+        &format!("daemon_url: '{default}'\napi_key: default-token\n"),
+    );
+    gobby.write_bootstrap(
+        "selection.yaml",
+        &format!("daemon_url: '{selected}'\napi_key: selected-token\n"),
+    );
+
+    let (exit, _, stderr) = gobby.run(&[]);
+    assert_eq!(exit, 0, "{stderr}");
+    let unreachable = format!("daemon unreachable at {default}");
+    assert!(stderr.contains(&unreachable), "{stderr}");
     for arguments in [
-        &["--config", "real.yaml"][..],
-        &["--config=real.yaml"],
-        &["--config", "folder"],
-        &["--config", "real.yaml", "--"],
-        &["--"],
+        &["--config", "selection.yaml"][..],
+        &["--config=selection.yaml"],
+        &["--config", "real.yaml", "--config", "selection.yaml"],
+        &["--config", "selection.yaml", "--"],
     ] {
-        assert_eq!(
-            gobby.run(arguments),
-            (2, String::new(), usage("Missing command.")),
-            "{arguments:?}"
-        );
+        let (exit, _, stderr) = gobby.run(arguments);
+        assert_eq!(exit, 0, "{arguments:?}: {stderr}");
+        let unreachable = format!("daemon unreachable at {selected}");
+        assert!(stderr.contains(&unreachable), "{arguments:?}: {stderr}");
+        assert!(!stderr.contains(default), "{arguments:?}: {stderr}");
+
+        let (exit, _, stderr) = gobby.run_with_env(arguments, &[("GOBBY_PANE_ID", "test-pane")]);
+        assert_eq!(exit, 1, "{arguments:?}: {stderr}");
+        let nested = "gclient cannot run as a child of another gclient process";
+        assert!(stderr.contains(nested), "{arguments:?}: {stderr}");
+    }
+
+    gobby.write_bootstrap("broken.yaml", "api_key: [private-words\n");
+    // A selected file without a key never falls back to the default file's key.
+    for (arguments, reason, file) in [
+        (
+            &["--config", "real.yaml"][..],
+            "failed to read daemon token",
+            "real.yaml",
+        ),
+        (
+            &["--config=real.yaml"],
+            "failed to read daemon token",
+            "real.yaml",
+        ),
+        (
+            &["--config", "real.yaml", "--"],
+            "failed to read daemon token",
+            "real.yaml",
+        ),
+        (
+            &["--config", "folder"],
+            "cannot read selected bootstrap",
+            "folder",
+        ),
+        (
+            &["--config", "broken.yaml"],
+            "selected bootstrap is not valid YAML",
+            "broken.yaml",
+        ),
+    ] {
+        let (exit, stdout, stderr) = gobby.run(arguments);
+        assert_eq!((exit, stdout.as_str()), (1, ""), "{arguments:?}: {stderr}");
+        assert!(stderr.contains(reason), "{arguments:?}: {stderr}");
+        assert!(stderr.contains(file), "{arguments:?}: {stderr}");
+        assert!(!stderr.contains("private-words"), "{arguments:?}: {stderr}");
     }
 }
 

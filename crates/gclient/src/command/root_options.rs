@@ -226,6 +226,14 @@ fn parse_options<'a>(
     Ok((config, rest))
 }
 
+/// The `--config` path of a line that holds nothing else, which opens the workspace.
+pub(super) fn config_alone<'a>(arguments: &'a [String], cwd: &Path) -> Option<&'a str> {
+    match parse_options(arguments, cwd) {
+        Ok((config, [])) => config,
+        _ => None,
+    }
+}
+
 /// Whether Python's help or the native command knows `verb`.
 pub(super) fn is_command(verb: &str) -> bool {
     NATIVE_COMMANDS.contains(&verb) || COMMANDS.iter().any(|(name, _)| *name == verb)
