@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{Extensions, FramePublisher};
 use gobby_core::machine::MachineIdError;
@@ -88,6 +89,7 @@ impl Selection {
                 crate::family_start::install_config_channel(extensions),
                 Arc::clone(&evaluator.0),
                 Arc::clone(publisher),
+                extensions.get::<EditTrigger>(),
                 worker.clone(),
             )
         } else {

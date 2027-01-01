@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gobby_agents::messaging::mailbox::store_without_wake_fenced;
+use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::config::landing_worktree_limits::CheckoutExpiryOwner;
 use gobby_core::daemon_git::DaemonGit;
 use gobby_core::family::{ConfigEpoch, FramePublisher};
@@ -144,6 +145,7 @@ pub(crate) fn production_fragments(
     config: tokio::sync::watch::Receiver<ConfigEpoch>,
     evaluator: Arc<dyn ClosureEvaluator>,
     publisher: Arc<dyn FramePublisher>,
+    edit_trigger: Option<Arc<EditTrigger>>,
     worker: WorkerOps,
 ) -> Vec<Fragment> {
     let git = Arc::new(DaemonGit::new());
@@ -164,7 +166,7 @@ pub(crate) fn production_fragments(
         git,
         config,
         evaluator,
-        landed_index::bind(None, worker),
+        landed_index::bind(edit_trigger, worker),
         Some(publisher),
     ));
     tools
