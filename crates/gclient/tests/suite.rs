@@ -114,6 +114,9 @@ mod v1b_ui_verbs;
 #[path = "sessions_verbs.rs"]
 mod sessions_verbs;
 
+#[path = "session_mutation_verbs.rs"]
+mod session_mutation_verbs;
+
 #[path = "agents_verbs.rs"]
 mod agents_verbs;
 
