@@ -37,8 +37,34 @@ trait QuiesceEffects {
     ) -> impl Future<Output = Result<(), QuiesceError>> + Send;
 }
 
-async fn quiesce_tree(_effects: &mut impl QuiesceEffects) -> Result<(), QuiesceError> {
-    Err(QuiesceError::AuthorityRefused)
+async fn quiesce_tree(effects: &mut impl QuiesceEffects) -> Result<(), QuiesceError> {
+    loop {
+        let root = effects.interrupt_if_active(ThreadTarget::Root).await?;
+        let mut interrupted = root == TurnOutcome::Interrupted;
+        let mut idle_descendants = Vec::new();
+        for thread in effects.descendants().await? {
+            match effects
+                .interrupt_if_active(ThreadTarget::Descendant(&thread))
+                .await?
+            {
+                TurnOutcome::Interrupted => interrupted = true,
+                TurnOutcome::Idle => idle_descendants.push(thread),
+                TurnOutcome::NotLoaded => {}
+            }
+        }
+        if interrupted {
+            continue;
+        }
+        if root == TurnOutcome::Idle {
+            effects.clean_background(ThreadTarget::Root).await?;
+        }
+        for thread in idle_descendants {
+            effects
+                .clean_background(ThreadTarget::Descendant(&thread))
+                .await?;
+        }
+        return Ok(());
+    }
 }
 
 async fn prove_descendant(
