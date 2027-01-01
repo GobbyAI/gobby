@@ -312,7 +312,19 @@ async fn visible_servers(
         .extension::<NativeToolsSlot>()
         .and_then(|slot| slot.get())
     {
-        for (server, _) in tools.registry().servers() {
+        let worker = tools.worker_inventory();
+        let internal: std::collections::BTreeSet<&str> = tools
+            .registry()
+            .servers()
+            .map(|(name, _)| name)
+            .chain(
+                worker
+                    .iter()
+                    .flat_map(|inventory| inventory.keys().map(String::as_str)),
+            )
+            .collect();
+        visible.retain(|_, name| !internal.contains(name.as_str()));
+        for server in internal {
             visible.insert(server.to_owned(), server.to_owned());
         }
     }

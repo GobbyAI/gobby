@@ -11,6 +11,7 @@
 //! ([`WorkerOps::under_lease`]) is refused at the same two points once that lease was lost.
 //! A bounded writer also refuses a lease that is no longer current.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -99,6 +100,8 @@ pub(crate) struct CompletionObservation {
     pub(crate) dispatched: bool,
 }
 
+pub(crate) type McpInventory = BTreeMap<String, BTreeMap<String, Value>>;
+
 /// A typed client for one exchange generation.
 pub struct WorkerOpClient<C = WorkerLink> {
     client: ExchangeClient<C>,
@@ -108,6 +111,7 @@ pub struct WorkerOpClient<C = WorkerLink> {
     /// The caller's lease, for calls that must not begin once it was lost.
     lease: Option<FenceCapture>,
     handoffs: Arc<Mutex<Vec<Arc<HandoffRequest>>>>,
+    mcp_inventory: Option<Arc<McpInventory>>,
 }
 
 impl<C> Clone for WorkerOpClient<C> {
@@ -119,6 +123,7 @@ impl<C> Clone for WorkerOpClient<C> {
             generation: self.generation,
             lease: self.lease.clone(),
             handoffs: Arc::clone(&self.handoffs),
+            mcp_inventory: self.mcp_inventory.clone(),
         }
     }
 }
@@ -139,7 +144,13 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             generation,
             lease: None,
             handoffs: Arc::default(),
+            mcp_inventory: None,
         }
+    }
+
+    pub(super) fn with_mcp_inventory(mut self, inventory: Option<McpInventory>) -> Self {
+        self.mcp_inventory = inventory.map(Arc::new);
+        self
     }
 
     /// The exchange generation this client calls.
@@ -699,6 +710,15 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
         let mut client = self.attached.borrow().clone()?;
         client.lease.clone_from(&self.lease);
         Some(client)
+    }
+
+    pub(crate) fn mcp_inventory(&self) -> Option<Arc<McpInventory>> {
+        let owner = self.attached.borrow();
+        let client = owner.as_ref()?;
+        if client.stop_flag().is_set() || !client.client.is_open() {
+            return None;
+        }
+        client.mcp_inventory.clone()
     }
 
     pub(crate) fn serves_generation(&self, generation: u64) -> bool {

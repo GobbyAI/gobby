@@ -1816,9 +1816,10 @@ fn assert_listed_once(rows: &Value, name: &str) {
 fn worker_owned_tools_are_called_with_native_external_enabled() {
     let harness = ownership_harness();
     let agent = harness.agent_session(SEED_PROJECT_ID);
-    for (server, tool) in [
-        (WORKER_ONLY_SERVER, WORKER_ONLY_TOOL),
-        (MIXED_SERVER, MIXED_WORKER_TOOL),
+    for (server, tool, owner) in [
+        (WORKER_ONLY_SERVER, WORKER_ONLY_TOOL, WORKER_ONLY_SERVER),
+        (MIXED_SERVER, MIXED_WORKER_TOOL, MIXED_SERVER),
+        ("gobby-agent", MIXED_WORKER_TOOL, MIXED_SERVER),
     ] {
         let before = mark(&harness);
         let (status, reply) = post(
@@ -1843,7 +1844,7 @@ fn worker_owned_tools_are_called_with_native_external_enabled() {
         let hits = events(&harness, &before, "internal_call");
         assert_eq!(
             hits.iter()
-                .filter(|hit| hit["server_name"] == server && hit["tool_name"] == tool)
+                .filter(|hit| hit["server_name"] == owner && hit["tool_name"] == tool)
                 .count(),
             1,
             "expected one worker dispatch for {server}:{tool}: {hits:?}"
@@ -1899,6 +1900,11 @@ fn worker_owned_servers_are_listed_with_native_external_enabled() {
 #[test]
 fn worker_owned_tools_are_listed_with_native_external_enabled() {
     let harness = ownership_harness();
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let mcp = harness.mcp_session();
+    let (status, passive) = harness.get("/api/mcp/tools");
+    assert_eq!(status, 200, "{passive}");
+    assert_eq!(passive["success"], true, "{passive}");
     for (server, expected) in [
         (WORKER_ONLY_SERVER, &[WORKER_ONLY_TOOL][..]),
         (MIXED_SERVER, &[MIXED_WORKER_TOOL, MIXED_NATIVE_TOOL][..]),
@@ -1906,8 +1912,21 @@ fn worker_owned_tools_are_listed_with_native_external_enabled() {
         let (status, reply) = harness.get(&format!("/api/mcp/{server}/tools"));
         assert_eq!(status, 200, "tool listing for {server} answered {reply}");
         assert_eq!(reply["success"], true, "{reply}");
+        let (status, filtered) = harness.get(&format!("/api/mcp/tools?server_filter={server}"));
+        assert_eq!(status, 200, "{filtered}");
+        assert_eq!(filtered["success"], true, "{filtered}");
+        let wrapped = harness.mcp_tool(
+            &mcp,
+            "list_tools",
+            json!({"server_name": server, "session_id": agent.session_id}),
+        );
+        let wrapped = ownership_payload(&wrapped);
+        assert_eq!(wrapped["success"], true, "{wrapped}");
         for name in expected {
             assert_listed_once(&reply["tools"], name);
+            assert_listed_once(&passive["tools"][server], name);
+            assert_listed_once(&filtered["tools"][server], name);
+            assert_listed_once(&wrapped["tools"], name);
         }
     }
     harness.teardown();
@@ -1917,6 +1936,7 @@ fn worker_owned_tools_are_listed_with_native_external_enabled() {
 fn worker_owned_schemas_are_described_with_native_external_enabled() {
     let harness = ownership_harness();
     let agent = harness.agent_session(SEED_PROJECT_ID);
+    let mcp = harness.mcp_session();
     for (server, tool) in [
         (WORKER_ONLY_SERVER, WORKER_ONLY_TOOL),
         (MIXED_SERVER, MIXED_WORKER_TOOL),
@@ -1933,6 +1953,25 @@ fn worker_owned_schemas_are_described_with_native_external_enabled() {
         let schema = reply.get("tool").unwrap_or(&reply);
         assert_eq!(schema["name"], tool, "{reply}");
         assert_eq!(schema["inputSchema"]["type"], "object", "{reply}");
+        let wrapped = harness.mcp_tool(
+            &mcp,
+            "get_tool_schema",
+            json!({"server_name": server, "tool_name": tool, "session_id": agent.session_id}),
+        );
+        let wrapped = ownership_payload(&wrapped);
+        assert_eq!(wrapped["success"], true, "{wrapped}");
+        assert_eq!(wrapped["tool"]["name"], tool, "{wrapped}");
+        assert_eq!(
+            wrapped["tool"]["inputSchema"]["type"], "object",
+            "{wrapped}"
+        );
     }
     harness.teardown();
+}
+
+fn ownership_payload(result: &Value) -> Value {
+    result.get("structuredContent").cloned().unwrap_or_else(|| {
+        serde_json::from_str(result["content"][0]["text"].as_str().expect("wrapper text"))
+            .expect("wrapper payload")
+    })
 }

@@ -1,4 +1,4 @@
-//! Tool projection from the native registry and the durable external catalog.
+//! Tool projection from the internal registries and the durable external catalog.
 
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use super::{production::LegacyWriteGuard, switch::SwitchPointWrites};
 use crate::mcp::intercept::NativeTools;
+use crate::mcp::routing::Backend;
 
 const CACHE_ROWS: &str = "SELECT tools.id, tools.name, tools.description, tools.input_schema,
                                 mcp_servers.id AS server_id, mcp_servers.name AS server_name,
@@ -68,20 +69,52 @@ impl ToolCollectionRebuild {
     async fn fill(&self, collection: &str, config: &EmbeddingConfig) -> Result<(), Error> {
         let registry = self.catalog.registry();
         let project = Uuid::parse_str(GLOBAL_PROJECT_ID).map_err(|_| Error::InvalidSnapshot)?;
-        let internal: Vec<_> = registry
-            .servers()
-            .flat_map(|(server, _)| {
-                registry.tools(server).map(move |tool| ToolProjection {
-                    source_id: None,
-                    name: tool.name().to_owned(),
-                    description: Some(tool.description().to_owned()),
-                    schema: tool.input_schema().clone(),
-                    server_id: server.to_owned(),
-                    server_name: server.to_owned(),
-                    project,
+        let worker = self.catalog.worker_inventory();
+        let table = self.catalog.table();
+        let mut internal: Vec<_> = worker
+            .iter()
+            .flat_map(|inventory| inventory.iter())
+            .flat_map(|(server, entries)| {
+                entries.iter().filter_map(move |(name, entry)| {
+                    if table.backend(server, name) == Backend::Native
+                        && registry.tool(server, name).is_some()
+                    {
+                        return None;
+                    }
+                    Some(ToolProjection {
+                        source_id: None,
+                        name: name.clone(),
+                        description: entry["description"].as_str().map(str::to_owned),
+                        schema: entry.get("inputSchema")?.clone(),
+                        server_id: server.clone(),
+                        server_name: server.clone(),
+                        project,
+                    })
                 })
             })
             .collect();
+        internal.extend(
+            registry
+                .servers()
+                .flat_map(|(server, _)| {
+                    registry.tools(server).map(move |tool| ToolProjection {
+                        source_id: None,
+                        name: tool.name().to_owned(),
+                        description: Some(tool.description().to_owned()),
+                        schema: tool.input_schema().clone(),
+                        server_id: server.to_owned(),
+                        server_name: server.to_owned(),
+                        project,
+                    })
+                })
+                .filter(|tool| {
+                    let provided = worker
+                        .as_ref()
+                        .and_then(|inventory| inventory.get(&tool.server_name))
+                        .is_some_and(|entries| entries.contains_key(&tool.name));
+                    !provided || table.backend(&tool.server_name, &tool.name) == Backend::Native
+                }),
+        );
         for batch in internal.chunks(DEFAULT_UPSERT_BATCH_SIZE) {
             self.upsert(collection, config, batch).await?;
         }

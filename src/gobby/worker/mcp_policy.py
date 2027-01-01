@@ -554,6 +554,24 @@ def encode_policy_reply(reply: dict[str, object]) -> bytes:
     return encoded
 
 
+def mcp_internal_inventory() -> dict[str, dict[str, dict[str, Any]]]:
+    """Capture internal registry metadata for this generation before dispatch opens."""
+    from gobby.worker.gate import current_owner
+
+    server = getattr(current_owner(), "http_server", None)
+    service = getattr(server, "tool_proxy", None)
+    manager = getattr(service, "internal_manager", None)
+    if manager is None:
+        raise RuntimeError("MCP internal inventory is unavailable")
+    return {
+        registry.name: {
+            entry["name"]: {**entry, **(registry.get_schema(entry["name"]) or {})}
+            for entry in registry.list_tools()
+        }
+        for registry in manager.get_all_registries()
+    }
+
+
 def _context() -> PolicyContext:
     """Resolve policy services from the app that belongs to this worker invocation."""
     from gobby.worker.gate import current_owner

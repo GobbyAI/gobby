@@ -74,6 +74,7 @@ pub trait ToolVectors: Send + Sync {
 
 /// Optional external backend supplied to the native gateway.
 pub struct ExternalBackend {
+    worker_ops: Option<crate::lifecycle::worker_ops::WorkerOps>,
     db: Arc<Pool>,
     secrets: SecretStore,
     clients: Arc<ClientPool>,
@@ -165,6 +166,7 @@ impl ExternalBackend {
     ) -> Self {
         Self {
             secrets: SecretStore::new(Arc::clone(&db), home.to_owned()),
+            worker_ops: None,
             journal: EmbeddingGenerationState::new(Arc::clone(&db)),
             db,
             clients: Arc::new(ClientPool::new(config)),
@@ -177,6 +179,31 @@ impl ExternalBackend {
             #[cfg(feature = "mcp-fixture")]
             inventory_fixture_budget: None,
         }
+    }
+
+    pub(crate) fn with_worker_inventory(
+        mut self,
+        ops: crate::lifecycle::worker_ops::WorkerOps,
+    ) -> Self {
+        self.worker_ops = Some(ops);
+        self
+    }
+
+    pub(super) fn worker_inventory(
+        &self,
+    ) -> Option<Arc<crate::lifecycle::worker_ops::McpInventory>> {
+        self.worker_ops.as_ref()?.mcp_inventory()
+    }
+
+    pub(super) fn requires_worker_inventory(&self) -> bool {
+        self.worker_ops.is_some()
+    }
+
+    pub(super) fn owns_external_namespace(&self, name: &str) -> bool {
+        self.worker_ops.is_none()
+            || self
+                .worker_inventory()
+                .is_some_and(|inventory| !inventory.contains_key(name))
     }
 
     /// Gives fixture discovery a budget independent of the caller deadline.
@@ -257,6 +284,9 @@ impl ExternalBackend {
         let row = timeout_at(deadline, self.resolve(project, &call.server))
             .await
             .map_err(|_| PREPARE_TIMEOUT)??;
+        if !self.owns_external_namespace(&row.name) {
+            return Err(REFUSED);
+        }
         Ok(Attempt {
             project,
             fence,
@@ -310,6 +340,9 @@ impl ExternalBackend {
         )
         .await
         .map_err(|_| PREPARE_TIMEOUT)??;
+        if !self.owns_external_namespace(&row.name) {
+            return Err(REFUSED);
+        }
         if !super::intercept::admits_effect(&**self.policy(), context) {
             return Err(FENCED);
         }

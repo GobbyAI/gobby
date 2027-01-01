@@ -47,13 +47,37 @@ pub(crate) fn attach_external(tools: NativeTools, extensions: &mut Extensions) -
             use gobby_obs::status::{ExternalMcpStatus, InternalMcpStatus};
 
             let registry = tools.registry();
-            let counts = registry
-                .servers()
-                .map(|(name, _)| (name.to_owned(), registry.tools(name).count() as i64))
-                .collect();
+            let native: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+                registry
+                    .servers()
+                    .map(|(name, _)| {
+                        (
+                            name.to_owned(),
+                            registry
+                                .tools(name)
+                                .map(|tool| tool.name().to_owned())
+                                .collect(),
+                        )
+                    })
+                    .collect();
             let status: Arc<dyn ExternalMcpStatus> = backend.clone();
             extensions.insert(status);
-            extensions.insert(InternalMcpStatus(counts));
+            let owner = backend.clone();
+            extensions.insert(InternalMcpStatus(Box::new(move || {
+                let mut tools = native.clone();
+                if let Some(worker) = owner.worker_inventory() {
+                    for (server, entries) in worker.iter() {
+                        tools
+                            .entry(server.clone())
+                            .or_default()
+                            .extend(entries.keys().cloned());
+                    }
+                }
+                tools
+                    .into_iter()
+                    .map(|(name, entries)| (name, entries.len() as i64))
+                    .collect()
+            })));
             tools.with_external(backend)
         }
         None => tools,

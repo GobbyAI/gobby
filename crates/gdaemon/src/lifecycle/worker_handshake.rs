@@ -185,6 +185,7 @@ pub struct WorkerSession {
     last_op: Option<String>,
     cron_install_generation: Option<u64>,
     owner_proof: Option<super::ownership::OwnerProof>,
+    pub(super) mcp_inventory: Option<super::worker_ops::McpInventory>,
 }
 
 impl WorkerSession {
@@ -199,6 +200,7 @@ impl WorkerSession {
             last_op: None,
             cron_install_generation: None,
             owner_proof: None,
+            mcp_inventory: None,
         })
     }
 

@@ -462,6 +462,7 @@ where
             mcp::serve_policy(policy_worker()),
             &mut extensions,
         );
+        let worker_ops = supervisor.worker_ops();
         // Before the registry, whose management tools take the gateway's backend as they are built.
         if native_external_mcp {
             let policy = policy.as_ref().context("native external MCP requires a gateway policy")?;
@@ -469,14 +470,11 @@ where
                 Some(ServeFixture::NativeExternalMcp { config, .. }) => config.clone(),
                 _ => crate::mcp_client::PoolConfig::default(),
             };
-            extensions.insert(mcp::external::ExternalBackend::new(
-                Arc::clone(&pool),
-                home,
-                config,
-                Arc::clone(policy),
-            ));
+            extensions.insert(
+                mcp::external::ExternalBackend::new(Arc::clone(&pool), home, config, Arc::clone(policy))
+                    .with_worker_inventory(worker_ops.clone()),
+            );
         }
-        let worker_ops = supervisor.worker_ops();
         extensions.insert(worker_ops.clone());
         let publisher: Arc<dyn gobby_core::family::FramePublisher> =
             Arc::new(BroadcastBrokerPublisher::new(broker.clone()));
