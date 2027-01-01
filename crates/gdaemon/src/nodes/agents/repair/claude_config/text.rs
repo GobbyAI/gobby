@@ -156,17 +156,9 @@ impl Config {
     }
 
     fn snapshot(&self) -> Result<Option<Snapshot>> {
-        let name = self
-            .target
-            .file_name()
-            .context("config target has no file name")?;
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let mut file = match at::openat(&self.target_parent.held, name, flags, Mode::empty()) {
-            Ok(file) => File::from(file),
-            Err(rustix::io::Errno::NOENT) if self.link.is_none() => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
+        let Some(mut file) = open_leaf(&self.target_parent, &self.target)? else {
+            ensure!(self.link.is_none(), "linked config target disappeared");
+            return Ok(None);
         };
         let metadata = file.metadata()?;
         require_owned_file(&metadata, self.owner)?;
@@ -222,10 +214,10 @@ impl Config {
                 continue;
             }
             if let Some(backup) = backup {
-                if let Some(metadata) = metadata_if_present(&backup.destination)? {
-                    require_owned_file(&metadata, self.owner)?;
+                if self.backup_state(&backup.write.destination)? != backup.previous {
+                    continue;
                 }
-                backup.publish()?;
+                backup.write.publish()?;
                 verify()?;
                 lock.check()?;
                 self.check()?;
@@ -241,7 +233,7 @@ impl Config {
         bail!("config changed during each update attempt; retry the operation")
     }
 
-    fn stage_backup(&self, original: Option<&Snapshot>) -> Result<Option<PendingWrite<'_>>> {
+    fn stage_backup(&self, original: Option<&Snapshot>) -> Result<Option<PendingBackup<'_>>> {
         let Some(original) = original.filter(|_| self.owner.is_some()) else {
             return Ok(None);
         };
@@ -250,15 +242,37 @@ impl Config {
             destination != self.target,
             "Codex config link points at its backup path"
         );
-        if let Some(metadata) = metadata_if_present(&destination)? {
-            require_owned_file(&metadata, self.owner)?;
-        }
-        Ok(Some(PendingWrite::new(
-            &self.alias_parent,
-            &destination,
-            &original.text,
-            original.mode,
-        )?))
+        let previous = self.backup_state(&destination)?;
+        let mode = previous.as_ref().map_or(0o600, |state| state.mode & 0o600);
+        let write = PendingWrite::new(&self.alias_parent, &destination, &original.text, mode)?;
+        Ok(Some(PendingBackup { write, previous }))
+    }
+
+    fn backup_state(&self, path: &Path) -> Result<Option<BackupState>> {
+        let Some(file) = open_leaf(&self.alias_parent, path).context("open Codex config backup")?
+        else {
+            return Ok(None);
+        };
+        let metadata = file.metadata()?;
+        require_owned_file(&metadata, self.owner)?;
+        ensure!(
+            !acl::has_extended_acl(&file)?,
+            "replacing the Codex config backup would discard its access control list"
+        );
+        Ok(Some(BackupState {
+            identity: file_id(&metadata),
+            mode: metadata.mode() & 0o777,
+        }))
+    }
+}
+
+fn open_leaf(parent: &Parent, path: &Path) -> Result<Option<File>> {
+    let name = path.file_name().context("config path has no file name")?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match at::openat(&parent.held, name, flags, Mode::empty()) {
+        Ok(file) => Ok(Some(File::from(file))),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -286,6 +300,17 @@ struct Snapshot {
     text: String,
 }
 
+#[derive(PartialEq, Eq)]
+struct BackupState {
+    identity: FileId,
+    mode: u32,
+}
+
+struct PendingBackup<'a> {
+    write: PendingWrite<'a>,
+    previous: Option<BackupState>,
+}
+
 struct PendingWrite<'a> {
     parent: &'a Parent,
     temporary: OsString,
@@ -310,6 +335,10 @@ impl<'a> PendingWrite<'a> {
             destination: destination.to_path_buf(),
             published: false,
         };
+        ensure!(
+            !acl::has_extended_acl(&file)?,
+            "staged config or backup inherited an extended access control list"
+        );
         file.write_all(text.as_bytes())?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.sync_all()?;

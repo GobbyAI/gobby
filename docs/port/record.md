@@ -11673,11 +11673,17 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   writer requires owner-only write access on the config and its publishing
   directories. macOS permits directory ACLs that grant no write access. Linux
   refuses extended directory ACLs. Both refuse extended ACLs on existing
-  config files because replacement would discard the ACL. A group-writable
-  `~/.codex` created with umask
-  `002` needs `chmod g-w ~/.codex`. The older `seed_codex` writer shares the
-  directory custody checks. Native pruning is limited to
-  confirmed missing paths under existing managed worktree and clone roots.
+  config files because replacement would discard the ACL. A staged config or
+  backup that inherits an ACL is refused before any data is written. A
+  group-writable `~/.codex` created with umask `002` needs `chmod g-w ~/.codex`.
+  These layouts can fail native setup even when Python writes them in place.
+  The first backup is private. Replacing an existing backup preserves tighter
+  permissions and refuses to discard an ACL. The backup and config publish
+  separately, so interruption can leave a refreshed backup and the old config.
+  A same-user process can still change the worktree after the final hook check.
+  The older `seed_codex` writer shares the directory custody checks. Native
+  pruning is limited to confirmed missing paths under existing managed
+  worktree and clone roots.
   If the installed hook template or executable path changes, an old position
   can retain a digest that no longer matches the handler there. The installed
   trust writer uses the Unix provider config lock with ACL checks on macOS and

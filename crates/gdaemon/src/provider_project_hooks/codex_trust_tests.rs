@@ -253,7 +253,7 @@ fn config_symlink_keeps_the_link_and_backs_up_the_target_bytes() -> Result<()> {
     let backup = fixture.config().with_extension("toml.bak");
     assert_eq!(fs::read_to_string(&backup)?, original);
     assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o640);
-    assert_eq!(fs::metadata(&backup)?.permissions().mode() & 0o777, 0o640);
+    assert_eq!(fs::metadata(&backup)?.permissions().mode() & 0o777, 0o600);
     Ok(())
 }
 
@@ -408,6 +408,69 @@ fn shared_config_parents_receive_no_trust() -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+struct ClearAclOnDrop<'a>(&'a Path);
+
+#[cfg(target_os = "macos")]
+impl Drop for ClearAclOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("/bin/chmod")
+            .arg("-N")
+            .arg(self.0)
+            .output();
+    }
+}
+
+#[test]
+fn replacing_a_private_backup_keeps_its_tighter_mode() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new()?;
+    let original = "# existing config\n";
+    fixture.write_config(original)?;
+    let config = fixture.config();
+    let backup = config.with_extension("toml.bak");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o640))?;
+    fs::write(&backup, "# earlier backup\n")?;
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o400))?;
+
+    fixture.install()?;
+
+    assert_eq!(fs::read_to_string(&backup)?, original);
+    assert_eq!(fs::metadata(&backup)?.permissions().mode() & 0o777, 0o400);
+    assert_eq!(fs::metadata(&config)?.permissions().mode() & 0o777, 0o640);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn existing_backup_acl_blocks_replacement() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = "# existing config\n";
+    let earlier_backup = "# earlier backup\n";
+    fixture.write_config(original)?;
+    let config = fixture.config();
+    let backup = config.with_extension("toml.bak");
+    fs::write(&backup, earlier_backup)?;
+    let _backup_acl = ClearAclOnDrop(&backup);
+    let status = std::process::Command::new("/bin/chmod")
+        .args(["+a", "everyone deny delete"])
+        .arg(&backup)
+        .status()?;
+    anyhow::ensure!(status.success(), "could not set test backup ACL");
+
+    let error = fixture.install().expect_err("the backup ACL must survive");
+
+    assert!(
+        error
+            .to_string()
+            .contains("backup would discard its access control list")
+    );
+    assert_eq!(fs::read_to_string(&config)?, original);
+    assert_eq!(fs::read_to_string(&backup)?, earlier_backup);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn config_parent_with_extended_acl_requires_exclusive_write_custody() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -415,6 +478,8 @@ fn config_parent_with_extended_acl_requires_exclusive_write_custody() -> Result<
     fixture.write_config(original)?;
     let alias = fixture.config();
     let directory = alias.parent().context("Codex config directory")?;
+    let _directory_acl = ClearAclOnDrop(directory);
+    let _config_acl = ClearAclOnDrop(&alias);
     let status = std::process::Command::new("/bin/chmod")
         .args(["+a", "everyone allow delete_child"])
         .arg(directory)
@@ -454,6 +519,48 @@ fn config_parent_with_extended_acl_requires_exclusive_write_custody() -> Result<
 
     assert!(error.to_string().contains("extended access control list"));
     assert_eq!(fs::read_to_string(&alias)?, original);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn inherited_read_acl_refuses_config_and_backup_staging() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    for linked_config in [false, true] {
+        let fixture = Fixture::new()?;
+        let alias = fixture.config();
+        let directory = alias.parent().context("Codex config directory")?;
+        fs::create_dir(directory)?;
+        let target = fixture.home.join("target.toml");
+        let original = "# existing config\n";
+        if linked_config {
+            fs::write(&target, original)?;
+            symlink(&target, &alias)?;
+        }
+        let _directory_acl = ClearAclOnDrop(directory);
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit,only_inherit"])
+            .arg(directory)
+            .status()?;
+        anyhow::ensure!(status.success(), "could not set inheritable read ACL");
+
+        let error = fixture
+            .install()
+            .expect_err("staged config bytes must be private");
+
+        assert!(
+            error
+                .to_string()
+                .contains("inherited an extended access control list")
+        );
+        assert!(!alias.with_extension("toml.bak").exists());
+        let expected_entries = if linked_config { 1 } else { 0 };
+        assert_eq!(fs::read_dir(directory)?.count(), expected_entries);
+        if linked_config {
+            assert_eq!(fs::read_to_string(&target)?, original);
+        }
+    }
     Ok(())
 }
 
