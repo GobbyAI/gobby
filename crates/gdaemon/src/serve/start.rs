@@ -483,6 +483,12 @@ where
             &publisher,
             &worker_ops,
         )?;
+        use mcp::registry_hook::pipeline_executions::{NativeKeys, StartupDefinitions};
+        if bootstrap.front_door.routes.get(crate::pipeline_host::recovery::FAMILY)
+            == Some(&RouteBackend::Native)
+        {
+            extensions.insert(StartupDefinitions::load(&pool).await?);
+        }
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
@@ -501,7 +507,11 @@ where
                 extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
             )
             .with_queue_capacity(supervisor.queue_capacity());
-        let table = backend_table(&registry, native_tools, policy)?;
+        let mut selected_tools = native_tools.to_vec();
+        if let Some(keys) = extensions.get::<NativeKeys>() {
+            selected_tools.extend(keys.0.iter().cloned());
+        }
+        let table = backend_table(&registry, &selected_tools, policy)?;
         let tools = NativeTools::new(
             registry,
             table,

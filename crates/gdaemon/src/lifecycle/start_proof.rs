@@ -17,10 +17,7 @@ use gobby_core::installed_set::{self, OUTPUT_LIMIT, exit_code, native_bin_name};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::admin_lifecycle::ports::{PortUnavailable, StartProofPort};
-use crate::front_door::registry::{FAMILIES, activation_plan};
 use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
-use crate::pipeline_host::recovery;
-use crate::serve::pipeline_runtime_owner;
 
 mod candidate;
 mod config;
@@ -222,11 +219,6 @@ fn prepare_oneshot(
         .is_some_and(|bootstrap| bootstrap.mode == RunMode::Node)
     {
         return Err(NODE_REFUSAL.to_owned());
-    }
-    if let Some(bootstrap) = &bootstrap {
-        let activation = activation_plan(FAMILIES, &bootstrap.front_door.routes);
-        pipeline_runtime_owner(&activation, recovery::CUT_ACTIVE)
-            .map_err(|failure| failure.family.to_owned())?;
     }
     let binary = prepare_local(bin_dir, checkout, candidate_binary, expected_identity)?;
 
@@ -432,7 +424,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn start_proof_refuses_native_pipeline_route_while_recovery_is_dormant() -> Result<()> {
+    async fn start_proof_checks_installation_with_native_pipeline_route() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let bootstrap = fixture.path().join("bootstrap.yaml");
         fs::write(
@@ -451,7 +443,10 @@ mod tests {
         )
         .await;
 
-        assert_eq!(result, Err("pipelines".to_owned()));
+        assert_eq!(
+            result,
+            Err("the native binary installation directory is unavailable".to_owned())
+        );
         Ok(())
     }
 

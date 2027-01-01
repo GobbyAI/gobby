@@ -310,8 +310,11 @@ const fn expiry(construct: Construct, step: &'static str) -> NativeEntry {
 const COMPACT_WORKFLOW_PRUNE: &str = "compact-workflow-prune";
 const PIPELINES_CUT: &str = "CP-WAVE4-CUT";
 
-fn pipelines_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
+fn pipelines_cut_active(id: &str, context: &NativeContext<'_>) -> bool {
     id == PIPELINES_CUT
+        && context
+            .family
+            .is_some_and(crate::pipeline_host::recovery::cut_active)
 }
 
 fn compact_workflow_prune(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {

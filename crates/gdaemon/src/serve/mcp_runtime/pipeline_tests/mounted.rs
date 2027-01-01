@@ -2,15 +2,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode};
 use gobby_agents::messaging::{Message as MailMessage, WakeDispatcher, WakeOutcome};
 use gobby_core::bootstrap::{DatastoreMode, FilesHomeView};
+use gobby_core::break_glass;
 use gobby_core::domain_error::DomainError;
 use gobby_core::family::lifecycle::SpawnKind;
 use gobby_core::hub_identity::{
     ensure_personal_project, ensure_system_session, require_sole_user, system_session_id,
     upsert_machine_seen,
 };
-use gobby_core::mcp::{LauncherScope, ToolRegistry};
+use gobby_core::mcp::LauncherScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project::PERSONAL_PROJECT_ID;
@@ -19,6 +22,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_pipelines::executions::{CreateExecution, ExecutionStatus, ExecutionStore};
 use gobby_pipelines::executor::ExecError;
+use gobby_pipelines::http::executions::PipelineExecutions;
 use gobby_pipelines::runs::RunRequest;
 use gobby_pipelines::store::{CreateDefinition, DefinitionSource, PipelineStore};
 use gobby_sessions::StatusWorker;
@@ -31,20 +35,30 @@ use uuid::Uuid;
 
 use super::{
     BTreeMap, FAMILIES, FAMILY, FamilyContext, PipelineRuntime, RecoveryRegistry, RecoverySlot,
-    RouteBackend, activation_plan, install_mcp_runtime_with_pipeline_cut, parts,
+    RouteBackend, activation_plan, install_mcp_runtime, parts,
 };
 use crate::completion_delivery::{DeliveryStop, hub_ports, serve_completion};
+use crate::front_door::auth::AuthState;
+use crate::front_door::health::BackendState;
 use crate::front_door::hook_runtime::gateway_slot::GatewaySlot;
+use crate::front_door::internal_call::InternalCaller;
+use crate::front_door::proxy::client_for;
+use crate::front_door::routes::RouteTable;
+use crate::front_door::{FrontDoor, FrontDoorState};
 use crate::hook_handlers::test_support::with_hook_database_on_prepared;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::caller_sessions::HubCallerSessions;
 use crate::mcp::intercept::NativeTools;
-use crate::mcp::registry_hook::NativeToolsSlot;
-use crate::mcp::routing::BackendTable;
+use crate::mcp::preflight::WorkerHandle;
+use crate::mcp::registry_hook::pipeline_executions::{NativeKeys, StartupDefinitions};
+use crate::mcp::registry_hook::{ServeDeps, production_registry};
+use crate::mcp::routing::Backend;
+use crate::pipeline_host::recovery::cut_active;
 use crate::serve::admin_ports::{Dirs, build};
 use crate::serve::mcp_runtime::{GatewayMount, McpBindHost};
+use crate::serve::{backend_table, hook_door};
 use crate::startup::StartForm;
 use crate::websocket::broker::{Batch, BroadcastBroker, ConnectionId};
 use crate::websocket::subscriptions::EntryMode;
@@ -128,6 +142,15 @@ impl Fixture {
         pool: &Arc<Pool>,
         extend: impl FnOnce(&mut gobby_core::family::Extensions),
     ) -> Result<(FamilyContext, DeliveryStop)> {
+        self.start_on(pool, RouteBackend::Native, extend).await
+    }
+
+    async fn start_on(
+        &self,
+        pool: &Arc<Pool>,
+        backend: RouteBackend,
+        extend: impl FnOnce(&mut gobby_core::family::Extensions),
+    ) -> Result<(FamilyContext, DeliveryStop)> {
         let home = self.home.path();
         let mut parts = parts(home, self.registry.clone());
         parts.serve_pool = Some(Arc::clone(pool));
@@ -145,17 +168,44 @@ impl Fixture {
             pool,
         )
         .context("isolated admin lifecycle ports")?;
+        if backend == RouteBackend::Native {
+            parts
+                .extensions
+                .insert(StartupDefinitions::load(pool).await?);
+        }
+        let registry = production_registry(&mut ServeDeps {
+            pool: Arc::clone(pool),
+            services: &mut parts.extensions,
+            composer_release: None,
+            worker_ops: ops.clone(),
+        })?;
+        let keys = parts.extensions.get::<NativeKeys>();
+        let selected = keys.as_deref().map_or(&[][..], |keys| keys.0.as_slice());
+        let routes = BTreeMap::from([(FAMILY.to_owned(), backend)]);
+        let auth = AuthState::new(
+            "pipeline-mount-fixture".to_owned(),
+            None,
+            home.join("bootstrap.yaml"),
+        )?;
+        let caller = InternalCaller::for_backend(
+            ([127, 0, 0, 1], 1).into(),
+            Arc::new(auth),
+            StartForm::NoWorker,
+        );
+        let worker: WorkerHandle = WorkerHandle::new(watch::channel(None).1);
+        let policy = hook_door::gateway(
+            &routes,
+            crate::mcp::serve_policy(worker.with_policy_http(caller)),
+            &mut parts.extensions,
+        );
+        let table = backend_table(&registry, selected, policy)?;
         let tools = NativeTools::new(
-            ToolRegistry::new(Vec::new())?,
-            BackendTable::new([], None)?,
+            registry,
+            table,
             Arc::new(HubCallerSessions::new(Arc::clone(pool))),
         )
         .with_machine(Some(self.machine.to_string()));
         parts.extensions.insert(tools);
-        parts.extensions.insert(NativeToolsSlot::default());
-        parts
-            .extensions
-            .insert(gobby_pipelines::mcp::executions::RunControlSlot::default());
         parts.extensions.insert(GatewaySlot::default());
         parts.extensions.insert(self.broker.clone());
         parts.extensions.insert(lifecycle);
@@ -177,11 +227,8 @@ impl Fixture {
             RecoveryProgress::default(),
         );
         extend(&mut parts.extensions);
-        let activation = activation_plan(
-            FAMILIES,
-            &BTreeMap::from([(FAMILY.to_owned(), RouteBackend::Native)]),
-        );
-        let startup = install_mcp_runtime_with_pipeline_cut(parts, &activation, |_| true).await;
+        let activation = activation_plan(FAMILIES, &routes);
+        let startup = install_mcp_runtime(parts, &activation).await;
         match startup {
             Ok(parts) => Ok((FamilyContext::new(parts), stop)),
             Err(failure) => {
@@ -235,6 +282,7 @@ fn mounted_pipeline_registers_recovery_with_the_pre_admission_cutoff() -> Result
                     "serve startup must register one pipeline recovery callback"
                 );
                 assert!(context.extension::<PipelineRuntime>().is_some());
+                assert!(cut_active(&context));
                 let output = recovery[0]
                     .step
                     .run(
@@ -285,7 +333,7 @@ fn mounted_pipeline_publishes_to_the_serving_broker() -> Result<()> {
                     description: None,
                     enabled: true,
                     version: "1.0.0".into(),
-                    definition_json: json!({"name": NAME, "type": "pipeline", "steps": [{
+                    definition_json: json!({"name": NAME, "type": "pipeline", "expose_as_tool": true, "steps": [{
                         "id": "gate",
                         "mcp": {"server": "fixture", "tool": "echo"},
                         "approval": {"required": true},
@@ -295,12 +343,76 @@ fn mounted_pipeline_publishes_to_the_serving_broker() -> Result<()> {
                     tags: None,
                 })
                 .await?;
+            let (proxy, proxy_stop) = fixture.start_on(&pool, RouteBackend::Proxy, |_| {}).await?;
+            proxy_stop.stop().await;
+            let proxy_tools = proxy.extension::<NativeTools>().context("Proxy tools")?;
+            let server = "gobby-workflows";
+            let exposed = format!("pipeline:{NAME}");
+            for name in ["run_pipeline", "list_pipelines"] {
+                assert_eq!(proxy_tools.table().backend(server, name), Backend::Proxy);
+            }
+            assert!(proxy_tools.registry().tool(server, &exposed).is_none());
+            assert!(proxy.extension::<PipelineRuntime>().is_none());
+            assert!(proxy.extension::<PipelineExecutions>().is_none());
+            assert!(!cut_active(&proxy));
             let (context, stop) = fixture.start(&pool).await?;
-            let result = receive_pipeline_events(&fixture, &context).await;
+            let result = async {
+                let native = context.extension::<NativeTools>().context("Native tools")?;
+                for name in ["run_pipeline", "list_pipelines", exposed.as_str()] {
+                    assert!(native.registry().tool(server, name).is_some(), "{name}");
+                    assert_eq!(
+                        native.table().backend(server, name),
+                        Backend::Native,
+                        "{name}"
+                    );
+                }
+                assert!(context.extension::<PipelineExecutions>().is_some());
+                receive_pipeline_events(&fixture, &context).await?;
+                mounted_execution_post_refuses_missing_project(&fixture, context).await
+            }
+            .await;
             stop.stop().await;
             result
         },
     )
+}
+
+async fn mounted_execution_post_refuses_missing_project(
+    fixture: &Fixture,
+    context: FamilyContext,
+) -> Result<()> {
+    let home = fixture.home.path();
+    break_glass::ensure_credential(home)?;
+    let credential =
+        break_glass::credential(&break_glass::path(home)).context("fixture credential")?;
+    let auth = AuthState::new(
+        "pipeline-mount-fixture".to_owned(),
+        None,
+        home.join("bootstrap.yaml"),
+    )?;
+    let mut state = FrontDoorState::new(
+        ([127, 0, 0, 1], 1).into(),
+        BackendState::Down,
+        Arc::new(auth),
+    );
+    state.client = client_for(StartForm::NoWorker);
+    state.context = Arc::new(context);
+    state.credential_home = Some(Arc::from(home));
+    let routes = BTreeMap::from([(FAMILY.to_owned(), RouteBackend::Native)]);
+    let table = RouteTable::new(FAMILIES, &routes, &state);
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/pipelines/run")
+        .header("content-type", "application/json")
+        .header(break_glass::HEADER, credential)
+        .body(Body::from(r#"{"name":"synthetic-pipeline"}"#))?;
+    let response = FrontDoor::new(state, table)
+        .handle(request, ([127, 0, 0, 1], 42000).into(), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(body["detail"], "project_id required for pipeline execution");
+    Ok(())
 }
 
 async fn receive_pipeline_events(fixture: &Fixture, context: &FamilyContext) -> Result<()> {
