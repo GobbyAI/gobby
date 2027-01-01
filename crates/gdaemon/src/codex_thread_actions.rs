@@ -151,6 +151,9 @@ impl WakeSender {
         }
         let lane = self.lane(&seat.thread_id);
         let _guard = lane.lock().await;
+        if port.preflight_add().await.is_err() {
+            return WakeOutcome::Refused(THREAD_UNPROVEN);
+        }
         match port.read_record().await {
             Ok(Some(record)) => {
                 if record.thread_id != seat.thread_id
