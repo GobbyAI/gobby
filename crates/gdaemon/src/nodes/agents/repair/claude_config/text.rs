@@ -88,8 +88,8 @@ impl Parent {
             "config directory must be owned by the current user and writable only by its owner"
         );
         ensure!(
-            !acl::has_extended_acl(&self.held)?,
-            "config directory has an extended access control list"
+            !acl::acl_may_grant_write(&self.held)?,
+            "config directory has an extended access control list that may grant write access"
         );
         Ok(())
     }

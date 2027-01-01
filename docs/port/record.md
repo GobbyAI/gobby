@@ -11670,8 +11670,13 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   Codex and Python can write without taking the native lock, so a race remains
   after the final comparison. The worktree install seeds packaged models only.
   Native spawn and resume own any active project-policy model additions. The
-  writer requires owner-only write access and no extended access control list
-  on the config and its publishing directories. Native pruning is limited to
+  writer requires owner-only write access on the config and its publishing
+  directories. macOS permits directory ACLs that grant no write access. Linux
+  refuses extended directory ACLs. Both refuse extended ACLs on existing
+  config files because replacement would discard the ACL. A group-writable
+  `~/.codex` created with umask
+  `002` needs `chmod g-w ~/.codex`. The older `seed_codex` writer shares the
+  directory custody checks. Native pruning is limited to
   confirmed missing paths under existing managed worktree and clone roots.
   If the installed hook template or executable path changes, an old position
   can retain a digest that no longer matches the handler there. The installed

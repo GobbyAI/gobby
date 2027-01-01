@@ -409,7 +409,7 @@ fn shared_config_parents_receive_no_trust() -> Result<()> {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn config_parent_with_extended_acl_receives_no_trust() -> Result<()> {
+fn config_parent_with_extended_acl_requires_exclusive_write_custody() -> Result<()> {
     let fixture = Fixture::new()?;
     let original = "# existing config\n";
     fixture.write_config(original)?;
@@ -426,6 +426,34 @@ fn config_parent_with_extended_acl_receives_no_trust() -> Result<()> {
     assert!(error.to_string().contains("extended access control list"));
     assert_eq!(fs::read_to_string(&alias)?, original);
     assert!(!alias.with_extension("toml.bak").exists());
+
+    let status = std::process::Command::new("/bin/chmod")
+        .args(["=a#", "0", "everyone deny delete"])
+        .arg(directory)
+        .status()?;
+    anyhow::ensure!(
+        status.success(),
+        "could not set deny-only test directory ACL"
+    );
+
+    fixture.install()?;
+
+    let config: DocumentMut = fs::read_to_string(&alias)?.parse()?;
+    assert_eq!(config["features"]["hooks"].as_bool(), Some(true));
+
+    fixture.write_config(original)?;
+    let status = std::process::Command::new("/bin/chmod")
+        .args(["+a", "everyone deny delete"])
+        .arg(&alias)
+        .status()?;
+    anyhow::ensure!(status.success(), "could not set deny-only config file ACL");
+
+    let error = fixture
+        .install()
+        .expect_err("replacing the config would discard its ACL");
+
+    assert!(error.to_string().contains("extended access control list"));
+    assert_eq!(fs::read_to_string(&alias)?, original);
     Ok(())
 }
 
