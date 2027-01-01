@@ -64,6 +64,7 @@ impl Workspace<LiveDaemon> {
             open_failures: HashMap::new(),
             removing_worktrees: HashSet::new(),
             project_navigation: Default::default(),
+            event_hold: Default::default(),
         }
     }
 
@@ -255,6 +256,7 @@ impl Workspace<LiveDaemon> {
                         .clone()
                         .unwrap_or(DaemonError::Unavailable { retry_after: None }));
                 }
+                self.event_hold.events_lost();
                 self.attach_live_workspace().await?;
                 self.fetch_roster().await?;
                 self.fetch_attention().await?;
@@ -278,6 +280,7 @@ impl Workspace<LiveDaemon> {
             }
             self.open_unresolved_terminals().await;
             self.attach_ready_panes().await?;
+            self.event_hold.follow_up_done();
             return Ok(());
         }
     }
@@ -405,7 +408,14 @@ impl Workspace<LiveDaemon> {
             // The live loop opens what this event leaves unresolved as jobs
             // (`handle_live_event`); `drain_receiver` reconciles inline.
             DaemonEvent::Workspace(event) => {
-                self.apply_live_workspace_event(&event);
+                let installed = self
+                    .workspace_model()
+                    .is_some_and(|model| model.workspace.id == event.workspace_id);
+                if installed && !self.event_hold.holding() {
+                    self.apply_live_workspace_event(&event);
+                } else {
+                    self.event_hold.keep(*event);
+                }
             }
         }
     }
@@ -439,9 +449,11 @@ impl Workspace<LiveDaemon> {
         }
     }
 
-    /// Repairs a lag: the relist, every sidebar row set and attention are read
-    /// again beside the loop, since the dropped events cannot be replayed.
+    /// Repairs a lag: the workspace, the relist, every sidebar row set and
+    /// attention are read again beside the loop, since the dropped events cannot
+    /// be replayed.
     pub(super) fn repair_lag(&mut self) {
+        self.event_hold.events_lost();
         self.request_relist();
         self.pending_sidebar = PendingSidebar::everything(self.checked_out_projects());
         self.pending_refetch.attention = true;

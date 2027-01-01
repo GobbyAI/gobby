@@ -88,7 +88,7 @@ use modal_input::{route_modal_key, ModalOutcome};
 use mouse::{route_mouse, MouseOutcome};
 use reconnect::{
     await_reconnect_job, begin_reconnect, handle_live_event, handle_reconnect_outcome,
-    recv_daemon_event, settle_sidebar_banner, wait_for_reconnect,
+    offer_unresolved_terminals, recv_daemon_event, settle_sidebar_banner, wait_for_reconnect,
 };
 use render::{cap_sidebar_to_window, pane_hit_map_stale, render_live_workspace};
 use signals::{recv_exit_signal, recv_resize_signal, recv_suspend_signal};
@@ -180,6 +180,18 @@ pub async fn run_live_loop<B: Backend>(
             workspace.roster_landed = false;
             recoveries.extend(workspace.start_due_attaches(Instant::now(), true));
             sync_focus(workspace, chrome);
+        }
+        // A replay installed what `handle_live_event` would have followed up on.
+        if workspace.event_hold.follow_up_due()
+            && startup_job.is_none()
+            && reconnect_job.is_none()
+            && reconnect_stage.is_none()
+            && supervisor.next_attempt_at().is_none()
+        {
+            workspace.event_hold.follow_up_done();
+            offer_unresolved_terminals(workspace, chrome, &mut jobs);
+            recoveries.extend(workspace.start_due_attaches(Instant::now(), true));
+            sync_live_chrome(workspace, chrome);
         }
         flush_attached_input(workspace, chrome, &jobs);
         if !launch_pending && reconnect_stage.is_none() && relist_job.is_none() {
@@ -380,7 +392,7 @@ pub async fn run_live_loop<B: Backend>(
                         startup_job = Some(startup::attach(daemon.clone(), workspace.attach_target().clone()));
                     }
                     Ok(startup::StartupAnswer::Attached(snapshot)) => {
-                        workspace.apply_workspace_snapshot(snapshot);
+                        workspace.install_attached_workspace(snapshot);
                         // The daemon's snapshot is the baseline, not a local focus change.
                         jobs.focus = FocusMemo::new(workspace);
                         if reconnect_stage.is_none() {

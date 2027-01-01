@@ -4,6 +4,7 @@ mod apply;
 mod attach;
 mod attention;
 mod disconnect;
+mod event_hold;
 mod live;
 mod live_attach;
 mod live_loop;
@@ -174,6 +175,8 @@ pub struct Workspace<D: Daemon = ScriptedDaemon> {
     /// Worktree removals already dispatched by this window.
     removing_worktrees: HashSet<String>,
     project_navigation: live_loop::project_navigation::ProjectNavigation,
+    /// Workspace events that wait for the snapshot they belong on.
+    event_hold: event_hold::EventHold,
 }
 
 impl<D: Daemon> crate::teardown::ShutdownWorkspace for Workspace<D> {
@@ -262,6 +265,7 @@ impl Workspace {
             open_failures: HashMap::new(),
             removing_worktrees: HashSet::new(),
             project_navigation: Default::default(),
+            event_hold: Default::default(),
         }
     }
 

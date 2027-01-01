@@ -110,7 +110,7 @@ impl RouteFamily<FrontDoorState> for RosterFixture {
     }
 }
 
-fn attention_state(
+pub(super) fn attention_state(
     backend: std::net::SocketAddr,
     home: &Path,
     family: &'static dyn RouteFamily<FrontDoorState>,
@@ -142,7 +142,7 @@ fn attention_request(method: Method, target: &str, body: &[u8]) -> Request<Body>
         .expect("request")
 }
 
-async fn send_attention(
+pub(super) async fn send_attention(
     table: &RouteTable,
     state: &FrontDoorState,
     method: Method,

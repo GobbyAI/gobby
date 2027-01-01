@@ -75,12 +75,21 @@ pub(super) async fn handle_live_event(
     let workspace_event = matches!(event, DaemonEvent::Workspace(_));
     workspace.apply_live_event(event);
     if workspace_event {
-        for terminal_id in workspace.unresolved_terminal_ids() {
-            let key = JobKey::Terminal(terminal_id.clone());
-            jobs.offer(workspace, chrome, key, Pending::Open(terminal_id));
-        }
+        offer_unresolved_terminals(workspace, chrome, jobs);
     }
     Ok(())
+}
+
+/// Open the terminals the model shows and the roster has not delivered, as jobs.
+pub(super) fn offer_unresolved_terminals(
+    workspace: &mut Workspace<LiveDaemon>,
+    chrome: &mut Chrome,
+    jobs: &mut LoopJobs,
+) {
+    for terminal_id in workspace.unresolved_terminal_ids() {
+        let key = JobKey::Terminal(terminal_id.clone());
+        jobs.offer(workspace, chrome, key, Pending::Open(terminal_id));
+    }
 }
 
 pub(super) fn handle_reconnect_outcome(

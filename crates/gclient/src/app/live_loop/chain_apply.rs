@@ -98,7 +98,7 @@ pub(super) fn apply_shell(
         }
     }
     match shell.snapshot {
-        Some(snapshot) => workspace.apply_workspace_snapshot(snapshot),
+        Some(snapshot) => workspace.install_workspace_snapshot(snapshot),
         None => workspace.expect_replied_placement(&terminal_id, &shell.pane_id),
     }
     if let Some(warning) = shell.tab_order_warning {
@@ -159,7 +159,7 @@ pub(super) fn apply_adopted(
                 _ => {}
             }
             if let (true, Some(snapshot)) = (current, snapshot) {
-                workspace.apply_workspace_snapshot(snapshot);
+                workspace.install_workspace_snapshot(snapshot);
             }
             return;
         }
@@ -173,7 +173,7 @@ pub(super) fn apply_adopted(
     }
     if target.is_none() {
         if let Some(snapshot) = snapshot {
-            workspace.apply_workspace_snapshot(snapshot);
+            workspace.install_workspace_snapshot(snapshot);
         }
         commit_orphan(jobs, Orphan::Tab(new_tab));
         return;
@@ -183,7 +183,7 @@ pub(super) fn apply_adopted(
         tab.id = new_tab.clone();
     }
     if let Some(snapshot) = snapshot {
-        workspace.apply_workspace_snapshot(snapshot);
+        workspace.install_workspace_snapshot(snapshot);
     }
     let was_zoomed = chrome.viewer.zoomed.remove(&old_tab);
     chrome.viewer.focus.remove(&old_tab);

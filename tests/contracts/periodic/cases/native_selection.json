@@ -323,6 +323,11 @@
               "group": "mcp-oauth-keepalive",
               "first_run_ms": 0,
               "segments": [{"segment": 0, "kind": "python"}]
+            },
+            {
+              "group": "service-health",
+              "first_run_ms": 0,
+              "segments": [{"segment": 0, "kind": "python"}]
             }
           ]
         }
@@ -335,6 +340,10 @@
         "mcp-oauth-keepalive": {
           "first_run_ms": 0,
           "partition": [{"segment": 0, "kind": "python", "steps": ["oauth-keepalive"]}]
+        },
+        "service-health": {
+          "first_run_ms": 0,
+          "partition": [{"segment": 0, "kind": "python", "steps": ["graph-ping"]}]
         }
       },
       "calls": [

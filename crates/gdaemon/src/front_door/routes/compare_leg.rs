@@ -22,12 +22,26 @@ use serde_json::Value;
 use crate::admin_lifecycle::admission::MAX_MANAGED_BODY;
 use crate::front_door::FrontDoorState;
 use crate::front_door::admission::signed_body;
-use crate::front_door::compare::{self, NativeFailure, Outcome, Record};
+use crate::front_door::compare::{self, NativeFailure, Outcome, Record, WaiverRef};
 use crate::front_door::internal_call::VerifiedCredential;
 use crate::front_door::proxy::{self, ForwardError};
 use crate::front_door::request_path;
 
 use super::{Entry, call};
+
+/// The one surface whose answer may carry properties that Python's registry lacks.
+const CONFIG_SCHEMA_PATH: &str = "/api/config/schema";
+const CONFIG_SCHEMA_WAIVER: &str = "runtime.config-schema.native-only-keys";
+const CONFIG_SCHEMA_DECISION: &str = "#27712";
+/// The public keys that only the Rust registry has. Any other added key stays a difference.
+const CONFIG_SCHEMA_NATIVE_ONLY_KEYS: [&str; 6] = [
+    "gobby-daemon.node_release_manifest_max_bytes",
+    "mcp_discovery.failure_suggestion_timeout_ms",
+    "mcp_discovery.vector_page_size",
+    "node.enrollment_max_response_bytes",
+    "node.service_command_timeout_seconds",
+    "python_worker.place_wait_ms",
+];
 
 /// Compare mode for a claimed request; the caller always receives the proxied
 /// response and every outcome is recorded. GET and HEAD run both legs and compare
@@ -78,14 +92,21 @@ pub(super) async fn compare(
         let compare_attention_roster = parts.method == Method::GET
             && entry.family.name() == attention_family::FAMILY_NAME
             && parts.uri.path() == attention_family::ROSTER_PATH;
+        let config_schema = parts.method == Method::GET && parts.uri.path() == CONFIG_SCHEMA_PATH;
+        let mut waived = false;
         let paired = compare::paired(probe, legs, |native, native_body, proxied, proxied_body| {
-            difference(
+            let detail = difference(
                 native,
                 native_body,
                 proxied,
                 proxied_body,
                 compare_attention_roster,
-            )
+            );
+            // A JSON pointer means that status and headers agree and only the bodies differ.
+            waived = config_schema
+                && detail.as_ref().is_some_and(|at| at.starts_with('/'))
+                && adds_only_native_keys(native_body, proxied_body);
+            detail
         })
         .await;
         let (pair, (proxied_parts, proxied_body)) = match paired {
@@ -93,11 +114,16 @@ pub(super) async fn compare(
             Err(error) => return unanswered(entry, state, &parts, error).await,
         };
         let proxied_status = Some(proxied_parts.status);
+        let outcome = if waived {
+            Outcome::Waived
+        } else {
+            pair.outcome
+        };
         record(
             entry,
             state,
             &parts,
-            pair.outcome,
+            outcome,
             pair.native_status,
             proxied_status,
             pair.detail,
@@ -272,6 +298,26 @@ fn difference(
     (native_body != proxied_body).then(|| "bytes".to_owned())
 }
 
+/// Whether the native schema is Python's plus exactly the listed native-only properties.
+fn adds_only_native_keys(native_body: &[u8], proxied_body: &[u8]) -> bool {
+    let (Ok(mut native), Ok(proxied)) = (
+        serde_json::from_slice::<Value>(native_body),
+        serde_json::from_slice::<Value>(proxied_body),
+    ) else {
+        return false;
+    };
+    let (Some(added), Some(common)) = (
+        native.get_mut("properties").and_then(Value::as_object_mut),
+        proxied.get("properties").and_then(Value::as_object),
+    ) else {
+        return false;
+    };
+    CONFIG_SCHEMA_NATIVE_ONLY_KEYS
+        .iter()
+        .all(|key| !common.contains_key(*key) && added.remove(*key).is_some())
+        && first_difference(&native, &proxied, String::new()).is_none()
+}
+
 fn is_json(headers: &HeaderMap) -> bool {
     headers
         .get(CONTENT_TYPE)
@@ -334,7 +380,10 @@ async fn record(
         native_status: native_status.map(|status| status.as_u16()),
         proxied_status: proxied_status.map(|status| status.as_u16()),
         detail,
-        waiver: None,
+        waiver: (outcome == Outcome::Waived).then(|| WaiverRef {
+            id: CONFIG_SCHEMA_WAIVER.to_owned(),
+            decision: CONFIG_SCHEMA_DECISION.to_owned(),
+        }),
         ledger_key: None,
     })
     .await;

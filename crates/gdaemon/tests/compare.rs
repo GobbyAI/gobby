@@ -40,6 +40,9 @@ use tokio::net::TcpListener;
 
 #[path = "compare_attention.rs"]
 mod attention;
+#[cfg(unix)]
+#[path = "compare_config_schema.rs"]
+mod config_schema;
 #[path = "compare_read_point.rs"]
 mod read_point;
 
@@ -171,6 +174,10 @@ fn python_answer(method: &Method, path: &str) -> (StatusCode, &'static str, &'st
     match (method.as_str(), path) {
         #[cfg(unix)]
         ("GET", "/api/attention/roster") => (StatusCode::OK, JSON, attention::PROXIED_ROSTER),
+        #[cfg(unix)]
+        ("GET", "/api/config/schema" | "/api/config/values") => {
+            (StatusCode::OK, JSON, config_schema::PROXIED_SCHEMA)
+        }
         ("GET", "/cmp/differs") => (StatusCode::OK, JSON, r#"{"a":1,"b":[1,"proxied-value"]}"#),
         ("GET", "/cmp/text") => (StatusCode::OK, TEXT, r#"{"a":1,"b":2}"#),
         ("GET", _) => (StatusCode::OK, JSON, SAME),

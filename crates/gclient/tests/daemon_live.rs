@@ -2171,6 +2171,47 @@ async fn abandoned_workspace_attach_cannot_retarget_the_filter() {
     mock.shutdown().await;
 }
 
+/// #27712: the daemon can publish a change between reading a snapshot and sending it.
+/// Until the reply names the workspace, the reader cannot call its event foreign.
+#[tokio::test]
+async fn an_event_that_overtakes_the_attach_reply_is_delivered() {
+    let mock = MockDaemon::start("local-token").await;
+    let daemon = LiveDaemon::connect(mock.url(), "local-token")
+        .await
+        .expect("connect");
+    let (_, mut events) = daemon.subscribe();
+    let release = mock.hold_ws("workspace_attach", |_| true);
+    let attaching = tokio::spawn({
+        let daemon = daemon.clone();
+        async move {
+            daemon
+                .attach_workspace(None, Some(ATTACHED_WORKSPACE), None)
+                .await
+        }
+    });
+    poll_until(
+        Duration::from_secs(1),
+        || count_ws_requests(&mock, "workspace_attach") == 1,
+        "the attach is pending",
+    )
+    .await;
+    mock.send_event_and_wait(workspace_event(ATTACHED_WORKSPACE, 1))
+        .await;
+    release.notify_one();
+    attaching.await.expect("attach task").expect("snapshot");
+    let delivered = next_workspace_event(&mut events).await;
+    assert_eq!(
+        (delivered.workspace_id.as_str(), delivered.seq),
+        (ATTACHED_WORKSPACE, 1)
+    );
+
+    daemon
+        .close(Instant::now() + Duration::from_secs(1))
+        .await
+        .expect("close");
+    mock.shutdown().await;
+}
+
 #[tokio::test]
 async fn retiring_socket_attach_reply_cannot_retarget_the_current_filter() {
     let mock = MockDaemon::start("local-token").await;

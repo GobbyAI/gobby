@@ -243,6 +243,9 @@ mod source_size;
 #[path = "splash.rs"]
 mod splash;
 
+#[path = "early_workspace_events.rs"]
+mod early_workspace_events;
+
 #[path = "startup.rs"]
 mod startup;
 
