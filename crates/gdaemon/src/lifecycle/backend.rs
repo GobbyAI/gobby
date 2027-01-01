@@ -180,6 +180,7 @@ pub struct BackendSupervisor {
     /// The write fence of the lifetime admitted last; its epoch rides each worker spawn.
     fence: Option<WriteFence>,
     chat: Option<chat::ServingChat>,
+    pipeline: Option<Arc<gobby_pipelines::runs::RunControl>>,
     /// The recovery order's driver, installed by `with_recovery`. Only a Rust-mode supervisor
     /// reaches it, through `recovery_driver`.
     recovery: Option<Arc<RecoveryDriver>>,
@@ -223,8 +224,10 @@ pub struct BackendSupervisor {
 }
 
 impl BackendSupervisor {
-    #[cfg(test)]
-    pub(crate) fn bind_pipeline(&mut self, _: Arc<gobby_pipelines::runs::RunControl>) {}
+    pub(crate) fn bind_pipeline(&mut self, control: Arc<gobby_pipelines::runs::RunControl>) {
+        control.close_admission();
+        self.pipeline = Some(control);
+    }
 
     pub fn new(lease: ActiveDaemonLease, pid_claim: PidFileClaim, config: BackendConfig) -> Self {
         Self::with_lease(Some(Arc::new(NamedLock::new(lease))), pid_claim, config)
@@ -265,6 +268,7 @@ impl BackendSupervisor {
             gate: None,
             fence: None,
             chat: None,
+            pipeline: None,
             recovery: None,
             services: Cow::Borrowed(SERVICE_START_ORDER),
             service_order: SERVICE_START_ORDER,
