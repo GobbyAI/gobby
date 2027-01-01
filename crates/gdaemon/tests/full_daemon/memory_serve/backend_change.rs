@@ -211,9 +211,21 @@ fn native_memory_leaves_every_other_server_reachable() {
         seed_applied_config,
     );
     let in_python = discover(&daemon);
-    for server in [RECORDS, HUB, WORKTREES] {
-        assert!(in_python.contains_key(server), "{server}: {in_python:?}");
-    }
+    // Both lists pass the same gateway, so a server missing in both would compare equal.
+    let missing: Vec<_> = [
+        RECORDS,
+        HUB,
+        WORKTREES,
+        "gobby-skills",
+        "gobby-workspaces",
+        "gobby-clones",
+        "gobby-cron",
+        "gobby-decisions",
+    ]
+    .into_iter()
+    .filter(|server| in_python.get(*server).is_none_or(BTreeSet::is_empty))
+    .collect();
+    assert!(missing.is_empty(), "{missing:?} in {in_python:?}");
 
     restart_on(&mut daemon, None);
     assert_eq!(discover(&daemon), in_python);
