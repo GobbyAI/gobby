@@ -929,6 +929,58 @@ async fn changed_content_during_git_history_is_not_credited() -> Result<()> {
     Ok(())
 }
 
+/// A binding credits the same task whether it holds its checkout map or refers to a shared one
+/// (#27758). A reference without its map credits nobody.
+#[test]
+fn a_shared_checkout_map_answers_like_an_inline_one() {
+    let map = json!({"/owned": "owned", "/free": null, "/lost": "released"});
+    let state = |checkouts: Value| {
+        json!({
+            "claimed_tasks": {"owned": {}, "selected": {}},
+            "task_selection_history": [
+                {"epoch": "1970-01-01T00:01:40.000000", "task_id": "selected"}
+            ],
+            "task_tool_bindings": {"codex:call": {
+                "started_at": 120.0, "task_id": "released", "checkout_tasks": checkouts,
+            }},
+            "task_tool_checkout_maps": {"map": map},
+        })
+    };
+    let hook = event(
+        HookEventType::AfterTool,
+        Path::new("/owned"),
+        Some("call"),
+        json!({"tool_name": "Edit"}),
+    );
+    for (form, checkouts) in [("inline", map.clone()), ("shared", json!("map"))] {
+        let variables = state(checkouts);
+        let variables = variables.as_object().expect("session variables");
+        for (root, task) in [
+            ("/owned", Some("owned")),
+            ("/free", None),
+            ("/lost", None),
+            ("/unregistered", Some("selected")),
+        ] {
+            assert_eq!(
+                super::ledger::checkout_task(variables, root, 120.0),
+                task,
+                "{form} {root}"
+            );
+        }
+        assert_eq!(
+            super::ledger::tool_start(variables, &hook),
+            Some(120.0),
+            "{form}"
+        );
+    }
+    let dangling = state(json!("gone"));
+    let dangling = dangling.as_object().expect("session variables");
+    for root in ["/owned", "/unregistered"] {
+        assert_eq!(super::ledger::checkout_task(dangling, root, 120.0), None);
+    }
+    assert_eq!(super::ledger::tool_start(dangling, &hook), None);
+}
+
 #[tokio::test]
 async fn a_claim_locked_past_the_first_wait_keeps_the_structured_edit() -> Result<()> {
     let fixture = Fixture::new().await?;
