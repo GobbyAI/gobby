@@ -22,6 +22,7 @@ use super::full_daemon::python_seed;
 mod auth;
 mod census;
 mod cron_gate;
+mod cron_mcp;
 mod cron_output;
 mod listener;
 mod native_drain;
@@ -253,11 +254,17 @@ fn seed(case: Case) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
 
 /// Starts the Rust leg with `case`. The start returns once the first worker's process entered.
 fn start(case: Case) -> FullDaemon {
+    start_seeded(seed(case))
+}
+
+fn start_seeded(
+    seed: impl FnOnce(&SeedContext<'_>) -> Result<String, String> + 'static,
+) -> FullDaemon {
     FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
         .backend_script(BOOTSTRAP)
         .ready_on_file(BOOTED)
         .serve_binary(&rust_serve())
-        .seed(seed(case))
+        .seed(seed)
         .start()
         .expect("the Rust-mode daemon starts with the service lifecycle bootstrap")
 }

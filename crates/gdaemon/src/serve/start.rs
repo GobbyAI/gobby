@@ -19,6 +19,7 @@ use crate::front_door::{
     auth::{AuthState, KeyResolver, PostgresKeyResolver},
     compare::CompareLog,
     internal_call::InternalCaller,
+    registry::activation_plan,
     routes::terminal_route_latch,
     tls,
 };
@@ -28,8 +29,8 @@ use crate::lifecycle::{
     worker_handshake::RunnerMode,
 };
 use crate::mcp::{
-    self, caller_sessions::HubCallerSessions, intercept::NativeTools, preflight::WorkerHandle,
-    routing::ToolKey, surface::GatewayMount,
+    self, caller_sessions::HubCallerSessions, in_process::cron::CronTools, intercept::NativeTools,
+    preflight::WorkerHandle, routing::ToolKey, surface::GatewayMount,
 };
 use crate::nodes::NativeRoutes;
 use crate::startup::{
@@ -483,6 +484,12 @@ where
             &publisher,
             &worker_ops,
         )?;
+        if activation_plan(&[&gobby_cron::family::CRON], &bootstrap.front_door.routes)
+            .iter()
+            .any(|entry| entry.backend == RouteBackend::Native)
+        {
+            extensions.insert(CronTools);
+        }
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
@@ -501,7 +508,13 @@ where
                 extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
             )
             .with_queue_capacity(supervisor.queue_capacity());
-        let table = backend_table(&registry, native_tools, policy)?;
+        let mut selected = native_tools.to_vec();
+        selected.extend(
+            registry
+                .tools(CronTools::SERVER)
+                .map(|tool| ToolKey::new(CronTools::SERVER, tool.name())),
+        );
+        let table = backend_table(&registry, &selected, policy)?;
         let tools = NativeTools::new(
             registry,
             table,
