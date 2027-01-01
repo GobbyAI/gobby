@@ -6,6 +6,7 @@ mod teardown;
 pub(crate) mod terminal_effects;
 mod terminal_ws;
 
+use crate::comms_activation::CommsActivation;
 use crate::comms_activation::lifetime::{CommsLease, LeaseEnd};
 use crate::family_start::{FAMILY_STOP_BUDGET, ProcessFamilies};
 use crate::front_door::FrontDoorState;
@@ -221,6 +222,11 @@ impl ActiveServices {
             bootstrap.database_url.as_deref(),
             fence.as_ref(),
         );
+        services.comms = families
+            .ctx
+            .extension::<CommsActivation>()
+            .zip(fence.clone())
+            .map(|(activation, fence)| CommsLease::start(activation, fence));
         run_after_admission(&families.ctx, fence).await;
         if let (Some(slot), Some(pool)) = (families.ctx.extension::<ActiveLeasePool>(), active_pool)
         {
@@ -338,7 +344,8 @@ impl ActiveServices {
     }
 }
 
-/// Ends a lifetime's services, None when it started none. `native_ws` is given when the process
+/// Ends a lifetime's services, None when it started none. The communications owner ends first,
+/// as `lease` says, by the same cut as the sockets. `native_ws` is given when the process
 /// ends with the lifetime: its sockets shut down once the families have deactivated. Under a
 /// committed stop that step is cut [`T4_SERVICES`] before the stop's end, so the terminal host
 /// and retention keep their whole allocation after it.
@@ -347,16 +354,22 @@ impl ActiveServices {
 pub(crate) async fn end_services(
     mut services: Option<ActiveServices>,
     supervisor: &BackendSupervisor,
-    _lease: LeaseEnd,
+    lease: LeaseEnd,
     drain: bool,
     native_ws: Option<&NativeWs>,
     uncommitted_end: Option<Instant>,
 ) -> Result<()> {
-    drop(services.as_mut().and_then(|services| services.comms.take()));
+    let stop = supervisor.stop_control();
+    // The sockets still carry its last events, and its time is not the services' T4.
+    if let Some(comms) = services.as_mut().and_then(|services| services.comms.take()) {
+        let wait = TeardownWait::ending(&stop, stop.socket_cut(), uncommitted_end, T4_SERVICES);
+        if wait.run(comms.end(lease, wait.end())).await.is_none() {
+            left("the communications owner")?;
+        }
+    }
     if let Some(native_ws) = native_ws {
         native_ws.begin_shutdown();
     }
-    let stop = supervisor.stop_control();
     let services_wait = || {
         TeardownWait::ending(
             &stop,

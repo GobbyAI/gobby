@@ -21,7 +21,7 @@ use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
 
 use super::ConfigEpoch;
-use super::outbound::{BrowserEvents, OutboundEvents};
+use super::outbound::{BrowserEvents, Interrupted, OutboundEvents, Sends};
 use super::telegram::sender_label;
 
 #[derive(Default)]
@@ -59,6 +59,8 @@ pub(super) struct NativeTranscriptMirror {
     limiter: Arc<TokenBucketRateLimiter>,
     config: watch::Receiver<ConfigEpoch>,
     events: Arc<BrowserEvents>,
+    /// The sender's calls: the end of a lease waits for a part in progress, and sends no other.
+    sends: Sends,
     permits: RowPermits,
 }
 
@@ -68,7 +70,7 @@ impl NativeTranscriptMirror {
         machine_id: Uuid,
         runtime: Arc<ChannelRuntime>,
         bindings: Arc<ConversationBindings>,
-        limiter: Arc<TokenBucketRateLimiter>,
+        (limiter, sends): (Arc<TokenBucketRateLimiter>, Sends),
         config: watch::Receiver<ConfigEpoch>,
         events: Arc<BrowserEvents>,
     ) -> Self {
@@ -80,6 +82,7 @@ impl NativeTranscriptMirror {
             limiter,
             config,
             events,
+            sends,
             permits: RowPermits::default(),
         }
     }
@@ -309,8 +312,17 @@ impl NativeTranscriptMirror {
         let (rate, burst) = rate_limits(&self.config.borrow(), &active.config);
         let _ = self.limiter.configure_channel(channel_id, rate, burst);
         loop {
-            if self.limiter.wait_if_needed(channel_id).await.is_err() {
-                return self.defer(row, claim).await;
+            // Counted until the part is confirmed. What the end of the lease leaves, the ledger
+            // keeps for the next one; after a lost lease the claim is not this daemon's to end.
+            let live = match self.sends.accept(Uuid::new_v4()) {
+                Ok(live) => live,
+                Err(Interrupted::Lost) => return Err(unavailable()),
+                Err(Interrupted::Ending) => return self.defer(row, claim).await,
+            };
+            match live.run(self.limiter.wait_if_needed(channel_id)).await {
+                Ok(Ok(_)) => {}
+                Err(Interrupted::Lost) => return Err(unavailable()),
+                Ok(Err(_)) | Err(Interrupted::Ending) => return self.defer(row, claim).await,
             }
             let _permit = self.permits.try_take(row.id).ok_or_else(unavailable)?;
             let gate = self.bindings.transcript_gate().await;
@@ -364,8 +376,10 @@ impl NativeTranscriptMirror {
             let Some(part) = rendered.parts.get(index) else {
                 return self.finish(row, claim).await;
             };
-            let result = active.adapter.send_transcript_part(part).await;
+            let result = live.run(active.adapter.send_transcript_part(part)).await;
             drop(admission);
+            // A cut part may have arrived: its claim runs out, as after a crash.
+            let result = result.map_err(|_| unavailable())?;
             let part_id = match result {
                 Ok(id) => id,
                 Err(TranscriptSendError::Unavailable) => return self.defer_claim(row, claim).await,

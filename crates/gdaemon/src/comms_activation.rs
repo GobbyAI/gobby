@@ -320,7 +320,7 @@ impl CommsActivation {
             inputs.machine_id,
             Arc::clone(&runtime),
             operator.transcript_bindings(),
-            limiter,
+            (limiter, sender.sends()),
             transcript_config,
             events,
         ));

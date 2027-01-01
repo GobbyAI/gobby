@@ -26,13 +26,16 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::StaleAuthority;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
-use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::telegram;
 
+mod sends;
 #[cfg(test)]
 mod tests;
+
+pub use sends::SendEnd;
+pub(super) use sends::{Interrupted, Live, Sends};
 
 /// The active byte limit for native outbound attachments on this platform.
 pub fn outbound_attachment_limit(epoch: &ConfigEpoch, platform: &str) -> Option<u64> {
@@ -180,6 +183,9 @@ const RATE_LIMITED: &str = "rate limit wait exceeded";
 const INACTIVE: &str = "channel is no longer active";
 const UNSUPPORTED: &str = "operation not supported by this channel";
 const PLATFORM_UNAVAILABLE: &str = "platform unavailable";
+/// Python's texts for a send refused, and one cut, by the end of the daemon's lease.
+pub(super) const STOPPING: &str = "Outbound communications are stopping";
+const UNCERTAIN: &str = "CancelledError: outbound shutdown deadline expired; delivery uncertain";
 
 /// The stored text of a refused adapter call. The adapter's own text is never kept.
 fn failure(error: &AdapterError) -> &'static str {
@@ -203,8 +209,10 @@ pub(super) enum Unsent {
     NotRecorded,
     /// The daemon could not confirm its lease before the adapter call, so nothing was sent.
     Unavailable,
-    /// The send task ended early; the row stays pending.
+    /// The send task ended early, or its lease was lost; the row stays pending.
     Unknown,
+    /// The daemon takes no sends between two leases. No row was stored.
+    Stopping,
 }
 
 /// The bytes of an attachment send and how they are named.
@@ -255,27 +263,35 @@ impl Outgoing {
 
 /// Sends text, proactive messages and attachments, and records each of them.
 #[derive(Clone)]
-pub struct NativeSend(Arc<NativeSendParts>);
-
-/// How a lease ends for the sends accepted under it.
-#[derive(Clone, Copy, Debug)]
-pub enum SendEnd {
-    /// The lease is lost: nothing more is sent or written.
-    Lost,
-    /// Accepted sends may end by `cut`; the others are stored as uncertain by `record`.
-    Drain { cut: Instant, record: Instant },
-}
+pub struct NativeSend(Arc<NativeSendParts>, Sends);
 
 impl NativeSend {
     pub fn new(parts: NativeSendParts) -> Self {
-        Self(Arc::new(parts))
+        Self(Arc::new(parts), Sends::default())
     }
 
     /// Accepts sends again, for the next lease.
-    pub fn open(&self) {}
+    pub fn open(&self) {
+        self.1.open();
+    }
 
     /// Refuses new sends and ends the accepted ones.
-    pub async fn close(&self, _end: SendEnd) {}
+    pub async fn close(&self, end: SendEnd) {
+        self.1.close(end).await;
+    }
+
+    /// What every other platform call of the owner is counted in, next to the sends.
+    pub(super) fn sends(&self) -> Sends {
+        self.1.clone()
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.1.is_open()
+    }
+
+    pub(super) fn pool(&self) -> &Pool {
+        &self.0.pool
+    }
 
     fn channel(&self, name: &str) -> Option<ActiveChannel> {
         self.0
@@ -411,9 +427,12 @@ impl NativeSend {
             metadata_json: Value::Object(outgoing.metadata.clone()),
         };
         let id = message.id;
+        let live = self.1.accept(id).map_err(|_| Unsent::Stopping)?;
         let parts = Arc::clone(&self.0);
-        let work = async move { parts.run(&channel, outgoing, message).await };
-        tokio::spawn(lease.scope(work)).await.unwrap_or_else(|_| {
+        let work = async move { parts.run(&channel, outgoing, message, &live).await };
+        let task = tokio::spawn(lease.scope(work));
+        self.1.track(id, task.abort_handle());
+        task.await.unwrap_or_else(|_| {
             tracing::error!(message_id = %id, "an outbound send ended early; its outcome is unknown");
             Err(Unsent::Unknown)
         })
@@ -423,12 +442,17 @@ impl NativeSend {
     /// send. False when it was refused or may not have been applied.
     pub(super) async fn edit(&self, channel: &ActiveChannel, edit: StoredEdit<'_>) -> bool {
         let parts = &self.0;
-        if !parts.wait_for_turn(&channel.config).await
+        let Ok(live) = self.1.accept(Uuid::new_v4()) else {
+            return false;
+        };
+        if live.run(parts.wait_for_turn(&channel.config)).await != Ok(true)
             || !parts.admits(channel).await.unwrap_or(false)
         {
             return false;
         }
-        let edited = channel.adapter.edit_stored(edit).await;
+        let Ok(edited) = live.run(channel.adapter.edit_stored(edit)).await else {
+            return false;
+        };
         if edited.is_err() {
             tracing::warn!(error_kind = "edit", "a stored message was not rewritten");
         }
@@ -442,6 +466,7 @@ impl NativeSendParts {
         channel: &ActiveChannel,
         outgoing: Outgoing,
         mut message: CommsMessage,
+        live: &Live,
     ) -> Result<CommsMessage, Unsent> {
         let file = outgoing.file.as_ref().map(|(file, _)| file);
         let recorded = self
@@ -466,7 +491,11 @@ impl NativeSendParts {
                 return Err(Unsent::NotRecorded);
             }
         }
-        let result = if self.wait_for_turn(&channel.config).await {
+        let turn = match live.run(self.wait_for_turn(&channel.config)).await {
+            Ok(turn) => turn,
+            Err(how) => return self.interrupted(message, how).await,
+        };
+        let result = if turn {
             let admitted = match self.admits(channel).await {
                 Ok(admitted) => admitted,
                 Err(error) => {
@@ -479,7 +508,10 @@ impl NativeSendParts {
             } else if outgoing.proactive && channel.config.channel_type != "teams" {
                 Err(UNSUPPORTED)
             } else {
-                call(channel, &outgoing, message.id).await
+                match live.run(call(channel, &outgoing, message.id)).await {
+                    Ok(result) => result,
+                    Err(how) => return self.interrupted(message, how).await,
+                }
             }
         } else {
             Err(RATE_LIMITED)
@@ -568,6 +600,23 @@ impl NativeSendParts {
         self.finish(message).await;
     }
 
+    /// Settles a message whose send the end of the lease cut. It raises no event, as Python's
+    /// cancelled send raises none. After a lost lease the row stays pending.
+    async fn interrupted(
+        &self,
+        mut message: CommsMessage,
+        how: Interrupted,
+    ) -> Result<CommsMessage, Unsent> {
+        tracing::warn!(message_id = %message.id, ?how, "the end of the lease cut an outbound send");
+        if how == Interrupted::Lost {
+            return Err(Unsent::Unknown);
+        }
+        message.status = "failed".to_owned();
+        message.error = Some(UNCERTAIN.to_owned());
+        self.finish(&message).await;
+        Ok(message)
+    }
+
     /// Stores how the send ended. A failure is logged and does not change the send's answer.
     async fn finish(&self, message: &CommsMessage) {
         let result = OutboundResult {
@@ -643,7 +692,7 @@ async fn call(
     sent.map_err(|error| failure(&error))
 }
 
-fn sqlstate(error: &StoreError) -> Option<&str> {
+pub(super) fn sqlstate(error: &StoreError) -> Option<&str> {
     match error {
         StoreError::Read(error)
         | StoreError::Transaction(
@@ -656,6 +705,10 @@ fn sqlstate(error: &StoreError) -> Option<&str> {
 impl CommsSend for NativeSend {
     fn send<'a>(&'a self, request: &'a SendRequest) -> SendCall<'a> {
         Box::pin(async move {
+            // Before the channel: the end of a lease also takes its channels away.
+            if !self.is_open() {
+                return Err(SendError::Raised(STOPPING.to_owned()));
+            }
             let (SendRequest::Message { channel_name, .. }
             | SendRequest::Proactive { channel_name, .. }) = request;
             let not_found = || {
@@ -752,6 +805,7 @@ impl CommsSend for NativeSend {
                 Err(Unsent::NotRecorded) => Err(SendError::Raised(NOT_RECORDED.to_owned())),
                 Err(Unsent::Unavailable) => Err(SendError::Unavailable),
                 Err(Unsent::Unknown) => Err(SendError::Unknown),
+                Err(Unsent::Stopping) => Err(SendError::Raised(STOPPING.to_owned())),
             }
         })
     }

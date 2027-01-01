@@ -41,6 +41,11 @@ impl TeardownWait {
         }
     }
 
+    /// The end known now; [`Self::run`] also sees one that a later commit brings forward.
+    pub(super) fn end(&self) -> Option<Instant> {
+        self.end
+    }
+
     pub(super) fn capped(&self, cap: Instant) -> Self {
         Self {
             end: Some(self.end.map_or(cap, |end| end.min(cap))),

@@ -9,7 +9,8 @@
 //! list and is never claimed by its own id.
 //!
 //! Two differences from Python. The epoch that marks a claim names the lease as well as the
-//! daemon, so an answer started under a lost lease becomes in doubt when the next lease starts.
+//! daemon, and counts the starts under it, so an answer that the end of a lease interrupted
+//! becomes in doubt at the next start, also when that one is under the same lease.
 //! And the access policy is read again when a queued turn starts.
 
 use std::collections::{HashMap, VecDeque};
@@ -142,6 +143,10 @@ struct Inner {
 #[derive(Default)]
 struct State {
     stopped: bool,
+    /// A lease ended, and no other one started since. The pool may still hold its fence.
+    closed: bool,
+    /// Counts the leases started, also those under the same fence.
+    binds: u64,
     lease: Option<Lease>,
     /// Whether the sweep of `lease` succeeded. Until then no answer is listed or claimed.
     swept: bool,
@@ -221,6 +226,10 @@ enum TurnError {
 }
 
 impl State {
+    fn refuses(&self) -> bool {
+        self.stopped || self.closed
+    }
+
     fn holds(&self, lease: &Lease) -> bool {
         !self.stopped
             && self
@@ -281,7 +290,7 @@ impl Inner {
         let (running, ended) = oneshot::channel::<()>();
         {
             let mut state = self.state();
-            if state.stopped || !capture.is_current() {
+            if state.refuses() || !capture.is_current() {
                 return;
             }
             let inner = Arc::clone(self);
@@ -319,7 +328,7 @@ impl Inner {
 
     fn enqueue(self: &Arc<Self>, key: ConversationKey, turn: Turn) -> Queued {
         let mut state = self.state();
-        if state.stopped || !turn.owner.capture().is_current() {
+        if state.refuses() || !turn.owner.capture().is_current() {
             return Queued::Refused;
         }
         let answer = match &turn.owner {
@@ -462,6 +471,7 @@ impl Inner {
         let (lease, claimed, tasks, mut commands) = {
             let mut state = self.state();
             state.stopped |= stopped;
+            state.closed = true;
             state.swept = false;
             let owed = std::mem::take(&mut state.owed);
             let mut tasks: Vec<_> = std::mem::take(&mut state.retries).into_values().collect();
@@ -551,11 +561,15 @@ impl CommunicationsResponder {
                 if earlier.is_some() {
                     inner.end_lease(false).await;
                 }
+                let mut state = inner.state();
+                state.binds += 1;
+                let (daemon, bind) = (inner.daemon_epoch, state.binds);
                 let lease = Lease {
                     capture,
-                    epoch: format!("{}:{}", inner.daemon_epoch, fence.epoch()),
+                    epoch: format!("{daemon}:{bind}:{}", fence.epoch()),
                 };
-                inner.state().lease = Some(lease.clone());
+                state.closed = false;
+                state.lease = Some(lease.clone());
                 lease
             }
         };
@@ -567,9 +581,9 @@ impl CommunicationsResponder {
 
     /// Stops every turn, running or queued, every command and every retry, within
     /// [`STOP_LIMIT`]. An answer whose turn this interrupts is in doubt from the next lease on;
-    /// the others wait for that [`Self::bind_lease`]. The daemon calls this when it loses its
-    /// lease, after revoking its pool's fence, so that no turn goes on acting beside the daemon
-    /// that holds the next one.
+    /// the others wait for that [`Self::bind_lease`], and until then no message starts anything.
+    /// The daemon calls this when its services end, before it revokes its pool's fence, so that
+    /// no turn goes on acting beside the daemon that holds the next lease.
     pub async fn lose_lease(&self) {
         self.0.end_lease(false).await;
     }
@@ -611,7 +625,7 @@ impl CommunicationsResponder {
     async fn handle(&self, message: CommsMessage) {
         let inner = &self.0;
         let capture = inner.pool.capture_fence();
-        if is_ignored(&message) || !capture.is_current() || inner.state().stopped {
+        if is_ignored(&message) || !capture.is_current() || inner.state().refuses() {
             return;
         }
         if answer_delivery(&message).is_some() {
