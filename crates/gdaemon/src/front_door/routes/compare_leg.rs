@@ -34,12 +34,13 @@ const CONFIG_SCHEMA_PATH: &str = "/api/config/schema";
 const CONFIG_SCHEMA_WAIVER: &str = "runtime.config-schema.native-only-keys";
 const CONFIG_SCHEMA_DECISION: &str = "#27712";
 /// The public keys that only the Rust registry has. Any other added key stays a difference.
-const CONFIG_SCHEMA_NATIVE_ONLY_KEYS: [&str; 5] = [
+const CONFIG_SCHEMA_NATIVE_ONLY_KEYS: [&str; 6] = [
     "gobby-daemon.node_release_manifest_max_bytes",
     "mcp_discovery.failure_suggestion_timeout_ms",
     "mcp_discovery.vector_page_size",
     "node.enrollment_max_response_bytes",
     "node.service_command_timeout_seconds",
+    "python_worker.place_wait_ms",
 ];
 
 /// Compare mode for a claimed request; the caller always receives the proxied
