@@ -11,7 +11,10 @@ use anyhow::{Context, Result, bail, ensure};
 use flate2::read::{DeflateDecoder, MultiGzDecoder};
 use gobby_core::{
     activation,
-    child::{ProviderEnvironment, env::{LookupMode, resolve_executable}},
+    child::{
+        ProviderEnvironment,
+        env::{LookupMode, resolve_executable},
+    },
     durable_file::{FileLock, try_exclusive_lock},
     files_home::{FilesHomeError, HeldFolder, PrivateHeldFolder},
     logging::raw_stderr,
@@ -51,7 +54,9 @@ pub(super) fn run(operation: Operation, caller: Caller) -> i32 {
         return 1;
     }
     let result = (|| -> Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         let result = runtime.block_on(execute(operation))?;
         let mut stdout = io::stdout().lock();
         serde_json::to_writer(&mut stdout, &result)?;
@@ -79,7 +84,9 @@ async fn execute(operation: Operation) -> Result<serde_json::Value> {
             return match probe {
                 Some(probe) => Ok(serde_json::to_value(RuntimeVersion {
                     path: probe.path,
-                    version: probe.version.context("compatible RTK probe omitted its version")?,
+                    version: probe
+                        .version
+                        .context("compatible RTK probe omitted its version")?,
                 })?),
                 None if provision => bail!("no compatible RTK executable is available"),
                 None => Ok(serde_json::Value::Null),
@@ -90,15 +97,18 @@ async fn execute(operation: Operation) -> Result<serde_json::Value> {
     let url = tokio::task::spawn_blocking(move || content_sync::database_url(&home))
         .await?
         .map_err(|_| anyhow::anyhow!("could not read the RTK rule registry hub configuration"))?;
-    let pool = content_sync::open_hub(&url).await
+    let pool = content_sync::open_hub(&url)
+        .await
         .map_err(|_| anyhow::anyhow!("could not open the RTK rule registry hub"))?;
     if let Some(enabled) = change {
         let matched = gobby_workflows::registry::set_global_proxy_hook_state(&pool, "rtk", enabled)
-            .await.map_err(|_| anyhow::anyhow!("could not update global RTK rule state"))?;
+            .await
+            .map_err(|_| anyhow::anyhow!("could not update global RTK rule state"))?;
         Ok(serde_json::to_value(matched)?)
     } else {
         let enabled = gobby_workflows::registry::global_proxy_hook_state(&pool, "rtk")
-            .await.map_err(|_| anyhow::anyhow!("could not read global RTK rule state"))?;
+            .await
+            .map_err(|_| anyhow::anyhow!("could not read global RTK rule state"))?;
         Ok(serde_json::to_value(enabled)?)
     }
 }
@@ -109,35 +119,61 @@ struct RuntimeVersion {
     version: String,
 }
 
-async fn probe_or_provision(home: PathBuf, env: ProviderEnvironment, provision: bool) -> Result<Option<RtkProbe>> {
+async fn probe_or_provision(
+    home: PathBuf,
+    env: ProviderEnvironment,
+    provision: bool,
+) -> Result<Option<RtkProbe>> {
     let lookup_home = home.clone();
     let lookup_env = env.clone();
     let probe = tokio::task::spawn_blocking(move || {
         let cwd = lookup_home.clone();
-        let probe_runner = ChildProbeRunner::new(cwd.clone(), lookup_env.clone(), Instant::now() + PROBE_BUDGET);
-        let candidates = lookup_env.iter().map(|(key, value)| (key.clone(), value.clone())).collect::<HashMap<_, _>>();
-        if let Some(found) = rtk_candidates(&candidates, &lookup_home).into_iter().find_map(|candidate| {
-            let candidate = candidate.strip_prefix("~").map_or(candidate.clone(), |tail| lookup_home.join(tail));
-            admitted_probe(&probe_runner, &candidate, &cwd)
-        }) {
+        let probe_runner = ChildProbeRunner::new(
+            cwd.clone(),
+            lookup_env.clone(),
+            Instant::now() + PROBE_BUDGET,
+        );
+        let candidates = lookup_env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<HashMap<_, _>>();
+        if let Some(found) = rtk_candidates(&candidates, &lookup_home)
+            .into_iter()
+            .find_map(|candidate| {
+                let candidate = candidate
+                    .strip_prefix("~")
+                    .map_or(candidate.clone(), |tail| lookup_home.join(tail));
+                admitted_probe(&probe_runner, &candidate, &cwd)
+            })
+        {
             return Some(found);
         }
         if provision {
             return brew_install(&cwd, lookup_env);
         }
         None
-    }).await?;
+    })
+    .await?;
     if probe.is_some() || !provision {
         return Ok(probe);
     }
     let asset = release_asset(std::env::consts::OS, std::env::consts::ARCH)?;
     let archive = fetch_release(&asset).await?;
     let installed = tokio::task::spawn_blocking(move || {
-        ensure!(format!("{:x}", Sha256::digest(&archive)) == asset.sha256, "RTK release checksum mismatch");
-        let executable = release_executable(asset.kind, &archive, asset.executable_name, MAX_RELEASE_BYTES)?;
+        ensure!(
+            format!("{:x}", Sha256::digest(&archive)) == asset.sha256,
+            "RTK release checksum mismatch"
+        );
+        let executable = release_executable(
+            asset.kind,
+            &archive,
+            asset.executable_name,
+            MAX_RELEASE_BYTES,
+        )?;
         let runner = ChildProbeRunner::new(home.clone(), env, Instant::now() + PROBE_BUDGET);
         publish_rtk_release(&home, &executable, &runner)
-    }).await??;
+    })
+    .await??;
     Ok(Some(installed))
 }
 
@@ -146,22 +182,38 @@ fn admitted_probe(runner: &impl ProbeRunner, candidate: &Path, cwd: &Path) -> Op
         return None;
     }
     let candidate = candidate.canonicalize().ok()?;
-    let program = resolve_executable(candidate.as_os_str(), cwd, None, LookupMode::AbsolutePathOnly)?;
+    let program = resolve_executable(
+        candidate.as_os_str(),
+        cwd,
+        None,
+        LookupMode::AbsolutePathOnly,
+    )?;
     let probe = probe_rtk(runner, Path::new(&program), DEFAULT_PROBE_TIMEOUT);
     (probe.compatible && probe.version.is_some()).then_some(probe)
 }
 
 fn brew_install(cwd: &Path, env: ProviderEnvironment) -> Option<RtkProbe> {
-    let brew = resolve_executable(OsStr::new("brew"), cwd, env.get(OsStr::new("PATH")).map(OsString::as_os_str), LookupMode::AbsolutePathOnly)?;
+    let brew = resolve_executable(
+        OsStr::new("brew"),
+        cwd,
+        env.get(OsStr::new("PATH")).map(OsString::as_os_str),
+        LookupMode::AbsolutePathOnly,
+    )?;
     let brew = Path::new(&brew).canonicalize().ok()?;
     let brew = resolve_executable(brew.as_os_str(), cwd, None, LookupMode::AbsolutePathOnly)?;
     let cutoff = Instant::now() + BREW_INSTALL_TIMEOUT + BREW_PREFIX_TIMEOUT + PROBE_BUDGET;
     let runner = ChildProbeRunner::new(cwd.to_path_buf(), env, cutoff);
-    let installed = runner.run(&[brew.clone(), "install".into(), "rtk".into()], BREW_INSTALL_TIMEOUT)?;
+    let installed = runner.run(
+        &[brew.clone(), "install".into(), "rtk".into()],
+        BREW_INSTALL_TIMEOUT,
+    )?;
     if installed.status != 0 {
         return None;
     }
-    let prefix = runner.run(&[brew, "--prefix".into(), "rtk".into()], BREW_PREFIX_TIMEOUT)?;
+    let prefix = runner.run(
+        &[brew, "--prefix".into(), "rtk".into()],
+        BREW_PREFIX_TIMEOUT,
+    )?;
     if prefix.status != 0 || prefix.stdout.len() > PROBE_OUTPUT_LIMIT {
         return None;
     }
@@ -178,15 +230,39 @@ struct ReleaseAsset {
 
 fn release_asset(os: &str, arch: &str) -> Result<ReleaseAsset> {
     let (name, sha256) = match (os, arch) {
-        ("macos", "aarch64") => ("rtk-aarch64-apple-darwin.tar.gz", "064151cfc2d50b24d810b06a0af2e41b9c945e83534e4c438c3d3eae607fc3f4"),
-        ("macos", "x86_64") => ("rtk-x86_64-apple-darwin.tar.gz", "9ea02f889d5a2779e4fb700df4587824303c5a57cda22e903e30058079fca0ef"),
-        ("linux", "aarch64") => ("rtk-aarch64-unknown-linux-gnu.tar.gz", "80a746dd305ef944ff50ef011ae4ce3878dd5ba88dfe35d859d05498191637c3"),
-        ("linux", "x86_64") => ("rtk-x86_64-unknown-linux-musl.tar.gz", "c4c036fbf181fc55ef329786c8c17e0d427972b053b825944d968a6aafef1ba4"),
-        ("windows", "x86_64") => ("rtk-x86_64-pc-windows-msvc.zip", "34cea9009a8099acdaf85147b971d95f65efabfa63fb3aea7d3e2b73e6f517c3"),
+        ("macos", "aarch64") => (
+            "rtk-aarch64-apple-darwin.tar.gz",
+            "064151cfc2d50b24d810b06a0af2e41b9c945e83534e4c438c3d3eae607fc3f4",
+        ),
+        ("macos", "x86_64") => (
+            "rtk-x86_64-apple-darwin.tar.gz",
+            "9ea02f889d5a2779e4fb700df4587824303c5a57cda22e903e30058079fca0ef",
+        ),
+        ("linux", "aarch64") => (
+            "rtk-aarch64-unknown-linux-gnu.tar.gz",
+            "80a746dd305ef944ff50ef011ae4ce3878dd5ba88dfe35d859d05498191637c3",
+        ),
+        ("linux", "x86_64") => (
+            "rtk-x86_64-unknown-linux-musl.tar.gz",
+            "c4c036fbf181fc55ef329786c8c17e0d427972b053b825944d968a6aafef1ba4",
+        ),
+        ("windows", "x86_64") => (
+            "rtk-x86_64-pc-windows-msvc.zip",
+            "34cea9009a8099acdaf85147b971d95f65efabfa63fb3aea7d3e2b73e6f517c3",
+        ),
         _ => bail!("RTK fallback is unavailable on this platform"),
     };
-    let (kind, executable_name) = if os == "windows" { (ArchiveKind::Zip, "rtk.exe") } else { (ArchiveKind::TarGzip, "rtk") };
-    Ok(ReleaseAsset { name, sha256, kind, executable_name })
+    let (kind, executable_name) = if os == "windows" {
+        (ArchiveKind::Zip, "rtk.exe")
+    } else {
+        (ArchiveKind::TarGzip, "rtk")
+    };
+    Ok(ReleaseAsset {
+        name,
+        sha256,
+        kind,
+        executable_name,
+    })
 }
 
 async fn fetch_release(asset: &ReleaseAsset) -> Result<Vec<u8>> {
@@ -201,21 +277,43 @@ async fn fetch_release(asset: &ReleaseAsset) -> Result<Vec<u8>> {
             if attempt.previous() == std::slice::from_ref(&origin)
                 && target.scheme() == "https"
                 && target.host_str() == Some("release-assets.githubusercontent.com")
-                && target.port().is_none() && target.username().is_empty() && target.password().is_none()
+                && target.port().is_none()
+                && target.username().is_empty()
+                && target.password().is_none()
             {
                 attempt.follow()
             } else {
                 attempt.error("unapproved RTK release redirect")
             }
         }))
-        .build().map_err(|_| anyhow::anyhow!("could not prepare the RTK release download"))?;
-    let mut response = client.get(url).send().await.map_err(|_| anyhow::anyhow!("RTK release download failed"))?;
-    ensure!(response.status() == reqwest::StatusCode::OK, "RTK release download returned HTTP {}", response.status());
-    ensure!(response.content_length().is_none_or(|size| size <= MAX_RELEASE_BYTES as u64), "RTK release download exceeded its size limit");
+        .build()
+        .map_err(|_| anyhow::anyhow!("could not prepare the RTK release download"))?;
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("RTK release download failed"))?;
+    ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "RTK release download returned HTTP {}",
+        response.status()
+    );
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|size| size <= MAX_RELEASE_BYTES as u64),
+        "RTK release download exceeded its size limit"
+    );
     let mut bytes = Vec::new();
     let mut remaining = MAX_RELEASE_BYTES;
-    while let Some(chunk) = response.chunk().await.map_err(|_| anyhow::anyhow!("RTK release download failed"))? {
-        remaining = remaining.checked_sub(chunk.len()).context("RTK release download exceeded its size limit")?;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow::anyhow!("RTK release download failed"))?
+    {
+        remaining = remaining
+            .checked_sub(chunk.len())
+            .context("RTK release download exceeded its size limit")?;
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
@@ -233,7 +331,10 @@ fn release_executable(
     name: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
-    ensure!(archive.len() <= MAX_RELEASE_BYTES, "RTK archive is too large");
+    ensure!(
+        archive.len() <= MAX_RELEASE_BYTES,
+        "RTK archive is too large"
+    );
     let max_bytes = max_bytes.min(MAX_RELEASE_BYTES);
     let mut executable = None;
     match kind {
@@ -243,10 +344,19 @@ fn release_executable(
             for entry in archive.entries()? {
                 let entry = entry?;
                 let kind = entry.header().entry_type();
-                ensure!(kind.is_file() || kind.is_dir(), "RTK archive has a special member");
+                ensure!(
+                    kind.is_file() || kind.is_dir(),
+                    "RTK archive has a special member"
+                );
                 if matches_executable(&entry.path_bytes(), kind.is_dir(), name)? {
-                    ensure!(executable.is_none(), "RTK archive has duplicate executables");
-                    ensure!(entry.size() <= max_bytes as u64, "RTK executable is too large");
+                    ensure!(
+                        executable.is_none(),
+                        "RTK archive has duplicate executables"
+                    );
+                    ensure!(
+                        entry.size() <= max_bytes as u64,
+                        "RTK executable is too large"
+                    );
                     executable = Some(bounded_bytes(entry, max_bytes)?);
                 }
             }
@@ -257,17 +367,29 @@ fn release_executable(
             while let Some(record) = entries.next_entry()? {
                 let mode = record.mode().value() & 0o170000;
                 let directory = record.is_dir() || mode == 0o040000;
-                ensure!(matches!(mode, 0 | 0o040000 | 0o100000), "RTK archive has a special member");
+                ensure!(
+                    matches!(mode, 0 | 0o040000 | 0o100000),
+                    "RTK archive has a special member"
+                );
                 if matches_executable(record.file_path().as_ref(), directory, name)? {
-                    ensure!(executable.is_none(), "RTK archive has duplicate executables");
-                    ensure!(record.uncompressed_size_hint() <= max_bytes as u64, "RTK executable is too large");
+                    ensure!(
+                        executable.is_none(),
+                        "RTK archive has duplicate executables"
+                    );
+                    ensure!(
+                        record.uncompressed_size_hint() <= max_bytes as u64,
+                        "RTK executable is too large"
+                    );
                     let entry = archive.get_entry(record.wayfinder())?;
                     let data = entry.data();
                     let bytes = match record.compression_method() {
-                        CompressionMethod::STORE => bounded_bytes(entry.verifying_reader(data), max_bytes)?,
-                        CompressionMethod::DEFLATE => {
-                            bounded_bytes(entry.verifying_reader(DeflateDecoder::new(data)), max_bytes)?
+                        CompressionMethod::STORE => {
+                            bounded_bytes(entry.verifying_reader(data), max_bytes)?
                         }
+                        CompressionMethod::DEFLATE => bounded_bytes(
+                            entry.verifying_reader(DeflateDecoder::new(data)),
+                            max_bytes,
+                        )?,
                         _ => bail!("RTK archive uses an unsupported compression method"),
                     };
                     executable = Some(bytes);
@@ -275,7 +397,9 @@ fn release_executable(
             }
         }
     }
-    executable.filter(|bytes| !bytes.is_empty()).context("RTK archive has no executable")
+    executable
+        .filter(|bytes| !bytes.is_empty())
+        .context("RTK archive has no executable")
 }
 
 fn matches_executable(raw: &[u8], directory: bool, name: &str) -> Result<bool> {
@@ -283,10 +407,16 @@ fn matches_executable(raw: &[u8], directory: bool, name: &str) -> Result<bool> {
         return Ok(false);
     }
     let path = raw.strip_prefix(b"./").unwrap_or(raw);
-    let path = if directory { path.strip_suffix(b"/").unwrap_or(path) } else { path };
+    let path = if directory {
+        path.strip_suffix(b"/").unwrap_or(path)
+    } else {
+        path
+    };
     ensure!(
         !path.iter().any(|byte| matches!(*byte, b'\\' | b':' | 0))
-            && path.split(|byte| *byte == b'/').all(|part| !matches!(part, b"" | b"." | b"..")),
+            && path
+                .split(|byte| *byte == b'/')
+                .all(|part| !matches!(part, b"" | b"." | b"..")),
         "RTK archive has an unsafe member path"
     );
     Ok(!directory && path.rsplit(|byte| *byte == b'/').next() == Some(name.as_bytes()))
@@ -295,7 +425,10 @@ fn matches_executable(raw: &[u8], directory: bool, name: &str) -> Result<bool> {
 fn bounded_bytes(input: impl Read, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     input.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= limit, "RTK release data exceeds its size limit");
+    ensure!(
+        bytes.len() <= limit,
+        "RTK release data exceeds its size limit"
+    );
     Ok(bytes)
 }
 
@@ -306,24 +439,51 @@ struct ManagedRecord {
     version: Option<String>,
 }
 
-fn publish_rtk_release(home: &Path, executable: &[u8], runner: &impl ProbeRunner) -> Result<RtkProbe> {
-    ensure!(home.is_absolute(), "RTK installation requires an absolute home directory");
-    ensure!(!executable.is_empty() && executable.len() <= MAX_RELEASE_BYTES, "invalid RTK executable size");
+fn publish_rtk_release(
+    home: &Path,
+    executable: &[u8],
+    runner: &impl ProbeRunner,
+) -> Result<RtkProbe> {
+    ensure!(
+        home.is_absolute(),
+        "RTK installation requires an absolute home directory"
+    );
+    ensure!(
+        !executable.is_empty() && executable.len() <= MAX_RELEASE_BYTES,
+        "invalid RTK executable size"
+    );
     let target = managed_rtk_path(home);
-    let bin_path = target.parent().context("RTK executable has no parent directory")?;
-    let executable_name = target.file_name().context("RTK executable name is unavailable")?;
+    let bin_path = target
+        .parent()
+        .context("RTK executable has no parent directory")?;
+    let executable_name = target
+        .file_name()
+        .context("RTK executable name is unavailable")?;
     let names = [executable_name, OsStr::new(MANAGED_SIDECAR)];
-    let backups = [OsStr::new("old-executable"), OsStr::new("old-ownership-record")];
+    let backups = [
+        OsStr::new("old-executable"),
+        OsStr::new("old-ownership-record"),
+    ];
     let bin = managed_bin(home, true)?;
     let _lock = lock_managed_install(&bin)?;
     for name in bin.names()? {
-        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(STAGE_PREFIX)) else {
+        let Some(suffix) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(STAGE_PREFIX))
+        else {
             continue;
         };
         if uuid::Uuid::try_parse(suffix).is_ok()
-            && bin.private_folder(&name)?.names()?.iter().any(|entry| backups.contains(&entry.as_os_str()))
+            && bin
+                .private_folder(&name)?
+                .names()?
+                .iter()
+                .any(|entry| backups.contains(&entry.as_os_str()))
         {
-            bail!("unfinished RTK publication has recovery files at {}", bin_path.join(&name).display());
+            bail!(
+                "unfinished RTK publication has recovery files at {}",
+                bin_path.join(&name).display()
+            );
         }
     }
 
@@ -333,13 +493,23 @@ fn publish_rtk_release(home: &Path, executable: &[u8], runner: &impl ProbeRunner
         (None, None) => None,
         (Some(binary), Some(record)) => {
             let bytes = bounded_bytes(record.get(), MAX_RECORD_BYTES)?;
-            let metadata: ManagedRecord = serde_json::from_slice(&bytes).context("invalid RTK ownership record")?;
-            ensure!(metadata.path == target, "RTK ownership record names another path");
+            let metadata: ManagedRecord =
+                serde_json::from_slice(&bytes).context("invalid RTK ownership record")?;
+            ensure!(
+                metadata.path == target,
+                "RTK ownership record names another path"
+            );
             let hash = bounded_digest(binary.get())?;
-            ensure!(metadata.sha256 == format!("{hash:x}"), "managed RTK executable has changed");
+            ensure!(
+                metadata.sha256 == format!("{hash:x}"),
+                "managed RTK executable has changed"
+            );
             Some(([binary, record], [hash, Sha256::digest(bytes)]))
         }
-        _ => bail!("incomplete managed RTK installation was preserved at {}", target.display()),
+        _ => bail!(
+            "incomplete managed RTK installation was preserved at {}",
+            target.display()
+        ),
     };
 
     let stage_name = format!("{STAGE_PREFIX}{}", uuid::Uuid::new_v4());
@@ -359,10 +529,20 @@ fn publish_rtk_release(home: &Path, executable: &[u8], runner: &impl ProbeRunner
         let admitted = stage.open_owned_admitted(executable_name)?;
         let hash = Sha256::digest(executable);
         revalidate_stage(home, &bin, stage_name, &stage)?;
-        let probe = probe_rtk(runner, &stage_path.join(executable_name), DEFAULT_PROBE_TIMEOUT);
-        ensure!(probe.compatible && probe.version.is_some(), "staged RTK executable failed verification");
+        let probe = probe_rtk(
+            runner,
+            &stage_path.join(executable_name),
+            DEFAULT_PROBE_TIMEOUT,
+        );
+        ensure!(
+            probe.compatible && probe.version.is_some(),
+            "staged RTK executable failed verification"
+        );
         let checked = stage.open_owned_admitted(executable_name)?;
-        ensure!(checked.identity() == admitted.identity() && bounded_digest(checked.get())? == hash, "staged RTK executable changed during verification");
+        ensure!(
+            checked.identity() == admitted.identity() && bounded_digest(checked.get())? == hash,
+            "staged RTK executable changed during verification"
+        );
         let mut record = serde_json::to_vec(&ManagedRecord {
             path: target.clone(),
             sha256: format!("{hash:x}"),
@@ -375,7 +555,11 @@ fn publish_rtk_release(home: &Path, executable: &[u8], runner: &impl ProbeRunner
         drop(output);
         stage.sync()?;
         let record_file = stage.open_owned_admitted(names[1])?;
-        Ok((probe, [admitted, record_file], [hash, Sha256::digest(record)]))
+        Ok((
+            probe,
+            [admitted, record_file],
+            [hash, Sha256::digest(record)],
+        ))
     })();
     let (mut probe, admitted, hashes) = match staged {
         Ok(staged) => staged,
@@ -385,13 +569,20 @@ fn publish_rtk_release(home: &Path, executable: &[u8], runner: &impl ProbeRunner
                     stage.remove(name)?;
                 }
             }
-            ensure!(bin.remove_private_folder(stage_name, &stage)?, "RTK stage changed during preparation at {}", stage_path.display());
+            ensure!(
+                bin.remove_private_folder(stage_name, &stage)?,
+                "RTK stage changed during preparation at {}",
+                stage_path.display()
+            );
             bin.sync()?;
             return Err(error);
         }
     };
     revalidate_stage(home, &bin, stage_name, &stage).with_context(|| {
-        format!("RTK publication was interrupted before moving files from {}", stage_path.display())
+        format!(
+            "RTK publication was interrupted before moving files from {}",
+            stage_path.display()
+        )
     })?;
 
     let mut captured = 0;
@@ -399,15 +590,23 @@ fn publish_rtk_release(home: &Path, executable: &[u8], runner: &impl ProbeRunner
     let publication = (|| -> Result<()> {
         if let Some((files, old_hashes)) = &previous {
             for (index, name) in names.iter().enumerate() {
-                bin.edit_owned_file(name, &files[index], (&stage, backups[index]), None, |file| {
-                    Ok(bounded_digest(file)? == old_hashes[index])
-                })?;
+                bin.edit_owned_file(
+                    name,
+                    &files[index],
+                    (&stage, backups[index]),
+                    None,
+                    |file| Ok(bounded_digest(file)? == old_hashes[index]),
+                )?;
                 captured += 1;
             }
         }
         for (index, name) in names.iter().enumerate() {
             let ready = stage.open_owned_admitted(name)?;
-            ensure!(ready.identity() == admitted[index].identity() && bounded_digest(ready.get())? == hashes[index], "staged RTK artifact changed before publication");
+            ensure!(
+                ready.identity() == admitted[index].identity()
+                    && bounded_digest(ready.get())? == hashes[index],
+                "staged RTK artifact changed before publication"
+            );
             stage.rename_new_into(name, &bin, name)?;
             published += 1;
         }
@@ -416,18 +615,33 @@ fn publish_rtk_release(home: &Path, executable: &[u8], runner: &impl ProbeRunner
     if let Err(error) = publication {
         let mut recovery_failed = false;
         for index in (0..published).rev() {
-            let recovered = bin.edit_owned_file(names[index], &admitted[index], (&stage, names[index]), None, |file| {
-                Ok(bounded_digest(file)? == hashes[index])
-            });
+            let recovered = bin.edit_owned_file(
+                names[index],
+                &admitted[index],
+                (&stage, names[index]),
+                None,
+                |file| Ok(bounded_digest(file)? == hashes[index]),
+            );
             recovery_failed |= recovered.is_err();
         }
         for index in (0..captured).rev() {
-            recovery_failed |= stage.rename_new_into(backups[index], &bin, names[index]).is_err();
+            recovery_failed |= stage
+                .rename_new_into(backups[index], &bin, names[index])
+                .is_err();
         }
         recovery_failed |= stage.sync().is_err();
         recovery_failed |= bin.sync().is_err();
-        let recovery = if recovery_failed { "rollback incomplete" } else { "rollback attempted" };
-        return Err(error).with_context(|| format!("RTK publication failed ({recovery}); recovery files are at {}", stage_path.display()));
+        let recovery = if recovery_failed {
+            "rollback incomplete"
+        } else {
+            "rollback attempted"
+        };
+        return Err(error).with_context(|| {
+            format!(
+                "RTK publication failed ({recovery}); recovery files are at {}",
+                stage_path.display()
+            )
+        });
     }
 
     let finish = (|| -> Result<()> {
@@ -436,16 +650,29 @@ fn publish_rtk_release(home: &Path, executable: &[u8], runner: &impl ProbeRunner
         revalidate_stage(home, &bin, stage_name, &stage)?;
         for (index, name) in names.iter().enumerate() {
             let live = bin.open_owned_admitted(name)?;
-            ensure!(live.identity() == admitted[index].identity() && bounded_digest(live.get())? == hashes[index], "published RTK artifact changed");
+            ensure!(
+                live.identity() == admitted[index].identity()
+                    && bounded_digest(live.get())? == hashes[index],
+                "published RTK artifact changed"
+            );
         }
         for name in backups.iter().take(captured) {
             stage.remove(name)?;
         }
-        ensure!(bin.remove_private_folder(stage_name, &stage)?, "RTK stage changed after publication");
+        ensure!(
+            bin.remove_private_folder(stage_name, &stage)?,
+            "RTK stage changed after publication"
+        );
         bin.sync()?;
         Ok(())
     })();
-    finish.with_context(|| format!("could not finish RTK publication at {}; staging path {}", target.display(), stage_path.display()))?;
+    finish.with_context(|| {
+        format!(
+            "could not finish RTK publication at {}; staging path {}",
+            target.display(),
+            stage_path.display()
+        )
+    })?;
     probe.path = target;
     Ok(probe)
 }
@@ -465,7 +692,8 @@ fn managed_bin(home: &Path, create: bool) -> Result<HeldFolder> {
             Err(FilesHomeError::Io(error)) if create && error.kind() == io::ErrorKind::NotFound => {
                 match folder.create_folder(name) {
                     Ok(_) => folder.sync()?,
-                    Err(FilesHomeError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {},
+                    Err(FilesHomeError::Io(error))
+                        if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => return Err(error.into()),
                 }
                 folder.owned_folder(name)?
@@ -485,14 +713,28 @@ fn lock_managed_install(bin: &HeldFolder) -> Result<FileLock> {
         }
         Err(error) => return Err(error.into()),
     };
-    ensure!(try_exclusive_lock(&file)?, "another RTK installation operation is active");
+    ensure!(
+        try_exclusive_lock(&file)?,
+        "another RTK installation operation is active"
+    );
     Ok(FileLock::from_locked(file))
 }
 
-fn revalidate_stage(home: &Path, bin: &HeldFolder, name: &OsStr, stage: &PrivateHeldFolder) -> Result<()> {
+fn revalidate_stage(
+    home: &Path,
+    bin: &HeldFolder,
+    name: &OsStr,
+    stage: &PrivateHeldFolder,
+) -> Result<()> {
     let current_bin = managed_bin(home, false)?;
-    ensure!(bin.same_directory(&current_bin)?, "RTK bin directory changed");
-    ensure!(stage.same_directory(&current_bin.private_folder(name)?)?, "RTK staging directory changed");
+    ensure!(
+        bin.same_directory(&current_bin)?,
+        "RTK bin directory changed"
+    );
+    ensure!(
+        stage.same_directory(&current_bin.private_folder(name)?)?,
+        "RTK staging directory changed"
+    );
     Ok(())
 }
 
@@ -500,7 +742,10 @@ fn bounded_digest(file: &File) -> io::Result<sha2::digest::Output<Sha256>> {
     let mut digest = Sha256::new();
     let count = io::copy(&mut file.take(MAX_RELEASE_BYTES as u64 + 1), &mut digest)?;
     if count > MAX_RELEASE_BYTES as u64 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "RTK file exceeds its size limit"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "RTK file exceeds its size limit",
+        ));
     }
     Ok(digest.finalize())
 }

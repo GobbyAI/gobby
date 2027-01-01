@@ -196,11 +196,7 @@ impl NativeProxyHooks {
             .collect();
 
         // The probe is synchronous: it runs on the blocking pool.
-        let runner = ChildProbeRunner {
-            cwd: self.home.clone(),
-            base: base.clone(),
-            cutoff: context.deadline,
-        };
+        let runner = ChildProbeRunner::new(self.home.clone(), base.clone(), context.deadline);
         let (probes, env, home) = (
             Arc::clone(&self.probes),
             Arc::clone(&self.env),

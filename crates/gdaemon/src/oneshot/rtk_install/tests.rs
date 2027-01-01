@@ -198,7 +198,12 @@ fn verified_managed_pair_can_be_replaced() -> anyhow::Result<()> {
         record["sha256"],
         format!("{:x}", Sha256::digest(b"fixture executable"))
     );
-    assert_eq!(std::fs::read_dir(bin)?.collect::<std::io::Result<Vec<_>>>()?.len(), 3);
+    assert_eq!(
+        std::fs::read_dir(bin)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .len(),
+        3
+    );
     Ok(())
 }
 
@@ -211,16 +216,26 @@ fn parked_owned_files_are_preserved_when_both_public_names_are_absent() -> anyho
     let bin = super::managed_bin(&home, true)?;
     let stage_name = format!("{}{}", super::STAGE_PREFIX, uuid::Uuid::new_v4());
     let stage = bin.create_edit_stage(OsStr::new(&stage_name))?;
-    stage.create(OsStr::new("old-executable"))?.write_all(b"parked runtime")?;
-    stage.create(OsStr::new("old-ownership-record"))?.write_all(b"parked record")?;
+    stage
+        .create(OsStr::new("old-executable"))?
+        .write_all(b"parked runtime")?;
+    stage
+        .create(OsStr::new("old-ownership-record"))?
+        .write_all(b"parked record")?;
     let runner = StagedProbe {
         calls: Default::default(),
     };
     let error = super::publish_rtk_release(&home, b"fixture executable", &runner).unwrap_err();
     assert!(error.to_string().contains(&stage_name));
     let stage_path = home.join(".gobby/bin").join(stage_name);
-    assert_eq!(std::fs::read(stage_path.join("old-executable"))?, b"parked runtime");
-    assert_eq!(std::fs::read(stage_path.join("old-ownership-record"))?, b"parked record");
+    assert_eq!(
+        std::fs::read(stage_path.join("old-executable"))?,
+        b"parked runtime"
+    );
+    assert_eq!(
+        std::fs::read(stage_path.join("old-ownership-record"))?,
+        b"parked record"
+    );
     assert!(runner.calls.borrow().is_empty());
     assert!(!gobby_ingress::integrations::rtk::managed_rtk_path(&home).exists());
     Ok(())
