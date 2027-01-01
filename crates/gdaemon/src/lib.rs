@@ -19,7 +19,6 @@ pub use agent_tools::unregister::UnregisterServices;
 pub mod feedback_tools;
 pub mod review_launch;
 pub use agent_tools::coordination_wait;
-#[cfg(unix)]
 pub use agent_tools::install_assignment_notifier;
 mod active_config;
 pub mod agent_workspace_maintenance;
