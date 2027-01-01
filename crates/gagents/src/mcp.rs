@@ -196,6 +196,7 @@ pub(crate) async fn dispatch(
         context,
         kind,
         id,
+        project.filter(|_| path.is_some()),
         Some(caller),
         options,
         LocalRemovalSurface::Mcp,
