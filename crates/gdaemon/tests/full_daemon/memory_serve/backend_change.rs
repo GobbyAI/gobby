@@ -1,11 +1,13 @@
 //! One database across a change of the Memory backend: Python, the default, Python again.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    RECORDS, operator, seed_applied_config, start_memory_serve, wait_for_memory_admission,
-    write_fixture_route,
+    RECORDS, STATS, operator, ran_in_python, seed_applied_config, start_memory_serve,
+    wait_for_memory_admission, write_fixture_route,
 };
 use crate::common::gw2_harness::{AgentSession, GatewayHarness, SEED_PROJECT_ID};
 use crate::mcp_gw2_agent::{CALL_PATH, post};
@@ -165,6 +167,87 @@ fn assert_successor(daemon: &GatewayHarness, agent: &AgentSession, successor: &s
     let (status, body) = daemon.get(&format!("/api/agents/runs/{}", agent.run_id));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["run"]["child_session_id"], successor, "{body}");
+}
+
+/// The names under `field` in a discovery answer.
+fn names(answer: &Value, field: &str) -> BTreeSet<String> {
+    answer["structuredContent"][field]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {field} in {answer}"))
+        .iter()
+        .map(|entry| {
+            entry["name"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no name in {entry}"))
+                .to_owned()
+        })
+        .collect()
+}
+
+/// Every server and its tools, as an agent discovers them over `/mcp`.
+fn discover(daemon: &GatewayHarness) -> BTreeMap<String, BTreeSet<String>> {
+    let mcp = daemon.mcp_session();
+    names(
+        &daemon.mcp_tool(&mcp, "list_mcp_servers", json!({})),
+        "servers",
+    )
+    .into_iter()
+    .map(|server| {
+        let listed = daemon.mcp_tool(&mcp, "list_tools", json!({"server_name": server}));
+        let tools = names(&listed, "tools");
+        (server, tools)
+    })
+    .collect()
+}
+
+/// Native Memory hides no server and no tool, and Python still serves its own.
+#[test]
+fn native_memory_leaves_every_other_server_reachable() {
+    const HUB: &str = "gobby-hub";
+    const WORKTREES: &str = "gobby-worktrees";
+    let mut daemon = start_memory_serve(
+        false,
+        &["gobby-hub:list_cross_project_tasks"],
+        seed_applied_config,
+    );
+    let in_python = discover(&daemon);
+    for server in [RECORDS, HUB, WORKTREES] {
+        assert!(in_python.contains_key(server), "{server}: {in_python:?}");
+    }
+
+    restart_on(&mut daemon, None);
+    assert_eq!(discover(&daemon), in_python);
+
+    let agent = daemon.agent_session(SEED_PROJECT_ID);
+    let mcp = daemon.mcp_session();
+    // A server without a native tool, a Python tool beside a native one, and Memory itself.
+    for (server, tool, python) in [
+        (WORKTREES, "list_worktrees", true),
+        (HUB, "list_all_projects", true),
+        (RECORDS, STATS, false),
+    ] {
+        let reply = daemon.mcp_tool(
+            &mcp,
+            "call_tool",
+            json!({
+                "server_name": server,
+                "tool_name": tool,
+                "arguments": {},
+                "session_id": agent.session_id,
+            }),
+        );
+        assert_eq!(reply["isError"], false, "{server}:{tool}: {reply}");
+        assert_eq!(
+            reply["structuredContent"]["success"], true,
+            "{server}:{tool}: {reply}"
+        );
+        assert_eq!(
+            ran_in_python(&daemon, server, tool),
+            python,
+            "{server}:{tool}: {reply}"
+        );
+    }
+    daemon.teardown();
 }
 
 #[test]
