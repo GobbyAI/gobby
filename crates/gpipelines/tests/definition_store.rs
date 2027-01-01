@@ -272,6 +272,19 @@ fn list_and_id_lookup_respect_tombstones_scope_and_filters() {
         }),
         vec![global, other, deleted]
     );
+
+    let local_ids = |project_id| {
+        fixture
+            .runtime
+            .block_on(fixture.store.list_local_catalog(project_id))
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(local_ids(None), vec![global]);
+    assert_eq!(local_ids(Some(PROJECT)), vec![global, project]);
+
     let error = fixture
         .runtime
         .block_on(fixture.store.get(deleted, false))

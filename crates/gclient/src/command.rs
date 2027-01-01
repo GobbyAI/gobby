@@ -33,6 +33,7 @@ pub mod operator_dispatch;
 mod option_suggestion;
 pub mod pack;
 mod panes;
+mod pipelines;
 mod plans;
 pub mod postgres;
 pub mod postgres_admin;

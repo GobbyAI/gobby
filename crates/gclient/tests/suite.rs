@@ -44,6 +44,8 @@ mod hooks_run_operator;
 #[path = "webhook_verbs.rs"]
 mod webhook_verbs;
 
+#[path = "pipeline_operator_verbs.rs"]
+mod pipeline_operator_verbs;
 #[path = "rules_file_verbs.rs"]
 mod rules_file_verbs;
 
