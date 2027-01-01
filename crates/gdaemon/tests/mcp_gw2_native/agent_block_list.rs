@@ -19,6 +19,7 @@ use crate::mcp_gw2_replay::print_daemon_log;
 /// How long the worker may take to be admitted after the front door is ready.
 const ADMITTED: Duration = Duration::from_secs(240);
 const BLOCK_LIST: &str = "_agent_blocked_mcp_tools";
+const BLOCKED_TOOLS: &str = "_agent_blocked_tools";
 /// The marker of a completed activation repair.
 const COMPLETED: &str = "_session_activation_completed";
 /// Longer than the reconcile's share of a pass, shorter than the pass.
@@ -35,9 +36,9 @@ enum Door {
 enum Want {
     /// The definition's block list refuses it, and the list is stored.
     Enforced,
-    /// Refused as unavailable: nothing ran, and no block list was stored.
+    /// Refused as unavailable: nothing ran, and no block list or completion marker was stored.
     Held,
-    /// Refused, whatever the text. The definition itself may answer first.
+    /// Refused, whatever the text, with nothing stored. The definition itself may answer first.
     Refused,
     /// The call is allowed.
     Runs,
@@ -97,7 +98,7 @@ const HELD: Row = Row {
     ..SPAWNED
 };
 
-const ROWS: [Row; 15] = [
+const ROWS: [Row; 16] = [
     SPAWNED,
     Row {
         name: "nameless-run",
@@ -132,9 +133,14 @@ const ROWS: [Row; 15] = [
         ..HELD
     },
     Row {
+        name: "definition-missing",
+        definition: Definition::Missing,
+        native: Want::Refused,
+        ..HELD
+    },
+    Row {
         name: "definition-invalid",
         definition: Definition::Invalid,
-        native: Want::Refused,
         ..HELD
     },
     Row {
@@ -190,6 +196,8 @@ struct Seat {
     run_id: Option<String>,
     headers: Vec<(&'static str, String)>,
     definition: String,
+    /// The run does not match the session, so the credential itself may be refused first.
+    mismatched_run: bool,
 }
 
 #[test]
@@ -294,6 +302,10 @@ fn seat(harness: &GatewayHarness, row: &Row, label: &str) -> Seat {
             1
         );
     }
+    let mismatched_run = matches!(
+        row.obstacle,
+        Obstacle::NoRun | Obstacle::OtherMachine | Obstacle::OtherChild
+    );
     let seat = if row.spawned {
         let agent = harness.agent_session(SEED_PROJECT_ID);
         Seat {
@@ -301,6 +313,7 @@ fn seat(harness: &GatewayHarness, row: &Row, label: &str) -> Seat {
             session_id: agent.session_id,
             run_id: Some(agent.run_id),
             definition,
+            mismatched_run,
         }
     } else {
         let credential = harness.session_credential(SEED_PROJECT_ID);
@@ -313,6 +326,7 @@ fn seat(harness: &GatewayHarness, row: &Row, label: &str) -> Seat {
             session_id: credential.session_id,
             run_id: None,
             definition,
+            mismatched_run,
         }
     };
     if row.run_named
@@ -405,16 +419,19 @@ fn check(
     };
     let elapsed = started.elapsed().as_millis();
     let stored = harness.stored_variable(&seat.session_id, BLOCK_LIST);
+    let stored_tools = harness.stored_variable(&seat.session_id, BLOCKED_TOOLS);
     let completed = harness.stored_variable(&seat.session_id, COMPLETED) == Some(json!(true));
     println!(
         "block list: {label} session={} want={want:?} ran={ran} status={status} \
-         elapsed_ms={elapsed} completed={completed} stored={stored:?} {answer}",
+         elapsed_ms={elapsed} completed={completed} stored={stored:?} tools={stored_tools:?} \
+         {answer}",
         seat.session_id
     );
+    let nothing_stored = stored.is_none() && stored_tools.is_none() && !completed;
     let unavailable = match door {
-        // The credential itself may be refused first, when the run it names does not match.
         Door::Gateway => {
-            text.contains("policy evaluation unavailable") || matches!(status, 401 | 403)
+            text.contains("policy evaluation unavailable")
+                || (seat.mismatched_run && matches!(status, 401 | 403))
         }
         Door::Hook => text.contains("blocking tool call for safety"),
     };
@@ -424,15 +441,15 @@ fn check(
             !ran && text.contains(&refusal)
                 && stored == Some(json!([format!("{RECORDING_SERVER}:{RECORDING_TOOL}")]))
         }
-        Want::Held => !ran && unavailable && stored.is_none() && !completed,
-        Want::Refused => !ran && stored.is_none(),
+        Want::Held => !ran && unavailable && nothing_stored,
+        Want::Refused => !ran && nothing_stored,
         Want::Runs => ran,
         Want::Recorded => true,
     };
     if !met {
         wrong.push(format!(
             "{label}: want {want:?}, ran={ran} status={status} completed={completed} \
-             stored={stored:?} {text}"
+             stored={stored:?} tools={stored_tools:?} {text}"
         ));
     }
 }
