@@ -20,6 +20,7 @@ enum TurnOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QuiesceError {
     AuthorityRefused,
+    EnumerationUndetermined,
 }
 
 trait QuiesceEffects {
