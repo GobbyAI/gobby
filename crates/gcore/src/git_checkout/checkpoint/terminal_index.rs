@@ -2,9 +2,9 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, Metadata, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use gix_lock::File as IndexLock;
@@ -15,6 +15,7 @@ use super::super::STATUS_TIMEOUT;
 use super::super::snapshot::{INDEX_CAP, self_contained_index};
 use super::object_import::{open_entry, require_entry, same_directory};
 use super::refs::{require_protected, require_protected_directory};
+use super::terminal_branch::{TerminalBranchError, TerminalBranchUpdate};
 use super::{CheckpointCommit, CheckpointView, HeldCheckoutGit, ImportedCheckpointObjects};
 
 const INDEX: &str = "index";
@@ -59,12 +60,48 @@ impl From<io::Error> for TerminalIndexError {
     }
 }
 
+impl From<TerminalBranchError> for TerminalIndexError {
+    fn from(error: TerminalBranchError) -> Self {
+        match error {
+            TerminalBranchError::Conflict => Self::Conflict,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct IndexPermissions {
+    owner: (u32, u32),
+    mode: u32,
+}
+
+impl IndexPermissions {
+    fn read(metadata: &Metadata) -> Self {
+        Self {
+            owner: (metadata.uid(), metadata.gid()),
+            mode: metadata.mode() & 0o7777,
+        }
+    }
+
+    fn preserve_on(&self, file: &File) -> io::Result<()> {
+        if Self::read(&file.metadata()?).owner != self.owner {
+            return Err(unavailable());
+        }
+        file.set_permissions(Permissions::from_mode(self.mode))?;
+        if Self::read(&file.metadata()?) != *self {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct IndexStamp {
     identity: (u64, u64),
     changed: (i64, i64),
     modified: (i64, i64),
     len: u64,
+    permissions: IndexPermissions,
 }
 
 impl IndexStamp {
@@ -78,6 +115,7 @@ impl IndexStamp {
             changed: (metadata.ctime(), metadata.ctime_nsec()),
             modified: (metadata.mtime(), metadata.mtime_nsec()),
             len: metadata.len(),
+            permissions: IndexPermissions::read(&metadata),
         })
     }
 }
@@ -140,10 +178,20 @@ impl CheckpointView {
         if !same_directory(&own, &original.own) {
             return Err(TerminalIndexError::Unavailable);
         }
+        let reference = format!("refs/heads/{}", self.checkout.current_branch());
+        let branch = self.lock_published_terminal_tip(
+            held,
+            TerminalBranchUpdate::new(&reference, imported.checkpoint()),
+            protected,
+        )?;
         let _lock = lock_index(path)?;
-        let replacement = stage_index(path, &staged.bytes, protected)?;
+        let permissions = original
+            .index
+            .as_ref()
+            .map(|index| &index.stamp.permissions);
+        let replacement = stage_index(path, &staged.bytes, permissions, protected)?;
         require_index_match(&own, original.index.as_ref())?;
-        held.confirm()?;
+        branch.confirm()?;
         publish_index(&own, &replacement)?;
 
         let installed = confirm_replacement(&own, &replacement, &staged.bytes).ok();
@@ -151,7 +199,8 @@ impl CheckpointView {
             original,
             installed,
         };
-        if own.sync_all().and_then(|()| held.confirm()).is_ok()
+        if own.sync_all().is_ok()
+            && branch.confirm().is_ok()
             && receipt
                 .installed
                 .as_ref()
@@ -185,7 +234,13 @@ impl CheckpointView {
             .index
             .as_ref()
             .map(|index| {
-                stage_index(path, &index.bytes, protected).map(|file| (file, &index.bytes))
+                stage_index(
+                    path,
+                    &index.bytes,
+                    Some(&index.stamp.permissions),
+                    protected,
+                )
+                .map(|file| (file, &index.bytes))
             })
             .transpose()?;
         require_index_match(&own, Some(expected))?;
@@ -323,6 +378,7 @@ fn lock_index(path: &Path) -> Result<IndexLock, TerminalIndexError> {
 fn stage_index(
     path: &Path,
     bytes: &[u8],
+    permissions: Option<&IndexPermissions>,
     protected: &dyn Fn(&Path) -> bool,
 ) -> io::Result<tempfile::NamedTempFile> {
     let mut staged = tempfile::Builder::new()
@@ -330,6 +386,9 @@ fn stage_index(
         .tempfile_in(path)?;
     require_protected(staged.path(), protected)?;
     staged.write_all(bytes)?;
+    if let Some(permissions) = permissions {
+        permissions.preserve_on(staged.as_file())?;
+    }
     staged.as_file().sync_all()?;
     Ok(staged)
 }
