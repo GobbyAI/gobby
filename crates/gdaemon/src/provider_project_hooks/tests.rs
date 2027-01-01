@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-use super::{InstallError, InstallPaths, install_project_hooks};
+use super::{
+    InstallError, InstallPaths, install_project_hooks, install_project_hooks_from_embedded,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -75,6 +77,219 @@ fn write_json(path: &Path, value: &Value) -> TestResult {
 
 fn read_json(path: &Path) -> Result<Value, Box<dyn Error>> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+#[test]
+fn missing_required_router_leaves_worktree_untouched() -> TestResult {
+    for provider in ["claude", "droid"] {
+        let fixture = Fixture::new()?;
+        fs::remove_file(&fixture.router)?;
+
+        let error = fixture.install(provider).unwrap_err();
+
+        assert_eq!(fs::read_dir(&fixture.project)?.count(), 0, "{provider}");
+        assert!(
+            error
+                .to_string()
+                .contains(&*fixture.router.to_string_lossy()),
+            "{provider}: {error}"
+        );
+    }
+    Ok(())
+}
+
+const CARRIER: &[u8] = b"---\nname: router\n---\nRouter text\n";
+const RAW_CARRIER: &[u8] = b"---\r\nname: router\r\n---\r\nRouter text\r\n";
+const CARRIER_KEY: &str = "skills/router/SKILL.md";
+const ASSET_CATALOG: &str = "provider-hook-assets.json";
+const EMBEDDED: &[(&str, &[u8])] = &[
+    (CARRIER_KEY, RAW_CARRIER),
+    ("docs/example.md", b"Example docs\n"),
+    (
+        ASSET_CATALOG,
+        br#"{
+          "router": "skills/router/SKILL.md",
+          "current_digests": ["ff0fa95720d1e3a1b7db425f2f982d2dec59710e2fe2950f589e82cff2e79c5f"],
+          "retired": {"legacy": ["3e95c7191b23d0d4be29926d38376a564e32ae2fb72e9479a0dfa1a7a04c1b2f"]}
+        }"#,
+    ),
+];
+
+fn install_embedded(fixture: &Fixture, provider: &str) -> Result<Vec<PathBuf>, InstallError> {
+    install_project_hooks_from_embedded(
+        &fixture.project,
+        provider,
+        &fixture.home.join("bin"),
+        EMBEDDED.iter().copied(),
+    )
+}
+
+#[test]
+fn embedded_content_preserves_python_project_destinations_and_bytes() -> TestResult {
+    // Python claude.py:222-246, droid.py:336-344, codex.py:747-756.
+    for (provider, settings_path, router) in [
+        (
+            "claude",
+            ".claude/settings.json",
+            Some(".claude/commands/router.md"),
+        ),
+        (
+            "droid",
+            ".factory/hooks.json",
+            Some(".agents/skills/router/SKILL.md"),
+        ),
+        ("codex", ".codex/hooks.json", None),
+    ] {
+        let fixture = Fixture::new()?;
+        let settings_path = fixture.project.join(settings_path);
+        write_json(&settings_path, &json!({"userSetting": true}))?;
+
+        let written = install_embedded(&fixture, provider)?;
+
+        assert!(written.contains(&settings_path));
+        let settings = read_json(&settings_path)?;
+        assert_eq!(settings["userSetting"], true);
+        assert!(settings.to_string().contains("provider home"));
+        assert!(settings.to_string().contains("ghook"));
+        if let Some(router) = router {
+            let router_path = fixture.project.join(router);
+            assert!(written.contains(&router_path));
+            assert_eq!(fs::read(router_path)?, CARRIER);
+            assert_eq!(
+                fs::read(fixture.project.join(".gobby/docs/example.md"))?,
+                b"Example docs\n"
+            );
+        } else {
+            assert_eq!(written, [settings_path]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn embedded_missing_router_names_asset_before_writing() -> TestResult {
+    let fixture = Fixture::new()?;
+    let error = install_project_hooks_from_embedded(
+        &fixture.project,
+        "droid",
+        &fixture.home.join("bin"),
+        EMBEDDED
+            .iter()
+            .copied()
+            .filter(|(key, _)| *key != CARRIER_KEY),
+    )
+    .unwrap_err();
+    assert_eq!(fs::read_dir(&fixture.project)?.count(), 0);
+    assert!(error.to_string().contains(CARRIER_KEY));
+    Ok(())
+}
+
+#[test]
+fn embedded_retirement_requires_digest_for_that_path() -> TestResult {
+    let fixture = Fixture::new()?;
+    let commands = fixture.project.join(".claude/commands");
+    fs::create_dir_all(&commands)?;
+    let router = commands.join("router.md");
+    let retired = commands.join("legacy.md");
+    fs::write(&router, b"operator router")?;
+    fs::write(&retired, b"retired bundled carrier")?;
+
+    install_embedded(&fixture, "claude")?;
+    assert_eq!(fs::read(&router)?, b"operator router");
+    assert_eq!(fs::read(&retired)?, b"retired bundled carrier");
+
+    fs::write(&router, b"old bundled carrier")?;
+    fs::write(&retired, b"old bundled carrier")?;
+    install_embedded(&fixture, "claude")?;
+    assert_eq!(fs::read(&router)?, CARRIER);
+    assert_eq!(fs::read(&retired)?, b"old bundled carrier");
+
+    fs::write(&retired, b"retired bundled carrier")?;
+    install_embedded(&fixture, "claude")?;
+    assert!(!retired.exists());
+    Ok(())
+}
+
+#[test]
+fn embedded_router_accepts_exact_raw_source_bytes() -> TestResult {
+    // Python skill_install.py:20-34, 81-84.
+    let fixture = Fixture::new()?;
+    let router = fixture.project.join(".claude/commands/router.md");
+    fs::create_dir_all(router.parent().unwrap())?;
+    fs::write(&router, RAW_CARRIER)?;
+
+    install_embedded(&fixture, "claude")?;
+
+    assert_eq!(fs::read(router)?, CARRIER);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn embedded_install_refuses_named_escaping_links() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    for relative in [".claude", ".claude/settings.json"] {
+        let fixture = Fixture::new()?;
+        let source = fixture.home.join("user-config");
+        let link = fixture.project.join(relative);
+        if relative == ".claude" {
+            fs::create_dir(&source)?;
+        } else {
+            fs::create_dir(fixture.project.join(".claude"))?;
+            fs::write(&source, b"operator settings")?;
+        }
+        symlink(&source, &link)?;
+
+        let error = install_embedded(&fixture, "claude").unwrap_err();
+        assert!(error.to_string().contains(relative));
+        assert!(fs::symlink_metadata(&link)?.is_symlink());
+        if source.is_file() {
+            assert_eq!(fs::read(&source)?, b"operator settings");
+        } else {
+            assert_eq!(fs::read_dir(&source)?.count(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn embedded_install_preserves_linked_router_and_its_target() -> TestResult {
+    let fixture = Fixture::new()?;
+    let target = fixture.home.join("user-router.md");
+    let router = fixture.project.join(".claude/commands/router.md");
+    fs::create_dir_all(router.parent().unwrap())?;
+    fs::write(&target, b"operator router")?;
+    std::os::unix::fs::symlink(&target, &router)?;
+
+    let written = install_embedded(&fixture, "claude")?;
+
+    assert!(!written.contains(&router));
+    assert_eq!(fs::read_link(router)?, target);
+    assert_eq!(fs::read(target)?, b"operator router");
+    Ok(())
+}
+
+#[test]
+fn embedded_install_retries_after_partial_write_without_losing_settings() -> TestResult {
+    let fixture = Fixture::new()?;
+    let settings = fixture.project.join(".claude/settings.json");
+    let original = json!({"userSetting": true});
+    write_json(&settings, &original)?;
+    let blocker = fixture.project.join(".claude/.gobby-auto-memory.json");
+    fs::create_dir(&blocker)?;
+
+    install_embedded(&fixture, "claude").unwrap_err();
+    assert_eq!(read_json(&settings)?, original);
+    let router = fixture.project.join(".claude/commands/router.md");
+    assert_eq!(fs::read(&router)?, CARRIER);
+
+    fs::remove_dir(&blocker)?;
+    install_embedded(&fixture, "claude")?;
+    assert_eq!(read_json(&settings)?["userSetting"], true);
+    assert_eq!(fs::read(router)?, CARRIER);
+    Ok(())
 }
 
 #[test]
@@ -286,19 +501,23 @@ fn claude_router_preserves_custom_assets_and_retires_verified_carriers() -> Test
     fs::create_dir_all(&commands)?;
     let router = commands.join("router.md");
     let retired = commands.join("retired.md");
+    let custom_alias = commands.join("custom-alias.md");
     let old_carrier = b"old bundled carrier";
     let known = [Sha256::digest(old_carrier).into()];
+    let retired_names = ["retired", "custom-alias"];
     fs::write(&router, "custom router")?;
     fs::write(&retired, old_carrier)?;
+    fs::write(&custom_alias, "user-maintained alias")?;
 
-    fixture.install_with_router_history("claude", &known, &["retired"])?;
+    fixture.install_with_router_history("claude", &known, &retired_names)?;
     assert_eq!(fs::read(&router)?, b"custom router");
     assert_eq!(fs::read(&retired)?, old_carrier);
 
     fs::write(&router, old_carrier)?;
-    fixture.install_with_router_history("claude", &known, &["retired"])?;
+    fixture.install_with_router_history("claude", &known, &retired_names)?;
     assert_eq!(fs::read(&router)?, fs::read(&fixture.router)?);
     assert!(!retired.exists());
+    assert_eq!(fs::read(custom_alias)?, b"user-maintained alias");
     Ok(())
 }
 

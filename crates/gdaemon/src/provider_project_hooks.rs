@@ -106,6 +106,18 @@ pub fn install_project_hooks(
         .map_err(|error| InstallError::Failed(format!("{error:#}")))
 }
 
+#[cfg(test)]
+fn install_project_hooks_from_embedded(
+    _project_path: &Path,
+    _provider: &str,
+    _bin_dir: &Path,
+    _assets: impl Iterator<Item = (&'static str, &'static [u8])>,
+) -> Result<Vec<PathBuf>, InstallError> {
+    Err(InstallError::Failed(
+        "installed provider assets unavailable".into(),
+    ))
+}
+
 fn install(project: &Path, provider: Provider, paths: &InstallPaths<'_>) -> Result<Vec<PathBuf>> {
     let mut files = ProjectFiles::new(project)?;
     let ghook = shell_quote(path_text(&binary_path(paths.bin_dir, "ghook"))?);
