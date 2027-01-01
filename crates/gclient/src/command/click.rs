@@ -27,6 +27,14 @@ impl<'a> Arguments<'a> {
         self.switches.contains(&name)
     }
 
+    pub(crate) fn last_switch(&self, on: &str, off: &str) -> Option<bool> {
+        self.switches
+            .iter()
+            .rev()
+            .find(|&&name| name == on || name == off)
+            .map(|&name| name == on)
+    }
+
     pub(crate) fn value(&self, name: &str) -> Option<&'a str> {
         self.values(name).last()
     }
