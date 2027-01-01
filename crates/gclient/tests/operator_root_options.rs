@@ -483,16 +483,24 @@ async fn root_config_controls_the_workspace_node_guard() {
     let daemon = MockDaemon::start("").await;
     gobby.write_bootstrap(
         "state/bootstrap.yaml",
-        &format!("datastore_mode: local\ndaemon_url: {}\n", daemon.url()),
+        &serde_json::json!({
+            "datastore_mode": "local",
+            "daemon_url": daemon.url(),
+            "files_home": gobby.home.path().join("files"),
+        })
+        .to_string(),
     );
     gobby.write_bootstrap(
         "selection.yaml",
-        &format!("datastore_mode: remote\ndaemon_url: {}\n", daemon.url()),
+        &format!(
+            "datastore_mode: remote\nhub_daemon_url: https://hub.invalid\ndaemon_url: {}\n",
+            daemon.url()
+        ),
     );
     let _claim = gobby.claim_mock_listener();
 
-    gobby.run(&["workspaces", "list"]);
-    assert_eq!(daemon.http_request_count(), 1);
+    let (_, _, stderr) = gobby.run(&["workspaces", "list"]);
+    assert_eq!(daemon.http_request_count(), 1, "{stderr}");
 
     let (exit, _, stderr) = gobby.run(&["--config", "selection.yaml", "workspaces", "list"]);
     assert_eq!(exit, 1, "{stderr}");
