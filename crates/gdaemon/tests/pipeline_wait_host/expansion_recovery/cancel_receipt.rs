@@ -5,6 +5,7 @@ use anyhow::ensure;
 use gobby_core::write_fence::WriteFence;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 
 use super::super::TOKEN;
 use super::*;
@@ -13,12 +14,19 @@ fn contains(bytes: &[u8], marker: &[u8]) -> bool {
     bytes.windows(marker.len()).any(|window| window == marker)
 }
 
-async fn relay(
-    mut client: TcpStream,
-    mut server: TcpStream,
-    lost: Arc<AtomicBool>,
-) -> io::Result<()> {
+async fn relay(mut client: TcpStream, mut server: TcpStream, lost: Arc<AtomicBool>) -> io::Result<()> {
+    // The fixture pool uses NoTls. Its startup packet has a length but no type byte.
+    let startup_size = client.read_u32().await?;
+    if !(8..=65536).contains(&startup_size) {
+        return Err(io::Error::other("invalid fixture startup packet length"));
+    }
+    let mut startup = vec![0; startup_size as usize - 4];
+    client.read_exact(&mut startup).await?;
+    server.write_u32(startup_size).await?;
+    server.write_all(&startup).await?;
+
     let (mut requests, mut replies) = (vec![0; 65536], vec![0; 65536]);
+    let mut pending = Vec::new();
     let mut cancelling = false;
     loop {
         tokio::select! {
@@ -27,23 +35,32 @@ async fn relay(
                 if request.is_empty() {
                     return Ok(());
                 }
-                server.write_all(request).await?;
-                cancelling |= contains(request, b"UPDATE expansion_runs SET status = 'cancelled'");
-                if cancelling && contains(request, b"COMMIT") && !lost.load(Ordering::Acquire) {
-                    // Fail after PostgreSQL confirms the commit and before forwarding its reply.
-                    let kind = server.read_u8().await?;
-                    let length = server.read_u32().await?;
-                    if kind != b'C' || length != 11 {
-                        return Err(io::Error::other("expected a COMMIT command completion"));
+                pending.extend_from_slice(request);
+                let mut rest = pending.as_slice();
+                while let Some(header) = rest.first_chunk::<5>() {
+                    let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+                    if !(4..=1_048_576).contains(&length) {
+                        return Err(io::Error::other("invalid fixture message length"));
                     }
-                    let mut tag = [0; 7];
-                    server.read_exact(&mut tag).await?;
-                    if &tag != b"COMMIT\0" {
-                        return Err(io::Error::other("expected a committed transaction"));
+                    let size = length as usize + 1;
+                    let Some(frame) = rest.get(..size) else {
+                        break;
+                    };
+                    let payload = &frame[5..];
+                    server.write_all(frame).await?;
+                    cancelling |= matches!(header[0], b'P' | b'Q')
+                        && contains(payload, b"UPDATE expansion_runs SET status = 'cancelled'");
+                    if cancelling && header[0] == b'Q' && payload == b"COMMIT\0"
+                        && !lost.load(Ordering::Acquire)
+                    {
+                        confirm_commit(&mut server).await?;
+                        lost.store(true, Ordering::Release);
+                        return Ok(());
                     }
-                    lost.store(true, Ordering::Release);
-                    return Ok(());
+                    rest = &rest[size..];
                 }
+                let forwarded = pending.len() - rest.len();
+                pending.drain(..forwarded);
             }
             read = server.read(&mut replies) => {
                 let reply = &replies[..read?];
@@ -54,6 +71,20 @@ async fn relay(
             }
         }
     }
+}
+
+async fn confirm_commit(server: &mut TcpStream) -> io::Result<()> {
+    let kind = server.read_u8().await?;
+    let length = server.read_u32().await?;
+    if kind != b'C' || length != 11 {
+        return Err(io::Error::other("expected a COMMIT command completion"));
+    }
+    let mut tag = [0; 7];
+    server.read_exact(&mut tag).await?;
+    if &tag != b"COMMIT\0" {
+        return Err(io::Error::other("expected a committed transaction"));
+    }
+    Ok(())
 }
 
 #[test]
@@ -78,16 +109,21 @@ fn cancel_with_a_lost_commit_reply_delivers_to_both_lanes_once() -> Result<()> {
         ensure!(via_relay != url, "fixture URI must point through the relay");
         let lost_reply = Arc::clone(&lost);
         let relay_task = tokio::spawn(async move {
-            while let Ok((client, _)) = listener.accept().await {
-                let server = TcpStream::connect(("127.0.0.1", port))
-                    .await
-                    .expect("isolated relay upstream");
-                let lost_reply = Arc::clone(&lost_reply);
-                tokio::spawn(async move {
-                    relay(client, server, lost_reply)
-                        .await
-                        .expect("isolated commit relay");
-                });
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    connection = listener.accept() => {
+                        let (client, _) = connection.expect("fixture relay accept");
+                        let lost_reply = Arc::clone(&lost_reply);
+                        connections.spawn(async move {
+                            let server = TcpStream::connect(("127.0.0.1", port)).await?;
+                            relay(client, server, lost_reply).await
+                        });
+                    }
+                    Some(result) = connections.join_next() => {
+                        result.expect("fixture relay task").expect("isolated commit relay");
+                    }
+                }
             }
         });
         let pool = Arc::new(
@@ -106,11 +142,12 @@ fn cancel_with_a_lost_commit_reply_delivers_to_both_lanes_once() -> Result<()> {
         let pending = Reads(Ok(DurableCompletion::Pending));
         let mut waiting = std::pin::pin!(waiter.wait(id, Some(Duration::from_secs(5)), &pending));
         assert_pending(waiting.as_mut());
-        assert_eq!(runtime.cancel(id).await?.status, ExpansionStatus::Cancelled);
+        let cancelled = runtime.cancel(id).await;
         assert!(
             lost.load(Ordering::Acquire),
             "fixture must suppress a successful COMMIT reply"
         );
+        assert_eq!(cancelled?.status, ExpansionStatus::Cancelled);
         let live = waiting
             .await
             .expect("committed cancellation must notify the live waiter");
@@ -125,6 +162,7 @@ fn cancel_with_a_lost_commit_reply_delivers_to_both_lanes_once() -> Result<()> {
         assert_pending(retry_wait.as_mut());
         assert_eq!(notices_for(&fixture, FIRST, id), 1);
         relay_task.abort();
+        assert!(relay_task.await.expect_err("fixture relay stopped").is_cancelled());
         Ok::<_, anyhow::Error>(())
     })
 }
