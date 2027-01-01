@@ -2154,12 +2154,21 @@ fn workerless_standalone_invalidate() -> Result<()> {
     Ok(())
 }
 
+fn select_proxy_memory(home: &Path) -> Result<()> {
+    let path = home.join("bootstrap.yaml");
+    let mut bootstrap: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    bootstrap["front_door"]["routes"]["memory"] = json!("proxy");
+    fs::write(path, serde_json::to_vec(&bootstrap)?)?;
+    Ok(())
+}
+
 fn assert_proxy_replay(scope: ReplayScope<'_>) -> Result<()> {
     let dependencies = Arc::new(MemoryDependencies::start()?);
     let settings = Arc::clone(&dependencies);
     let gateway = GatewayHarness::start(HarnessOptions {
         native_mount: true,
         configure: Some(Box::new(move |context| {
+            select_proxy_memory(context.home).map_err(|error| error.to_string())?;
             settings
                 .configure(context.database_url, context.home)
                 .map_err(|error| error.to_string())
@@ -2251,6 +2260,7 @@ fn proxy_recorded_memory_rows() -> Result<()> {
             HarnessOptions {
                 native_mount: true,
                 configure: Some(Box::new(move |context| {
+                    select_proxy_memory(context.home).map_err(|error| error.to_string())?;
                     let fixture = RecorderStores::start_gateway(context, &group_name)
                         .map_err(|error| error.to_string())?;
                     *configured.lock().expect("Memory recorder stores") = Some(fixture);
