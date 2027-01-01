@@ -201,6 +201,63 @@ async fn stopped_owner_refuses_due_and_manual_after_takeover() -> Result<()> {
 }
 
 #[tokio::test]
+async fn scheduled_project_purge_runs_once_through_the_worker() -> Result<()> {
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated hub required")?;
+    let machine = machine(&fixture).await?;
+    let job = Uuid::new_v4();
+    let project = fixture.project;
+    let db = &fixture.client;
+    cron_fixture::seed_job(db, job, project, "purge-due", false, Utc::now()).await?;
+    db.execute(
+        "UPDATE cron_jobs SET action_type = 'handler', action_config = $2, is_system = true
+         WHERE id = $1",
+        &[&job, &json!({"handler": "projects:purge-expired"})],
+    )
+    .await?;
+    let (retire, _retiring) = mpsc::unbounded_channel();
+    let (driver, exchange, mut peer) = worker_link(1, retire)?;
+    let (_publish, worker) = watch::channel(Some(exchange));
+    let (lease, settings) = handler_lease(&fixture, machine, worker, None).await?;
+
+    lease.tick(Arc::clone(&settings)).await?;
+    let call = request(&mut peer, "cron.project_purge").await?;
+    let claim = &call["body"]["params"]["claim"];
+    let run_id: Uuid = serde_json::from_value(claim["run_id"].clone())?;
+    assert_eq!(claim["project_id"], json!(project));
+    assert_eq!(claim["machine_id"], json!(machine));
+    reply(&mut peer, &call, Value::Null).await?;
+    let poll = request(&mut peer, "cron.action_poll").await?;
+    assert_eq!(&poll["body"]["params"]["claim"], claim);
+    reply(
+        &mut peer,
+        &poll,
+        json!({"status":"completed", "output":"purge finished"}),
+    )
+    .await?;
+    let release = request(&mut peer, "cron.action_release").await?;
+    assert_eq!(&release["body"]["params"]["claim"], claim);
+    reply(&mut peer, &release, Value::Null).await?;
+
+    let run = Runs::get(db, project, run_id).await?.context("purge run")?;
+    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.output.as_deref(), Some("purge finished"));
+    lease.tick(settings).await?;
+    let count: i64 = db
+        .query_one(
+            "SELECT count(*) FROM cron_runs WHERE cron_job_id = $1",
+            &[&job],
+        )
+        .await?
+        .get(0);
+    assert_eq!(count, 1);
+    lease.stop(LEASE_LOSS_BOUND).await;
+    driver.drain().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn registered_but_unowned_handler_reaches_only_python() -> Result<()> {
     let fixture = cron_fixture::TestDb::open()
         .await?

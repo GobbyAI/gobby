@@ -681,6 +681,11 @@ fn production_cron_selects_the_whole_scheduler_cohort_only_on_native() -> anyhow
             "Native must reserve {key:?} even when unbound"
         );
     }
+    assert!(
+        !owners
+            .native_cron_handlers()
+            .contains(&"projects:purge-expired")
+    );
     Ok(())
 }
 

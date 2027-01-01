@@ -79,7 +79,6 @@ async fn explicit_worker_bindings_keep_one_schedule_owner() -> Result<()> {
         ("memory.dream", Some(SystemJobAction::MemoryDream)),
         ("agent.workspaces", Some(SystemJobAction::AgentWorkspaces)),
         ("feedback.review", Some(SystemJobAction::FeedbackReview)),
-        ("projects:purge-expired", None),
         ("synthetic.unregistered", None),
     ];
     for (handler, endpoint) in cases {
@@ -98,6 +97,15 @@ async fn explicit_worker_bindings_keep_one_schedule_owner() -> Result<()> {
             "worker action for system and user jobs with handler {handler}"
         );
     }
+    let mut purge = Jobs::reconcile_system_definition(
+        &fixture.pool,
+        definition(fixture.project, "projects:purge-expired"),
+        fixed_now(),
+    )
+    .await?;
+    assert!(SystemJobAction::for_job(&purge).is_some());
+    purge.is_system = false;
+    assert!(SystemJobAction::for_job(&purge).is_some());
     Ok(())
 }
 
