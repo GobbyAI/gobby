@@ -7,12 +7,69 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::time::Duration;
 
 use gobby_agents::messaging::wake::WAKE_PROMPT;
-use gobby_core::acp::codex::{CodexThreadActionError, QueuePage, RecentTurn};
+use gobby_core::acp::codex::{CodexThreadActionError, QueuePage, QueuedSubmission, RecentTurn};
+use gobby_ingress::sessions::seat_search::Seat;
+use uuid::Uuid;
+
+use crate::session_liveness::codex_shared::{CodexThreadSeatSnapshot, binding::CheckedActionError};
 
 #[cfg(test)]
 mod reconciliation_tests;
+#[cfg(test)]
+mod wake_tests;
+
+#[derive(Clone)]
+struct StoredWake {
+    message_id: Uuid,
+    thread_id: String,
+    terminal_id: Uuid,
+    terminal_epoch: String,
+    worker: Seat,
+    generation: Uuid,
+}
+
+trait CheckedWake: CheckedWakeRecovery {
+    fn read_record(&mut self) -> impl Future<Output = anyhow::Result<Option<StoredWake>>> + Send;
+
+    fn replace_record(
+        &mut self,
+        expected: Option<Uuid>,
+        next: Option<&StoredWake>,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    fn enqueue(
+        &mut self,
+        message_id: &str,
+    ) -> impl Future<Output = Result<QueuedSubmission, CheckedActionError>> + Send;
+
+    fn original_worker_is_dead(&self, worker: Seat) -> bool;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WakeOutcome {
+    Delivered,
+    Refused(&'static str),
+    Indeterminate,
+}
+
+#[derive(Default)]
+struct WakeSender {
+    _private: (),
+}
+
+impl WakeSender {
+    async fn send(
+        &self,
+        _seat: &CodexThreadSeatSnapshot,
+        _port: &mut impl CheckedWake,
+        _budget: Duration,
+    ) -> WakeOutcome {
+        WakeOutcome::Refused("codex_thread_unproven")
+    }
+}
 
 /// The caller binds these operations to the recorded thread and sets one action deadline.
 /// The adapter rechecks the seat incarnation, root, and connection before every call.
