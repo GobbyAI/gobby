@@ -271,6 +271,33 @@ impl RootError {
     }
 }
 
+/// Return the stored source root registered for this machine and project.
+///
+/// The caller supplies the canonical marker root observed on the node. It may
+/// supply a raw spelling after proving that it names the same held root.
+/// Both spellings are used as lookup keys without filesystem access on the hub.
+pub async fn registered_workspace_source(
+    client: &Client,
+    machine: &str,
+    project: &str,
+    observed_root: &str,
+    verified_raw_root: Option<&str>,
+) -> Result<Option<String>, Error> {
+    let candidates: Vec<_> = [Some(observed_root), verified_raw_root]
+        .into_iter()
+        .flatten()
+        .collect();
+    match require_root(client, project, machine).await? {
+        Ok(root) if candidates.contains(&root.as_str()) => return Ok(Some(root)),
+        Err(RootError::Sentinel(_)) => return Ok(None),
+        _ => {}
+    }
+    let row = client
+        .query_opt(OVERLAY_SQL, &[&machine, &project, &candidates])
+        .await?;
+    row.map(|row| row.try_get(0)).transpose()
+}
+
 /// `_registered_operation_overlay`: a worktree or clone of this machine and project
 /// registered under the canonical or the raw spelling of `overlay_path`.
 pub async fn registered_overlay(

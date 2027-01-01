@@ -129,6 +129,13 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: "agents",
         cut: crate::completion_delivery::native::cut_active,
     },
+    // Dormant (#27256): the worker reaps orphaned runners and leftover sandbox roots until the
+    // agents cut activates the registered native step.
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::SandboxReaping)],
+        family: "agents",
+        cut: |_| false,
+    },
     OwnerRow {
         keys: &[OwnerKey::Recovery(RecoverySlot::PipelineRecovery)],
         family: crate::pipeline_host::recovery::FAMILY,

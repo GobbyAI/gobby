@@ -1208,7 +1208,17 @@ fn compare(
                     "mcp_discovery",
                     json!({"failure_suggestion_timeout_ms": 5000, "vector_page_size": 100}),
                 ),
-                ("node", json!({"enrollment_max_response_bytes": 65536})),
+                (
+                    "node",
+                    json!({
+                        "enrollment_max_response_bytes": 65536,
+                        "service_command_timeout_seconds": 15,
+                    }),
+                ),
+                (
+                    "gobby-daemon",
+                    json!({"node_release_manifest_max_bytes": 1048576}),
+                ),
             ] {
                 if values.contains_key(namespace) {
                     return Err(format!(
@@ -1216,6 +1226,15 @@ fn compare(
                     ));
                 }
                 values.insert(namespace.to_owned(), defaults);
+            }
+            let worker = values
+                .get_mut("python_worker")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| format!("the recording must contain {path}/python_worker"))?;
+            if worker.insert("place_wait_ms".into(), json!(1000)).is_some() {
+                return Err(format!(
+                    "the config values recording now contains {path}/python_worker/place_wait_ms"
+                ));
             }
         }
     }

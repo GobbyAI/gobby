@@ -520,7 +520,7 @@ impl OperatorClient {
         Ok(Some(bytes))
     }
 
-    async fn read_reply(response: Response) -> Result<OperatorReply, CommandError> {
+    pub(super) async fn read_reply(response: Response) -> Result<OperatorReply, CommandError> {
         let status = response.status();
         let bytes = if is_gateway_failure(status) {
             Vec::new()

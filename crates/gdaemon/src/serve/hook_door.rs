@@ -222,7 +222,7 @@ async fn install_with_processor(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if has_lane_handles {
         crate::unhealthy_ports::install(&mut parts.extensions);
-        crate::run_cleanup::install(&mut parts.extensions);
+        crate::run_cleanup::install(&mut parts.extensions, hub);
     }
     Ok(())
 }

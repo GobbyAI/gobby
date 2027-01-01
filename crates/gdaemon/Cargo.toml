@@ -1,6 +1,6 @@
 [package]
 name = "gobby-daemon"
-version = "0.4.213"
+version = "0.4.214"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -124,6 +124,7 @@ serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
+gobby-agents = { path = "../gagents", features = ["checkout-merge-test-support"] }
 axum = { version = "0.8", default-features = false, features = ["http1"] }
 log = "0.4"
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }

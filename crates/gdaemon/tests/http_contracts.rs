@@ -1135,6 +1135,22 @@ fn every_native_family_has_corpus_cases() {
     let v3_path = super::http_replay::v3_manifest();
     let v3 = read_json(&v3_path);
     let v3_cases = super::http_replay::proxied_cases(&v3_path);
+    // The Agents native run detail and name tests replay these Python recordings
+    // from the v3 proxy corpus (gagents/tests/run_detail_route.rs).
+    if ["agents_http_run_detail", "agents_http_run_name"]
+        .iter()
+        .all(|name| {
+            v3_cases
+                .iter()
+                .any(|case| case.family == "agents_http" && case.name == *name)
+        })
+    {
+        case_families.insert("agents".to_owned());
+        families.insert(
+            "agents".to_owned(),
+            json!({"parity": "native", "origin": "python"}),
+        );
+    }
     // The v3 corpus records the attention routes among its `agents_http` cases.
     if v3_cases
         .iter()

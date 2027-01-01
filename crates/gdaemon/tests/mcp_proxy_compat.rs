@@ -18,6 +18,7 @@
 //!   pair each answer their own failure, with no after phase.
 //! - A Native call is completed on `/mcp` as on REST: the after phase, then offload, with
 //!   the handler given the scope's session and dispatch project.
+//! - A cold native spawn preview of the production registry reaches Python nowhere (#27700).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
@@ -50,6 +51,7 @@ use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::session::EffectBarrier;
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::mcp::{serve_completion, serve_proxy};
+use gobby_pipelines::store::{CreateDefinition, DefinitionSource, PipelineStore};
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -61,10 +63,11 @@ use tokio::sync::{mpsc, watch};
 
 use crate::common::fixture_args::fixture_args;
 use crate::mcp_intercept::{
-    CALLER_PROJECT, CALLER_REF, CALLER_SESSION, FixedKey, Gap, Probe, SESSION, api_key_owner, auth,
-    send, stub_backend,
+    CALLER_PROJECT, CALLER_REF, CALLER_SESSION, FixedKey, Gap, Probe, Relayed, SESSION, Shared,
+    api_key_owner, auth, send, stub_backend,
 };
 use crate::mcp_runtime::{ContextHandles, no_node_name};
+use crate::mcp_spawn_preview;
 
 /// The Native fixture server and the Proxy fixture server, which has no entry.
 const NATIVE: &str = "fixture-proxy-native";
@@ -93,6 +96,8 @@ struct Log {
     sends: Mutex<Vec<Value>>,
     handed: Mutex<Vec<Handed>>,
     leases: AtomicUsize,
+    /// Connections the scripted endpoint accepted, with or without a request.
+    connections: AtomicUsize,
     /// How long the scripted worker takes to answer an after phase, in milliseconds.
     after_delay_ms: AtomicU64,
 }
@@ -216,6 +221,7 @@ async fn endpoint(log: Arc<Log>, steps: Arc<Mutex<VecDeque<Ep>>>) -> SocketAddr 
     let addr = listener.local_addr().expect("the endpoint address");
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            log.connections.fetch_add(1, Ordering::SeqCst);
             let (log, steps) = (Arc::clone(&log), Arc::clone(&steps));
             tokio::spawn(async move {
                 let Some((target, body)) = read_request(&mut stream).await else {
@@ -478,6 +484,8 @@ struct Fixture {
     publish: watch::Sender<Option<ExchangeClient<Scripted>>>,
     gap: Arc<Gap>,
     runtime: Arc<NativeRuntime>,
+    /// What the backend standing in for Python was relayed.
+    relayed: Shared<Vec<Relayed>>,
     _driver: ExchangeDriver,
     _status: watch::Sender<BackendStatus>,
 }
@@ -493,14 +501,26 @@ impl Fixture {
     /// scripted endpoint when it is given.
     async fn with(hub: &Hub, proxy: bool, unreachable: Option<SocketAddr>) -> Self {
         let log = Arc::new(Log::default());
-        let before = Arc::new(Mutex::new(VecDeque::new()));
-        let steps = Arc::new(Mutex::new(VecDeque::new()));
-        let (driver, client) = generation(&log, &before, 7);
-        let (publish, current) = watch::channel(Some(client));
         let registry = ToolRegistry::new(vec![Box::new(Family(Arc::clone(&log)))])
             .expect("the fixture family composes");
         let entries = ["native_tool", "large_tool", "rust_only_tool"]
             .map(|tool| (ToolKey::new(NATIVE, tool), Backend::Native));
+        Self::over(hub, registry, entries.into(), log, proxy, unreachable).await
+    }
+
+    /// As [`Fixture::with`], over `registry` routed by `entries`.
+    async fn over(
+        hub: &Hub,
+        registry: ToolRegistry,
+        entries: Vec<(ToolKey, Backend)>,
+        log: Arc<Log>,
+        proxy: bool,
+        unreachable: Option<SocketAddr>,
+    ) -> Self {
+        let before = Arc::new(Mutex::new(VecDeque::new()));
+        let steps = Arc::new(Mutex::new(VecDeque::new()));
+        let (driver, client) = generation(&log, &before, 7);
+        let (publish, current) = watch::channel(Some(client));
         let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
             .expect("Native entries build with the preflight bound");
@@ -543,7 +563,7 @@ impl Fixture {
             .expect("the native runtime");
         let sessions = runtime.sessions().expect("the MCP session table");
         sessions.admit(SESSION, api_key_owner(KEY), &sessions.snapshot());
-        let (backend, _) = stub_backend(Arc::new(Mutex::new(200))).await;
+        let (backend, relayed) = stub_backend(Arc::new(Mutex::new(200))).await;
         let state = FrontDoorState {
             context: Arc::new(context),
             ..FrontDoorState::new(backend, BackendState::Down, auth(Arc::new(FixedKey(KEY))))
@@ -561,6 +581,7 @@ impl Fixture {
             publish,
             gap,
             runtime,
+            relayed,
             _driver: driver,
             _status: status,
         }
@@ -1488,6 +1509,82 @@ fn a_native_mcp_call_runs_the_after_phase_and_offload_with_the_scope_pair() {
             "large_tool".to_owned()
         )]
     );
+}
+
+/// The first `evaluate_spawn` of a fresh production registry, naming a pipeline, answers
+/// natively with no connection to Python's endpoint and nothing relayed to its backend. The
+/// policy's own two worker phases run as for every Native call. The compiled default routes
+/// the same call to the endpoint, which shows that the fixture counts such a call.
+#[test]
+fn a_cold_native_evaluate_spawn_makes_no_python_call() {
+    const AGENTS: &str = "gobby-agents";
+    const PREVIEW: &str = "evaluate_spawn";
+    const PIPELINE: &str = "synthetic-cold-preview";
+    let hub = Hub::start();
+    let home = tempfile::tempdir().expect("an isolated Gobby home");
+    hub.runtime.block_on(async {
+        PipelineStore::from_shared_pool(Arc::clone(&hub.pool))
+            .create(CreateDefinition {
+                project_id: None,
+                name: PIPELINE.to_owned(),
+                description: None,
+                enabled: true,
+                version: "1.0".to_owned(),
+                definition_json: json!({
+                    "name": PIPELINE,
+                    "type": "pipeline",
+                    "steps": [{"id": "only", "exec": "synthetic echo"}],
+                }),
+                canvas_json: None,
+                source: DefinitionSource::Installed,
+                tags: None,
+            })
+            .await
+            .expect("seed the synthetic pipeline");
+        let arguments = json!({"workflow": PIPELINE});
+        let fixture = async |native: bool| {
+            let registry =
+                mcp_spawn_preview::registry(Arc::clone(&hub.pool), home.path().to_owned());
+            let backend = if native {
+                Backend::Native
+            } else {
+                BackendTable::compiled_default(&registry).backend(AGENTS, PREVIEW)
+            };
+            let entries = vec![(ToolKey::new(AGENTS, PREVIEW), backend)];
+            Fixture::over(&hub, registry, entries, Arc::default(), true, None).await
+        };
+        let calls = |fixture: &Fixture| {
+            (
+                fixture.log.connections.load(Ordering::SeqCst),
+                fixture.sends().len(),
+                fixture.relayed.lock().expect("the relayed calls").len(),
+            )
+        };
+
+        let native = fixture(true).await;
+        native.decide(allow(AGENTS, PREVIEW, arguments.clone(), json!({})));
+        let (status, result) = native.call(AGENTS, PREVIEW, arguments.clone(), None).await;
+        assert_eq!(
+            (status, &result["isError"]),
+            (200, &json!(false)),
+            "{result}"
+        );
+        let evaluation = &parsed(&result)["workflow_evaluation"];
+        assert_eq!(
+            (&evaluation["valid"], &evaluation["items"][0]["code"]),
+            (&json!(true), &json!("PIPELINE_TYPE")),
+            "{result}"
+        );
+        assert_eq!(native.log.events(), ["op before", "op after"]);
+        assert_eq!(calls(&native), (0, 0, 0));
+
+        let proxied = fixture(false).await;
+        proxied.decide(ticketed(AGENTS, PREVIEW, arguments.clone()));
+        proxied.endpoint(Ep::Echo(json!({"success": true}), untouched));
+        let (_, result) = proxied.call(AGENTS, PREVIEW, arguments, None).await;
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(calls(&proxied), (1, 1, 0));
+    });
 }
 
 /// For a session with no project the policy's dispatch project is the explicit one the call

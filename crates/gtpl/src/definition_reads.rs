@@ -19,6 +19,7 @@ use gobby_assets::AssetTree;
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 use url::form_urlencoded;
+use uuid::Uuid;
 
 use crate::agent_model::{AgentDefinitionBody, AgentRowMetadata, InputMode};
 use crate::definition_store::{self, StoredRow};
@@ -163,18 +164,52 @@ async fn list(
         None => false,
         Some(raw) => bool_word(raw).ok_or_else(|| bool_parsing("include_deleted", raw))?,
     };
-    let rows = definition_store::list_all(&services.pool, project_id, include_deleted)
-        .await
-        .map_err(|_| internal())?;
+    let resolved = query.get("resolved").is_some_and(|raw| raw == "true");
+    let rows = if resolved {
+        let project = project_id
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| internal())?;
+        services
+            .pool
+            .read_snapshot(async |tx| definition_store::resolved(tx, None, project).await)
+            .await
+    } else {
+        definition_store::list_all(&services.pool, project_id, include_deleted).await
+    }
+    .map_err(|_| internal())?;
+    let enabled = match query.get("enabled").filter(|_| resolved) {
+        None => None,
+        Some(raw) => Some(bool_word(raw).ok_or_else(|| bool_parsing("enabled", raw))?),
+    };
     let source = query
         .get("source_filter")
         .filter(|filter| !filter.is_empty());
     let surface = query
         .get("surface_filter")
         .filter(|filter| !filter.is_empty());
+    let mut invalid = Vec::new();
     let items: Vec<Value> = rows
         .iter()
-        .filter_map(|row| item(row, &services.templates))
+        .filter(|row| enabled.is_none_or(|enabled| row.enabled == enabled))
+        .filter_map(|row| {
+            let mut definition = item(row, &services.templates);
+            if resolved && let Some(definition) = &mut definition {
+                definition["project_id"] = json!(row.project_id);
+                if let Some(description) =
+                    row.description.as_deref().filter(|value| !value.is_empty())
+                {
+                    definition["definition"]["description"] = json!(description);
+                }
+                if let Some(body) = definition["definition"].as_object_mut() {
+                    body.remove("api_token");
+                }
+            }
+            if resolved && definition.is_none() {
+                invalid.push(row.name.as_str());
+            }
+            definition
+        })
         .filter(|item| source.is_none_or(|source| holds(&item["sources"], source)))
         .filter(|item| {
             surface.is_none_or(|surface| match item["definition"].get("surfaces") {
@@ -184,19 +219,28 @@ async fn list(
         })
         .collect();
     let count = items.len();
-    Ok(json_answer(
-        StatusCode::OK,
-        &json!({"status": "success", "definitions": items, "count": count}),
-    ))
+    let mut body = json!({"status": "success", "definitions": items, "count": count});
+    if resolved {
+        body["invalid_definitions"] = json!(invalid);
+    }
+    Ok(json_answer(StatusCode::OK, &body))
 }
 
 async fn get(services: &Services, name: &str, project_id: Option<&str>) -> Answer {
     let row = found(services, name, project_id).await?;
     let definition = item(&row, &services.templates);
-    Ok(json_answer(
+    let mut response = json_answer(
         StatusCode::OK,
         &json!({"status": "success", "definition": definition}),
-    ))
+    );
+    if let Some(project) = row.project_id.as_deref()
+        && let Ok(project) = HeaderValue::from_str(project)
+    {
+        response
+            .headers_mut()
+            .insert("x-gobby-definition-project-id", project);
+    }
+    Ok(response)
 }
 
 async fn export(services: &Services, name: &str, project_id: Option<&str>) -> Answer {

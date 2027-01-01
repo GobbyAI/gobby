@@ -14,6 +14,7 @@ pub(super) const NATIVE_WARNING_ROOTS: &[&str] = &[
     "gobby_projects",
     "gobby_sessions",
     "gobby_tasks",
+    "gobby_terminal",
 ];
 
 /// A routed surface. Each primary surface has one file; `Errors` aggregates WARNING and

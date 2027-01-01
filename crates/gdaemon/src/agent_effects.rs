@@ -172,6 +172,7 @@ impl MachineEffects for AgentEffects {
                     &gobby_home,
                     &home,
                     &ambient,
+                    &[],
                     operator_bootstrap.as_deref(),
                 )
             })

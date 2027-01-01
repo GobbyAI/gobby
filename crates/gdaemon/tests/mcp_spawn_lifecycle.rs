@@ -468,6 +468,9 @@ fn external_write_grant_requires_absolute_paths_and_records_the_asserting_root()
             )
             .await?;
         assert_eq!(row.get::<_, Value>(0), *grant);
+        let payload = io.payloads.lock().unwrap().last().cloned();
+        let payload = payload.expect("a launch payload");
+        assert_eq!(payload.external_write_roots, Some(vec![root.to_owned()]));
         Ok(())
     })
 }
@@ -1566,7 +1569,7 @@ async fn native_phase(pool: &Pool, run: Uuid) -> Result<Option<String>> {
         .get(0))
 }
 
-async fn wait_for_phase(pool: &Pool, run: Uuid, phase: &str) -> Result<()> {
+pub(super) async fn wait_for_phase(pool: &Pool, run: Uuid, phase: &str) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if native_phase(pool, run).await?.as_deref() == Some(phase) {
