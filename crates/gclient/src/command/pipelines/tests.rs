@@ -1,30 +1,10 @@
 use std::time::Duration;
 
-use reqwest::Method;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpListener;
 
-use super::operator::{OperatorClient, OperatorOutput};
-
-// Exercise the existing operator transport and error projection before the
-// pipeline-specific submission handler is available.
-async fn submit_run(client: &OperatorClient, body: &Value, deadline: Duration) -> OperatorOutput {
-    match client
-        .request_with_deadline(
-            Method::POST,
-            &["api", "pipelines", "run"],
-            &[],
-            None,
-            Some(body),
-            deadline,
-        )
-        .await
-    {
-        Ok(_) => OperatorOutput::default(),
-        Err(error) => OperatorOutput::from_error(error),
-    }
-}
+use super::{OperatorClient, submit_run};
 
 #[tokio::test]
 async fn accepted_run_timeout_reports_progress_after_one_post() {
@@ -68,7 +48,7 @@ async fn accepted_run_timeout_reports_progress_after_one_post() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        submit_run(&client, &body, Duration::from_secs(1)),
+        submit_run(&client, &body, Duration::from_secs(1), false),
     )
     .await;
     daemon.abort();

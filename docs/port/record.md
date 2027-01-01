@@ -12594,6 +12594,12 @@ Owed before the sweep is active on Windows: its Windows tests, and either proof 
 
 For distinct tasks, native `gobby tasks dep add --type` rejects unknown types with exit 1 and lists `blocks`, `related`, and `discovered-from`. Python accepts arbitrary type strings at the CLI. Josh accepted this difference on December 30, 2026 (Q31). Both commands check for a self-dependency after resolving both operands and before validating or writing the dependency type.
 
+### Native pipeline operator commands (#27691, dormant)
+
+- Q52 allows `gobby pipelines run`, `gobby pipelines approve` and `gobby pipelines reject` to require a running daemon. The native commands direct the operator to `gobby start` when the daemon is unavailable. Python can fall back to a local executor or token decision.
+- A run whose HTTP wait expires can still be running. A decision whose reply is lost has an unknown outcome. Both point to `gobby pipelines runs list` and submit once.
+- Native decisions validate a single URL-safe token path segment. HTTP refusal diagnostics report the status code and suppress the response body, which may echo the token.
+
 ### Native standalone plan coverage (#26046, dormant)
 
 - Database coverage uses the read-only `gobby-plans:get_coverage_snapshot` tool and the native Plans project selector. Under ruling 50, admitted managed and hand-started callers can explicitly select a registered project through that selector. This differs from the migration 490 own-project tool policy. A project-confined browser is refused before the tool runs.

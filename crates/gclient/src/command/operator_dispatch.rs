@@ -178,6 +178,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "nodes" => super::nodes::run(rest, context).await,
         "observations" => observations::run(rest, context).await,
         "pack" => pack::run(rest, context).await,
+        "pipelines" => super::pipelines::run(rest, context).await,
         "plan" => plan_coverage::run(rest, context).await,
         // Three modules answer for this group, so that each has one owner. `postgres` owns the
         // group's own help and usage errors.
