@@ -194,7 +194,7 @@ pub(super) async fn call_tool(
     body: &Value,
     timeout: Duration,
 ) -> Result<Value, CommandError> {
-    let bootstrap = read_files_home_view_at(&context.gobby_home.join("bootstrap.yaml"))
+    let bootstrap = read_files_home_view_at(&context.bootstrap_path())
         .map_err(|error| CommandError::connection(format!("cannot read bootstrap: {error}")))?;
     if bootstrap.datastore_mode == DatastoreMode::Remote {
         return Err(CommandError {
