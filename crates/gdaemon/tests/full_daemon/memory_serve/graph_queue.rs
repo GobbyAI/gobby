@@ -59,10 +59,10 @@ fn a_pending_memory_leaves_the_graph_queue_through_the_installed_codex() {
                          ('knowledge_graph_queue.interval_minutes', '1'),
                          ('memory.kg.candidates', '["codex/fixture-model"]')
                        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
-                       INSERT INTO prompts (id, name, content, variables, scope)
-                       SELECT gen_random_uuid(), name, '{{ content }}', '{}'::jsonb, 'global'
-                       FROM unnest(ARRAY['memory/extract_entities', 'memory/extract_relations',
-                                         'memory/delete_relations']) AS name
+                       INSERT INTO prompts (id, name, content, variables, scope) VALUES
+                         (gen_random_uuid(), 'memory/extract_entities', '{{ content }}', '{}', 'global'),
+                         (gen_random_uuid(), 'memory/extract_relations', '{{ content }} {{ entities }}', '{}', 'global'),
+                         (gen_random_uuid(), 'memory/delete_relations', '{{ existing_relations }} {{ new_relations }}', '{}', 'global')
                        ON CONFLICT DO NOTHING"#,
                 )
             })
