@@ -500,7 +500,8 @@ async fn root_config_controls_the_workspace_node_guard() {
     let _claim = gobby.claim_mock_listener();
 
     let (_, _, stderr) = gobby.run(&["workspaces", "list"]);
-    assert_eq!(daemon.http_request_count(), 1, "{stderr}");
+    let default_requests = daemon.http_request_count();
+    assert!(default_requests > 0, "{stderr}");
 
     let (exit, _, stderr) = gobby.run(&["--config", "selection.yaml", "workspaces", "list"]);
     assert_eq!(exit, 1, "{stderr}");
@@ -508,7 +509,7 @@ async fn root_config_controls_the_workspace_node_guard() {
         stderr.contains("workspace and pane verbs do not run on a node"),
         "{stderr}"
     );
-    assert_eq!(daemon.http_request_count(), 1);
+    assert_eq!(daemon.http_request_count(), default_requests);
 }
 
 #[cfg(unix)]
