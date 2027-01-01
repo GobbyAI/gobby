@@ -622,7 +622,7 @@ async fn merge_worktree_matches_python_for_builtin_union() -> Result<()> {
                 .as_str()
                 .or_else(|| error["message"].as_str());
             assert_eq!(
-                result["success"], true,
+                result["merged"], true,
                 "native union failure: incoming={incoming} code={} class={} error={} message={message:?}",
                 result["code"], error["class"], result["error"],
             );
