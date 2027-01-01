@@ -21,6 +21,11 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod text;
+
+pub(crate) use text::update_codex_project_config;
+pub use text::update_text;
+
 /// Lock timing. The Python oracle's values are [`PYTHON_TIMING`].
 #[derive(Clone, Copy)]
 struct Timing {
@@ -64,13 +69,6 @@ fn update_with(
         let mut text = serde_json::to_string_pretty(&data)?;
         text.push('\n');
         Ok(text)
-    })
-}
-
-/// Applies a non-JSON provider update with the same lock and atomic-write contract.
-pub fn update_text(path: &Path, change: impl FnOnce(&str) -> Result<String>) -> Result<()> {
-    update_text_with(path, PYTHON_TIMING, |text| {
-        change(text.as_deref().unwrap_or(""))
     })
 }
 
@@ -486,6 +484,111 @@ mod tests {
             !message.contains("Claude"),
             "Codex lock diagnostic names the wrong provider: {message}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_update_reapplies_after_an_outside_config_edit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "# original\n")?;
+        let mut write_outside_edit = true;
+
+        super::update_text(&path, |text| {
+            if std::mem::take(&mut write_outside_edit) {
+                fs::write(&path, "# outside edit\n")?;
+            }
+            Ok(format!("{text}trusted = true\n"))
+        })?;
+
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            "# outside edit\ntrusted = true\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_update_reports_repeated_outside_edits_without_overwriting_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "# original\n")?;
+        let mut edits = 0;
+
+        let error = super::update_text(&path, |text| {
+            edits += 1;
+            anyhow::ensure!(edits <= 3, "test reached an unexpected fourth attempt");
+            fs::write(&path, format!("# outside edit {edits}\n"))?;
+            Ok(format!("{text}trusted = true\n"))
+        })
+        .expect_err("repeated outside edits must leave the latest user data intact");
+
+        assert_eq!(edits, 3);
+        assert!(format!("{error:#}").contains("config.toml"));
+        assert_eq!(fs::read_to_string(&path)?, "# outside edit 3\n");
+        Ok(())
+    }
+
+    #[test]
+    fn codex_project_update_rechecks_config_after_publishing_backup() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let directory = home.path().join(".codex");
+        fs::create_dir(&directory)?;
+        let path = directory.join("config.toml");
+        let backup = path.with_extension("toml.bak");
+        fs::write(&path, "# original\n")?;
+        let outside_edit_pending = std::cell::Cell::new(true);
+
+        super::update_codex_project_config(
+            home.path(),
+            |text| Ok(format!("{text}trusted = true\n")),
+            || {
+                if backup.exists() && outside_edit_pending.replace(false) {
+                    fs::write(&path, "# outside edit\n")?;
+                }
+                Ok(())
+            },
+        )?;
+
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            "# outside edit\ntrusted = true\n"
+        );
+        assert_eq!(fs::read_to_string(&backup)?, "# outside edit\n");
+        Ok(())
+    }
+
+    #[test]
+    fn codex_project_update_refuses_a_parent_replaced_during_hook_verification() -> Result<()> {
+        for original in [None, Some("# original\n")] {
+            let home = tempfile::tempdir()?;
+            let directory = home.path().join(".codex");
+            let displaced = home.path().join("displaced");
+            fs::create_dir(&directory)?;
+            if let Some(original) = original {
+                fs::write(directory.join("config.toml"), original)?;
+            }
+
+            super::update_codex_project_config(
+                home.path(),
+                |text| Ok(format!("{text}trusted = true\n")),
+                || {
+                    fs::rename(&directory, &displaced)?;
+                    fs::create_dir(&directory)?;
+                    Ok(())
+                },
+            )
+            .expect_err("config parent changed during hook verification");
+
+            assert!(!directory.join("config.toml").exists());
+            assert!(!displaced.join("config.toml.bak").exists());
+            let displaced_config = displaced.join("config.toml");
+            if let Some(original) = original {
+                assert_eq!(fs::read_to_string(displaced_config)?, original);
+            } else {
+                assert!(!displaced_config.exists());
+            }
+        }
         Ok(())
     }
 

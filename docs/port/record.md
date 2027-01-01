@@ -11691,6 +11691,32 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 - **Native token audit (#26045).** The native one-shot reports a truncated transcript line on stderr with its position and size. Python writes that diagnostic to its parser log. A repair rolls back and reports the skipped session when it moves projects or its session row is busy.
 - **Q27, machine-local token repair (#26045).** Josh answered “Yes” (Telegram 54097290, Dec 28 at about 10:13 PM Central). Preview can still report a foreign-machine session. Native `--fix` requires a readable local machine UUID and refuses repairs for another machine, naming where to run them. A named foreign session exits 1. With `--all`, foreign sessions are reported and skipped while local repairs continue. The repair rolls back if the row changes machines during the audit.
 - **Offline secrets scope (#26045).** When a config setting references a secret by name, Python can replace the global value during a project-scoped save and still report project scope. Native saves at the selected project scope leave the global value and config revision intact. Global saves retain the config writer path.
+- **Dormant Codex worktree hook trust (#27764).** Native setup trusts the exact
+  worktree and the handlers appended from its installed template. A user
+  handler that resembles an installed command receives no new trust. The config
+  writer rechecks its snapshot and retries observed outside edits three times.
+  Codex and Python can write without taking the native lock, so a race remains
+  after the final comparison. The worktree install seeds packaged models only.
+  Native spawn and resume own any active project-policy model additions. The
+  writer requires owner-only write access on the config and its publishing
+  directories. macOS permits directory ACLs that grant no write access. Linux
+  refuses extended directory ACLs. Both refuse extended ACLs on existing
+  config files because replacement would discard the ACL. A staged config or
+  backup that inherits an ACL is refused before any data is written. A
+  group-writable `~/.codex` created with umask `002` needs `chmod g-w ~/.codex`.
+  These layouts can fail native setup even when Python writes them in place.
+  The first backup is private. Replacing an existing backup preserves tighter
+  permissions and refuses to discard an ACL. The backup and config publish
+  separately, so interruption can leave a refreshed backup and the old config.
+  A same-user process can still change the worktree after the final hook check.
+  The older `seed_codex` writer shares the directory custody checks. Native
+  pruning is limited to confirmed missing paths under existing managed
+  worktree and clone roots.
+  If the installed hook template or executable path changes, an old position
+  can retain a digest that no longer matches the handler there. The installed
+  trust writer uses the Unix provider config lock with ACL checks on macOS and
+  Linux. Windows reports Codex worktree hook trust as unavailable and stays
+  outside native provider activation under #27750.
 <!-- gport:end found:V1B -->
 
 ### V2

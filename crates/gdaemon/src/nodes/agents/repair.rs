@@ -8,6 +8,8 @@ mod hygiene;
 mod seed;
 
 #[cfg(unix)]
+pub(crate) use claude_config::update_codex_project_config;
+#[cfg(unix)]
 pub(super) use claude_config::{
     update as update_claude_config, update_text as update_provider_config,
 };
