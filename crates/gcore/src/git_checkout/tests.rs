@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 #[path = "tests/terminal_branch.rs"]
 mod terminal_branch;
+#[path = "tests/terminal_index.rs"]
+mod terminal_index;
 
 #[tokio::test]
 async fn checkpoint_refs_find_authoritative_maximum_and_create_only() -> anyhow::Result<()> {

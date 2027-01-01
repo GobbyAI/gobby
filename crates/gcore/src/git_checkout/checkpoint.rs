@@ -13,9 +13,11 @@ use super::{
 mod object_import;
 mod refs;
 mod terminal_branch;
+mod terminal_index;
 
 pub use refs::{CheckpointRef, CheckpointRefError};
 pub use terminal_branch::{TerminalBranchError, TerminalBranchUpdate};
+pub use terminal_index::{TerminalIndexError, TerminalIndexOriginal, TerminalIndexReceipt};
 
 const STATUS_CAP: u64 = 16 * 1024 * 1024;
 const OBJECT_ID_CAP: u64 = 4 * 1024;
