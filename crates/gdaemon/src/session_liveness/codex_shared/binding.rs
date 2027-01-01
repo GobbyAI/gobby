@@ -29,6 +29,8 @@ use super::{
     CodexThreadSeatSnapshot, CodexThreadState, CodexWorkerEvidence, ProviderRead, lookup,
 };
 
+pub(crate) mod quiesce;
+
 #[derive(Clone, Copy)]
 pub(crate) struct SeatKey {
     pub(crate) machine: Uuid,
