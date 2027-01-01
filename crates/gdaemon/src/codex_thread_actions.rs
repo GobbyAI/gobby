@@ -22,7 +22,8 @@ use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::session_liveness::codex_shared::binding::{
-    CheckedActionError, CheckedQueue, OriginalWorkerLiveness, PassiveWorker, original_worker_liveness,
+    CheckedActionError, CheckedQueue, OriginalWorkerLiveness, PassiveWorker,
+    original_worker_liveness,
 };
 use crate::session_liveness::codex_shared::{
     CodexThreadSeatSnapshot, CodexThreadState, CodexWorkerEvidence,
@@ -166,7 +167,10 @@ impl WakeSender {
                 )
                 .await;
                 if result == Reconciliation::Indeterminate
-                    || port.replace_record(Some(record.message_id), None).await.is_err()
+                    || port
+                        .replace_record(Some(record.message_id), None)
+                        .await
+                        .is_err()
                 {
                     return WakeOutcome::Indeterminate;
                 }
@@ -205,7 +209,10 @@ impl WakeSender {
             Err(CheckedActionError::Provider(_)) => WakeOutcome::Indeterminate,
         };
         if outcome == WakeOutcome::Indeterminate
-            || port.replace_record(Some(record.message_id), None).await.is_err()
+            || port
+                .replace_record(Some(record.message_id), None)
+                .await
+                .is_err()
         {
             return WakeOutcome::Indeterminate;
         }
@@ -213,7 +220,10 @@ impl WakeSender {
     }
 
     fn lane(&self, thread_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut lanes = self.lanes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut lanes = self
+            .lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         lanes.retain(|_, lane| lane.strong_count() > 0);
         if let Some(lane) = lanes.get(thread_id).and_then(Weak::upgrade) {
             return lane;
@@ -296,7 +306,10 @@ impl CheckedWake for CheckedWakePort<'_> {
 }
 
 impl CheckedWakeRecovery for CheckedWakePort<'_> {
-    async fn queue_page(&mut self, cursor: Option<&str>) -> Result<QueuePage, CodexThreadActionError> {
+    async fn queue_page(
+        &mut self,
+        cursor: Option<&str>,
+    ) -> Result<QueuePage, CodexThreadActionError> {
         self.queue
             .queue_list(cursor, QUEUE_PAGE_LIMIT)
             .await
@@ -311,7 +324,10 @@ impl CheckedWakeRecovery for CheckedWakePort<'_> {
     }
 
     async fn remove(&mut self, submission_id: &str) -> Result<bool, CodexThreadActionError> {
-        self.queue.queue_delete(submission_id).await.map_err(recovery_error)
+        self.queue
+            .queue_delete(submission_id)
+            .await
+            .map_err(recovery_error)
     }
 }
 
