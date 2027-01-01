@@ -42,6 +42,8 @@ struct Fixture {
     record: Option<StoredWake>,
     steps: VecDeque<Step>,
     adds: usize,
+    writes: usize,
+    admitted: bool,
     read_at: Option<tokio::time::Instant>,
 }
 
@@ -51,6 +53,8 @@ impl Fixture {
             record,
             steps: steps.into(),
             adds: 0,
+            writes: 0,
+            admitted: true,
             read_at: None,
         }
     }
@@ -112,6 +116,14 @@ impl CheckedWakeRecovery for Fixture {
 }
 
 impl CheckedWake for Fixture {
+    async fn preflight_add(&mut self) -> Result<(), CheckedActionError> {
+        if self.admitted {
+            Ok(())
+        } else {
+            Err(CheckedActionError::AuthorityRefused)
+        }
+    }
+
     async fn read_record(&mut self) -> anyhow::Result<Option<StoredWake>> {
         assert!(matches!(self.steps.pop_front(), Some(Step::Read)));
         self.read_at = Some(tokio::time::Instant::now());
@@ -130,6 +142,7 @@ impl CheckedWake for Fixture {
             expected,
             self.record.as_ref().map(|record| record.message_id)
         );
+        self.writes += 1;
         anyhow::ensure!(succeeds, "fixture write failed");
         self.record = next.cloned();
         Ok(())
@@ -232,6 +245,31 @@ async fn failed_record_write_sends_no_provider_request() {
 }
 
 #[tokio::test]
+async fn refused_preflight_leaves_the_durable_record_untouched() {
+    let mut port = Fixture::new(
+        None,
+        [
+            Step::Read,
+            Step::Replace { succeeds: true },
+            Step::Add {
+                reply: Err(CheckedActionError::AuthorityRefused),
+                delay: Duration::ZERO,
+            },
+            Step::Replace { succeeds: true },
+        ],
+    );
+    port.admitted = false;
+    let outcome = WakeSender::default().send(&seat(), &mut port, BUDGET).await;
+    assert_eq!(outcome, WakeOutcome::Refused("codex_thread_unproven"));
+    assert_eq!(
+        port.writes, 0,
+        "refused admission must leave storage untouched"
+    );
+    assert_eq!(port.adds, 0);
+    assert!(port.record.is_none());
+}
+
+#[tokio::test]
 async fn a_concurrent_turn_gets_no_input_after_exact_cleanup() {
     let mut port = Fixture::new(
         None,
@@ -302,7 +340,16 @@ async fn ambiguous_add_survives_and_an_empty_read_does_not_retry_it() {
                 },
             ],
         );
-        let outcome = WakeSender::default().send(&seat, &mut port, BUDGET).await;
+        let reconnected = CodexThreadSeatSnapshot {
+            worker: CodexWorkerEvidence::Live {
+                process: WORKER,
+                generation: CodexConnectionGeneration(Uuid::from_u128(7)),
+            },
+            ..seat.clone()
+        };
+        let outcome = WakeSender::default()
+            .send(&reconnected, &mut port, BUDGET)
+            .await;
         assert_eq!(outcome, WakeOutcome::Indeterminate);
         assert_eq!(port.adds, 0);
         assert_eq!(port.record.as_ref().unwrap().message_id, message_id);
