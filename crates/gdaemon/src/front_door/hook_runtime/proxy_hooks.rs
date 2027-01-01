@@ -196,11 +196,7 @@ impl NativeProxyHooks {
             .collect();
 
         // The probe is synchronous: it runs on the blocking pool.
-        let runner = ChildProbeRunner {
-            cwd: self.home.clone(),
-            base: base.clone(),
-            cutoff: context.deadline,
-        };
+        let runner = ChildProbeRunner::new(self.home.clone(), base.clone(), context.deadline);
         let (probes, env, home) = (
             Arc::clone(&self.probes),
             Arc::clone(&self.env),
@@ -350,11 +346,17 @@ fn child_env() -> EnvPolicy<'static> {
 }
 
 /// Runs the RTK probe through the shared child launcher on the calling thread.
-struct ChildProbeRunner {
+pub(crate) struct ChildProbeRunner {
     cwd: PathBuf,
     base: ProviderEnvironment,
     /// The delivery's deadline. No probe child outlives it, and none starts after it.
     cutoff: Instant,
+}
+
+impl ChildProbeRunner {
+    pub(crate) fn new(cwd: PathBuf, base: ProviderEnvironment, cutoff: Instant) -> Self {
+        Self { cwd, base, cutoff }
+    }
 }
 
 impl ProbeRunner for ChildProbeRunner {

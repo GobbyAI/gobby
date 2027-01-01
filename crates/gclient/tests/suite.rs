@@ -270,6 +270,9 @@ mod ui_carve_guard;
 #[path = "v1a_goldens.rs"]
 mod v1a_goldens;
 
+#[path = "v1b_install_rtk.rs"]
+mod v1b_install_rtk;
+
 #[path = "workspace.rs"]
 mod workspace;
 
