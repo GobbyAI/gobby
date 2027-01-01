@@ -6,11 +6,11 @@ use crate::workspace_effects::owners::CoexistingOwners;
 
 use super::*;
 
-const PYTHON_PANE: Uuid = Uuid::from_u128(31);
+pub(super) const PYTHON_PANE: Uuid = Uuid::from_u128(31);
 const DEAD_PANE: Uuid = Uuid::from_u128(32);
 const DEAD_TERMINAL: Uuid = Uuid::from_u128(33);
 
-struct PythonReservation;
+pub(super) struct PythonReservation;
 
 impl SpawnOwners for PythonReservation {
     async fn workspace_spawns_in_flight(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, Uncertain> {
@@ -606,7 +606,7 @@ use gobby_terminals::ws::{
     TerminalEffects,
 };
 
-struct NoHost;
+pub(super) struct NoHost;
 
 impl TerminalEffects for NoHost {
     fn terminal(&self, _: Uuid) -> BoxFuture<'_, Result<Option<Terminal>, EffectUnavailable>> {

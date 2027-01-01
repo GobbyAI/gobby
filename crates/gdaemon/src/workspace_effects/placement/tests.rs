@@ -17,6 +17,8 @@ use super::*;
 
 #[path = "tests/coexistence.rs"]
 mod coexistence;
+#[path = "tests/layout_operations.rs"]
+mod layout_operations;
 #[cfg(unix)]
 #[path = "tests/startup_restore.rs"]
 mod startup_restore;
