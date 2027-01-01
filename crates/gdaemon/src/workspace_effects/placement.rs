@@ -1,6 +1,5 @@
 //! Workspace placement at the shared spawn occupancy boundary.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
 
@@ -13,9 +12,6 @@ use gobby_terminals::{Uncertain, workspace_placement as storage};
 use uuid::Uuid;
 
 use storage::PlacementAttempt;
-
-// Match the native inventory reconciler budget for the same fenced host operation.
-const KILL_DEADLINE: Duration = Duration::from_secs(5);
 
 pub(crate) fn claims(attempt: PlacementAttempt) -> [SpawnClaim; 2] {
     [
@@ -116,77 +112,6 @@ fn settle_claims(owner: &SpawnOccupancy, attempt: PlacementAttempt) -> anyhow::R
     Ok(pane_released || terminal_released)
 }
 
-#[derive(Debug, Eq, PartialEq)]
-enum KillOutcome {
-    Killed,
-    Retained,
-}
-
-/// Execute compensation only for a pane-owned resource whose captured native
-/// attempt and locator still match. Re-read occupancy at the host boundary.
-async fn kill_after_guard(
-    pool: &Pool,
-    locks: &Registry,
-    owner: &SpawnOccupancy,
-    captured: &Terminal,
-    owns_terminal: bool,
-    kill: impl AsyncFnOnce(&Terminal) -> Result<(), Uncertain>,
-) -> anyhow::Result<KillOutcome> {
-    if !owns_terminal {
-        return Ok(KillOutcome::Retained);
-    }
-    let _settlement = locks.lock(captured.id).await;
-    pool.transaction(None, async |tx| {
-        let Some(current) = repository::get_for_update(tx, captured.id).await? else {
-            return Ok(KillOutcome::Retained);
-        };
-        if !matches!(current.state, State::Live | State::Orphaned)
-            || current.state != captured.state
-            || current.backend != captured.backend
-            || current.ownership != captured.ownership
-            || current.machine_id != captured.machine_id
-            || current.project_id != captured.project_id
-            || current.attempt_generation != captured.attempt_generation
-            || current.attempt_started_at != captured.attempt_started_at
-            || current.spawn_key != captured.spawn_key
-            || current.host_epoch != captured.host_epoch
-            || current.locator != captured.locator
-            || current.locator_key != captured.locator_key
-        {
-            return Ok(KillOutcome::Retained);
-        }
-        // A terminal can be adopted again after the close commits and publishes.
-        if tx
-            .query_opt(
-                "SELECT 1 FROM workspace_panes WHERE terminal_id=$1",
-                &[&current.id],
-            )
-            .await?
-            .is_some()
-        {
-            return Ok(KillOutcome::Retained);
-        }
-        let proven_dead = if owner
-            .terminal_spawns_in_doubt(&[current.id])
-            .is_ok_and(|held| held.is_empty())
-        {
-            matches!(
-                tokio::time::timeout(KILL_DEADLINE, kill(&current)).await,
-                Ok(Ok(()))
-            )
-        } else {
-            false
-        };
-        storage::record_kill(tx, &current, proven_dead).await?;
-        Ok(if proven_dead {
-            KillOutcome::Killed
-        } else {
-            KillOutcome::Retained
-        })
-    })
-    .await
-}
-
 async fn bind_owned(
     pool: &Pool,
     locks: &Registry,
@@ -263,48 +188,7 @@ pub(crate) enum SpawnPlacement {
     Refused,
 }
 
-struct CloseTarget<'a> {
-    terminal: &'a Terminal,
-    owns_terminal: bool,
-}
-
 impl PlacementLifecycle<'_> {
-    /// `commit_layout` must perform the guarded close and return its committed delta.
-    async fn close(
-        &self,
-        targets: &[CloseTarget<'_>],
-        commit_layout: impl AsyncFnOnce() -> anyhow::Result<storage::PlacementRemoval>,
-        publish: impl AsyncFnOnce(&storage::PlacementRemoval) -> anyhow::Result<()>,
-        mut kill: impl AsyncFnMut(&Terminal) -> Result<(), Uncertain>,
-    ) -> anyhow::Result<storage::PlacementRemoval> {
-        let owned = targets.iter().filter(|target| target.owns_terminal);
-        anyhow::ensure!(
-            owned.clone().all(|target| self.contains(target.terminal)),
-            "close target is outside the admitted workspace scope"
-        );
-        let change = commit_layout().await?;
-        publish(&change).await?;
-        let removed_owned: HashSet<_> = change.change["removed_panes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|pane| pane["owns_terminal"].as_bool() == Some(true))
-            .filter_map(|pane| Uuid::parse_str(pane["terminal_id"].as_str()?).ok())
-            .collect();
-        for target in owned.filter(|target| removed_owned.contains(&target.terminal.id)) {
-            kill_after_guard(
-                self.pool,
-                self.locks,
-                self.owner,
-                target.terminal,
-                true,
-                async |terminal| kill(terminal).await,
-            )
-            .await?;
-        }
-        Ok(change)
-    }
-
     fn contains(&self, terminal: &Terminal) -> bool {
         terminal.machine_id == self.machine_id && terminal.project_id == self.project_id
     }

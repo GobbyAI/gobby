@@ -325,6 +325,39 @@ pub async fn record_dimensions(
     Ok(())
 }
 
+/// Mark the captured live row orphaned after a kill that was not proven (`terminal_settlement.py`
+/// `mark_kill_failed`). A pending row stays as it is, and so does a row whose attempt, owner or
+/// host binding changed since: Python compares only the attempt.
+pub(crate) async fn mark_kill_failed_in(
+    tx: &Transaction<'_>,
+    captured: &Terminal,
+) -> Result<(), RepositoryError> {
+    let Some(row) = get_for_update(tx, captured.id).await? else {
+        return Ok(());
+    };
+    let unchanged = row.state == State::Live
+        && row.state == captured.state
+        && row.backend == captured.backend
+        && row.ownership == captured.ownership
+        && row.machine_id == captured.machine_id
+        && row.project_id == captured.project_id
+        && row.session_id == captured.session_id
+        && row.agent_run_id == captured.agent_run_id
+        && row.attempt_generation == captured.attempt_generation
+        && row.attempt_started_at == captured.attempt_started_at
+        && row.host_epoch == captured.host_epoch
+        && row.locator == captured.locator
+        && row.process == captured.process;
+    if unchanged {
+        tx.execute(
+            "UPDATE terminals SET state='orphaned', updated_at=now() WHERE id=$1::text::uuid",
+            &[&captured.id.to_string()],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Write only settlement-owned columns, fenced by the captured row identity.
 /// Callers hold `get_for_update` and commit paired run evidence through this same transaction.
 pub(crate) async fn settle(

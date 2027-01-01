@@ -169,16 +169,17 @@ pub(crate) async fn rename_pane(
     .await
 }
 
+pub(crate) fn invalid_ratio(value: impl std::fmt::Display) -> Error {
+    Error::InvalidOp(format!("Split ratio must be between 0 and 1, not {value}").into())
+}
+
 pub(crate) async fn resize_pane(pool: &Pool, pane: Uuid, ratio: f64) -> Result<Tab, Error> {
     if !(0.0 < ratio && ratio < 1.0) {
-        let value = if ratio.is_nan() {
-            "nan".to_owned()
+        return Err(if ratio.is_nan() {
+            invalid_ratio("nan")
         } else {
-            format!("{ratio:?}")
-        };
-        return Err(Error::InvalidOp(
-            format!("Split ratio must be between 0 and 1, not {value}").into(),
-        ));
+            invalid_ratio(format_args!("{ratio:?}"))
+        });
     }
     pool.transaction(None, async |tx| {
         let (homes, mut tabs) = lock_pane_tabs(tx, &[pane], &[], None).await?;

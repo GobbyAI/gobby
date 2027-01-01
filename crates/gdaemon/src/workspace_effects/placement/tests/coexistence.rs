@@ -6,11 +6,13 @@ use crate::workspace_effects::owners::CoexistingOwners;
 
 use super::*;
 
-const PYTHON_PANE: Uuid = Uuid::from_u128(31);
+pub(super) const PYTHON_PANE: Uuid = Uuid::from_u128(31);
+/// Reported in doubt only when asked for alone, so the doubt first shows at a kill.
+pub(super) const IN_DOUBT: Uuid = Uuid::from_u128(34);
 const DEAD_PANE: Uuid = Uuid::from_u128(32);
 const DEAD_TERMINAL: Uuid = Uuid::from_u128(33);
 
-struct PythonReservation;
+pub(super) struct PythonReservation;
 
 impl SpawnOwners for PythonReservation {
     async fn workspace_spawns_in_flight(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, Uncertain> {
@@ -21,8 +23,12 @@ impl SpawnOwners for PythonReservation {
             .collect())
     }
 
-    async fn terminal_spawns_in_doubt(&self, _: &[Uuid]) -> Result<Vec<Uuid>, Uncertain> {
-        Ok(Vec::new())
+    async fn terminal_spawns_in_doubt(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, Uncertain> {
+        Ok(if ids == [IN_DOUBT] {
+            vec![IN_DOUBT]
+        } else {
+            Vec::new()
+        })
     }
 }
 
@@ -264,7 +270,13 @@ async fn joint_workspace_routes_share_the_restored_read_service() -> Result<()> 
     assert_eq!(ws["type"], "workspace_snapshot");
     assert_eq!(ws["workspace"], mcp["workspace"]);
     assert_eq!(ws["tabs"], mcp["tabs"]);
-    assert_eq!(ws["panes"], mcp["panes"]);
+    // A tool reply names a pane's unset role as null; the socket leaves it out.
+    let mut panes = ws["panes"].clone();
+    for pane in panes.as_array_mut().into_iter().flatten() {
+        assert_eq!(pane.get("role"), None);
+        pane["role"] = serde_json::Value::Null;
+    }
+    assert_eq!(panes, mcp["panes"]);
     assert_eq!(ws["snapshot"], lease.inventory_snapshot());
     assert!(ws["snapshot"]["seq"].as_u64().is_some_and(|seq| seq > 0));
     assert_label_event(&broker, &read, &ws).await?;
@@ -606,7 +618,7 @@ use gobby_terminals::ws::{
     TerminalEffects,
 };
 
-struct NoHost;
+pub(super) struct NoHost;
 
 impl TerminalEffects for NoHost {
     fn terminal(&self, _: Uuid) -> BoxFuture<'_, Result<Option<Terminal>, EffectUnavailable>> {

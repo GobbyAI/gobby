@@ -8,14 +8,18 @@ use super::{occupancy::SpawnOwners, ops, ws::WorkspaceOpError};
 
 /// The sweep port shared by workspace WebSocket and MCP reads.
 pub struct WorkspaceReadSweeper<O> {
-    pool: Arc<Pool>,
-    owners: O,
+    pub(super) pool: Arc<Pool>,
+    pub(super) owners: O,
 }
 
 impl<O: SpawnOwners> WorkspaceReadSweeper<O> {
     /// Bind after both read routes can leave the Python sweep owner together.
     pub fn bind(pool: Arc<Pool>, owners: O, ws_native: bool, mcp_native: bool) -> Option<Self> {
         (ws_native && mcp_native).then_some(Self { pool, owners })
+    }
+
+    pub fn pool(&self) -> &Pool {
+        &self.pool
     }
 
     /// Sweep a resolved local workspace after read admission. Return the layout
