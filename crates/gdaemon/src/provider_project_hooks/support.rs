@@ -131,6 +131,9 @@ fn install_router(
     router: &RouterAsset,
 ) -> Result<()> {
     let target = router_target(provider, &router.name)?;
+    if preserve_router_directory(files, provider, &target)? {
+        return Ok(());
+    }
     if files
         .kind(&target)?
         .is_some_and(|kind| !matches!(kind, Kind::File))
@@ -150,7 +153,7 @@ fn install_router(
     for (name, fingerprints) in &router.retired {
         if *name != router.name {
             let retired = router_target(provider, name)?;
-            retire_if_owned(files, &retired, |bytes| {
+            retire_if_owned(files, provider, &retired, |bytes| {
                 known_fingerprint(bytes, fingerprints)
             })?;
         }
@@ -159,7 +162,7 @@ fn install_router(
         let legacy = Path::new(".factory/skills")
             .join(&router.name)
             .join("SKILL.md");
-        retire_if_owned(files, &legacy, |bytes| {
+        retire_if_owned(files, provider, &legacy, |bytes| {
             bytes == router.bytes.as_ref() || known_fingerprint(bytes, &router.current_digests)
         })?;
     }
@@ -170,15 +173,38 @@ fn warn_preserved_router(path: &Path) {
     tracing::warn!(target: "gobby.provider_hooks", path = %path.display(), "preserved custom router carrier");
 }
 
+fn preserve_router_directory(
+    files: &ProjectFiles<'_>,
+    provider: Provider,
+    path: &Path,
+) -> Result<bool> {
+    if provider != Provider::Droid {
+        return Ok(false);
+    }
+    let directory = path.parent().context("router carrier has no directory")?;
+    let custom = files
+        .kind(directory)
+        .with_context(|| format!("inspect router directory {}", directory.display()))?
+        .is_some_and(|kind| !matches!(kind, Kind::Directory));
+    if custom {
+        warn_preserved_router(directory);
+    }
+    Ok(custom)
+}
+
 fn known_fingerprint(bytes: &[u8], fingerprints: &[Fingerprint]) -> bool {
     fingerprints.contains(&Sha256::digest(bytes).into())
 }
 
 fn retire_if_owned(
     files: &ProjectFiles<'_>,
+    provider: Provider,
     path: &Path,
     owned: impl FnOnce(&[u8]) -> bool,
 ) -> Result<()> {
+    if preserve_router_directory(files, provider, path)? {
+        return Ok(());
+    }
     let Some(kind) = files.kind(path)? else {
         return Ok(());
     };

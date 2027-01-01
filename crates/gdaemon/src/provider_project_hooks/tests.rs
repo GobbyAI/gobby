@@ -280,6 +280,54 @@ fn embedded_install_preserves_linked_router_and_its_target() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn embedded_droid_preserves_linked_current_carrier_directory() -> TestResult {
+    let fixture = Fixture::new()?;
+    let linked = fixture.project.join(".agents/skills/router");
+    let custom = fixture.project.join("operator-current");
+    link_carrier_directory(&linked, &custom, RAW_CARRIER)?;
+
+    let written = install_embedded(&fixture, "droid")?;
+
+    assert!(!written.contains(&linked.join("SKILL.md")));
+    assert_eq!(fs::read_link(linked)?, custom);
+    assert_eq!(fs::read(custom.join("SKILL.md"))?, RAW_CARRIER);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn embedded_droid_preserves_linked_retired_carrier_directories() -> TestResult {
+    let fixture = Fixture::new()?;
+    let alias = fixture.project.join(".agents/skills/legacy");
+    let previous = fixture.project.join(".factory/skills/router");
+    let alias_target = fixture.project.join("operator-alias");
+    let previous_target = fixture.project.join("operator-previous");
+    link_carrier_directory(&alias, &alias_target, b"retired bundled carrier")?;
+    link_carrier_directory(&previous, &previous_target, CARRIER)?;
+
+    install_embedded(&fixture, "droid")?;
+
+    assert_eq!(fs::read_link(alias)?, alias_target);
+    assert_eq!(fs::read_link(previous)?, previous_target);
+    assert_eq!(
+        fs::read(alias_target.join("SKILL.md"))?,
+        b"retired bundled carrier"
+    );
+    assert_eq!(fs::read(previous_target.join("SKILL.md"))?, CARRIER);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn link_carrier_directory(link: &Path, target: &Path, carrier: &[u8]) -> TestResult {
+    fs::create_dir_all(link.parent().unwrap())?;
+    fs::create_dir(target)?;
+    fs::write(target.join("SKILL.md"), carrier)?;
+    std::os::unix::fs::symlink(target, link)?;
+    Ok(())
+}
+
 #[test]
 fn embedded_install_retries_after_partial_write_without_losing_settings() -> TestResult {
     let fixture = Fixture::new()?;
