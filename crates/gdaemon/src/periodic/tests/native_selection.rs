@@ -921,6 +921,76 @@ async fn captured_native_interval_and_retry() {
     );
 }
 
+fn configured(key: &str, interval: u64) -> AttemptContext {
+    let mut context = capture(1, interval, 1_700_000_000);
+    context.epoch.active_values =
+        Arc::new([(key.to_owned(), json!(interval))].into_iter().collect());
+    context
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_native_group_beside_a_worker_waits_its_configured_interval() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let probe = CaptureProbe::default();
+    let worker = FakeWorker::scheduling(&[("session-kg", 0, &["native:queue-step"])]);
+    let mut spec = group("session-kg", vec![native("queue-step", false)]);
+    spec.cadence.next = 1_800 * SECOND;
+    let registry = Arc::new(
+        Registry::new(vec![spec])
+            .with_attempt_capture(|| configured("knowledge_graph_queue.interval_minutes", 1)),
+    );
+    registry
+        .bind_native("queue-step", Arc::new(probe.clone()))
+        .unwrap();
+    let origin = Instant::now();
+    let handle = driver(&registry);
+    attach(&handle, GENERATION, &worker);
+    sleep(121 * SECOND).await;
+    handle.drain().await;
+    let starts = probe
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(at, _)| *at - origin)
+        .collect::<Vec<_>>();
+    assert_eq!(starts, [Duration::ZERO, 60 * SECOND, 120 * SECOND]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mixed_group_keeps_the_delay_its_worker_reports() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let worker =
+        FakeWorker::scheduling(&[("system-automation", 0, &["python", "native:sweep-step"])]);
+    worker.script(
+        "system-automation",
+        0,
+        SegScript {
+            next_delay: 40 * SECOND,
+            ..SegScript::default()
+        },
+    );
+    let registry = Arc::new(
+        Registry::new(vec![group(
+            "system-automation",
+            vec![python("maintenance"), native("sweep-step", false)],
+        )])
+        .with_attempt_capture(|| configured("system_loops.automation.interval_seconds", 10)),
+    );
+    registry
+        .bind_native("sweep-step", Arc::new(CaptureProbe::default()))
+        .unwrap();
+    let origin = Instant::now();
+    let handle = driver(&registry);
+    attach(&handle, GENERATION, &worker);
+    sleep(81 * SECOND).await;
+    handle.drain().await;
+    assert_eq!(
+        offsets(&worker.starts("system-automation"), origin),
+        [Duration::ZERO, 40 * SECOND, 80 * SECOND]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn native_steps_of_one_attempt_share_one_capture() {
     // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only

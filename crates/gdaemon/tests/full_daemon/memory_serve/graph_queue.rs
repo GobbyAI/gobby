@@ -85,9 +85,15 @@ fn a_pending_memory_leaves_the_graph_queue_through_the_installed_codex() {
         if state == ("completed".to_owned(), 0) {
             break;
         }
+        // Each pass logs one line per entry it could not finish: its ID, status and error class.
         assert!(
             begun.elapsed() < TWO_PASSES,
-            "the entry stayed in the queue: {state:?}"
+            "the entry stayed in the queue: {state:?}; its passes: {:#?}",
+            fs::read_to_string(daemon.gobby_home().join("logs/daemon.log"))
+                .unwrap_or_else(|error| format!("Graph queue log unreadable: {error}"))
+                .lines()
+                .filter(|line| line.contains("Graph queue"))
+                .collect::<Vec<_>>()
         );
         thread::sleep(Duration::from_millis(500));
     }
