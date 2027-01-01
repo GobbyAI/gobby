@@ -548,6 +548,8 @@ where
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
+            crate::checkout_recovery::install(&mut extensions, registry)
+                .map_err(|refused| anyhow::anyhow!("worktree delete recovery: {refused:?}"))?;
         }
         let delivery = recovery.as_ref().filter(|_| writer.is_some()).map(|(_, progress)| {
             extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
