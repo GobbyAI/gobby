@@ -215,9 +215,9 @@ impl Config {
                 .then(|| PendingWrite::new(&self.target_parent, &self.target, &updated, mode))
                 .transpose()?;
             let backup = self.stage_backup(before.as_ref().filter(|_| changed))?;
+            verify()?;
             lock.check()?;
             self.check()?;
-            verify()?;
             if before != self.snapshot()? {
                 continue;
             }
@@ -226,8 +226,8 @@ impl Config {
                     require_owned_file(&metadata, self.owner)?;
                 }
                 backup.publish()?;
-                lock.check()?;
                 verify()?;
+                lock.check()?;
                 self.check()?;
                 if before != self.snapshot()? {
                     continue;

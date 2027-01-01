@@ -559,6 +559,40 @@ mod tests {
     }
 
     #[test]
+    fn codex_project_update_refuses_a_parent_replaced_during_hook_verification() -> Result<()> {
+        for original in [None, Some("# original\n")] {
+            let home = tempfile::tempdir()?;
+            let directory = home.path().join(".codex");
+            let displaced = home.path().join("displaced");
+            fs::create_dir(&directory)?;
+            if let Some(original) = original {
+                fs::write(directory.join("config.toml"), original)?;
+            }
+
+            super::update_codex_project_config(
+                home.path(),
+                |text| Ok(format!("{text}trusted = true\n")),
+                || {
+                    fs::rename(&directory, &displaced)?;
+                    fs::create_dir(&directory)?;
+                    Ok(())
+                },
+            )
+            .expect_err("config parent changed during hook verification");
+
+            assert!(!directory.join("config.toml").exists());
+            assert!(!displaced.join("config.toml.bak").exists());
+            let displaced_config = displaced.join("config.toml");
+            if let Some(original) = original {
+                assert_eq!(fs::read_to_string(displaced_config)?, original);
+            } else {
+                assert!(!displaced_config.exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rewritten_config_keeps_its_private_mode() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let existing = dir.path().join("claude.json");
