@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use super::store::{Digests, HASHES, OwnedPath};
+use super::store::{Digests, HASHES, OwnedPath, Settled};
 
 /// A formatter may refresh only the exact preimages its bound task already owned.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -61,4 +61,44 @@ impl FormatterStart {
                 && digest.is_some()
         });
     }
+}
+
+/// Leaves a formatter call the credit of its owned preimages only. Answers why a call that
+/// changed files keeps none.
+pub(super) fn retain(
+    settled: &mut Settled,
+    before: &Digests,
+    proof: Option<&FormatterStart>,
+    reported: bool,
+    repeated: bool,
+) -> Option<&'static str> {
+    if reported && settled.changed.is_empty() {
+        return None;
+    }
+    let overlapped = settled.attributable_paths.is_empty();
+    settled.attributable_paths.retain(|path| {
+        reported
+            && !repeated
+            && !settled.overlaps.contains(path)
+            && proof.is_some_and(|proof| {
+                proof
+                    .owned
+                    .get(path)
+                    .is_some_and(|digest| before.get(path) == Some(digest))
+            })
+    });
+    if !settled.attributable_paths.is_empty() {
+        return None;
+    }
+    Some(if !reported {
+        "the call ended without a report"
+    } else if repeated {
+        "the task claim was not confirmed in time"
+    } else if overlapped {
+        "another call overlapped"
+    } else if proof.is_none_or(|proof| proof.owned.is_empty()) {
+        "no owned file was proven"
+    } else {
+        "only files without credit changed"
+    })
 }

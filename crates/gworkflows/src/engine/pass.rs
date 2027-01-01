@@ -18,7 +18,7 @@ use crate::condition::rule_queries::TaskQueries;
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent, ToolScope};
-use crate::event::{ContextPart, HookDecision, HookEventType, HookResponse};
+use crate::event::{ContextPart, HookDecision, HookEvent, HookEventType, HookResponse};
 use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
@@ -285,8 +285,9 @@ pub enum PassMode {
 }
 
 /// How far one rule loop goes.
-pub(super) struct LoopScope<'q, 't> {
+pub(super) struct LoopScope<'q, 't, 'e> {
     pub(super) mode: PassMode,
+    pub(super) event: Option<&'e HookEvent>,
     /// When false, the first blocking rule ends the loop.
     pub(super) aggregate_blocks: bool,
     pub(super) session_queries: Option<&'q mut (dyn HelperQueries + Send + 'q)>,
@@ -335,6 +336,7 @@ impl PassDriver {
         };
         let scope = LoopScope {
             mode: PassMode::Full,
+            event: None,
             aggregate_blocks: true,
             session_queries,
             task_queries,
@@ -354,7 +356,7 @@ impl PassDriver {
         input: &PassInput<'_>,
         facts: &Map<String, Json>,
         reads: &mut CheckoutReads<'_, B>,
-        scope: LoopScope<'_, '_>,
+        scope: LoopScope<'_, '_, '_>,
         mut observations: Option<&mut PassObservations>,
     ) -> Result<PassOutcome, PassError> {
         let suppression = turn_end_suppression(input);
@@ -363,6 +365,7 @@ impl PassDriver {
             rules: &self.rules,
             input,
             facts,
+            event: context::event_value(input, scope.event, scope.source),
             reads,
             session_queries: scope.session_queries,
             task_queries: scope.task_queries,
@@ -436,6 +439,7 @@ pub(super) struct Run<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     rules: &'p CompiledRules,
     input: &'p PassInput<'i>,
     facts: &'p Map<String, Json>,
+    event: Json,
     reads: &'p mut CheckoutReads<'c, B>,
     session_queries: Option<&'p mut (dyn HelperQueries + Send + 'q)>,
     task_queries: Option<&'p mut (dyn TaskQueries + Send + 't)>,
@@ -653,6 +657,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
             input: self.input,
             facts: self.facts,
             variables: &self.variables,
+            event: &self.event,
             reads: self.reads,
             session_queries: self.session_queries.as_deref_mut(),
             task_queries: self.task_queries.as_deref_mut(),
@@ -702,6 +707,7 @@ struct PassScope<'s, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     input: &'s PassInput<'i>,
     facts: &'s Map<String, Json>,
     variables: &'s Map<String, Json>,
+    event: &'s Json,
     reads: &'s mut CheckoutReads<'c, B>,
     session_queries: Option<&'s mut (dyn HelperQueries + Send + 'q)>,
     task_queries: Option<&'s mut (dyn TaskQueries + Send + 't)>,
@@ -731,7 +737,14 @@ const NAVIGATION_REQUIRES_INDEX: &str = "navigation_requires_index";
 
 impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
     fn variable(&self, name: &str) -> Option<Value> {
-        let json = named(self.input, self.facts, self.variables, self.source, name)?;
+        let json = named(
+            self.input,
+            self.facts,
+            self.variables,
+            self.source,
+            self.event,
+            name,
+        )?;
         Value::from_json(&json).ok()
     }
 

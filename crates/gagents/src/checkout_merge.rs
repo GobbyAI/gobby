@@ -6,20 +6,21 @@ mod authority;
 mod clone_landing;
 #[cfg(unix)]
 mod landing;
+mod remote;
 
 use crate::{
     checkout_create::checkout_root,
     checkout_gate::Principal,
     checkout_sync::{
-        Checkout, failure, git, local_machine, locate, route_refusal, run_blocking, storage,
-        succeeded, text, text_argument,
+        Checkout, checkout, failure, git, local_machine, locate_row, route_refusal, run_blocking,
+        storage, succeeded, text, text_argument,
     },
     checkout_tools::NO_PROJECT,
     deletion::Kind,
+    effects::MachineEffects,
 };
 #[cfg(unix)]
 use gobby_core::git_child::with_mutation_locks;
-#[cfg(unix)]
 use gobby_core::postgres_pool::FenceCapture;
 #[cfg(not(unix))]
 use gobby_core::postgres_pool::TransactionError;
@@ -83,12 +84,20 @@ async fn located(
     project: Uuid,
     caller: &Principal,
     arguments: &Value,
+    kind: Kind,
+    allow_remote: bool,
 ) -> Result<Result<Located, Value>, DomainError> {
-    let Some(reference) = arguments["worktree_id"].as_str() else {
-        return Ok(Err(failure("worktree_id must be a string")));
+    let key = match kind {
+        Kind::Worktree => "worktree_id",
+        Kind::Clone => "clone_id",
+    };
+    let Some(reference) = arguments[key].as_str() else {
+        return Ok(Err(failure(format!("{key} must be a string"))));
     };
     let pool = storage(context)?;
-    #[cfg(unix)]
+    let effects = allow_remote
+        .then(|| context.extension::<Arc<dyn MachineEffects>>())
+        .flatten();
     let fence = match FenceCapture::current() {
         Some(_) => FenceCapture::current_for(&pool).ok_or_else(|| {
             DomainError::new(
@@ -101,17 +110,26 @@ async fn located(
     let Some(local) = local_machine(context) else {
         return Ok(Err(route_refusal("machine_not_found")));
     };
-    Ok(
-        locate(&pool, Kind::Worktree, project, caller, local, reference)
-            .await?
-            .map(|checkout| Located {
-                pool,
-                local,
-                checkout,
-                #[cfg(unix)]
-                fence,
-            }),
-    )
+    let allow_remote = effects.is_some();
+    let row = match locate_row(&pool, kind, project, caller, local, reference, allow_remote).await?
+    {
+        Ok(row) => row,
+        Err(reply) => return Ok(Err(reply)),
+    };
+    if let Some(effects) = effects
+        && row.get::<_, Uuid>("machine_id") != local
+    {
+        return remote::merge(&pool, fence, &**effects, kind, &row, arguments)
+            .await
+            .map(Err);
+    }
+    Ok(checkout(kind, &row, local).map(|checkout| Located {
+        pool,
+        local,
+        checkout,
+        #[cfg(unix)]
+        fence,
+    }))
 }
 
 /// An optional boolean argument: absent or null is false.
@@ -211,7 +229,8 @@ async fn merge(
     caller: &Principal,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
-    let admitted = refuse!(located(context, project, caller, arguments).await?);
+    let admitted =
+        refuse!(located(context, project, caller, arguments, Kind::Worktree, true).await?);
     let (pool, local, checkout) = (&admitted.pool, admitted.local, &admitted.checkout);
     let id = checkout.id;
     let Some(branch) = checkout.branch.clone() else {
@@ -614,7 +633,8 @@ async fn push(
     caller: &Principal,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
-    let admitted = refuse!(located(context, project, caller, arguments).await?);
+    let admitted =
+        refuse!(located(context, project, caller, arguments, Kind::Worktree, false).await?);
     let checkout = &admitted.checkout;
     let id = checkout.id;
     let Some(branch) = checkout.branch.as_deref() else {

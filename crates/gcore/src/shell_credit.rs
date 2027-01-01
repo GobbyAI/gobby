@@ -37,6 +37,19 @@ impl ShellCredit {
             _ => Self::Ended,
         }
     }
+
+    /// Whether a stored entry may still credit files at `now`: its files wait for their credit, or
+    /// it has no result yet and started within the same time.
+    pub fn may_follow(entry: &Value, now: f64) -> bool {
+        match Self::of(entry, now) {
+            Self::Owed { .. } => true,
+            Self::Open => entry
+                .get("started_at")
+                .and_then(Value::as_f64)
+                .is_some_and(|started_at| (0.0..CREDIT_SECONDS).contains(&(now - started_at))),
+            Self::Ended => false,
+        }
+    }
 }
 
 #[cfg(test)]

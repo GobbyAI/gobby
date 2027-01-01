@@ -9,9 +9,16 @@ use super::{NativeContext, NativeEntry, NativeFuture, NativeOutcome, NativeStep,
 use crate::mcp::oauth::{OAuthError, OAuthService, OAuthTarget};
 use crate::periodic::run_lease::{RunLease, lost};
 
-pub(super) const ENTRY: NativeEntry =
-    NativeEntry::existing("mcp-oauth-keepalive", "oauth-keepalive", None, false, step)
-        .cut("CP-WAVE5-CUT", |_, _| false);
+pub(super) const ENTRY: NativeEntry = NativeEntry::existing(
+    "mcp-oauth-keepalive",
+    "oauth-keepalive",
+    Some("mcp-operations"),
+    false,
+    step,
+)
+.cut("CP-WAVE5-CUT", |_, ctx| {
+    ctx.family.is_some_and(crate::mcp::runtime::external_owner)
+});
 
 fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     let fence = context

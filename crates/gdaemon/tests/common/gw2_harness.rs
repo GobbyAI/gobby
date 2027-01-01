@@ -36,6 +36,7 @@ const RUNNER_TEST: &str = "mcp_gw2_harness::lists_tools_from_a_seeded_stdio_serv
 /// The echo fixture stdio server every harness seeds unless told not to.
 pub const FIXTURE_NAME: &str = "fixture-echo";
 pub const NATIVE_EXTERNAL_FIXTURE: &str = "native-external-fixture";
+pub const LEG_FREE_EXTERNAL_FIXTURE: &str = "leg-free-external-fixture";
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
 /// The project and machine the seed's operator key and runtime rows use.
 pub const SEED_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000e2e";
@@ -104,9 +105,14 @@ impl GatewayHarness {
         Self::start_with_native_tools(options, &[])
     }
 
+    /// Start the actual daemon executable with its compiled routing defaults.
+    pub fn start_production(options: HarnessOptions) -> Self {
+        Self::started(Self::launch(options, None, None))
+    }
+
     /// [`GatewayHarness::start`] with each `server:tool` key in `native_tools` compiled Native.
     pub fn start_with_native_tools(options: HarnessOptions, native_tools: &[&str]) -> Self {
-        Self::started(Self::launch(options, native_tools, None))
+        Self::started(Self::launch(options, Some(native_tools), None))
     }
 
     /// [`GatewayHarness::start_with_native_tools`] with `programs` ahead of the daemon's PATH.
@@ -115,7 +121,7 @@ impl GatewayHarness {
         native_tools: &[&str],
         programs: &Path,
     ) -> Self {
-        Self::started(Self::launch(options, native_tools, Some(programs)))
+        Self::started(Self::launch(options, Some(native_tools), Some(programs)))
     }
 
     fn started(harness: Result<Self, FullDaemonError>) -> Self {
@@ -132,12 +138,12 @@ impl GatewayHarness {
         options: HarnessOptions,
         native_tools: &[&str],
     ) -> Result<Self, FullDaemonError> {
-        Self::launch(options, native_tools, None)
+        Self::launch(options, Some(native_tools), None)
     }
 
     fn launch(
         options: HarnessOptions,
-        native_tools: &[&str],
+        native_tools: Option<&[&str]>,
         programs: Option<&Path>,
     ) -> Result<Self, FullDaemonError> {
         if let Some(dir) = std::env::var_os(RECORDING_VARIABLE) {
@@ -148,32 +154,30 @@ impl GatewayHarness {
         }
 
         let launcher = tempfile::tempdir().expect("create the Rust runner launcher directory");
-        let executable = std::env::current_exe().expect("locate the integration test binary");
-        let executable = executable.to_str().expect("test binary path is UTF-8");
-        let quoted = executable.replace('\'', "'\\''");
-        let mount = if options.native_mount {
-            format!("{MOUNT_VARIABLE}=1 ")
-        } else {
-            String::new()
-        };
-        let native_tools = native_tools.join(",");
         let script = launcher.path().join("serve");
-        fs::write(
-            &script,
-            format!(
+        if let Some(native_tools) = native_tools {
+            let executable = std::env::current_exe().expect("locate the integration test binary");
+            let executable = executable.to_str().expect("test binary path is UTF-8");
+            let quoted = executable.replace('\'', "'\\''");
+            let mount = if options.native_mount {
+                format!("{MOUNT_VARIABLE}=1 ")
+            } else {
+                String::new()
+            };
+            let native_tools = native_tools.join(",");
+            let launch = format!(
                 "#!/bin/sh\n{mount}{NATIVE_TOOLS_VARIABLE}='{native_tools}' GOBBY_FIXTURE_RUNNER=1 \
                  exec '{quoted}' --exact {RUNNER_TEST} --nocapture\n"
-            ),
-        )
-        .expect("write the Rust runner launcher");
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))
-            .expect("make the Rust runner launcher executable");
+            );
+            fs::write(&script, launch).expect("write the Rust runner launcher");
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700))
+                .expect("make the Rust runner launcher executable");
+        }
 
         let connect_fixture = options.connect_fixture;
         let database_url = Arc::new(Mutex::new(String::new()));
         let seen_url = Arc::clone(&database_url);
         let mut builder = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
-            .serve_binary(&script)
             .environment(|name| match name {
                 "GOBBY_HUB_REHEARSAL_PROFILE" => None,
                 _ => std::env::var(name).ok(),
@@ -189,6 +193,9 @@ impl GatewayHarness {
                 }
                 Ok(key)
             });
+        if native_tools.is_some() {
+            builder = builder.serve_binary(&script);
+        }
         if let Some(backend_script) = options.backend_script {
             builder = builder.backend_script(backend_script);
         }
@@ -955,6 +962,14 @@ pub struct AgentSession {
 }
 
 impl AgentSession {
+    pub fn bind_stdio(&self, command: &mut Command) {
+        command
+            .env("GOBBY_AGENT_RUN_ID", &self.run_id)
+            .env("GOBBY_SESSION_ID", &self.session_id)
+            .env("GOBBY_PROJECT_ID", &self.project_id)
+            .env(gobby_core::local_token::AGENT_API_TOKEN_ENV, &self.token);
+    }
+
     /// The headers the agent's pane sends: its token, project, session and owning run.
     pub fn headers(&self) -> Vec<(&'static str, String)> {
         vec![
@@ -1302,10 +1317,24 @@ impl Drop for StdioChild {
 /// The whole exchange, the writes included, has `limit` from the spawn. The server is killed
 /// and reaped however the exchange ends; a failure carries what it wrote to stderr.
 pub fn stdio_exchange(
-    mut command: Command,
+    command: Command,
     name: &str,
     arguments: &Value,
     limit: Duration,
+) -> Result<Value, String> {
+    stdio_call(
+        command,
+        json!({"name": name, "arguments": arguments}),
+        limit,
+        |_| {},
+    )
+}
+
+pub fn stdio_call(
+    mut command: Command,
+    params: Value,
+    limit: Duration,
+    on_spawn: impl FnOnce(u32),
 ) -> Result<Value, String> {
     // A file, because a pipe can fill while the reply is awaited, and a descendant holding its
     // write end can outlive the server.
@@ -1316,7 +1345,8 @@ pub fn stdio_exchange(
         .stderr(stderr.try_clone().expect("share the stderr file"));
     let deadline = Instant::now() + limit;
     let mut child = StdioChild(command.spawn().expect("spawn the stdio server"));
-    let reply = stdio_reply(&mut child.0, name, arguments, deadline);
+    on_spawn(child.0.id());
+    let reply = stdio_reply(&mut child.0, params, deadline);
     drop(child);
     reply.map_err(|error| {
         let mut written = Vec::new();
@@ -1329,12 +1359,7 @@ pub fn stdio_exchange(
 /// Sends `child` the messages of one [`stdio_exchange`] and answers its reply by `deadline`.
 /// The writes and reads run on their own threads, which end once the child is killed, so
 /// neither can hold the exchange past the deadline.
-fn stdio_reply(
-    child: &mut Child,
-    name: &str,
-    arguments: &Value,
-    deadline: Instant,
-) -> Result<Value, String> {
+fn stdio_reply(child: &mut Child, params: Value, deadline: Instant) -> Result<Value, String> {
     let stdout = child.stdout.take().expect("the stdio server's stdout");
     let mut stdin = child.stdin.take().expect("the stdio server's stdin");
     let (lines, received) = mpsc::channel();
@@ -1361,7 +1386,7 @@ fn stdio_reply(
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({
             "jsonrpc": "2.0", "id": STDIO_CALL_ID, "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
+            "params": params,
         }),
     ];
     // The thread's result keeps stdin open after the last write, because a stdio server may
@@ -1826,17 +1851,26 @@ fn run_rust_daemon() -> ! {
         GatewayMount::Proxy
     };
     let selection = std::env::var(NATIVE_TOOLS_VARIABLE).unwrap_or_default();
+    let leg_free_ws = selection
+        .split(',')
+        .any(|key| key == LEG_FREE_EXTERNAL_FIXTURE);
     let native_tools: Vec<ToolKey> = selection
         .split(',')
-        .filter(|key| !key.is_empty() && *key != NATIVE_EXTERNAL_FIXTURE)
+        .filter(|key| {
+            !matches!(
+                *key,
+                "" | NATIVE_EXTERNAL_FIXTURE | LEG_FREE_EXTERNAL_FIXTURE
+            )
+        })
         .map(|key| {
             let (server, tool) = key.split_once(':').expect("a server:tool key");
             ToolKey::new(server, tool)
         })
         .collect();
-    if selection
-        .split(',')
-        .any(|key| key == NATIVE_EXTERNAL_FIXTURE)
+    if leg_free_ws
+        || selection
+            .split(',')
+            .any(|key| key == NATIVE_EXTERNAL_FIXTURE)
     {
         assert_eq!(mount, GatewayMount::Native);
         // This binary hosts no child watchdog, and a launch refuses a server log behind a link,
@@ -1852,6 +1886,7 @@ fn run_rust_daemon() -> ! {
             StartForm::Worker,
             &native_tools,
             config,
+            leg_free_ws,
             |_| FixtureProbes,
         )
         .expect("serve the isolated Rust runner with native external MCP");

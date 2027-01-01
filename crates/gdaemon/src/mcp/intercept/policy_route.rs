@@ -11,9 +11,13 @@ use crate::mcp::routing::{BackendTable, Dispatch};
 /// no stamping policy decided is admitted.
 pub(in crate::mcp) fn admits_effect(policy: &dyn PreDispatch, context: &CallContext) -> bool {
     context
-        .policy_stamp
-        .get()
-        .is_none_or(|stamp| policy.admits_effect(stamp))
+        .worker_fence
+        .as_ref()
+        .is_none_or(|fence| fence.holds())
+        && context
+            .policy_stamp
+            .get()
+            .is_none_or(|stamp| policy.admits_effect(stamp))
 }
 
 /// The backend a decided call is dispatched by.

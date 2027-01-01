@@ -150,15 +150,23 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         let state = store.read().await?;
         let formatter = event.data.get("canonical_formatter_mutation") == Some(&Value::Bool(true));
         let input = CheckoutInput::from_event(event);
+        let uncredited = |reason| {
+            if formatter {
+                credit::log_formatter(*session, reason);
+            }
+        };
         let Some(root) = tokio::task::spawn_blocking(move || input.root()).await? else {
+            uncredited("its folder was not proven");
             return Ok(());
         };
         if !store.registered(&root).await? {
+            uncredited("its checkout is not registered");
             return Ok(());
         }
         let bound = binding(event, call_id, &root, &state.variables);
         let binding = bound.as_ref().map(|(binding, _, _)| *binding);
         if formatter && !binding.is_some_and(|binding| binding.attributable) {
+            uncredited("no claimed task was bound");
             return Ok(());
         }
         let before = if binding.is_some() {
@@ -167,7 +175,10 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
             None
         };
         match store::begin(true, false, binding, before.is_some()) {
-            store::Begin::Ignore => Ok(()),
+            store::Begin::Ignore => {
+                uncredited("the first scan failed");
+                Ok(())
+            }
             store::Begin::SnapshotClaimed => store.snapshot(&self.ledger, &root, call_id).await,
             store::Begin::Register(binding) => {
                 let before = before
@@ -302,6 +313,7 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                     .is_some()
                     && event.metadata.get("is_failure") == Some(&Value::Bool(true));
                 let after = if failed_formatter {
+                    credit::log_formatter(*session, "the formatter failed");
                     None
                 } else {
                     let after = dirty_digests_until(root.clone(), cutoff).await?;
@@ -725,7 +737,11 @@ async fn dirty_digests_until(
     let Ok(checkout) = gobby_core::git_checkout::Checkout::open(Path::new(&root)).await else {
         return Ok(None);
     };
-    let Ok((held, paths)) = checkout.dirty_paths().await else {
+    let timeout = shell_status_timeout(cutoff, Instant::now());
+    if timeout.is_zero() {
+        return Err(TransactionError::DeadlinePassed.into());
+    }
+    let Ok((held, paths)) = checkout.dirty_paths(timeout).await else {
         return Ok(None);
     };
     Ok(tokio::task::spawn_blocking(move || {
@@ -746,6 +762,14 @@ async fn dirty_digests_until(
         )
     })
     .await??)
+}
+
+#[cfg(unix)]
+fn shell_status_timeout(cutoff: Option<Instant>, now: Instant) -> Duration {
+    let limit = Duration::from_secs(10);
+    cutoff.map_or(limit, |deadline| {
+        deadline.saturating_duration_since(now).min(limit)
+    })
 }
 
 #[cfg(not(unix))]

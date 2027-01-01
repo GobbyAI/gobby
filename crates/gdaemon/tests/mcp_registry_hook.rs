@@ -191,7 +191,7 @@ const RULE_WORKFLOW_TOOLS: [&str; 13] = [
 ];
 const SESSION_VARIABLE_TOOLS: [&str; 2] = ["get_variable", "set_variable"];
 
-const AGENT_TOOLS: [&str; 19] = [
+const AGENT_TOOLS: &[&str] = &[
     "apply_persona",
     "apply_agent_definition",
     "send_attachment",
@@ -211,6 +211,17 @@ const AGENT_TOOLS: [&str; 19] = [
     "wait_for_agent",
     "wait_for_output",
     "spawn_agent",
+    "checkpoint_agent_worktree",
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    "stop_agent",
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    "kill_agent",
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    "cancel_stale_helpers",
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    "end_agent_run",
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    "unregister_agent",
 ];
 
 const METRICS_TOOLS: [&str; 15] = [
@@ -333,6 +344,25 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-workflows".to_owned(),
         pipeline_tools.map(str::to_owned).to_vec(),
     ));
+    let execution_tools = [
+        "run_pipeline",
+        "resume_pipeline",
+        "cancel_pipeline",
+        "fail_pipeline",
+        "approve_pipeline",
+        "reject_pipeline",
+        "get_pipeline_status",
+        "get_step_status",
+        "list_pipeline_executions",
+        "search_pipeline_executions",
+        "clear_pipeline_execution_history",
+        "evaluate_pipeline",
+        "pipeline_eval",
+    ];
+    expected.push((
+        "gobby-workflows".to_owned(),
+        execution_tools.map(str::to_owned).to_vec(),
+    ));
     expected.push(("gobby-workflows".to_owned(), agent_definition_tools()));
     expected.push((
         "gobby".to_owned(),
@@ -340,7 +370,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     ));
     expected.push((
         "gobby-agents".to_owned(),
-        AGENT_TOOLS.map(str::to_owned).to_vec(),
+        AGENT_TOOLS.iter().copied().map(str::to_owned).collect(),
     ));
     expected.push((
         "gobby-communications".to_owned(),
@@ -390,6 +420,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "delete_plan",
             "validate_plan",
             "list_plan_review_evidence",
+            "get_coverage_snapshot",
             "prepare_plan_review_round",
             "get_plan_review_snapshot",
             "bind_static_review_seats",
@@ -443,6 +474,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         .collect();
     let mut listed = RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec();
     listed.extend(pipeline_tools.map(str::to_owned));
+    listed.extend(execution_tools.map(str::to_owned));
     listed.extend(agent_definition_tools());
     assert_eq!(workflows, listed);
     let routed: BTreeMap<ToolKey, Backend> = BackendTable::compiled_default(&registry)
@@ -772,7 +804,7 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
         ))
     );
     let names = registry.tools("gobby-agents").map(|tool| tool.name());
-    assert!(names.eq(AGENT_TOOLS));
+    assert!(names.eq(AGENT_TOOLS.iter().copied()));
     let backends = BackendTable::compiled_default(&registry);
     for (name, read_only) in [
         ("send_attachment", false),

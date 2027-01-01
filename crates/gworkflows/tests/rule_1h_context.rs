@@ -212,6 +212,39 @@ fn skill_rule(id: u128, condition: Option<&str>, effects: Value) -> StoredRule {
     }
 }
 
+#[tokio::test]
+async fn rule_conditions_and_messages_use_the_admitted_event_project() {
+    let project = Uuid::from_u128(42);
+    let foreign = Uuid::from_u128(43);
+    let condition = format!("event.project_id == '{project}'");
+    let rows = vec![
+        skill_rule(
+            1,
+            Some(&condition),
+            json!([{
+                "type": "block",
+                "when": condition,
+                "reason": "Project {{ event.project_id }}",
+            }]),
+        ),
+        skill_rule(
+            2,
+            Some("event.project_id is None"),
+            json!([{"type": "block", "reason": "No admitted project"}]),
+        ),
+    ];
+    let data = map(json!({"tool_name": "Sample", "project_id": foreign}));
+    let variables = map(json!({"event": {"project_id": foreign}}));
+    let host = Recorder::default();
+    let bound = context_pass(rows.clone(), &variables, &data, Some(project), &host).await;
+    let unbound = context_pass(rows, &variables, &data, None, &host).await;
+
+    assert_eq!(bound.gates.len(), 1);
+    assert_eq!(bound.gates[0].reason, format!("Project {project}"));
+    assert_eq!(unbound.gates.len(), 1);
+    assert_eq!(unbound.gates[0].reason, "No admitted project");
+}
+
 async fn skill_pass(rules: Vec<StoredRule>, variables: &Map<String, Value>) -> PassOutcome {
     let host = Recorder::default();
     let outcome = context_pass(rules, variables, &Map::new(), None, &host).await;

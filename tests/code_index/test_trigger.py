@@ -215,10 +215,19 @@ async def test_single_file_triggers_gateway_with_root_and_timeout(
 
 
 @pytest.mark.asyncio
-async def test_flush_resolves_launch_factory_from_launch_source(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("file_count", "expected_timeout"),
+    [(100, 30.0), (101, 33.75), (200, 405.0), (342, 900.0), (1000, 900.0)],
+)
+async def test_flush_uses_launch_source_and_sizes_the_index_timeout(
+    tmp_path: Path, file_count: int, expected_timeout: float
+) -> None:
+    launch_timeouts: list[float] = []
+
     @contextmanager
     def _dummy_launch(project_id: str, *, timeout_seconds: float) -> Iterator[ManagedLaunch]:
-        del project_id, timeout_seconds
+        del project_id
+        launch_timeouts.append(timeout_seconds)
         yield ManagedLaunch(
             grant_path=Path("/tmp/grant.json"),
             env={"GOBBY_MANAGED_EXECUTION_BOOTSTRAP": "/tmp/grant.json"},
@@ -253,16 +262,17 @@ async def test_flush_resolves_launch_factory_from_launch_source(tmp_path: Path) 
         loop=asyncio.get_running_loop(),
         retry_base_seconds=5.0,
         retry_max_seconds=10.0,
-        index_timeout_seconds=0.01,
         gcode_gateway=gateway,
         daemon_config_breaker=breaker,
         launch_source=cast(Any, LaunchSource()),
     )
     root = tmp_path / "repo"
     root.mkdir()
-    trigger.notify_file_changed(str(root / "src" / "foo.py"), "proj-1", str(root))
-    await _wait_for_call_count(gateway, 1)
+    files = {f"src/file_{index:04}.py" for index in range(file_count)}
+    await trigger._flush(str(root), "proj-1", files=files)
 
+    assert gateway.calls == [(root, tuple(sorted(files)), expected_timeout)]
+    assert launch_timeouts == [expected_timeout]
     assert gateway.envs == [{"GOBBY_MANAGED_EXECUTION_BOOTSTRAP": "/tmp/grant.json"}]
 
 
@@ -542,17 +552,22 @@ async def test_edits_during_active_run_start_a_disjoint_concurrent_batch(tmp_pat
         ),
     )
 
-    trigger.notify_file_changed("src/a.py", "proj-1", str(root))
-    await asyncio.wait_for(gateway.first_call_started.wait(), timeout=1.0)
-    for file_path in ("src/c.py", "src/b.py", "src/b.py"):
+    landing_files = tuple(f"src/landing_{index:04}.py" for index in range(342))
+    for file_path in landing_files:
         trigger.notify_file_changed(file_path, "proj-1", str(root))
-    await _next_loop_turn()
-    await _next_loop_turn()
+    try:
+        await asyncio.wait_for(gateway.first_call_started.wait(), timeout=1.0)
+        for file_path in ("src/c.py", "src/b.py", "src/b.py"):
+            trigger.notify_file_changed(file_path, "proj-1", str(root))
 
-    await _wait_for_call_count(gateway, 2)
-    assert [call[1] for call in gateway.calls] == [("src/a.py",), ("src/b.py", "src/c.py")]
-    assert gateway.max_active_calls == 2
-    gateway.release_first_call.set()
+        await _wait_for_call_count(gateway, 2)
+        assert gateway.calls == [
+            (root.resolve(), landing_files, 900.0),
+            (root.resolve(), ("src/b.py", "src/c.py"), 30.0),
+        ]
+        assert gateway.max_active_calls == 2
+    finally:
+        gateway.release_first_call.set()
 
 
 @pytest.mark.asyncio

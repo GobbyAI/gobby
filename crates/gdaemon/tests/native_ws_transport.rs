@@ -2272,6 +2272,14 @@ pub(super) struct SeamBridge {
 }
 
 impl SeamBridge {
+    pub(super) async fn open_leg_free(&mut self, headers: &[(&str, &str)]) -> Public {
+        let request = upgrade_request(BROWSER, headers)
+            .replace("host: gobby.test\r\n", "host: 127.0.0.1\r\n");
+        let (stream, head, rest) = handshake(self.address, request).await;
+        self.assert_no_leg("leg-free public socket");
+        Public::upgraded(stream, head, rest).await
+    }
+
     pub(super) fn configure_queue(&self, config: &gobby_core::family::ConfigEpoch) {
         self.h.broker.configure_queue(config);
     }

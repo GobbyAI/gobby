@@ -13,7 +13,9 @@ use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolError, ToolReg
 use gobby_pipelines::executions::{ExecutionStatus, PipelineExecution, StepStatus};
 use gobby_pipelines::executor::{BoxFuture, Executor, PipelineLoader};
 use gobby_pipelines::mcp::PipelineDefinitionTools;
-use gobby_pipelines::mcp::executions::{ExecutionToolPorts, MachineOwners, PipelineExecutionTools};
+use gobby_pipelines::mcp::executions::{
+    ExecutionControl, ExecutionToolPorts, MachineOwners, PipelineExecutionTools,
+};
 use gobby_pipelines::resolve::{discover, resolve};
 use gobby_pipelines::runs::{ChildRun, MachineOwner, RunControl, RunHost, RunPorts};
 use gobby_pipelines::store::{CreateDefinition, DefinitionSource, ListDefinitions, PipelineStore};
@@ -191,7 +193,7 @@ impl Rig {
         let family = PipelineExecutionTools::new(
             ExecutionToolPorts {
                 pool: self.fx.pool(),
-                control: self.control.clone(),
+                control: ExecutionControl::Ready(self.control.clone()),
                 owners: self.owners.clone(),
             },
             discover(&rows, None),

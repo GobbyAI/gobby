@@ -41,11 +41,27 @@ use super::surface::{GatewayMount, McpTransport};
 
 /// Dispatch and registry operations share the explicitly supplied backend. The default
 /// composer leaves this extension absent until external native routing is enabled.
-pub(crate) fn attach_external(tools: NativeTools, extensions: &Extensions) -> NativeTools {
+pub(crate) fn attach_external(tools: NativeTools, extensions: &mut Extensions) -> NativeTools {
     match extensions.get::<ExternalBackend>() {
-        Some(backend) => tools.with_external(backend),
+        Some(backend) => {
+            use gobby_obs::status::{ExternalMcpStatus, InternalMcpStatus};
+
+            let registry = tools.registry();
+            let counts = registry
+                .servers()
+                .map(|(name, _)| (name.to_owned(), registry.tools(name).count() as i64))
+                .collect();
+            let status: Arc<dyn ExternalMcpStatus> = backend.clone();
+            extensions.insert(status);
+            extensions.insert(InternalMcpStatus(counts));
+            tools.with_external(backend)
+        }
         None => tools,
     }
+}
+
+pub(crate) fn external_owner(ctx: &FamilyContext) -> bool {
+    ctx.extension::<ExternalBackend>().is_some()
 }
 
 /// Reads this node's Tailscale MagicDNS name, or none when it cannot be read. It blocks, so

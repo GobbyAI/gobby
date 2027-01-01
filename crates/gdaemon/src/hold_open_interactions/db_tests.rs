@@ -1352,6 +1352,7 @@ mod worker_creation {
             driver: Arc::new(Allow),
             tools: lanes.tools.clone(),
             activation: Arc::new(UnboundActivation),
+            composer: None,
         });
         extensions.insert(lanes);
         let build_context = |(config_publisher, config), extensions| {

@@ -9,7 +9,7 @@ and the compatibility endpoint's dispatch project, and appends one JSON line per
 
 - ``{"event": "op", "phase", "resolve", "server_name", "tool_name"}`` when the op is invoked;
 - ``{"event": "op_reply", "phase", "decision", "server_name", "tool_name",
-  "dispatch_project_id", "ticketed"}`` when it answers;
+  "effective_session_id", "dispatch_project_id", "ticketed"}`` when it answers;
 - ``{"event": "pass", "in_op"}`` when a before-tool pass runs, with ``in_op`` true only for a
   pass the op itself runs, so any other pass (for example one Python's own ``/mcp`` or the
   compatibility endpoint runs) is visible as ``in_op`` false;
@@ -152,12 +152,37 @@ async def _replace_target(server_name: str, project_id: Any) -> None:
         raise RuntimeError("the replacement kept the decided id")
 
 
+def _record_worker_connections(home: Path) -> None:
+    from uvicorn import Config
+
+    load = Config.load
+
+    @functools.wraps(load)
+    def load_recording_protocol(config: Config) -> None:
+        load(config)
+        protocol = config.http_protocol_class
+        connection_made = protocol.connection_made
+
+        @functools.wraps(connection_made)
+        def record_connection(self: Any, transport: asyncio.BaseTransport) -> None:
+            _append(home, {"event": "worker_connection"}, BACKEND_LOG)
+            connection_made(self, transport)
+
+        patch.object(protocol, "connection_made", record_connection).start()
+
+    patch.object(Config, "load", load_recording_protocol).start()
+
+
 def _record_backend(home: Path) -> None:
-    """Record incoming MCP and Memory requests and the internal tools the backend runs."""
+    """Record incoming MCP, Memory and WebSocket bridge traffic and internal tool calls."""
     from fastapi import FastAPI
 
     from gobby.mcp_proxy.tools.internal import InternalToolRegistry
     from gobby.runner_init import orchestration
+    from gobby.servers.websocket.native_bridge import BRIDGE_PATH
+
+    if (home / "gw2-count-connections").exists():
+        _record_worker_connections(home)
 
     original_app = FastAPI.__call__
 
@@ -169,6 +194,8 @@ def _record_backend(home: Path) -> None:
                 {"event": "request", "method": scope["method"], "path": scope["path"]},
                 BACKEND_LOG,
             )
+        elif scope["type"] == "websocket" and scope["path"] == BRIDGE_PATH:
+            _append(home, {"event": "websocket_bridge"}, BACKEND_LOG)
         await original_app(self, scope, receive, send)
 
     patch.object(FastAPI, "__call__", recorded_app).start()
@@ -281,6 +308,7 @@ def install(home: Path) -> None:
                 "decision": reply.get("decision"),
                 "server_name": reply.get("server_name"),
                 "tool_name": reply.get("tool_name"),
+                "effective_session_id": reply.get("effective_session_id"),
                 "dispatch_project_id": reply.get("dispatch_project_id"),
                 "ticketed": "ticket" in reply,
             },

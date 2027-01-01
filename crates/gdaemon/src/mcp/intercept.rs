@@ -49,6 +49,7 @@ use futures_util::FutureExt;
 use gobby_core::admission::Admission;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
+use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Map, Value, json};
@@ -318,12 +319,38 @@ impl Call<'_> {
         };
         let failure = |error: String| answer(call_tool::shape(call_tool::failure(error), None));
         let reference = read.session_id.as_deref().unwrap_or_default();
+        let external_project = if external.is_some() && reference.is_empty() {
+            read.project_id.as_deref().or_else(|| {
+                self.parts
+                    .headers
+                    .get(agent::TARGET_PROJECT_HEADER)
+                    .and_then(|value| value.to_str().ok())
+            })
+        } else {
+            None
+        };
         let operator = match wrapper.filter(|_| native || external.is_some()) {
-            Some(parameters) => self.operator_context(parameters).await,
+            Some(parameters) => self.operator_context(parameters, external_project).await,
             None => None,
         };
         let operator_resolved = operator.is_some();
         let (context, pass_runs) = match operator {
+            Some(Ok(mut context)) if context.session_id.is_empty() && external.is_some() => {
+                if self.parts.headers.contains_key(agent::SESSION_HEADER) {
+                    return failure("Session selection requires a bound caller".into());
+                }
+                let Some(authority) = context.effect_authority.clone() else {
+                    return failure("Caller credential required".into());
+                };
+                let project = context
+                    .project_id
+                    .get_or_insert_with(|| GLOBAL_PROJECT_ID.to_owned())
+                    .clone();
+                let scope =
+                    AuthorizedScope::new(authority, None, Some(project.clone()), Some(project));
+                let _ = context.authorized_scope.set(scope);
+                (context, false)
+            }
             Some(Ok(context)) if context.session_id.is_empty() => {
                 // Python answers an unbound call that names a project or session in a header.
                 let headers = &self.parts.headers;
@@ -393,12 +420,13 @@ impl Call<'_> {
                 caller,
                 canonical: call,
                 served: Served::Mcp,
-                enforce: true,
+                enforce: pass_runs,
                 offload: true,
                 cli_internal: false,
                 intent: read.intent,
                 timeout: guard.timeout,
                 discovery: super::tool_discovery::selected(self.parts),
+                break_glass: None,
             };
             let result = external::dispatch(
                 Arc::clone(self.tools),

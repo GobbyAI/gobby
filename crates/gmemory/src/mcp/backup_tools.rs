@@ -153,7 +153,7 @@ impl BackupTool {
         let count = match self {
             Self::Backup => {
                 let project = project.map(|id| id.to_string());
-                backup::export(store, path, project.as_deref(), ready(())).await
+                backup::export(store.pool(), path, project.as_deref(), ready(())).await
             }
             Self::Restore => {
                 match backup::restore_with_scope(Arc::clone(state), path, scope).await {
