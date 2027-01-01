@@ -21,7 +21,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -112,6 +112,7 @@ def verify_postgres_restore(
     expected_probes: dict[str, int],
     expected_roles: list[RoleExpectation],
     expected_schema_objects: dict[str, int] | None = None,
+    diagnostics_dir: Path | None = None,
 ) -> tuple[VerificationState, dict[str, object]]:
     """Restore dump + globals into a throwaway cluster and prove roles and row counts."""
     _require_file(dump_path, "PostgreSQL dump")
@@ -120,18 +121,32 @@ def verify_postgres_restore(
     container = f"gobby-hub-verify-pg-{uuid.uuid4().hex[:8]}"
     disposable: DisposableContainer | None = None
     skipped_principals: list[str] = []
-    try:
-        disposable = _start_scratch_postgres(container)
-        _wait_for_postgres(container)
-        _replay_globals(container, globals_path)
-        skipped_principals = _check_roles(container, expected_roles)
-        _restore_dump(container, dump_path)
-        _check_row_counts(container, expected_probes)
-        if expected_schema_objects is not None:
-            _check_schema_object_counts(container, expected_schema_objects)
-    finally:
-        if disposable is not None:
-            _remove_container(disposable)
+    receipt = (
+        tempfile.NamedTemporaryFile(
+            mode="wb", dir=diagnostics_dir, prefix="scratch-postgres-", suffix=".log", delete=False
+        )
+        if diagnostics_dir is not None
+        else nullcontext(None)
+    )
+    with receipt as diagnostics:
+        try:
+            disposable = _start_scratch_postgres(container)
+            _wait_for_postgres(container)
+            if diagnostics is not None:
+                diagnostics.write(b"Final postmaster accepted loopback TCP\n")
+            _replay_globals(container, globals_path, expected_roles, diagnostics)
+            skipped_principals = _check_roles(container, expected_roles)
+            _restore_dump(container, dump_path)
+            _check_row_counts(container, expected_probes)
+            if expected_schema_objects is not None:
+                _check_schema_object_counts(container, expected_schema_objects)
+        finally:
+            if disposable is not None:
+                try:
+                    if diagnostics is not None:
+                        _record_postgres_startup(disposable.container_id, diagnostics)
+                finally:
+                    _remove_container(disposable)
 
     details: dict[str, object] = {
         "tables_checked": len(expected_probes),
@@ -167,6 +182,8 @@ def _start_scratch_postgres(container: str) -> DisposableContainer:
         "postgres",
         "-c",
         "shared_preload_libraries=pg_search,pgaudit",
+        "-c",
+        "listen_addresses=127.0.0.1",
         timeout=_DOCKER_TIMEOUT_SECONDS,
     )
     _raise_for_subprocess_error(result, "Scratch PostgreSQL container start")
@@ -182,7 +199,12 @@ def _wait_for_postgres(container: str) -> None:
             "exec",
             container,
             "pg_isready",
+            # The entrypoint's temporary postmaster only listens on a Unix socket.
+            "-h",
+            "127.0.0.1",
             "-U",
+            _SUPERUSER,
+            "-d",
             _SUPERUSER,
             timeout=_PROBE_TIMEOUT_SECONDS,
         )
@@ -195,12 +217,20 @@ def _wait_for_postgres(container: str) -> None:
         )
 
 
-def _replay_globals(container: str, globals_path: Path) -> None:
+def _replay_globals(
+    container: str,
+    globals_path: Path,
+    expected_roles: list[RoleExpectation],
+    diagnostics: IO[bytes] | None,
+) -> None:
     # Deliberately no ON_ERROR_STOP: pg_dumpall globals re-create bootstrap roles
     # that already exist in a fresh cluster. Verification is outcome-based — the
     # role/ACL check below is what proves the replay worked.
     with open_regular_binary(globals_path, label="PostgreSQL globals") as handle:
-        _docker(
+        if diagnostics is not None:
+            _record_global_role_creates(handle, expected_roles, diagnostics)
+            handle.seek(0)
+        result = _docker(
             "exec",
             "-i",
             container,
@@ -214,6 +244,48 @@ def _replay_globals(container: str, globals_path: Path) -> None:
             timeout=_DOCKER_TIMEOUT_SECONDS,
             stdin=handle,
         )
+    if diagnostics is not None:
+        diagnostics.write(f"Globals replay exit: {result.returncode}\n".encode())
+        diagnostics.write(result.stderr + b"\n")
+    if result.returncode != 0:
+        raise click.ClickException("Scratch PostgreSQL globals replay failed")
+
+
+def _record_global_role_creates(
+    globals_file: IO[bytes], expected_roles: list[RoleExpectation], diagnostics: IO[bytes]
+) -> None:
+    by_create_statement = {
+        f"CREATE ROLE {identifier};".encode(): role.rolname
+        for role in expected_roles
+        if MANAGED_PRINCIPAL_RE.fullmatch(role.rolname) is None
+        for identifier in (role.rolname, _quote_identifier(role.rolname))
+    }
+    inventory = dict.fromkeys(by_create_statement.values(), False)
+    for line in globals_file:
+        role_name = by_create_statement.get(line.rstrip(b"\r\n"))
+        if role_name is not None:
+            inventory[role_name] = True
+    diagnostics.write(
+        f"Archived stable role CREATEs: {json.dumps(inventory, sort_keys=True)}\n".encode()
+    )
+
+
+def _record_postgres_startup(container_id: str, diagnostics: IO[bytes]) -> None:
+    try:
+        result = _docker("logs", "--tail", "80", container_id, timeout=10)
+    except click.ClickException:
+        diagnostics.write(b"Scratch PostgreSQL startup logs unavailable\n")
+        return
+    if result.returncode != 0:
+        diagnostics.write(b"Scratch PostgreSQL startup logs unavailable\n")
+        return
+    output = result.stdout + result.stderr
+    for marker in (
+        b"PostgreSQL init process complete; ready for start up.",
+        b'listening on IPv4 address "127.0.0.1"',
+    ):
+        if marker in output:
+            diagnostics.write(marker + b"\n")
 
 
 def _check_roles(container: str, expected_roles: list[RoleExpectation]) -> list[str]:
