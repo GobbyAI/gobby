@@ -326,7 +326,10 @@ async fn renames_answer_and_announce_the_renamed_row() -> Result<()> {
         .clone();
     assert_eq!(workspace["name"], "Renamed");
     let tab = desk
-        .done("rename_workspace_item", json!({"ref": "1:1:1", "name": "T"}))
+        .done(
+            "rename_workspace_item",
+            json!({"ref": "1:1:1", "name": "T"}),
+        )
         .await?["tab"]
         .clone();
     assert_eq!((&tab["id"], &tab["title"]), (&json!(TAB), &json!("T")));
