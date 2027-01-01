@@ -17,6 +17,8 @@ use crate::mcp_gw2_harness::create_rule;
 mod backend_change;
 #[path = "memory_serve/maintenance_tools.rs"]
 mod maintenance_tools;
+#[path = "memory_serve/python_dream.rs"]
+mod python_dream;
 #[path = "memory_serve/read_tools.rs"]
 mod read_tools;
 

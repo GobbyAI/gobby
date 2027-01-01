@@ -26,7 +26,7 @@ const PROJECTION_STATE: [&str; 4] = [
 ];
 
 /// Installs the writer's definition through the definition route and answers its id.
-fn install_writer(daemon: &GatewayHarness) -> String {
+pub(super) fn install_writer(daemon: &GatewayHarness) -> String {
     let (status, body) = daemon.request(
         "POST",
         "/api/agents/definitions",
@@ -45,7 +45,7 @@ fn install_writer(daemon: &GatewayHarness) -> String {
 }
 
 /// A spawned agent that runs the installed definition, which a native write resolves.
-fn writer(daemon: &GatewayHarness, definition: &str) -> AgentSession {
+pub(super) fn writer(daemon: &GatewayHarness, definition: &str) -> AgentSession {
     let agent = daemon.agent_session(SEED_PROJECT_ID);
     daemon.execute(
         "UPDATE agent_runs SET agent_name = $2 WHERE id = $1::text::uuid",
@@ -95,7 +95,7 @@ fn invoke(daemon: &GatewayHarness, agent: &AgentSession, tool: &str, arguments: 
 
 /// One create under the agent's token. Answers the stored row's id after checking that the
 /// expected backend wrote it and that it names `session` as its source.
-fn create(
+pub(super) fn create(
     daemon: &GatewayHarness,
     agent: &AgentSession,
     session: &str,
@@ -127,7 +127,7 @@ fn create(
 
 /// The whole memory as the HTTP route and `get_memory` return it, without the fields a read
 /// changes, after checking which backend answered.
-fn read(
+pub(super) fn read(
     daemon: &GatewayHarness,
     agent: &AgentSession,
     memory: &str,
