@@ -31,6 +31,7 @@ pub use checkpoint::{
     CheckpointCommit, CheckpointRef, CheckpointRefError, CheckpointTree, CheckpointView,
     ImportedCheckpointObjects, ObjectImportError, ObjectImportFailure, TerminalBranchError,
     TerminalBranchUpdate, TerminalIndexError, TerminalIndexOriginal, TerminalIndexReceipt,
+    TerminalRecoveryPlan, TerminalRecoveryPreparation,
 };
 pub use snapshot::HeldCheckoutGit;
 
