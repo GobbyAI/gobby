@@ -29,6 +29,8 @@ use super::{
 
 #[path = "run_session_row/late_hook.rs"]
 mod late_hook;
+#[path = "run_session_row/no_session.rs"]
+mod no_session;
 
 const RUN: &str = "27277000-0000-4000-8000-0000000000a1";
 /// The run's own session, which its token names.

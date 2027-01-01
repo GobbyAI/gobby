@@ -40,6 +40,8 @@ enum Want {
     Held,
     /// Refused, whatever the text, with nothing stored. The definition itself may answer first.
     Refused,
+    /// The front door refuses the credential, before any rule, with nothing stored.
+    NotAdmitted,
     /// The call is allowed.
     Runs,
     /// Printed only.
@@ -65,21 +67,29 @@ enum Obstacle {
     SessionLocked,
 }
 
-/// What a hook's session header names. A row with one runs through the hook alone.
+/// Who sends a row's hook. Every form but the first is the run itself, with the credential and
+/// the headers ghook sends for it, and runs through the hook alone.
 #[derive(Clone, Copy, PartialEq)]
-enum Header {
-    /// The hook sends none, and its provider id finds the session.
-    Absent,
-    SessionId,
-    ProviderId,
-    /// A well-formed id that no session has.
-    Unknown,
+enum Caller {
+    /// No run and no session header. The provider's id finds the session.
+    Unspawned,
+    /// The run names its own session.
+    Run,
+    /// The run names no session.
+    RunWithoutSession,
+    /// The run names a session of another seat.
+    RunOfOtherSession,
+    /// The run names its own session as `#N`, which admission takes and the door binds to no row.
+    RunByNumber,
 }
+
+/// The `#N` of the one session that has a number.
+const SESSION_NUMBER: i32 = 900_001;
 
 #[derive(Clone, Copy)]
 struct Row {
     name: &'static str,
-    header: Header,
+    caller: Caller,
     spawned: bool,
     /// The run stores the agent's name.
     run_named: bool,
@@ -94,7 +104,7 @@ struct Row {
 /// A spawned agent of a valid definition, named on its run and its session.
 const SPAWNED: Row = Row {
     name: "named-run",
-    header: Header::Absent,
+    caller: Caller::Unspawned,
     spawned: true,
     run_named: true,
     typed: true,
@@ -111,22 +121,29 @@ const HELD: Row = Row {
     ..SPAWNED
 };
 
-const ROWS: [Row; 19] = [
+const ROWS: [Row; 20] = [
     SPAWNED,
     Row {
-        name: "named-run-session-header",
-        header: Header::SessionId,
+        name: "named-run-own-session",
+        caller: Caller::Run,
         ..SPAWNED
     },
     Row {
-        name: "named-run-provider-header",
-        header: Header::ProviderId,
-        ..SPAWNED
+        name: "named-run-no-session",
+        caller: Caller::RunWithoutSession,
+        native: Want::NotAdmitted,
+        ..HELD
     },
     Row {
-        name: "named-run-unknown-header",
-        header: Header::Unknown,
-        ..SPAWNED
+        name: "named-run-other-session",
+        caller: Caller::RunOfOtherSession,
+        native: Want::NotAdmitted,
+        ..HELD
+    },
+    Row {
+        name: "named-run-session-number",
+        caller: Caller::RunByNumber,
+        ..HELD
     },
     Row {
         name: "nameless-run",
@@ -224,8 +241,8 @@ struct Seat {
     run_id: Option<String>,
     headers: Vec<(&'static str, String)>,
     definition: String,
-    /// The session header the seat's hooks send.
-    hook_header: Option<String>,
+    /// The credential and identity the seat's hooks send. Never printed.
+    hook_headers: Vec<(&'static str, String)>,
     /// The stored definition cannot be read, which the gateway reports in its own words.
     invalid_definition: bool,
     /// The run does not match the session, so the credential itself may be refused first.
@@ -278,10 +295,13 @@ fn first_events(native: bool) {
     let mut sessions = vec![early.session_id];
     for row in &ROWS {
         for door in [Door::Gateway, Door::Hook] {
-            if door == Door::Gateway && row.header != Header::Absent {
-                continue;
-            }
-            let label = format!("{}-{door:?}", row.name).to_lowercase();
+            let sender = match (door, row.caller) {
+                (Door::Gateway, Caller::Unspawned) => "",
+                (Door::Gateway, _) => continue,
+                (Door::Hook, Caller::Unspawned) => "-of-unspawned-caller",
+                (Door::Hook, _) => "-of-run",
+            };
+            let label = format!("{}-{door:?}{sender}", row.name).to_lowercase();
             let seat = seat(&harness, row, &label);
             let lock = obstruct(&harness, row.obstacle, &seat);
             let want = if native { row.native } else { row.python };
@@ -342,17 +362,11 @@ fn seat(harness: &GatewayHarness, row: &Row, label: &str) -> Seat {
         Obstacle::NoRun | Obstacle::OtherMachine | Obstacle::OtherChild
     );
     let invalid_definition = row.definition == Definition::Invalid;
-    let hook_header = |session_id: &str| match row.header {
-        Header::Absent => None,
-        Header::SessionId => Some(session_id.to_owned()),
-        Header::ProviderId => Some(format!("external-{session_id}")),
-        Header::Unknown => Some(uuid::Uuid::new_v4().to_string()),
-    };
     let seat = if row.spawned {
         let agent = harness.agent_session(SEED_PROJECT_ID);
         Seat {
             headers: agent.headers(),
-            hook_header: hook_header(&agent.session_id),
+            hook_headers: hook_headers(harness, row.caller, agent.headers(), &agent.session_id),
             session_id: agent.session_id,
             run_id: Some(agent.run_id),
             definition,
@@ -367,7 +381,7 @@ fn seat(harness: &GatewayHarness, row: &Row, label: &str) -> Seat {
                 ("x-gobby-caller-project-id", credential.project_id),
                 ("x-gobby-session-id", credential.session_id.clone()),
             ],
-            hook_header: hook_header(&credential.session_id),
+            hook_headers: vec![("x-gobby-break-glass", harness.break_glass())],
             session_id: credential.session_id,
             run_id: None,
             definition,
@@ -393,6 +407,33 @@ fn seat(harness: &GatewayHarness, row: &Row, label: &str) -> Seat {
         );
     }
     seat
+}
+
+/// What `caller`'s hooks send, where `own` are the headers of the run that owns `session_id`.
+fn hook_headers(
+    harness: &GatewayHarness,
+    caller: Caller,
+    mut own: Vec<(&'static str, String)>,
+    session_id: &str,
+) -> Vec<(&'static str, String)> {
+    let named = match caller {
+        // Any of the run's headers beside this key is refused, so an unspawned caller sends none.
+        Caller::Unspawned => return vec![("x-gobby-break-glass", harness.break_glass())],
+        Caller::Run => return own,
+        Caller::RunWithoutSession => None,
+        Caller::RunOfOtherSession => Some(harness.session_credential(SEED_PROJECT_ID).session_id),
+        Caller::RunByNumber => {
+            let numbered = harness.execute(
+                "UPDATE sessions SET seq_num = $2 WHERE id = $1::text::uuid",
+                &[&session_id, &SESSION_NUMBER],
+            );
+            assert_eq!(numbered, 1, "the session has its number");
+            Some(format!("#{SESSION_NUMBER}"))
+        }
+    };
+    own.retain(|(name, _)| *name != "x-gobby-session-id");
+    own.extend(named.map(|named| ("x-gobby-session-id", named)));
+    own
 }
 
 /// Puts `obstacle` in the way of `seat`'s activation. A lock lasts until the client is dropped.
@@ -490,6 +531,7 @@ fn check(
         }
         Want::Held => !ran && unavailable && nothing_stored,
         Want::Refused => !ran && nothing_stored,
+        Want::NotAdmitted => matches!(status, 401 | 403) && nothing_stored,
         Want::Runs => ran,
         Want::Recorded => true,
     };
@@ -528,13 +570,8 @@ fn hook(harness: &GatewayHarness, seat: &Seat, event: &str, label: &str) -> (u16
             "tool_use_id": id,
         }),
     );
-    let mut headers = vec![
-        ("x-gobby-envelope-id", format!("n-1767225600000-{id}")),
-        ("x-gobby-break-glass", harness.break_glass()),
-    ];
-    if let Some(named) = &seat.hook_header {
-        headers.push(("x-gobby-session-id", named.clone()));
-    }
+    let envelope = format!("n-1767225600000-{id}");
+    let headers = with(seat.hook_headers.clone(), "x-gobby-envelope-id", &envelope);
     post(harness, "/api/hooks/execute", &headers, &body)
 }
 
