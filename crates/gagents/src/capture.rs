@@ -320,6 +320,7 @@ async fn admit(
             // Another writer's ending clears the request time. The terminal is still stopped
             // then, and that ending stands.
             requested_at: None,
+            terminal_attempt: None,
         },
         incarnation: locked.as_ref().map(TerminalIncarnation::from),
     };

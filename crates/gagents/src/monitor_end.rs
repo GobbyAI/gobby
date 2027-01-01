@@ -63,7 +63,7 @@ pub async fn end_monitor_run(
         terminal,
         intent,
         state,
-        Some(&admitted),
+        &admitted,
         Some(&binding.terminal),
     )
     .await
