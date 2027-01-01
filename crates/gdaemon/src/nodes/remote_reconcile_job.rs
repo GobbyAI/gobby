@@ -29,6 +29,7 @@ use super::remote_reconcile_effects::{
     apply_pending_unlaunched_exit, apply_spawn_identity, hold_absent_without_epoch,
 };
 use super::report_inbox::{NodeReportInbox, TakenReport};
+use crate::completion_delivery::native::live_port_installed;
 use crate::node_commands::{
     CONTRACT_VERSION, CancelSignal, CommandFrame, CommandTag, ReplyFrame, StopExactCommand,
     StopExactCommandName, StopExactPayload,
@@ -45,7 +46,13 @@ const CUT: &str = "CP-WAVE5-CUT";
 const STOP_TIMEOUT_SECONDS: u64 = 5;
 
 pub(crate) const ENTRY: NativeEntry =
-    NativeEntry::generation(JOB, JOB, None, true, group, construct).cut(CUT, |_, _| false);
+    NativeEntry::generation(JOB, JOB, None, true, group, construct).cut(CUT, cut_active);
+
+fn cut_active(id: &str, context: &NativeContext<'_>) -> bool {
+    // The worker's startup recovery skips foreign runs. Reconcile needs the native
+    // completion owner to recover their retained subscribers after admission closes.
+    id == CUT && context.family.is_some_and(live_port_installed)
+}
 
 fn group() -> GroupSpec {
     GroupSpec {

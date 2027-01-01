@@ -34,6 +34,12 @@ pub(crate) fn cut_active(_ctx: &FamilyContext) -> bool {
     false
 }
 
+/// The live owner is published only after its startup recovery step is registered.
+pub(crate) fn live_port_installed(ctx: &FamilyContext) -> bool {
+    ctx.extension::<NativePort>()
+        .is_some_and(|port| port.live().is_some())
+}
+
 #[derive(Clone)]
 pub(super) struct NativePort {
     live: Arc<OnceLock<Option<Arc<NativeDelivery>>>>,
