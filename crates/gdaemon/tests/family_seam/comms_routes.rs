@@ -268,6 +268,11 @@ async fn a_bound_webhook_is_answered_whatever_credential_it_carries() {
         assert_eq!(body, expected, "{case}");
         assert_eq!(runs.load(Ordering::SeqCst), before + 1, "{case}");
     }
+
+    // HEAD is answered as GET without its body, where Python's router has no HEAD and says 405.
+    let response = send(&door, request("HEAD", WEBHOOK, &[], b""), loopback_peer()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_text(response).await, "");
     assert!(seen.try_recv().is_err(), "nothing reached Python");
 }
 
@@ -299,8 +304,23 @@ async fn bound_routes_own_their_preflight() {
         );
 
         let door = comms_door(upstream, bound().0, Some(RouteBackend::Native));
-        send(&door, preflight(path, method), loopback_peer()).await;
+        let answer = send(&door, preflight(path, method), loopback_peer()).await;
         assert!(seen.try_recv().is_err(), "{label}: answered here");
+        assert_eq!(answer.status(), StatusCode::OK, "{label}");
+        for (name, value) in [
+            ("access-control-allow-origin", "http://localhost:60889"),
+            ("access-control-allow-credentials", "true"),
+            (
+                "access-control-allow-methods",
+                "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, QUERY",
+            ),
+        ] {
+            assert_eq!(
+                header_text(answer.headers(), name),
+                Some(value),
+                "{label}: {name}"
+            );
+        }
     }
 }
 
