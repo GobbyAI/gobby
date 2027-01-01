@@ -477,13 +477,23 @@ impl RunLayout {
 ///
 /// The hub's validator cannot see this machine's volumes or links, so the node refuses a root
 /// that is not absolute, is missing (an unmounted volume must never be recreated on the boot
-/// disk), is a symbolic link, or is not spelled canonically. The canonical path is returned.
-fn node_build_root(raw: &Path) -> Result<PathBuf> {
+/// disk), is a symbolic link, or is not spelled canonically. Only the default, this node's own
+/// Gobby cache, is created when missing, as in Python. The canonical path is returned.
+fn node_build_root(raw: &Path, gobby_home: &Path) -> Result<PathBuf> {
     if !raw.is_absolute() {
         bail!(
             "Agent build root {} is not absolute; the hub sends the canonical configured root",
             raw.display()
         );
+    }
+    if raw == gobby_home.join("cache")
+        && let Err(error) = fs::create_dir(raw)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(anyhow!(
+            "create agent build root {}: {error}",
+            raw.display()
+        ));
     }
     let meta = match fs::symlink_metadata(raw) {
         Ok(meta) => meta,
@@ -526,8 +536,8 @@ pub(super) fn run_layout(
     inputs: &PolicyInputs,
     env: &BTreeMap<String, String>,
 ) -> Result<RunLayout> {
-    let build_root = node_build_root(&inputs.build_root)?;
     let gobby = inputs.gobby_home.as_path();
+    let build_root = node_build_root(&inputs.build_root, gobby)?;
     let managed = resolve_nonstrict(&gobby.join("runtime").join("managed-executions"));
     let bootstrap_root = non_empty(env, "GOBBY_MANAGED_EXECUTION_BOOTSTRAP")
         .map(|raw| resolve_nonstrict(Path::new(raw)))

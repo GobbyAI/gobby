@@ -416,7 +416,11 @@ mod mcp_proxy_compat;
 mod mcp_registry_hook;
 #[path = "mcp_registry_management.rs"]
 mod mcp_registry_management;
+
 mod mcp_spawn_capabilities;
+#[cfg(unix)]
+#[path = "mcp_spawn_own_token.rs"]
+mod mcp_spawn_own_token;
 mod mcp_spawn_preview;
 #[path = "mcp_tool_results.rs"]
 mod mcp_tool_results;
@@ -535,6 +539,9 @@ mod obs_status;
 
 #[path = "oneshot_admission.rs"]
 mod oneshot_admission;
+
+#[cfg(unix)]
+mod oneshot_build_sweep;
 
 #[path = "oneshot_content_sync.rs"]
 mod oneshot_content_sync;

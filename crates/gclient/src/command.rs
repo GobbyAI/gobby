@@ -2,6 +2,7 @@
 
 mod agents;
 mod auth;
+mod build_sweep;
 pub(crate) mod click;
 pub mod comms;
 pub mod config;
