@@ -43,14 +43,20 @@ pub(crate) async fn record_prompt_failure_in(
         revoke_pending: true,
     };
     let sql = format!(
-        "UPDATE agent_runs SET resume_metadata_json = jsonb_set(
-             CASE WHEN jsonb_typeof({NORMALIZE_METADATA}) = 'object' THEN {NORMALIZE_METADATA}
-                  ELSE '{{}}'::jsonb END,
+        "WITH normalized AS (
+             SELECT {NORMALIZE_METADATA} AS metadata FROM agent_runs WHERE id = $1
+         )
+         UPDATE agent_runs SET resume_metadata_json = jsonb_set(
+             COALESCE(NULLIF(metadata, 'null'::jsonb), '{{}}'::jsonb),
              '{{remote_prompt_failure}}', $2)
-         WHERE id = $1"
+         FROM normalized WHERE id = $1
+             AND (metadata IS NULL OR jsonb_typeof(metadata) IN ('null', 'object'))"
     );
-    tx.execute(&sql, &[&run_id, &record.as_value()]).await?;
-    Ok(())
+    if tx.execute(&sql, &[&run_id, &record.as_value()]).await? == 1 {
+        Ok(())
+    } else {
+        Err(RunReadError::RemoteStopHoldConflict)
+    }
 }
 
 /// Read and authenticate the recovery record against its locked run row.
@@ -187,13 +193,13 @@ pub async fn checkout_blocked_in(
 
 /// Join and filter the runs `r` whose marker blocks. A readable marker is ignored when it
 /// names another run, or when an operator released it and `released_when` holds. An
-/// unreadable marker may hold the workspace, so it always blocks.
+/// unreadable marker or non-object resume metadata may conceal a hold, so it blocks.
 fn marker_blocks(released_when: &str) -> String {
     format!(
-        "CROSS JOIN LATERAL (SELECT ({NORMALIZE_METADATA}) -> 'remote_stop' AS marker) decoded
+        "CROSS JOIN LATERAL (SELECT {NORMALIZE_METADATA} AS metadata) normalized
+             CROSS JOIN LATERAL (SELECT metadata -> 'remote_stop' AS marker) decoded
              WHERE (
-                 (jsonb_typeof(resume_metadata_json) = 'string'
-                  AND NOT pg_input_is_valid(resume_metadata_json #>> '{{}}', 'jsonb'))
+                 jsonb_typeof(metadata) NOT IN ('null', 'object')
                  OR (marker IS NOT NULL AND NOT COALESCE(CASE WHEN
                      jsonb_typeof(marker) = 'object'
                      AND jsonb_typeof(marker -> 'run_id') = 'string'

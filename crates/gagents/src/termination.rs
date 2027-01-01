@@ -945,8 +945,11 @@ async fn settle_prompt_failure_in(
     if terminal_id.is_some() && terminal.is_none() {
         return Ok(RemotePromptFailureOutcome::Ineligible);
     }
-    if remote && let Some(terminal) = terminal {
-        crate::remote_stop::hold_prompt_failure_in(tx, failure.run_id, terminal).await?;
+    if remote {
+        if let Some(terminal) = terminal {
+            crate::remote_stop::hold_prompt_failure_in(tx, failure.run_id, terminal).await?;
+        }
+        crate::remote_stop::record_prompt_failure_in(tx, row.get(3), row.get(4)).await?;
     }
     let ending = RunEnding {
         run_id: failure.run_id,
@@ -961,9 +964,6 @@ async fn settle_prompt_failure_in(
         composed: None,
     };
     store_ending(tx, sessions, &ending).await?;
-    if remote {
-        crate::remote_stop::record_prompt_failure_in(tx, row.get(3), row.get(4)).await?;
-    }
     let terminal = terminal.map(TerminalIncarnation::from);
     Ok(RemotePromptFailureOutcome::Settled { terminal })
 }
