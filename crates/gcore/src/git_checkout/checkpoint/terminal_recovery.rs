@@ -16,7 +16,7 @@ use super::super::snapshot::INDEX_CAP;
 use super::object_import::{open_directory, open_entry, require_entry, same_directory};
 use super::refs::{require_protected, require_protected_directory};
 use super::terminal_branch::TerminalBranchUpdate;
-use super::terminal_index::{IndexStamp, lock_index, require_index_match};
+use super::terminal_index::{INDEX, IndexStamp, lock_index, require_index_match};
 use super::{
     CheckpointCommit, CheckpointView, HeldCheckoutGit, ImportedCheckpointObjects,
     TerminalIndexError, TerminalIndexOriginal,
@@ -26,6 +26,7 @@ const JOURNAL: &str = ".gobby-terminal-publication";
 const PENDING: &str = "pending.json";
 const ORIGINAL: &str = "original-index";
 const STAGED: &str = "staged-index";
+const PUBLISH: &str = "publish-index";
 const RECORD_CAP: u64 = 16 * 1024;
 
 /// The admitted run, checkout and ref transition that own a pending record.
@@ -176,13 +177,14 @@ impl HeldCheckoutGit {
     ) -> Result<TerminalRecoveryPreparation, TerminalIndexError> {
         let (path, own) = self.open_own_directory()?;
         let journal = open_journal(path, &own, protected)?;
+        require_protected(&path.join(INDEX), protected)?;
         let (encoded, _) = journal.read(PENDING, RECORD_CAP)?;
         let pending: PendingRecovery =
             serde_json::from_slice(&encoded).map_err(io::Error::other)?;
         if pending.version != 1 || pending.binding != RecoveryBinding::new(self, plan) {
             return Err(TerminalIndexError::Conflict);
         }
-        journal.verify(STAGED, &pending.staged)?;
+        journal.verify_staged(&own, &pending.staged)?;
         if let Some(original) = &pending.original {
             journal.verify(ORIGINAL, &original.saved)?;
         } else {
@@ -205,6 +207,13 @@ impl HeldCheckoutGit {
 struct Journal {
     directory: File,
     owner: u32,
+}
+
+#[derive(PartialEq, Eq)]
+enum AnchorLinks {
+    Private,
+    PublishAlias,
+    LiveIndex,
 }
 
 impl Journal {
@@ -231,20 +240,74 @@ impl Journal {
 
     fn read(&self, name: &str, cap: u64) -> io::Result<(Vec<u8>, IndexStamp)> {
         let file = open_entry(&self.directory, OsStr::new(name))?;
-        let stamp = IndexStamp::read(&file)?;
-        let metadata = require_owner_only(&file, self.owner, 0o600)?;
+        self.read_file(name, &file, cap, IndexStamp::read)
+    }
+
+    fn read_file(
+        &self,
+        name: &str,
+        file: &File,
+        cap: u64,
+        read_stamp: fn(&File) -> io::Result<IndexStamp>,
+    ) -> io::Result<(Vec<u8>, IndexStamp)> {
+        let stamp = read_stamp(file)?;
+        let metadata = require_owner_only(file, self.owner, 0o600)?;
         if !metadata.is_file() || metadata.len() > cap {
             return Err(unavailable());
         }
         let mut bytes = Vec::new();
-        (&file).take(cap + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != metadata.len() || stamp != IndexStamp::read(&file)? {
+        file.take(cap + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != metadata.len() || stamp != read_stamp(file)? {
             return Err(unavailable());
         }
         file.sync_all()?;
-        require_entry(&self.directory, OsStr::new(name), &file)?;
-        require_owner_only(&file, self.owner, 0o600)?;
+        require_entry(&self.directory, OsStr::new(name), file)?;
+        require_owner_only(file, self.owner, 0o600)?;
         Ok((bytes, stamp))
+    }
+
+    fn anchor_links(&self, own: &File, anchor: &File) -> io::Result<AnchorLinks> {
+        let links = anchor.metadata()?.nlink();
+        let alias = OsStr::new(PUBLISH);
+        match open_entry(&self.directory, alias) {
+            Ok(_) if links == 2 => {
+                require_entry(&self.directory, alias, anchor)?;
+                Ok(AnchorLinks::PublishAlias)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => match links {
+                1 => Ok(AnchorLinks::Private),
+                2 => {
+                    require_entry(own, OsStr::new(INDEX), anchor)?;
+                    Ok(AnchorLinks::LiveIndex)
+                }
+                _ => Err(unavailable()),
+            },
+            _ => Err(unavailable()),
+        }
+    }
+
+    fn verify_staged(&self, own: &File, expected: &SavedFile) -> io::Result<()> {
+        let anchor = open_entry(&self.directory, OsStr::new(STAGED))?;
+        let links = self.anchor_links(own, &anchor)?;
+        let (bytes, stamp) = match links {
+            AnchorLinks::Private => self.read_file(STAGED, &anchor, INDEX_CAP, IndexStamp::read)?,
+            AnchorLinks::PublishAlias | AnchorLinks::LiveIndex => {
+                self.read_file(STAGED, &anchor, INDEX_CAP, IndexStamp::read_linked_anchor)?
+            }
+        };
+        let stamp_matches = match links {
+            AnchorLinks::Private => stamp == expected.stamp,
+            AnchorLinks::PublishAlias | AnchorLinks::LiveIndex => {
+                stamp.matches_after_anchor_link(&expected.stamp)
+            }
+        };
+        if links != self.anchor_links(own, &anchor)?
+            || !stamp_matches
+            || Sha256::digest(&bytes).as_slice() != expected.digest
+        {
+            return Err(unavailable());
+        }
+        Ok(())
     }
 
     fn verify(&self, name: &str, expected: &SavedFile) -> io::Result<()> {
@@ -271,7 +334,7 @@ fn require_owner_only(file: &File, owner: u32, mode: u32) -> io::Result<Metadata
 fn open_journal(path: &Path, own: &File, protected: &dyn Fn(&Path) -> bool) -> io::Result<Journal> {
     let path = path.join(JOURNAL);
     require_protected_directory(&path, protected)?;
-    for file in [PENDING, ORIGINAL, STAGED] {
+    for file in [PENDING, ORIGINAL, STAGED, PUBLISH] {
         require_protected(&path.join(file), protected)?;
     }
     let directory = open_directory(own, JOURNAL)?;
