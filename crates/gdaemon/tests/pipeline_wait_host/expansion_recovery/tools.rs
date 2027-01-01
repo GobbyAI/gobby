@@ -785,18 +785,13 @@ fn a_task_that_leaves_the_project_before_the_write_gets_no_run() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn stale_sweep_leaves_the_run_untouched_when_its_parent_leaves_the_admitted_project() -> Result<()> {
-    let fixture = fixture();
-    let checkout = tempfile::tempdir()?;
-    seed_checkout(&fixture, checkout.path())?;
-    let id = run(&fixture, "running", 60, false);
-    let before = row(&fixture, id);
-    let tools = Tools::new(&fixture)?;
+/// Starts an expansion of `#1` beside `fixture`'s open transaction and returns once a
+/// statement waits for a lock that transaction holds.
+fn start_behind(
+    fixture: &Fixture,
+    tools: Tools,
+) -> Result<tokio::task::JoinHandle<std::result::Result<Value, ToolError>>> {
     let blocker: i32 = fixture.query("SELECT pg_backend_pid()", &[])[0].get(0);
-
-    fixture.sql("BEGIN; SET LOCAL lock_timeout = '3s'");
-    fixture.query("SELECT id FROM expansion_runs WHERE id = $1 FOR UPDATE", &[&id]);
     let registry = tools.registry;
     let start = fixture.spawn(async move {
         registry
@@ -835,29 +830,82 @@ fn stale_sweep_leaves_the_run_untouched_when_its_parent_leaves_the_admitted_proj
     });
     if !matches!(blocked, Ok(Ok(()))) {
         fixture.sql("ROLLBACK");
-        anyhow::bail!("start never reached the locked stale run: {blocked:?}");
+        anyhow::bail!("start never waited for the held lock: {blocked:?}");
     }
+    Ok(start)
+}
+
+#[test]
+fn stale_sweep_checks_the_parent_again_under_its_lock() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    let id = run(&fixture, "running", 60, false);
+    let before = row(&fixture, id);
+    let tools = Tools::new(&fixture)?;
+
+    // Admission still reads the old project, because the move is not committed yet.
+    fixture.sql("BEGIN");
     fixture.query(
         "UPDATE tasks SET project_id = $1 WHERE id = $2",
         &[&OTHER_PROJECT, &ROOT],
     );
+    let start = start_behind(&fixture, tools)?;
     fixture.sql("COMMIT");
 
-    let answer = fixture.run(start)?;
+    let answer = fixture.run(start)?.expect("the tool answers");
     assert_eq!(
         row(&fixture, id),
         before,
         "stale sweep wrote after the parent left the admitted project"
     );
+    assert_eq!(answer["error"], "Expansion task not found", "{answer}");
     assert_eq!(fixture.query("SELECT id FROM expansion_runs", &[]).len(), 1);
     assert!(
         fixture
             .query("SELECT 1 FROM completion_subscribers", &[])
             .is_empty()
     );
-    if let Ok(answer) = answer {
-        assert!(answer.get("error").is_some(), "start accepted a stale parent");
-    }
+    Ok(())
+}
+
+/// Apply locks the parent before the run, so the sweep must too. The start itself still passes.
+#[test]
+fn stale_sweep_locks_the_parent_before_the_run_and_the_start_is_accepted() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    let id = run(&fixture, "running", 60, false);
+    let tools = Tools::new(&fixture)?;
+
+    fixture.sql("BEGIN");
+    fixture.query(
+        "SELECT id FROM expansion_runs WHERE id = $1 FOR UPDATE",
+        &[&id],
+    );
+    let start = start_behind(&fixture, tools)?;
+    let unlocked = fixture.query(
+        "SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED",
+        &[&ROOT],
+    );
+    fixture.sql("COMMIT");
+
+    let answer = fixture.run(start)?.expect("the tool answers");
+    assert!(
+        unlocked.is_empty(),
+        "the sweep waited for the run without holding its parent"
+    );
+    assert_eq!(answer["reused"], false, "{answer}");
+    assert_ne!(run_id(&answer), id);
+    let swept = fixture.query(
+        "SELECT status, error FROM expansion_runs WHERE id = $1",
+        &[&id],
+    );
+    assert_eq!(swept[0].get::<_, String>(0), "failed");
+    assert_eq!(
+        swept[0].get::<_, String>(1),
+        "Expansion run exceeded stale timeout (30m)"
+    );
     Ok(())
 }
 
