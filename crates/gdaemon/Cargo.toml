@@ -92,6 +92,8 @@ sse-stream = "=0.2.4"
 schemars = "1.2"
 fancy-regex = "0.11"
 flate2 = "1"
+rawzip = "=0.5.3"
+tar = { version = "=0.4.46", default-features = false }
 regex = "1"
 # Private staging directories for the run's Zig package mirror.
 tempfile = "3"
