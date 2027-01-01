@@ -9,14 +9,21 @@ use std::{
     time::Duration,
 };
 
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
 use gobby_core::{
+    admission::{Admission, Caller},
     family::{ConfigEpoch, Extensions},
     mcp::{ToolCaller, ToolContext},
+    postgres_pool::{Pool, PoolSettings},
     route_family::RouteFamily,
 };
 use gobby_memory::{BackupFixtureError, MemoryFamily, backup_to_path};
 use gobby_test_support::database::{RunDatabase, new_run_suffix};
 use serde_json::{Value, json};
+use tower::ServiceExt;
 
 use super::{MEMORY, PROJECT, context, context_at_home, database, execute, get, pool};
 
@@ -989,6 +996,46 @@ async fn restore_rejects_malformed_or_missing_owner_without_writes() {
 }
 
 #[tokio::test]
+async fn restore_refuses_an_unarmed_pool_without_writing() {
+    let db = database(false).await;
+    seed_project(&db).await;
+    let unarmed = Arc::new(
+        Pool::build(
+            db.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-memory-unarmed-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("build unarmed fixture pool"),
+    );
+    let restorer = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&restorer, &context(unarmed))
+        .await
+        .expect("start restore fixture");
+    let observer = family(&db).await;
+    let route = format!("/api/memories/{MEMORY}");
+    assert_eq!(
+        get(&observer, &route).await.0,
+        axum::http::StatusCode::NOT_FOUND
+    );
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let row = incoming(MEMORY, "Must not be restored without a fence");
+    fs::write(&path, format!("{row}\n")).expect("write the restore fixture");
+
+    assert_eq!(
+        restorer.restore_file_fixture(&path).await,
+        Err(BackupFixtureError::Failed)
+    );
+    assert_eq!(
+        get(&observer, &route).await.0,
+        axum::http::StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn restore_rejects_non_exporter_timestamp_forms_atomically() {
     let db = database(false).await;
     seed_project(&db).await;
@@ -1117,8 +1164,40 @@ async fn restore_leap_second_uses_native_timestamp_normalization() {
     assert_eq!(restored["created_at"], "2017-01-01T00:00:00+00:00");
 }
 
+pub(super) async fn upload_restore(family: &MemoryFamily, body: String) -> Value {
+    let family: &dyn RouteFamily<()> = family;
+    let response = family
+        .router()
+        .oneshot(
+            Request::post("/api/memories/backup/restore")
+                .extension(Admission::Admitted(Caller::BreakGlass))
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, usize::MAX).await.unwrap();
+    assert_eq!(
+        parts.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).unwrap()
+}
+
 #[tokio::test]
 async fn restore_reconciles_only_committed_winning_outcomes() {
+    restore_winning_outcomes(false).await;
+}
+
+#[tokio::test]
+async fn restore_upload_reconciles_only_committed_winning_outcomes() {
+    restore_winning_outcomes(true).await;
+}
+
+async fn restore_winning_outcomes(upload: bool) {
     const REACTIVATED: &str = "00000000-0000-4000-8000-000000000013";
     const CREATED: &str = "00000000-0000-4000-8000-000000000014";
     const KEPT: &str = "00000000-0000-4000-8000-000000000015";
@@ -1136,23 +1215,28 @@ async fn restore_reconciles_only_committed_winning_outcomes() {
     )
     .await;
     let (context, _transport) = super::writes::vector_projection_context(&db).await;
-    let family = MemoryFamily::record_fixture();
+    let family = if upload {
+        MemoryFamily::serve_records(true)
+    } else {
+        MemoryFamily::record_fixture()
+    };
     RouteFamily::<()>::start(&family, &context).await.unwrap();
-    let backup = BackupFile::new();
-    let path = backup.path();
     let mut kept = incoming(KEPT, "Stale backup content");
     kept["updated_at"] = json!("2000-01-01T00:00:00Z");
-    fs::write(
-        &path,
-        format!(
-            "{}\n{}\n{}\n{kept}\n",
-            incoming(MEMORY, "Winning update"),
-            incoming(REACTIVATED, "Winning reactivation"),
-            incoming(CREATED, "Winning creation"),
-        ),
-    )
-    .unwrap();
-    assert_eq!(family.restore_file_fixture(&path).await, Ok(3));
+    let rows = format!(
+        "{}\n{}\n{}\n{kept}\n",
+        incoming(MEMORY, "Winning update"),
+        incoming(REACTIVATED, "Winning reactivation"),
+        incoming(CREATED, "Winning creation"),
+    );
+    if upload {
+        assert_eq!(upload_restore(&family, rows).await["restored"], 3);
+    } else {
+        let backup = BackupFile::new();
+        let path = backup.path();
+        fs::write(&path, rows).unwrap();
+        assert_eq!(family.restore_file_fixture(&path).await, Ok(3));
+    }
     for (id, content) in [
         (MEMORY, "Winning update"),
         (REACTIVATED, "Winning reactivation"),

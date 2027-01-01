@@ -16,6 +16,7 @@ mod dream;
 mod graph_counts;
 mod local_backup;
 mod records;
+mod restore;
 
 const GROUP_USAGE: &str = "Usage: gobby memory [OPTIONS] COMMAND [ARGS]...";
 const STATS_USAGE: &str = "Usage: gobby memory stats [OPTIONS]";
@@ -68,6 +69,12 @@ pub(super) async fn run_operator(
 ) -> OperatorOutput {
     if let Some(arguments) = backup::arguments(arguments) {
         return backup::run(arguments, context).await;
+    }
+    if let Some((_, rest)) = arguments
+        .split_first()
+        .filter(|(command, _)| command.as_str() == "restore")
+    {
+        return restore::run(rest, context).await;
     }
     match context.client() {
         Ok(client) => run(arguments, &context.cwd, &client).await,

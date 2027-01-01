@@ -62,6 +62,9 @@ mod memory_dream_verbs;
 #[path = "memory_record_verbs.rs"]
 mod memory_record_verbs;
 
+#[path = "memory_restore_verb.rs"]
+mod memory_restore_verb;
+
 #[path = "observations_verbs.rs"]
 mod observations_verbs;
 

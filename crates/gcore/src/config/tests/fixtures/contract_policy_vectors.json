@@ -3409,6 +3409,14 @@
       "removed": false
     },
     {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "memory_backup.restore_max_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
       "activation": null,
       "export": "skip",
       "identityField": null,

@@ -5331,6 +5331,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 134217728,
+      "description": "Maximum JSONL backup upload size in bytes for native memory restore",
+      "key": "memory_backup.restore_max_bytes",
+      "machineExport": false,
+      "namespace": "memory_backup",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": [
         {
           "candidate": "codex/gpt-6-luna",
