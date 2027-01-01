@@ -5,18 +5,19 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use reqwest::{Method, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::CommandError;
 use super::operator::{
-    escape_terminal_multiline, escape_terminal_text, status_error, OperatorClient, OperatorOutput,
-    OperatorReply,
+    OperatorClient, OperatorOutput, OperatorReply, escape_terminal_multiline, escape_terminal_text,
+    status_error,
 };
 use super::option_suggestion::no_such_option;
-use super::CommandError;
 
 mod dirty_paths;
 mod messages;
+mod mutation;
 mod restore;
 mod summarize;
 
@@ -33,7 +34,11 @@ const GROUP_USAGE: &str = "Usage: gobby sessions [OPTIONS] COMMAND [ARGS]...";
 const LIST_USAGE: &str = "Usage: gobby sessions list [OPTIONS]";
 const SHOW_USAGE: &str = "Usage: gobby sessions show [OPTIONS] SESSION_ID";
 const STATS_USAGE: &str = "Usage: gobby sessions stats [OPTIONS]";
-const GROUP_HELP: &str = "\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve-dirty-paths  Let SESSION_REF write exactly PATHS, dirty with no...\n  list                 List sessions with optional filtering.\n  messages             Show messages for a session.\n  restore              Restore session transcript(s) from gzip archives...\n  show                 Show details for a session.\n  stats                Show session statistics.\n  summarize            Create a transcript-based archival summary for a...\n";
+const DELETE_USAGE: &str = "Usage: gobby sessions delete [OPTIONS] SESSION_ID";
+const TERMINATE_USAGE: &str = "Usage: gobby sessions terminate-terminal [OPTIONS] REFERENCE";
+const DELETE_HELP: &str = "\n\n  Delete a session.\n\nOptions:\n  --yes   Confirm the action without prompting.\n  --help  Show this message and exit.\n";
+const TERMINATE_HELP: &str = "\n\n  Terminate a daemon-tracked terminal by terminal or root-session reference.\n\nOptions:\n  --json  Print the daemon response as JSON.\n  --help  Show this message and exit.\n";
+const GROUP_HELP: &str = "\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve-dirty-paths  Let SESSION_REF write exactly PATHS, dirty with no...\n  delete               Delete a session.\n  list                 List sessions with optional filtering.\n  messages             Show messages for a session.\n  restore              Restore session transcript(s) from gzip archives...\n  show                 Show details for a session.\n  stats                Show session statistics.\n  summarize            Create a transcript-based archival summary for a...\n  terminate-terminal   Terminate a daemon-tracked terminal by terminal or...\n";
 const LIST_HELP: &str = "\n\n  List sessions with optional filtering.\n\nOptions:\n  -p, --project TEXT              Filter by project (name or UUID)\n  -s, --status [active|completed|awaiting_handoff|expired]\n                                  Filter by status\n  --source [claude|grok|codex|droid|agy]\n                                  Filter by source\n  --machine-id TEXT               Filter by client machine id\n  -n, --limit INTEGER RANGE       Max sessions to show  [x>=1]\n  --json                          Output as JSON\n  --help                          Show this message and exit.\n";
 const SHOW_HELP: &str = "\n\n  Show details for a session.\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n";
 const STATS_HELP: &str = "\n\n  Show session statistics.\n\nOptions:\n  -p, --project TEXT  Filter by project (name or UUID)\n  --help              Show this message and exit.\n";
@@ -57,6 +62,10 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
         Command::List(options) => list(options, cwd, client).await,
         Command::Show { reference, json } => show(reference, json, cwd, client).await,
         Command::Stats { project } => stats(project, cwd, client).await,
+        Command::Delete { reference, yes } => mutation::delete(reference, yes, cwd, client).await,
+        Command::Terminate { reference, json } => {
+            mutation::terminate(reference, json, client).await
+        }
     };
     output.unwrap_or_else(OperatorOutput::from_error)
 }
@@ -76,6 +85,8 @@ enum Command<'a> {
     List(ListOptions<'a>),
     Show { reference: &'a str, json: bool },
     Stats { project: Option<&'a str> },
+    Delete { reference: &'a str, yes: bool },
+    Terminate { reference: &'a str, json: bool },
 }
 
 struct ListOptions<'a> {
@@ -113,6 +124,18 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
             STATS_HELP,
             &["--help", "--project"][..],
         ),
+        "delete" => (
+            DELETE_USAGE,
+            "sessions delete",
+            DELETE_HELP,
+            &["--help", "--yes"][..],
+        ),
+        "terminate-terminal" => (
+            TERMINATE_USAGE,
+            "sessions terminate-terminal",
+            TERMINATE_HELP,
+            &["--help", "--json"][..],
+        ),
         "--help" => return Err(stdout(format!("{GROUP_USAGE}{GROUP_HELP}"))),
         other => {
             let message = if other.starts_with('-') && other != "-" {
@@ -137,6 +160,7 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
         json: false,
     };
     let mut positionals = Vec::new();
+    let mut yes = false;
     let (mut show_help, mut order) = (false, Vec::new());
     let mut raw: [Option<&str>; 3] = [None; 3];
     let mut scanning_options = true;
@@ -157,13 +181,17 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
                 show_help = true;
                 continue;
             }
-            // Stats has no --json option, so it falls through to the refusal below.
-            ("--json", None) if verb != "stats" => {
+            ("--json", None) if long_options.contains(&flag) => {
                 options.json = true;
                 continue;
             }
-            ("--help", Some(_)) => return Err(no_value(flag)),
-            ("--json", Some(_)) if verb != "stats" => return Err(no_value(flag)),
+            ("--yes", None) if verb == "delete" => {
+                yes = true;
+                continue;
+            }
+            ("--help" | "--json" | "--yes", Some(_)) if long_options.contains(&flag) => {
+                return Err(no_value(flag));
+            }
             _ => {}
         }
         let accepted = match verb.as_str() {
@@ -250,8 +278,14 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
             reference,
             json: options.json,
         }),
-        ("show", []) => Err(invalid("Missing argument 'SESSION_ID'.")),
-        ("show", [_, extra @ ..]) | ("list" | "stats", extra) => {
+        ("delete", [reference]) => Ok(Command::Delete { reference, yes }),
+        ("terminate-terminal", [reference]) => Ok(Command::Terminate {
+            reference,
+            json: options.json,
+        }),
+        ("show" | "delete", []) => Err(invalid("Missing argument 'SESSION_ID'.")),
+        ("terminate-terminal", []) => Err(invalid("Missing argument 'REFERENCE'.")),
+        ("show" | "delete" | "terminate-terminal", [_, extra @ ..]) | ("list" | "stats", extra) => {
             let label = if extra.len() == 1 {
                 "argument"
             } else {

@@ -426,6 +426,16 @@ pub async fn delete_session_in(
     else {
         return Ok(false);
     };
+    delete_session_row_in(transaction, &row, sink).await
+}
+
+/// Check retained references and delete the just-read session through the storage API.
+pub(crate) async fn delete_session_row_in(
+    transaction: &Transaction<'_>,
+    row: &SessionRow,
+    sink: StatusSink,
+) -> Result<bool, DomainError> {
+    let session_id = row.id;
     let blocking = blocking_references(transaction, session_id)
         .await
         .map_err(DomainError::internal)?;
@@ -439,7 +449,7 @@ pub async fn delete_session_in(
             ),
         ));
     }
-    delete_row_in(transaction, &row, sink)
+    delete_row_in(transaction, row, sink)
         .await
         .map_err(DomainError::internal)
 }

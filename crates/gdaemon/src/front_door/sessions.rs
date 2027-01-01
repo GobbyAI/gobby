@@ -85,6 +85,16 @@ impl SessionsHost for FrontDoorState {
         })
     }
 
+    fn proves_operator_session_delete<'a>(&'a self, parts: &'a Parts) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            parts
+                .extensions
+                .get::<ObservedPeer>()
+                .is_some_and(|ObservedPeer(peer)| peer.ip().to_canonical().is_loopback())
+                && self.proves_operator_variable_write(parts).await
+        })
+    }
+
     /// Admission names an API key before a recovery key, so the caller class cannot answer.
     fn presents_recovery_key(&self, parts: &Parts) -> bool {
         self.credential_home.as_deref().is_some_and(|home| {

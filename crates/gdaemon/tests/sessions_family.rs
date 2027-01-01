@@ -1378,6 +1378,63 @@ async fn seed_variable_caller(client: &tokio_postgres::Client, role: &str) -> an
 }
 
 #[test]
+fn operator_delete_requires_machine_bearer_on_observed_loopback() -> anyhow::Result<()> {
+    for machine_key in [false, true] {
+        with_sessions_hub_options(
+            SessionsHubOptions {
+                machine_key,
+                ..Default::default()
+            },
+            async |door, pool, _, _, _| {
+                let id = uuid::Uuid::parse_str(SESSION)?;
+                let db = pool.get().await?;
+                db.execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                     VALUES ($1, 'delete-fixture', $2::text::uuid, 'codex', $3::text::uuid, 1, 'completed')",
+                    &[&id, &MACHINE, &PROJECT],
+                ).await?;
+                let request = async |peer: &str| -> anyhow::Result<_> {
+                    let request = Request::post("/api/sessions/operator/delete")
+                        .header("host", "localhost")
+                        .header("authorization", API_KEY)
+                        .header("content-type", "application/json")
+                        .header("x-forwarded-for", "127.0.0.1")
+                        .header("x-gobby-project-id", FOREIGN_PROJECT)
+                        .body(Body::from(json!({"reference": id}).to_string()))?;
+                    Ok(answer_from_peer(door, request, peer.parse()?).await)
+                };
+                let denied_peer = if machine_key {
+                    "192.0.2.1:4000"
+                } else {
+                    "127.0.0.1:4000"
+                };
+                let refusal = json!({"detail": "Local operator credential required"});
+                assert_eq!(request(denied_peer).await?, (403, refusal));
+                assert!(
+                    db.query_opt("SELECT id FROM sessions WHERE id = $1", &[&id])
+                        .await?
+                        .is_some()
+                );
+
+                if machine_key {
+                    assert_eq!(
+                        request("127.0.0.1:4000").await?,
+                        (200, json!({"session_id": id}))
+                    );
+                    assert!(
+                        db.query_opt("SELECT id FROM sessions WHERE id = $1", &[&id])
+                            .await?
+                            .is_none()
+                    );
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn variables_set_requires_proven_machine_key_for_operator_write() -> anyhow::Result<()> {
     with_sessions_hub_options(
         SessionsHubOptions {
