@@ -222,6 +222,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "lease" => lease::run(rest, context).await,
         "mcp-proxy" => mcp_proxy::run_operator(rest, context).await,
         "memory" => memory::run_operator(rest, context).await,
+        "merge" => super::merge::run(rest, context).await,
         "nodes" => super::nodes::run(rest, context).await,
         "observations" => observations::run(rest, context).await,
         "pack" => pack::run(rest, context).await,

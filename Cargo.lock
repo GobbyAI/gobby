@@ -3908,6 +3908,7 @@ dependencies = [
  "serde_json",
  "shlex",
  "tempfile",
+ "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
  "uuid",

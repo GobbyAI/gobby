@@ -65,6 +65,9 @@ mod memory_record_verbs;
 #[path = "memory_restore_verb.rs"]
 mod memory_restore_verb;
 
+#[path = "merge_verbs.rs"]
+mod merge_verbs;
+
 #[path = "observations_verbs.rs"]
 mod observations_verbs;
 

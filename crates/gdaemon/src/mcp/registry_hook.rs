@@ -332,6 +332,8 @@ fn production_families_with_broker(
     }
     #[cfg(unix)]
     families.push(merge_family(deps, Arc::clone(&ai_services.resolver)));
+    #[cfg(unix)]
+    deps.services.insert(Arc::clone(&ai_services.resolver));
     deps.services.insert(ai_services);
     let memory = deps
         .services

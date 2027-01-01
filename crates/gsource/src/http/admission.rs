@@ -18,6 +18,11 @@ pub(super) const BRANCH_PREFIX: &str = "/api/source-control/branches/";
 pub(super) const COMMITS_SUFFIX: &str = "/commits";
 pub(super) const DIFF: &str = "/api/source-control/diff";
 pub(super) const CHECKOUT: &str = "/api/source-control/branches/checkout";
+pub(super) const MERGE_PENDING: &str = "/api/source-control/merge/operator/pending";
+pub(super) const MERGE_START: &str = "/api/source-control/merge/operator/start";
+pub(super) const MERGE_RESOLVE: &str = "/api/source-control/merge/operator/resolve";
+pub(super) const MERGE_APPLY: &str = "/api/source-control/merge/operator/apply";
+pub(super) const MERGE_ABORT: &str = "/api/source-control/merge/operator/abort";
 
 const fn claim(method: Method, path: PathMatch) -> RouteClaim {
     RouteClaim {
@@ -30,8 +35,13 @@ const fn claim(method: Method, path: PathMatch) -> RouteClaim {
     }
 }
 
-/// The five rows, each after the shared refusal and authentication.
+/// Exact operator and source-control rows after shared refusal and authentication.
 pub(crate) const CLAIMS: &[RouteClaim] = &[
+    claim(Method::GET, PathMatch::Exact(MERGE_PENDING)),
+    claim(Method::POST, PathMatch::Exact(MERGE_START)),
+    claim(Method::POST, PathMatch::Exact(MERGE_RESOLVE)),
+    claim(Method::POST, PathMatch::Exact(MERGE_APPLY)),
+    claim(Method::POST, PathMatch::Exact(MERGE_ABORT)),
     claim(Method::GET, PathMatch::Exact(STATUS)),
     claim(Method::GET, PathMatch::Exact(BRANCHES)),
     claim(Method::GET, PathMatch::RawPrefix(BRANCH_PREFIX)),
@@ -39,8 +49,20 @@ pub(crate) const CLAIMS: &[RouteClaim] = &[
     claim(Method::POST, PathMatch::Exact(CHECKOUT)),
 ];
 
-/// Whether `method` and raw `path` name one of the five rows.
+pub(super) fn is_merge_operator(method: &Method, path: &str) -> bool {
+    (method == Method::GET && path == MERGE_PENDING)
+        || (method == Method::POST
+            && matches!(
+                path,
+                MERGE_START | MERGE_RESOLVE | MERGE_APPLY | MERGE_ABORT
+            ))
+}
+
+/// Whether `method` and raw `path` name a native source-control row.
 pub(crate) fn is_row(method: &Method, path: &str) -> bool {
+    if is_merge_operator(method, path) {
+        return true;
+    }
     match *method {
         Method::GET => is_read_row(path),
         Method::POST => path == CHECKOUT,
@@ -89,6 +111,12 @@ pub(crate) fn refusal(parts: &Parts) -> Option<Response<Body>> {
             );
         }
     };
+    if is_merge_operator(&parts.method, parts.uri.path()) {
+        return match caller {
+            Caller::ApiKey { .. } | Caller::BreakGlass => None,
+            _ => Some(forbidden()),
+        };
+    }
     match caller {
         Caller::ApiKey { .. } | Caller::BreakGlass | Caller::Browser { .. } => None,
         // The shared selector checks and confined_project narrow the caller's project.

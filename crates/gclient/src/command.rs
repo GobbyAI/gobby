@@ -23,6 +23,7 @@ pub mod install_assets;
 pub mod lease;
 pub mod mcp_proxy;
 pub mod memory;
+mod merge;
 mod nodes;
 mod observations;
 #[cfg(unix)]

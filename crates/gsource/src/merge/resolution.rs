@@ -75,7 +75,7 @@ fn splice(content: &str, blocks: &[&str], answer: &str) -> Option<String> {
     (parts.next().is_none() && valid_content(&output)).then_some(output)
 }
 
-fn valid_content(content: &str) -> bool {
+pub(super) fn valid_content(content: &str) -> bool {
     content.len() as u64 <= FILE_MAX && !content.contains('\0') && !markers(content)
 }
 
@@ -178,6 +178,18 @@ async fn model_resolution(
         }
     }
     None
+}
+
+pub(super) async fn operator_answer(
+    model: &dyn MergeResolver,
+    path: &str,
+    content: &str,
+) -> Option<String> {
+    let (_, resolved) = tokio::time::timeout(MODEL_BUDGET, model_resolution(model, path, content))
+        .await
+        .ok()
+        .flatten()?;
+    valid_content(&resolved).then_some(resolved)
 }
 
 pub(super) async fn suggest_at_start(
