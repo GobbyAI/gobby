@@ -233,6 +233,7 @@ def e2e_pre_daemon_setup(
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     root = _srt_root(e2e_config[0].parent)
     _write_srt_install(root, node=node)
+    e2e_fixtures.name_project_for_seat_spawns(postgres_db)
     mutations = ConfigMutations(postgres_db)
     mutations.patch_internal(
         expected_revision=mutations.repository.current_revision(),
@@ -264,7 +265,7 @@ def home(daemon_instance: DaemonInstance, postgres_db: HubDatabase, tmp_path: Pa
         check=True,
         capture_output=True,
     )
-    write_project_marker(checkout, project_id=PROJECT_ID, name="E2E Test Project")
+    write_project_marker(checkout, project_id=PROJECT_ID, name="e2e-seat-project")
     LocalProjectCheckoutManager(postgres_db).rebind(MACHINE_ID, PROJECT_ID, str(checkout))
     machine = LocalMachineManager(postgres_db).upsert_seen(MACHINE_ID, TEST_USER_ID)
     workspace, _created = WorkspaceManager(postgres_db).create(MACHINE_ID)
