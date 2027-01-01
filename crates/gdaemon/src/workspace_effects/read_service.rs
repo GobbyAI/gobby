@@ -39,7 +39,7 @@ impl<O: SpawnOwners + Send + Sync + 'static> ReadService<O> {
             .ok_or_else(WorkspaceOpError::unavailable)?;
         let workspace = self.store.resolve(&selection, confined).await?;
         if selection.sweep_dead_panes && !confined {
-            let (sweep, _edit) = self.withdraw_pane_map().await;
+            let (sweep, _edit) = self.withdraw_pane_map(false).await;
             if sweep {
                 self.sweep(&lease, workspace).await?;
             }
@@ -54,10 +54,16 @@ impl<O: SpawnOwners + Send + Sync + 'static> ReadService<O> {
     }
 
     /// Withdraw the local pane map while the layout changes. Without that, no sweep may run.
-    async fn withdraw_pane_map(&self) -> (bool, Option<LayoutEdit>) {
+    /// `wait` repeats the attempt for a change that cannot do without it.
+    async fn withdraw_pane_map(&self, wait: bool) -> (bool, Option<LayoutEdit>) {
         #[cfg(unix)]
         if let Some(publisher) = self.broker.pane_refs() {
-            return match publisher.begin_layout_edit().await {
+            let edit = if wait {
+                publisher.wait_for_layout_edit().await
+            } else {
+                publisher.begin_layout_edit().await
+            };
+            return match edit {
                 Ok(edit) => (true, Some(edit)),
                 Err(_) => {
                     tracing::warn!(target: "gobby.workspace", "Skipped workspace sweep because the local pane map could not be withdrawn");
@@ -65,6 +71,8 @@ impl<O: SpawnOwners + Send + Sync + 'static> ReadService<O> {
                 }
             };
         }
+        #[cfg(not(unix))]
+        let _ = wait;
         (true, None)
     }
 
@@ -86,7 +94,17 @@ impl<O: SpawnOwners + Send + Sync + 'static> ReadService<O> {
             .current()
             .ok_or_else(WorkspaceOpError::unavailable)?;
         let entry = self.store.entry(&request).await?;
-        let (sweep, _edit) = self.withdraw_pane_map().await;
+        let moves_panes = matches!(
+            request.name,
+            "tab.move" | "tab.reorder" | "tab.rebalance" | "pane.move" | "pane.swap" | "pane.resize"
+        );
+        let (sweep, _edit) = self.withdraw_pane_map(moves_panes).await;
+        if moves_panes && !sweep {
+            return Err(WorkspaceOpError {
+                code: "busy",
+                reason: "The local pane map is in use; retry".into(),
+            });
+        }
         if let Some(workspace) = entry.filter(|_| sweep) {
             let _fence = self.fence.write().await;
             self.sweep(&lease, workspace).await?;

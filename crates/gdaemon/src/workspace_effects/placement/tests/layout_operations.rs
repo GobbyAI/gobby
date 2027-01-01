@@ -25,6 +25,10 @@ use crate::workspace_effects::composition::WorkspaceRoutes;
 use crate::workspace_effects::owners::CoexistingOwners;
 use crate::workspace_effects::read_service::ReadService;
 
+#[cfg(unix)]
+#[path = "pane_map.rs"]
+mod pane_map;
+
 const SECOND: Uuid = Uuid::from_u128(101);
 const SIDE_TAB: Uuid = Uuid::from_u128(102);
 const LEFT: Uuid = ATTEMPT.pane_id;
@@ -68,6 +72,10 @@ fn live(id: u128) -> Terminal {
 
 impl Desk {
     async fn new() -> Result<Self> {
+        Self::with_broker(|_| BroadcastBroker::default()).await
+    }
+
+    async fn with_broker(broker: impl FnOnce(&Arc<Pool>) -> BroadcastBroker) -> Result<Self> {
         let fixture = Fixture::new().await?;
         let split = json!({"kind": "split", "axis": "horizontal", "ratio": 0.5,
             "children": [leaf(LEFT), leaf(RIGHT)]});
@@ -122,7 +130,7 @@ impl Desk {
         let terminal = Arc::new(TerminalHandle::default());
         let lease = TerminalLease::new(Arc::new(NoHost));
         terminal.bind(lease.clone());
-        let broker = BroadcastBroker::default();
+        let broker = broker(&pool);
         let mut extensions = Extensions::new();
         let mut bound = None;
         WorkspaceRoutes {
