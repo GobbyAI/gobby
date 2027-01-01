@@ -6,12 +6,12 @@ use std::{
 
 use chrono::{SecondsFormat, Utc};
 use gobby_core::{
-    bootstrap::{postgres_database_url_from_bootstrap_file, read_files_home_view_at},
+    bootstrap::{BOOTSTRAP_PATH_ENV, read_files_home_view_at},
     child::CancelSignal,
 };
 use gobby_maintenance::{
     files_archive::{HomeClaim, KEY_FILE_NAMES, maintenance_claim},
-    pack::{ArchiveSummary, Locations, PackArchive, UnpackPlan},
+    pack::{ArchiveSummary, Locations, PackArchive, PackBootstrap, UnpackPlan},
     postgres_backup::{
         DUMP_NAME, HubDatabase, METADATA_NAME, PostgresBackup, RestoreOptions, SUMS_NAME,
     },
@@ -22,12 +22,7 @@ use super::{ArchiveCommand, Options, UnpackOptions};
 use crate::logging::raw_stderr;
 use crate::oneshot::managed_services::cancel_on_signal;
 
-const FILES: [&str; 4] = [
-    "bootstrap.yaml",
-    "machine_id",
-    KEY_FILE_NAMES[0],
-    KEY_FILE_NAMES[1],
-];
+const FILES: [&str; 3] = ["machine_id", KEY_FILE_NAMES[0], KEY_FILE_NAMES[1]];
 const DIRECTORIES: [&str; 6] = [
     "session_transcripts",
     "session_summaries",
@@ -74,8 +69,8 @@ fn perform(action: ArchiveCommand) -> Result<i32, String> {
 }
 
 fn destination_files(home: &Path) -> Result<PathBuf, String> {
-    let view =
-        read_files_home_view_at(&home.join("bootstrap.yaml")).map_err(|error| error.to_string())?;
+    let view = read_files_home_view_at(&gobby_core::bootstrap::runtime_bootstrap_path(home))
+        .map_err(|error| error.to_string())?;
     Ok(view.files_home.unwrap_or_else(|| home.join("files")))
 }
 
@@ -90,26 +85,24 @@ async fn pack(
         format!("gobby-pack-{}.tar.gz", Utc::now().format("%Y%m%d-%H%M%S")).into()
     }));
     let project = cwd.join(".gobby");
+    let selected = std::env::var_os(BOOTSTRAP_PATH_ENV);
+    let capture = |home: &Path| {
+        PackBootstrap::capture(home, selected.as_deref().map(Path::new))
+            .map_err(|error| error.to_string())
+    };
     if options.dry_run {
         if preflight {
             check_pack_output(&output)?;
         }
-        let files_home = destination_files(home)?;
-        let postgres_configured = pack_has_postgres(home)?;
+        let bootstrap = capture(home)?;
         if preflight {
-            if postgres_configured {
+            if let Some(database_url) = bootstrap.database_url() {
                 PostgresBackup::new(home.to_path_buf(), std::env::vars_os().collect())
-                    .target()
+                    .hub_backup_target(database_url.to_owned())
                     .await?;
             }
         } else {
-            pack_preview(
-                home,
-                &files_home,
-                &project,
-                options.no_transcripts,
-                postgres_configured,
-            )?;
+            pack_preview(home, &bootstrap, &project, options.no_transcripts)?;
         }
         return Ok(0);
     }
@@ -118,13 +111,15 @@ async fn pack(
     let claim = maintenance_claim(home).map_err(|error| error.to_string())?;
     let home = claim.gobby_home();
     check_pack_output(&output)?;
-    let files_home = destination_files(home)?;
+    let bootstrap = capture(home)?;
+    let files_home = bootstrap.files_home();
+    let default_files = home.join("files");
     let locations = Locations {
         home,
-        files_home: &files_home,
+        files_home: files_home.unwrap_or(&default_files),
         project_gobby: &project,
     };
-    let postgres_configured = pack_has_postgres(home)?;
+    let postgres_configured = bootstrap.database_url().is_some();
     check_pack_cancel(cancel)?;
     let mut archive =
         PackArchive::create(&locations, &output, &claim).map_err(|error| error.to_string())?;
@@ -134,7 +129,7 @@ async fn pack(
         let postgres = PostgresBackup::new(home.to_path_buf(), std::env::vars_os().collect());
         println!("  Creating PostgreSQL logical backup...");
         archive
-            .append_postgres(&postgres, &HubDatabase, cancel)
+            .append_postgres(&postgres, &bootstrap, &HubDatabase, cancel)
             .await
             .map_err(|error| error.to_string())?;
         items.extend(
@@ -142,6 +137,13 @@ async fn pack(
         );
     } else {
         println!("  {NO_POSTGRES_BACKUP}");
+    }
+    check_pack_cancel(cancel)?;
+    if archive
+        .append_bootstrap(&bootstrap)
+        .map_err(|error| error.to_string())?
+    {
+        items.push("gobby/bootstrap.yaml".into());
     }
     for item in FILES
         .into_iter()
@@ -156,7 +158,7 @@ async fn pack(
         }
     }
     check_pack_cancel(cancel)?;
-    if exists(&files_home)? {
+    if files_home.map(exists).transpose()?.unwrap_or(false) {
         archive
             .append_files_home()
             .map_err(|error| error.to_string())?;
@@ -202,12 +204,6 @@ fn check_pack_cancel(cancel: &CancelSignal) -> Result<(), String> {
         return Err("Pack was interrupted before the archive was published".into());
     }
     Ok(())
-}
-
-fn pack_has_postgres(home: &Path) -> Result<bool, String> {
-    postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"))
-        .map(|url| url.is_some())
-        .map_err(|error| error.to_string())
 }
 
 fn check_pack_output(output: &Path) -> Result<(), String> {
@@ -402,17 +398,21 @@ fn pack_directories(no_transcripts: bool) -> impl Iterator<Item = &'static str> 
 
 fn pack_preview(
     home: &Path,
-    files_home: &Path,
+    bootstrap: &PackBootstrap,
     project: &Path,
     no_transcripts: bool,
-    postgres_configured: bool,
 ) -> Result<(), String> {
     println!("Pack contents (dry run):\n");
     let mut total = 0_u64;
     let mut skipped = Vec::new();
+    if let Some(size) = bootstrap.archived_size() {
+        total = size;
+        println!("  gobby/bootstrap.yaml ({})", human_size(size));
+    }
     for file in FILES {
-        if exists(&home.join(file))? {
-            let size = fs::symlink_metadata(home.join(file))
+        let source = home.join(file);
+        if exists(&source)? {
+            let size = fs::symlink_metadata(source)
                 .map_err(|error| error.to_string())?
                 .len();
             total = total.saturating_add(size);
@@ -429,14 +429,16 @@ fn pack_preview(
             skipped.push(format!("{directory}/"));
         }
     }
-    if exists(files_home)? {
+    if let Some(files_home) = bootstrap.files_home()
+        && exists(files_home)?
+    {
         total = total.saturating_add(show_directory("gobby/files", files_home)?);
     }
     if exists(project)? {
         let resolved = project.canonicalize().map_err(|error| error.to_string())?;
         total = total.saturating_add(show_directory("project-gobby", &resolved)?);
     }
-    if postgres_configured {
+    if bootstrap.database_url().is_some() {
         for file in [DUMP_NAME, METADATA_NAME, SUMS_NAME] {
             println!("  gobby/postgres/{file} (created during pack)");
         }

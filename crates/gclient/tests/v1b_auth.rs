@@ -49,6 +49,7 @@ impl KeyFixture {
         fs::write(home.path().join("bootstrap.yaml"), &bootstrap)?;
         fs::write(home.path().join("machine_id"), MACHINE_ID)?;
         let context = OperatorContext {
+            config_path: None,
             cwd: home.path().to_path_buf(),
             gobby_home: home.path().to_path_buf(),
             bin_dir: home.path().join("bin"),

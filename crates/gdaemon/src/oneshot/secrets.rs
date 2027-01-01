@@ -279,8 +279,10 @@ fn displayed_posture(posture: KekPosture) -> &'static str {
 fn open_pool(home: &Path) -> Result<Pool> {
     let url = match std::env::var("GOBBY_DATABASE_URL") {
         Ok(url) if !url.trim().is_empty() => url,
-        _ => postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"))?
-            .ok_or_else(|| anyhow::anyhow!("database URL unavailable"))?,
+        _ => postgres_database_url_from_bootstrap_file(
+            &gobby_core::bootstrap::runtime_bootstrap_path(home),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("database URL unavailable"))?,
     };
     Ok(Pool::build(
         &url,

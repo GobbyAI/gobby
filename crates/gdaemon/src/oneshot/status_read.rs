@@ -172,7 +172,7 @@ async fn read_hub(home: &Path) -> HubReport {
     let url = match url {
         Some(url) => url,
         None => match gobby_core::bootstrap::postgres_database_url_from_bootstrap_file(
-            &home.join("bootstrap.yaml"),
+            &gobby_core::bootstrap::runtime_bootstrap_path(home),
         ) {
             Ok(Some(url)) => url,
             Ok(None) => return HubReport::failed(Failure::HubUnavailable),

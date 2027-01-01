@@ -102,7 +102,7 @@ pub(super) async fn run(
     operation: Operation<'_>,
     context: &OperatorContext,
 ) -> Result<OperatorOutput> {
-    let path = context.gobby_home.join("bootstrap.yaml");
+    let path = context.bootstrap_path();
     let data = read_regular_bootstrap(&path)?;
     let key =
         Key::from_bootstrap(&data).ok_or_else(|| anyhow!("no API key is enrolled; {ENROLL}"))?;

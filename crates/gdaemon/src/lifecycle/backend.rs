@@ -107,7 +107,12 @@ impl BackendConfig {
             Err(std::env::VarError::NotPresent) => None,
             Err(error) => return Err(error).context("GOBBY_BACKEND_COMMAND must be UTF-8"),
         };
-        Self::from_command_json(home, value.as_deref())
+        let mut config = Self::from_command_json(home, value.as_deref())?;
+        let key = gobby_core::bootstrap::BOOTSTRAP_PATH_ENV;
+        if let Some(path) = std::env::var_os(key) {
+            config.environment.insert(key.into(), path);
+        }
+        Ok(config)
     }
 
     pub fn from_command_json(home: &Path, command: Option<&str>) -> Result<Self> {

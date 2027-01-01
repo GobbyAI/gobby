@@ -15,6 +15,7 @@ fn context(home: &Path, url: &str) -> OperatorContext {
     OperatorContext {
         cwd: home.to_path_buf(),
         gobby_home: home.to_path_buf(),
+        config_path: None,
         bin_dir: home.join("bin"),
         search_path: None,
         cargo_target_dir: None,

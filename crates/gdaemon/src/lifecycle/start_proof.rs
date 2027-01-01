@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use gobby_core::agent_build::validate_build_root;
-use gobby_core::bootstrap::{RunMode, bootstrap_path, read_hub_database_bootstrap_file};
+use gobby_core::bootstrap::{RunMode, read_hub_database_bootstrap_file, runtime_bootstrap_path};
 use gobby_core::installed_set::{self, OUTPUT_LIMIT, exit_code, native_bin_name};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -88,7 +88,7 @@ impl RustStartProof {
         Self {
             home: home.to_owned(),
             bin_dir,
-            bootstrap_path: home.join("bootstrap.yaml"),
+            bootstrap_path: runtime_bootstrap_path(home),
             config: Arc::new(NoConfigService),
             bound: Duration::from_secs(60),
         }
@@ -144,8 +144,10 @@ pub(crate) async fn prove_oneshot(
     candidate_binary: Option<PathBuf>,
     expected_identity: Option<String>,
 ) -> Result<(), String> {
+    let home = gobby_core::gobby_home().ok();
     prove_oneshot_at(
-        bootstrap_path(),
+        home.clone(),
+        home.as_deref().map(runtime_bootstrap_path),
         installed_set::native_bin_dir(),
         checkout,
         candidate_binary,
@@ -155,6 +157,7 @@ pub(crate) async fn prove_oneshot(
 }
 
 async fn prove_oneshot_at(
+    home: Option<PathBuf>,
     bootstrap_path: Option<PathBuf>,
     bin_dir: Option<PathBuf>,
     checkout: Option<PathBuf>,
@@ -164,6 +167,7 @@ async fn prove_oneshot_at(
     let candidate_mode = candidate_binary.is_some();
     let (binary, url) = blocking(move || {
         prepare_oneshot(
+            home.as_deref(),
             bootstrap_path.as_deref(),
             bin_dir.as_deref(),
             checkout.as_deref(),
@@ -199,6 +203,7 @@ async fn run_oneshot_schema(
 }
 
 fn prepare_oneshot(
+    home: Option<&Path>,
     bootstrap_path: Option<&Path>,
     bin_dir: Option<&Path>,
     checkout: Option<&Path>,
@@ -233,9 +238,7 @@ fn prepare_oneshot(
     validate_build_root(config.build_root.as_deref())
         .map_err(|error| format!("agent_build.build_root is invalid: {error}"))?;
     if config.sandbox_enabled {
-        let home = bootstrap_path
-            .parent()
-            .ok_or("the Gobby home is unavailable")?;
+        let home = home.ok_or("the Gobby home is unavailable")?;
         restage_and_verify(home)
             .map_err(|error| format!("Managed SRT sandbox preflight failed: {error}"))?;
     }
@@ -243,7 +246,8 @@ fn prepare_oneshot(
 }
 
 pub(crate) fn prove_local_only(checkout: &Path) -> Result<(), String> {
-    let path = bootstrap_path().ok_or("the bootstrap path is unavailable")?;
+    let home = gobby_core::gobby_home().map_err(|_| "the Gobby home is unavailable")?;
+    let path = runtime_bootstrap_path(&home);
     let bin_dir = installed_set::native_bin_dir();
     prove_local_at(&path, bin_dir.as_deref(), checkout)
 }
@@ -597,6 +601,7 @@ mod tests {
         )?;
         let proof = || {
             prove_oneshot_at(
+                Some(fixture.path().to_owned()),
                 Some(bootstrap.clone()),
                 Some(bin_dir.clone()),
                 None,

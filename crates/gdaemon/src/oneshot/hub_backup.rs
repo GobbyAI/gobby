@@ -133,7 +133,7 @@ fn perform(action: Action) -> Result<String, String> {
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn files_home(home: &Path) -> Result<PathBuf, String> {
-    bootstrap::read_files_home_view_at(&home.join("bootstrap.yaml"))
+    bootstrap::read_files_home_view_at(&bootstrap::runtime_bootstrap_path(home))
         .map_err(|_| "the local files_home could not be read")?
         .files_home
         .ok_or_else(|| "a local files_home is required".into())
@@ -153,10 +153,11 @@ async fn backup(
     cancel: &CancelSignal,
 ) -> Result<String, String> {
     const UNREADABLE: &str = "the hub backup configuration could not be read";
-    let url =
-        bootstrap::postgres_database_url_from_bootstrap_file(&postgres.home.join("bootstrap.yaml"))
-            .map_err(|_| UNREADABLE)?
-            .ok_or(UNREADABLE)?;
+    let url = bootstrap::postgres_database_url_from_bootstrap_file(
+        &bootstrap::runtime_bootstrap_path(&postgres.home),
+    )
+    .map_err(|_| UNREADABLE)?
+    .ok_or(UNREADABLE)?;
     let output = output.unwrap_or_else(|| {
         postgres
             .home

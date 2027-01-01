@@ -42,6 +42,7 @@ pub mod qdrant;
 mod refs;
 pub mod restart;
 pub mod rollback;
+mod root_options;
 pub mod rules;
 pub mod schema;
 mod secrets;

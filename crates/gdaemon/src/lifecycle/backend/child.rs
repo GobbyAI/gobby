@@ -131,6 +131,7 @@ impl BackendChild {
         let secret_fd = secret.as_ref().map(AsRawFd::as_raw_fd);
         let executable = config.command.first().context("backend command is empty")?;
         let mut command = Command::new(executable);
+        let bootstrap_env = gobby_core::bootstrap::BOOTSTRAP_PATH_ENV;
         command
             .args(&config.command[1..])
             .envs(&config.environment)
@@ -143,6 +144,14 @@ impl BackendChild {
             .stdout(Stdio::inherit())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        match config.environment.get(std::ffi::OsStr::new(bootstrap_env)) {
+            Some(path) if worker.is_some() => {
+                command.arg("--config").arg(path);
+            }
+            _ => {
+                command.env_remove(bootstrap_env);
+            }
+        }
         command.process_group(0);
         if let Some(fd) = secret_fd {
             command.env("GOBBY_FRONT_DOOR_SECRET_FD", fd.to_string());

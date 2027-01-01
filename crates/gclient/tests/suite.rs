@@ -182,6 +182,9 @@ mod menu_bar;
 #[path = "operator_dispatch.rs"]
 mod operator_dispatch;
 
+#[path = "operator_root_options.rs"]
+mod operator_root_options;
+
 #[path = "worktrees_verbs.rs"]
 mod worktrees_verbs;
 

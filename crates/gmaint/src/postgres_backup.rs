@@ -143,7 +143,16 @@ impl PostgresBackup {
 
     async fn target_at(&self, home: &Path) -> Result<Target, String> {
         // The error could quote the file, which holds the password.
-        let database_url = postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"))
+        let path = self
+            .environment
+            .get(std::ffi::OsStr::new(
+                gobby_core::bootstrap::BOOTSTRAP_PATH_ENV,
+            ))
+            .map_or_else(
+                || gobby_core::bootstrap::bootstrap_path_in(home),
+                PathBuf::from,
+            );
+        let database_url = postgres_database_url_from_bootstrap_file(&path)
             .map_err(
                 |_| "Unable to resolve PostgreSQL bootstrap DSN: bootstrap.yaml cannot be read",
             )?
@@ -192,6 +201,8 @@ impl PostgresBackup {
             cancel,
             #[cfg(any(target_os = "linux", target_vendor = "apple"))]
             None,
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            None,
         )
         .await
     }
@@ -202,11 +213,23 @@ impl PostgresBackup {
         output: Option<&Path>,
         cancel: &CancelSignal,
         #[cfg(any(target_os = "linux", target_vendor = "apple"))] claim: Option<&HomeClaim>,
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))] captured_database_url: Option<
+            &str,
+        >,
     ) -> Result<Backup, String> {
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         let home = self.checked_home(claim)?;
         #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         let home = self.home.as_path();
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        let target = if let Some(database_url) = captured_database_url {
+            let claim =
+                claim.ok_or("A maintenance claim is required for the captured bootstrap")?;
+            self.explicit_target(claim, database_url).await?
+        } else {
+            self.target_at(home).await?
+        };
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         let target = self.target_at(home).await?;
         let limit = self.dump_limit()?;
         let docker = self.docker()?;

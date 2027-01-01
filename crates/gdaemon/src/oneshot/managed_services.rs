@@ -249,9 +249,11 @@ pub(super) struct OperatorHub<'a> {
 impl OperatorHub<'_> {
     fn database_url(&self) -> Result<String, String> {
         // The error could quote the file, which holds the password.
-        postgres_database_url_from_bootstrap_file(&self.home.join("bootstrap.yaml"))
-            .map_err(|_| "bootstrap.yaml cannot be read")?
-            .ok_or_else(|| "bootstrap.yaml has no database_url".into())
+        postgres_database_url_from_bootstrap_file(&gobby_core::bootstrap::runtime_bootstrap_path(
+            self.home,
+        ))
+        .map_err(|_| "bootstrap.yaml cannot be read")?
+        .ok_or_else(|| "bootstrap.yaml has no database_url".into())
     }
 
     pub(super) fn pool(&self) -> Result<Arc<gobby_core::postgres_pool::Pool>, String> {
@@ -406,7 +408,8 @@ pub(super) fn apply(
             ConnectError::Refused(refusal) => refusal.public_reason().to_owned(),
             ConnectError::Exit(_) => "the hub's migrations failed".to_owned(),
         })?;
-    let view = read_files_home_view_at(&pid_file.with_file_name("bootstrap.yaml"))
+    let home = pid_file.parent().ok_or("the Gobby home is unavailable")?;
+    let view = read_files_home_view_at(&gobby_core::bootstrap::runtime_bootstrap_path(home))
         .map_err(|_| "bootstrap.yaml cannot be read")?;
     // The daemon's start repeats this step and logs its notices.
     ensure_personal_project(&mut client, &view, &mut Vec::new())

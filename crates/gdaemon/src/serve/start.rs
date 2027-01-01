@@ -41,7 +41,7 @@ use crate::startup::{
 use crate::websocket::{broker::BroadcastBrokerPublisher, transport::NativeWs};
 use anyhow::{Context, Result};
 use gobby_core::{
-    bootstrap::{RouteBackend, RunMode, backend_ports, bootstrap_path},
+    bootstrap::{RouteBackend, RunMode, backend_ports, runtime_bootstrap_path},
     recovery_step::{RecoveryProgress, RecoveryRegistry},
 };
 use gobby_runtime::{active_credentials::ActiveCredentials, secrets::SecretStore};
@@ -155,11 +155,12 @@ where
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use rand::RngCore;
     crate::startup::progress::shared();
-    let path = bootstrap_path().context("cannot resolve the Gobby home directory")?;
-    // A relative home becomes absolute once, here, so the signing key, admission and the sandbox
-    // policy name one directory. Symlinks and `..` stay: the key's creator refuses a `..`.
-    let path = std::path::absolute(path).context("cannot make the Gobby home absolute")?;
-    let home = path.parent().context("bootstrap has no parent directory")?;
+    let home = gobby_core::gobby_home().context("cannot resolve the Gobby home directory")?;
+    // The signing key, admission and sandbox policy use the same absolute state directory.
+    let home = std::path::absolute(home).context("cannot make the Gobby home absolute")?;
+    let home = home.as_path();
+    let path = std::path::absolute(runtime_bootstrap_path(home))
+        .context("cannot make the bootstrap path absolute")?;
     let pid_file = home.join("gobby.pid");
     let adopted = adopt_inherited_claim(&pid_file, inherited)?;
     let bootstrap = load_enabled_bootstrap(&path)?;
@@ -218,7 +219,6 @@ where
         .context("failed to start the tokio runtime")?;
     let mut stop_control = None;
     let result = runtime.block_on(async {
-        let home = path.parent().context("bootstrap has no parent directory")?;
         let Some((secret, auth, (backend_http, _), pool, terminals, machine_id, task_tools)) =
             native
         else {

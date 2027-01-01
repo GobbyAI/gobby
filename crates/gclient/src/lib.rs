@@ -16,6 +16,8 @@ pub mod frame_source;
 pub mod input;
 pub mod key_input;
 pub mod logging;
+#[doc(hidden)]
+pub mod mcp_server;
 pub mod prefs;
 pub mod startup;
 pub mod teardown;

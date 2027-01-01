@@ -5,7 +5,7 @@ use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
 
-use gobby_core::bootstrap::DatastoreMode;
+use gobby_core::bootstrap::{DatastoreMode, runtime_bootstrap_path};
 use gobby_core::durable_file::FileLock;
 use gobby_core::files_home::held_folder::HeldFolder;
 use gobby_core::local_api_key::publish_bootstrap_expecting;
@@ -25,8 +25,10 @@ impl Services {
     /// Checks the managed-install prerequisites before the client deploys any assets.
     pub async fn install_preflight(&self) -> Result<(), String> {
         self.check_install_docker().await?;
-        let home = HeldFolder::hold(&self.home).map_err(|error| error.to_string())?;
-        read_bootstrap(&home).map(|_| ())
+        let path = runtime_bootstrap_path(&self.home);
+        let (directory, name) = bootstrap_location(&path)?;
+        let directory = HeldFolder::hold(directory).map_err(|error| error.to_string())?;
+        read_bootstrap(&directory, name).map(|_| ())
     }
 
     /// Installs one service and returns its lock for any final configuration publication.
@@ -56,12 +58,18 @@ impl Services {
         let docker = Docker::find(&self.environment)
             .ok_or("Docker executable is unavailable; install Docker and retry")?;
 
-        let bootstrap_path = self.home.join("bootstrap.yaml");
+        let bootstrap_path = runtime_bootstrap_path(&self.home);
+        let (bootstrap_parent, bootstrap_name) = bootstrap_location(&bootstrap_path)?;
+        let selected_parent = (bootstrap_parent != self.home)
+            .then(|| HeldFolder::hold(bootstrap_parent))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let bootstrap_dir = selected_parent.as_ref().unwrap_or(&home);
         let (runtime, postgres_url) = match target {
             InstallTarget::Postgres => {
                 let bootstrap_lock =
                     bootstrap_file::lock(&bootstrap_path, self.limits.lock, cancel).await?;
-                let (document, bootstrap) = read_bootstrap(&home)?;
+                let (document, bootstrap) = read_bootstrap(bootstrap_dir, bootstrap_name)?;
                 let runtime =
                     environment::postgres_runtime(&bootstrap, &bootstrap_path, &self.assets)?;
                 if cancel.is_cancelled() {
@@ -71,7 +79,7 @@ impl Services {
                 (runtime, bootstrap.database_url)
             }
             InstallTarget::Qdrant { port } => {
-                let (_, bootstrap) = read_bootstrap(&home)?;
+                let (_, bootstrap) = read_bootstrap(bootstrap_dir, bootstrap_name)?;
                 let runtime = environment::resolve_qdrant_install(
                     &bootstrap,
                     &bootstrap_path,
@@ -112,8 +120,17 @@ impl Services {
     }
 }
 
-fn read_bootstrap(home: &HeldFolder) -> Result<(Mapping, environment::Bootstrap), String> {
-    let mut file = home.open(OsStr::new("bootstrap.yaml"))
+fn bootstrap_location(path: &Path) -> Result<(&Path, &OsStr), String> {
+    path.parent()
+        .zip(path.file_name())
+        .ok_or_else(|| "invalid bootstrap path".into())
+}
+
+fn read_bootstrap(
+    directory: &HeldFolder,
+    name: &OsStr,
+) -> Result<(Mapping, environment::Bootstrap), String> {
+    let mut file = directory.open(name)
         .map_err(|_| "Local bootstrap must name an existing files_home. Run `gobby install --files-home <absolute-dir>`.")?;
     let metadata = file
         .metadata()

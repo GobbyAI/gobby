@@ -25,6 +25,7 @@ fn context(cwd: &Path) -> OperatorContext {
     OperatorContext {
         cwd: cwd.to_owned(),
         gobby_home: cwd.join("home"),
+        config_path: None,
         bin_dir: cwd.join("bin"),
         search_path: None,
         session: None,

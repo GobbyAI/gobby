@@ -6216,6 +6216,11 @@ completion message applies to the provider hook component.
 #### Debt not to port
 
 <!-- gport:kept debt:S3-NAME -->
+
+- **Root `--config` selects one bootstrap for every native operator verb (#27701, Q55).** Josh approved this on 2026-12-31 via Telegram ("55. Yes", relayed by gobby#23332 in `fb62d8e4`). Python start, cutover, restart preflight, and install can read the default bootstrap for part of the command. Python workspaces, panes, and nodes resolve their daemon and credential without the selected path. Python can also substitute a sibling `bootstrap.yaml` for an explicitly named file (`src/gobby/config/bootstrap.py:142–155`, `src/gobby/utils/daemon_url.py:144–153`). Rust uses the named path literally for runtime configuration, including when a sibling exists. Endpoint environment overrides retain precedence. Account-based operator admission, daemon state, installed binaries, and the standalone `gclient` viewer keep their existing home resolution.
+- **Installed services with a different bootstrap (#27701, Q57).** Josh approved direct launch on 2026-12-31 via Telegram ("57. Yes", relayed by gobby#23332 in `27336594`). Python submits the installed service and probes the port from its command configuration (`src/gobby/cli/daemon_start.py:464–490`). Rust starts directly from the selected file when it differs from the installed unit. Restart first shuts down a service-run incumbent and waits for the service manager to settle. The installed unit keeps its own file for the next OS launch. An explicit `gobby --config PATH service install` records PATH in the rendered unit.
+- **Pack carries the selected bootstrap (#27701, Q55).** Python's fixed list takes the bootstrap from Gobby home (`src/gobby/cli/pack.py:66–71`). Rust archives the selected file as `gobby/bootstrap.yaml` alongside the selected hub's data. Unpack restores to the established archive destination.
+
 <!-- gport:end debt:S3-NAME -->
 
 ### CP-PREDELETE-REVIEW: Checkpoint review: retiring Python from the live daemon

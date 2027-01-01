@@ -12,7 +12,7 @@ use gobby_core::files_home::FilesHomeError;
 use crate::files_archive::{FilesArchiveError, HomeClaim, OperatorPath, SpecialKind};
 
 pub use unpack::UnpackPlan;
-pub use write::PackArchive;
+pub use write::{PackArchive, PackBootstrap};
 
 /// Roots used by the operator's portable archive.
 pub struct Locations<'a> {

@@ -30,6 +30,7 @@ fn context(home: &Path, url: &str) -> OperatorContext {
     std::fs::write(home.join("bootstrap.yaml"), "api_key: fixture-token\n")
         .expect("fake bootstrap token");
     OperatorContext {
+        config_path: None,
         cwd: home.to_path_buf(),
         gobby_home: home.to_path_buf(),
         bin_dir: home.join("bin"),
