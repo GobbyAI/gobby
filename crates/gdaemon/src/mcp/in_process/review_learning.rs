@@ -69,7 +69,6 @@ impl ReviewLearningFamily {
                 })
             },
         )
-        .brief(descriptor.brief)
     }
 }
 

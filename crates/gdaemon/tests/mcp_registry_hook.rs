@@ -578,7 +578,7 @@ fn the_production_hook_registers_review_learning_on_proxy_with_only_the_six_tool
         .collect();
     assert_eq!(listed, review_learning_tools(), "exactly the six, in order");
 
-    // Each tool carries its native descriptor and Python's read-only flag.
+    // Each tool uses its native descriptor and generates its brief from the schema.
     let read_only = [
         "recall_review_lessons_for_files",
         "recall_review_lessons_by_class",
@@ -597,7 +597,7 @@ fn the_production_hook_registers_review_learning_on_proxy_with_only_the_six_tool
             .tool(REVIEW_LEARNING, name)
             .expect("registered review-learning tool");
         assert_eq!(tool.description(), descriptor.description, "{name}");
-        assert_eq!(tool.brief(), Some(descriptor.brief), "{name}");
+        assert_eq!(tool.brief(), None, "{name}");
         assert_eq!(tool.input_schema(), &descriptor.input_schema, "{name}");
         assert_eq!(tool.read_only(), read_only.contains(&name), "{name}");
     }
