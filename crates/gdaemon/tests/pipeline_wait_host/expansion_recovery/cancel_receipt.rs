@@ -21,6 +21,7 @@ async fn relay(
     mut client: TcpStream,
     mut server: TcpStream,
     lost: Arc<AtomicBool>,
+    after_commit: Option<(Arc<Pool>, Uuid)>,
 ) -> io::Result<()> {
     // Packets before the startup have a length but no type byte. The pool asks for TLS first;
     // the relay declines it, because it must read the messages.
@@ -69,6 +70,9 @@ async fn relay(
                         && !lost.load(Ordering::Acquire)
                     {
                         confirm_commit(&mut server).await?;
+                        if let Some((pool, id)) = after_commit {
+                            write_checkpoint(&pool, id).await?;
+                        }
                         lost.store(true, Ordering::Release);
                         return Ok(());
                     }
@@ -106,8 +110,40 @@ async fn confirm_commit(server: &mut TcpStream) -> io::Result<()> {
     }
 }
 
+/// Another writer's change to the cancelled row. It leaves the status and the end time alone.
+async fn write_checkpoint(pool: &Pool, id: Uuid) -> io::Result<()> {
+    let changed = pool
+        .fenced_transaction(None, async |tx| {
+            tx.execute(
+                "UPDATE expansion_runs
+                 SET checkpoints_json = COALESCE(checkpoints_json, '{}'::jsonb)
+                         || jsonb_build_object('fixture', true),
+                     updated_at = NOW()
+                 WHERE id = $1 AND status = 'cancelled'",
+                &[&id],
+            )
+            .await
+        })
+        .await
+        .map_err(io::Error::other)?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(io::Error::other("expected a committed cancellation"))
+    }
+}
+
 #[test]
 fn cancel_with_a_lost_commit_reply_delivers_to_both_lanes_once() -> Result<()> {
+    lose_the_commit_reply(false)
+}
+
+#[test]
+fn cancel_with_a_lost_commit_reply_delivers_after_a_later_checkpoint_write() -> Result<()> {
+    lose_the_commit_reply(true)
+}
+
+fn lose_the_commit_reply(checkpoint_write: bool) -> Result<()> {
     let fixture = fixture();
     let id = run(&fixture, "running", 0, false);
     fixture.query(
@@ -118,7 +154,10 @@ fn cancel_with_a_lost_commit_reply_delivers_to_both_lanes_once() -> Result<()> {
     let config: tokio_postgres::Config = url.parse()?;
     let port = *config.get_ports().first().context("isolated hub port")?;
     let lost = Arc::new(AtomicBool::new(false));
-    fixture.run(async {
+    let after_commit = checkpoint_write.then(|| (pool(&fixture), id));
+    let waiter = Arc::new(CompletionWaiter::default());
+    let pending = Reads(Ok(DurableCompletion::Pending));
+    let (runtime, relay_task) = fixture.run(async {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let via_relay = url.replacen(
             &format!(":{port}/"),
@@ -134,9 +173,10 @@ fn cancel_with_a_lost_commit_reply_delivers_to_both_lanes_once() -> Result<()> {
                     connection = listener.accept() => {
                         let (client, _) = connection.expect("fixture relay accept");
                         let lost_reply = Arc::clone(&lost_reply);
+                        let after_commit = after_commit.clone();
                         connections.spawn(async move {
                             let server = TcpStream::connect(("127.0.0.1", port)).await?;
-                            relay(client, server, lost_reply).await
+                            relay(client, server, lost_reply, after_commit).await
                         });
                     }
                     Some(result) = connections.join_next() => {
@@ -156,9 +196,7 @@ fn cancel_with_a_lost_commit_reply_delivers_to_both_lanes_once() -> Result<()> {
             )?
             .with_fence(WriteFence::new(TOKEN, 1)),
         );
-        let waiter = Arc::new(CompletionWaiter::default());
         let (runtime, _) = runtime(&pool, &waiter);
-        let pending = Reads(Ok(DurableCompletion::Pending));
         let mut waiting = std::pin::pin!(waiter.wait(id, Some(Duration::from_secs(5)), &pending));
         assert_pending(waiting.as_mut());
         let cancelled = runtime.cancel(id).await;
@@ -173,14 +211,16 @@ fn cancel_with_a_lost_commit_reply_delivers_to_both_lanes_once() -> Result<()> {
         assert_eq!(live["status"], "cancelled");
         let reads = CompletionReads::native(pool);
         assert_eq!(reads.read(id).await, Ok(DurableCompletion::Settled(live)));
-        assert_eq!(notices_for(&fixture, FIRST, id), 1);
+        Ok::<_, anyhow::Error>((runtime, relay_task))
+    })?;
+    assert_eq!(notices_for(&fixture, FIRST, id), 1);
 
+    fixture.run(async {
         let mut retry_wait =
             std::pin::pin!(waiter.wait(id, Some(Duration::from_secs(5)), &pending));
         assert_pending(retry_wait.as_mut());
         assert_eq!(runtime.cancel(id).await?.status, ExpansionStatus::Cancelled);
         assert_pending(retry_wait.as_mut());
-        assert_eq!(notices_for(&fixture, FIRST, id), 1);
         relay_task.abort();
         assert!(
             relay_task
@@ -189,5 +229,7 @@ fn cancel_with_a_lost_commit_reply_delivers_to_both_lanes_once() -> Result<()> {
                 .is_cancelled()
         );
         Ok::<_, anyhow::Error>(())
-    })
+    })?;
+    assert_eq!(notices_for(&fixture, FIRST, id), 1);
+    Ok(())
 }
