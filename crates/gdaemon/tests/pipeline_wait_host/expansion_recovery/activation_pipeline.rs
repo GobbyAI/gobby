@@ -1,0 +1,246 @@
+use gobby_core::mcp::{LauncherScope, ToolRegistry};
+use gobby_daemon::expansion_runtime::tools::candidate_fragments;
+use gobby_daemon::mcp::cancel::{CallEntry, Registry};
+use gobby_daemon::mcp::intercept::NativeTools;
+use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+use gobby_daemon::pipeline_host::{PipelineToolHost, PipelineWaitHost};
+use gobby_pipelines::executions::ExecutionStatus;
+use gobby_pipelines::executor::{
+    ApprovalManager, BoxFuture, CommandRunner, ExecOutcome, ExecRequest, ExecuteRequest, Executor,
+};
+use gobby_pipelines::{model, render::StepRenderer};
+use gobby_tasks::mcp::{OPS_SERVER, compose, expansion_candidate_fragments};
+use gobby_templates::decode_definition_yaml;
+use gobby_workflows::templates::Templates;
+
+use super::*;
+use super::super::tools::Allowing;
+use crate::pipeline_tool_host::{CountingPolicy, Launchers, NoSessions, NoUpstream, api_key_launcher};
+
+struct Model {
+    release: Arc<Notify>,
+    reply: String,
+}
+
+impl AiHost for Model {
+    fn send(&self, _: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        Box::pin(async move {
+            self.release.notified().await;
+            Ok(HostResponse {
+                status: axum::http::StatusCode::OK,
+                headers: Default::default(),
+                body: json!({"choices": [{"message": {"content": self.reply}}]})
+                    .to_string()
+                    .into(),
+            })
+        })
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        panic!("the synthetic endpoint must use the HTTP transport")
+    }
+
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+struct NoCommands;
+
+impl CommandRunner for NoCommands {
+    fn run(&self, _: ExecRequest) -> BoxFuture<'_, ExecOutcome> {
+        panic!("the model expansion pipeline fixture must never execute a command")
+    }
+}
+
+struct WaitForDelivery(Arc<Notify>);
+
+impl CompletionRead for WaitForDelivery {
+    fn read(&self, _: Uuid) -> BoxFut<'_, Result<DurableCompletion, CompletionUnread>> {
+        Box::pin(async move {
+            // CompletionWaiter registers before this read. Keep the read pending so the
+            // first wait proves delivery, even when the durable row is already visible.
+            self.0.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+
+struct CaptureWait {
+    host: PipelineWaitHost,
+    result: Arc<Mutex<Option<Value>>>,
+}
+
+impl WaitHost for CaptureWait {
+    fn wait(&self, request: WaitRequest) -> BoxFuture<'_, Result<Value, WaitFailure>> {
+        Box::pin(async move {
+            let value = self.host.wait(request).await?;
+            *self.result.lock().expect("live completion") = Some(value.clone());
+            Ok(value)
+        })
+    }
+}
+
+#[test]
+fn model_pipeline_applies_and_delivers_the_committed_result() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    init_sources(checkout.path())?;
+    fixture.query(
+        "INSERT INTO prompts (id, name, content, scope, project_id)
+         VALUES (gen_random_uuid(), 'fixture/model-user', $1, 'project', $3),
+                (gen_random_uuid(), 'fixture/model-system', $2, 'project', $3)",
+        &[&"{{ title | untrusted }}", &"Synthetic model fixture", &PROJECT],
+    );
+    let active_values = json!({
+        "ai.generation.endpoints.activation-fixture.api_base": "http://127.0.0.1:9/v1",
+        "ai.generation.endpoints.activation-fixture.model": "fixture-model",
+        "ai.generation.endpoints.activation-fixture.protocol": "openai-compatible",
+        "gobby-tasks.expansion.prompt_path": "fixture/model-user",
+        "gobby-tasks.expansion.system_prompt_path": "fixture/model-system",
+        "gobby-tasks.expansion.candidates": ["endpoint:activation-fixture/fixture-model"],
+    });
+    let document = serde_json::from_value(json!({
+        "active_values": active_values,
+        "active_bindings": {},
+        "desired_values": {},
+        "desired_bindings": {},
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+    }))?;
+    let snapshot = AiConfigSnapshot::from_active(
+        ActiveState {
+            revision: 1,
+            document,
+        },
+        "activation-fixture",
+    )
+    .expect("valid fixture model configuration");
+    let (_snapshot_tx, snapshot_rx) = watch::channel(Some(Arc::new(snapshot)));
+    let release = Arc::new(Notify::new());
+    let provider = Arc::new(Model {
+        release: Arc::clone(&release),
+        reply: json!({
+            "phases": [{
+                "id": "phase-1", "title": "Foundation", "task_ids": ["task-1"],
+                "test_intent": {"behaviors": ["Reads widget configuration"]}
+            }],
+            "tasks": [{
+                "id": "task-1", "phase_id": "phase-1", "title": "Read widget configuration",
+                "description": "Read the configuration for the synthetic widget.",
+                "category": "code", "priority": 2, "task_type": "task",
+                "validation": "A fixture configuration is read.",
+                "affected_files": ["src/widget.rs"]
+            }],
+            "dependencies": [], "execution_groups": []
+        })
+        .to_string(),
+    });
+    let generation =
+        TextGenerationService::new(AiState::new(snapshot_rx, Arc::new(NoProvider), provider));
+    let family = FamilyContext::unconfigured();
+    let config = family.config_publisher();
+    fixture.run(config.reload(|| async {
+        Ok::<_, anyhow::Error>(ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(active_values.as_object().context("active values")?.clone()),
+        })
+    }))?;
+    let pool = pool(&fixture);
+    let waiter = Arc::new(CompletionWaiter::default());
+    let runtime = ExpansionRuntime::new(
+        Arc::clone(&pool),
+        ExpansionCompiler::new(Arc::clone(&pool), Arc::new(generation), config, MACHINE),
+        Arc::clone(&waiter),
+        Arc::new(Mailbox::new(
+            Arc::clone(&pool),
+            Arc::new(DeclineWake::default()),
+        )),
+    );
+    let definition = decode_definition_yaml(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../src/gobby/install/shared/workflows/pipelines/expand-task.yaml",
+    )))
+    .map_err(anyhow::Error::msg)?;
+    let definition = model::normalize(definition)?;
+    let native = definition["steps"]
+        .as_array()
+        .context("pipeline steps")?
+        .iter()
+        .filter_map(|step| {
+            let mcp = &step["mcp"];
+            let tool = mcp["tool"].as_str()?;
+            (mcp["server"] == OPS_SERVER).then(|| (ToolKey::new(OPS_SERVER, tool), Backend::Native))
+        });
+    let mut fragments = candidate_fragments(Arc::clone(&pool), runtime, Arc::new(Allowing), MACHINE);
+    fragments.extend(expansion_candidate_fragments(
+        Arc::clone(&pool),
+        Arc::new(Allowing),
+        family.subscribe_config(),
+    ));
+    let entry = Arc::new(CallEntry::new(
+        Arc::new(
+            NativeTools::new(
+                ToolRegistry::new(compose(fragments))?,
+                BackendTable::new(native, Some(Arc::new(CountingPolicy(Arc::default()))))?,
+                Arc::new(NoSessions),
+            )
+            .with_machine(Some(MACHINE.to_string())),
+        ),
+        Arc::new(Registry::new()),
+        Arc::new(NoUpstream),
+    ));
+    let result = Arc::new(Mutex::new(None));
+    let executor = Executor::new(
+        fixture.store(),
+        StepRenderer::new(Some(Arc::new(Templates::new()))).with_env(Vec::new()),
+        Arc::new(ApprovalManager::new(fixture.store())),
+        Arc::new(NoCommands),
+        FIRST,
+    )
+    .with_tool_host(Arc::new(PipelineToolHost::new(
+        entry,
+        Arc::clone(&pool),
+        Arc::new(Launchers::new(Some(api_key_launcher()))),
+    )))
+    .with_wait_host(Arc::new(CaptureWait {
+        host: host(&waiter, WaitForDelivery(release)),
+        result: Arc::clone(&result),
+    }));
+    let inputs = object(json!({
+        "task_id": "#1", "provider": "endpoint:activation-fixture", "wait_timeout": 10
+    }));
+    let mut request = ExecuteRequest::new(definition, inputs, PROJECT, LauncherScope::unbound());
+    request.session_id = Some(FIRST);
+    let execution = fixture.run(executor.execute(request))?;
+    assert_eq!(
+        execution.status,
+        ExecutionStatus::Completed,
+        "{execution:?}"
+    );
+    let outputs = execution.outputs_json.context("pipeline outputs")?;
+    assert_eq!(outputs["status"], "completed", "{outputs}");
+    assert_eq!(outputs["validation"]["applied"]["valid"], true, "{outputs}");
+    let run = Uuid::parse_str(outputs["run_id"].as_str().context("pipeline run ID")?)?;
+    let live = result
+        .lock()
+        .expect("live completion")
+        .take()
+        .context("pipeline live result")?;
+    assert_eq!(
+        fixture.run(CompletionReads::native(pool).read(run)),
+        Ok(DurableCompletion::Settled(live))
+    );
+    let children = fixture.query("SELECT id, title FROM tasks WHERE parent_task_id = $1", &[&ROOT]);
+    assert_eq!(children.len(), 1);
+    let id: Uuid = children[0].get(0);
+    assert_eq!(outputs["created_task_ids"], json!([id]));
+    assert_eq!(children[0].get::<_, String>(1), "Read widget configuration");
+    Ok(())
+}

@@ -47,7 +47,7 @@ const NO_SESSION: &str = "No session context available. Ensure session_id is set
 const LIMIT: Duration = Duration::from_secs(10);
 
 /// Lets every close pass.
-struct Allowing;
+pub(super) struct Allowing;
 
 impl ClosureEvaluator for Allowing {
     fn evaluate<'a>(
