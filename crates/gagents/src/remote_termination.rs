@@ -1,6 +1,6 @@
 //! Attempt-bound admission for remote termination through the shared run lifecycle.
 
-#[cfg(test)]
+#[cfg(unix)]
 pub mod loop_checkpoint;
 
 use std::time::SystemTime;

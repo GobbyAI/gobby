@@ -111,6 +111,80 @@ fn install_endings(rig: &mut Rig) -> Arc<Endings> {
     endings
 }
 
+#[test]
+fn the_third_loop_prompt_dismissal_ends_a_run_without_a_task() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let mut rig = Rig::new(&fixture, LOOP).await?;
+        let endings = install_endings(&mut rig);
+        fixture
+            .sql(&format!(
+                "UPDATE agent_runs SET task_id = NULL,
+                 resume_metadata_json = resume_metadata_json || '{{\"loop_dismissal_count\": 2}}'
+                 WHERE id = '{RUN}'"
+            ))
+            .await?;
+        let entry = crate::periodic::natives::registered()
+            .find(|entry| entry.group == "agent-monitor" && entry.step == "loop-prompts")
+            .expect("missing native loop-prompt entry");
+
+        assert_eq!(rig.pass(&fixture, entry.construct).await?, Some(1));
+
+        let failed = ending_state(&fixture, RUN).await?;
+        assert_eq!(failed["status"], "error");
+        let error = failed["error"].as_str().expect("failure payload");
+        assert_eq!(
+            error.lines().next(),
+            Some("doom loop: dismissed loop prompt 3+ times")
+        );
+        assert!(error.ends_with("[full capture in agent_runs.result]"));
+        assert_eq!(*endings.stops.lock().unwrap(), [uuid(PANE)]);
+        assert!(endings.checkpoints.lock().unwrap().is_empty());
+        assert_eq!(held(&fixture, OTHER_RUN).await?["status"], "running");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_failed_loop_checkpoint_is_attempted_before_the_run_stops() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let mut rig = Rig::new(&fixture, LOOP).await?;
+        let endings = install_endings(&mut rig);
+        endings.fail_checkpoint.store(true, Ordering::Relaxed);
+        let checkout = tempfile::tempdir()?;
+        let path = checkout.path().canonicalize()?;
+        let path_text = path.to_str().expect("UTF-8 fixture checkout");
+        let worktree = Uuid::new_v4();
+        let client = fixture.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO worktrees (id, project_id, machine_id, task_id, agent_session_id, worktree_path)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[&worktree, &uuid(PROJECT), &uuid(HUB), &uuid(TASK), &uuid(SESSION), &path_text],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE agent_runs SET task_id = $2, worktree_id = $3,
+                 resume_metadata_json = resume_metadata_json || '{\"loop_dismissal_count\": 2}'
+                 WHERE id = $1",
+                &[&uuid(RUN), &uuid(TASK), &worktree],
+            )
+            .await?;
+        drop(client);
+        let entry = crate::periodic::natives::registered()
+            .find(|entry| entry.group == "agent-monitor" && entry.step == "loop-prompts")
+            .expect("missing native loop-prompt entry");
+
+        assert_eq!(rig.pass(&fixture, entry.construct).await?, Some(1));
+
+        assert_eq!(*endings.checkpoints.lock().unwrap(), [(uuid(RUN), path)]);
+        assert_eq!(*endings.checkpoint_counts_at_stop.lock().unwrap(), [1]);
+        assert_eq!(*endings.stops.lock().unwrap(), [uuid(PANE)]);
+        assert_eq!(ending_state(&fixture, RUN).await?["status"], "error");
+        Ok(())
+    })
+}
+
 /// A7/A9: xhigh receives five idle timeouts; a delivered taskless run succeeds.
 #[test]
 fn an_expired_draft_grace_ends_each_stuck_run_with_its_own_result() -> anyhow::Result<()> {

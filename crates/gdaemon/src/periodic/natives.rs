@@ -386,11 +386,13 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         unhealthy_agents::step,
     )
     .cut(unhealthy_agents::CUT, unhealthy_agents::cut_active),
+    run_endings::DAEMON_STOP_ORPHANS,
     dispatch_mutex_refresh::ENTRY,
     parked_resume::ENTRY,
     run_endings::RECONCILE,
     run_endings::INITIALIZATION_TIMEOUT,
     prompt_steps::TRUST,
+    prompt_steps::LOOP,
     prompt_steps::APPROVAL,
     prompt_steps::QUEUED_CONTINUATION,
     prompt_steps::PERIODIC_ENTER,

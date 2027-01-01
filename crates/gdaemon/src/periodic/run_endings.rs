@@ -1,11 +1,12 @@
-//! The agent monitor's `reconcile-pending-terminations` and `initialization-timeout` steps
-//! (#27256). Dormant until their cut is made active.
+//! The agent monitor's termination retries, initialization timeouts and daemon-stop orphan
+//! reaping (#27256). Dormant until their cut is made active.
 //!
 //! The first carries out the terminations recorded for this machine's runs
 //! (`src/gobby/agents/lifecycle_reconciliation.py`), the second ends the runs whose provider
 //! never initialized (`check_initialization_timeout` in `src/gobby/agents/agent_health.py`).
 //! Neither signals a process: a run that has only a process keeps its intent for the
 //! unhealthy-run sweep, which stops the process and ends the run.
+//! The orphan pass delegates to the daemon's parked-run cleanup.
 //!
 //! A run that fails is logged by its run id and the kind of failure, and the next run goes
 //! on. No log line carries a pid, a reason, an error's text or terminal output.
@@ -71,11 +72,21 @@ pub(super) const INITIALIZATION_TIMEOUT: NativeEntry = NativeEntry::existing(
 )
 .cut(unhealthy_agents::CUT, cut_active);
 
+pub(super) const DAEMON_STOP_ORPHANS: NativeEntry = NativeEntry::existing(
+    agent_monitor::GROUP,
+    "daemon-stop-orphans",
+    Some("agents"),
+    false,
+    daemon_stop_orphans,
+)
+.cut(unhealthy_agents::CUT, cut_active);
+
 /// The log target of the steps' lines.
 const TARGET: &str = "gobby.agents";
 
 /// The most terminations one pass retries, as in Python.
 const CANDIDATE_LIMIT: i64 = 100;
+const ORPHAN_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 const INIT_TIMEOUT_KEY: &str = "terminals.init_timeout_seconds";
 
@@ -101,10 +112,15 @@ pub(crate) fn initialization_timeout(
     step(context, Work::InitializationTimeout)
 }
 
+fn daemon_stop_orphans(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    step(context, Work::DaemonStopOrphans)
+}
+
 #[derive(Clone, Copy)]
 enum Work {
     Reconcile,
     InitializationTimeout,
+    DaemonStopOrphans,
 }
 
 /// Builds a step from the inputs of the unhealthy-run sweep, the lanes' transcript service and
@@ -166,19 +182,33 @@ impl NativeStep for EndingStep {
         let work = self.work;
         // The lease turns the outcome of a pass that lost it into a failed one.
         Box::pin(self.endings.lease.clone().run(async move {
-            let ended = match work {
-                Work::Reconcile => endings.reconcile().await,
-                Work::InitializationTimeout => endings.time_out().await,
+            let (count, failure) = match work {
+                Work::Reconcile => (endings.reconcile().await.ok(), PASS_FAILED),
+                Work::InitializationTimeout => (endings.time_out().await.ok(), PASS_FAILED),
+                Work::DaemonStopOrphans => (
+                    endings
+                        .cleanup
+                        .reap_daemon_stop_orphans(
+                            &endings.host.sessions,
+                            endings.machine_id,
+                            ORPHAN_MAX_AGE,
+                            CANDIDATE_LIMIT,
+                        )
+                        .await
+                        .ok()
+                        .map(|count| count as u64),
+                    "the agent monitor could not read daemon-stop orphans",
+                ),
             };
-            let error = ended.is_err().then(|| {
-                tracing::warn!(target: TARGET, "{PASS_FAILED}");
-                PASS_FAILED.to_owned()
+            let error = count.is_none().then(|| {
+                tracing::warn!(target: TARGET, "{failure}");
+                failure.to_owned()
             });
             NativeOutcome {
                 ok: error.is_none(),
                 error,
                 next_delay: None,
-                count: ended.ok(),
+                count,
             }
         }))
     }
