@@ -30,6 +30,9 @@ fn served_summary_uses_an_isolated_codex_cli_after_refused_candidates() -> anyho
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
+    use gobby_memory::dream::{
+        DreamPlanner, DreamPlannerRequest, DreamPlannerSettings, ServiceDreamPlanner,
+    };
     use gobby_sessions::ports::{SummaryModelFailure, SummaryModelPort, SummaryModelRequest};
 
     const CHILD: &str = "GOBBY_TEST_SUMMARY_CLI_CHILD";
@@ -101,6 +104,29 @@ fn served_summary_uses_an_isolated_codex_cli_after_refused_candidates() -> anyho
                     matches!(&claude, Ok(text) if text == "The isolated Claude fixture wrote this summary."),
                     "Claude did not summarize in a home without hook settings: {claude:?}"
                 );
+                let dream_plan = ServiceDreamPlanner::new(context)
+                    .generate(DreamPlannerRequest {
+                        prompt: "Plan the isolated memory dream.".into(),
+                        schema: json!({
+                            "type": "object",
+                            "required": ["actions"],
+                            "additionalProperties": false,
+                            "properties": {"actions": {"type": "array"}},
+                        }),
+                        profile: "memory.dream",
+                        settings: DreamPlannerSettings {
+                            candidates: vec![json!("codex/fixture-model")],
+                            ..Default::default()
+                        },
+                        max_tokens: Some(128),
+                        deadline: Duration::from_secs(5),
+                    })
+                    .await;
+                assert_eq!(
+                    dream_plan,
+                    Ok(json!({"actions": []})),
+                    "the installed dream planner should use the isolated Codex fixture"
+                );
                 Ok(())
             });
     }
@@ -112,7 +138,23 @@ fn served_summary_uses_an_isolated_codex_cli_after_refused_candidates() -> anyho
     fs::write(
         &codex,
         format!(
-            "#!/bin/sh\n[ \"$GOBBY_HOOKS_DISABLED\" = 1 ] || exit 2\n[ -z \"${{GOBBY_AGENT_API_TOKEN+x}}\" ] || exit 3\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --output-last-message ]; then\n    shift\n    /bin/cat >/dev/null\n    printf '%s' '{MODEL_OUTPUT}' > \"$1\"\n    exit 0\n  fi\n  shift\ndone\nexit 1\n"
+            r#"#!/bin/sh
+[ "$GOBBY_HOOKS_DISABLED" = 1 ] || exit 2
+[ -z "${{GOBBY_AGENT_API_TOKEN+x}}" ] || exit 3
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --output-last-message ]; then
+    shift
+    prompt=$(/bin/cat)
+    case "$prompt" in
+      *'Plan the isolated memory dream.'*) printf '%s' '{{"actions":[]}}' > "$1" ;;
+      *) printf '%s' '{MODEL_OUTPUT}' > "$1" ;;
+    esac
+    exit 0
+  fi
+  shift
+done
+exit 1
+"#
         ),
     )?;
     fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
