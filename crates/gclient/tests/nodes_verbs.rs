@@ -1,6 +1,7 @@
 use super::mock_daemon::MockDaemon;
 use super::sessions_verbs::cli_golden::CliGolden;
 use gobby_client::command::operator_dispatch::{self, OperatorContext};
+use gobby_core::pid_file::{claim_pid_file, PidFileClaim, Role};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -22,6 +23,13 @@ fn context(home: &Path, url: &str) -> OperatorContext {
         session: None,
         daemon_url: Some(url.to_owned()),
     }
+}
+
+/// The client sends nothing until the PID file proves who owns the local listener.
+fn claim_daemon(home: &Path) -> PidFileClaim {
+    claim_pid_file(&home.join("gobby.pid"), Role::Daemon)
+        .expect("claim fixture daemon PID file")
+        .expect("fixture daemon PID file available")
 }
 
 fn golden(name: &str) -> CliGolden {
@@ -54,6 +62,7 @@ async fn nodes_list_matches_the_frozen_json_and_forwards_the_selector() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
     let context = context(home.path(), daemon.url());
+    let _claim = claim_daemon(home.path());
     daemon.enqueue(
         "POST",
         LIST,
@@ -79,6 +88,7 @@ async fn nodes_list_preserves_text_and_empty_roster() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
     let context = context(home.path(), daemon.url());
+    let _claim = claim_daemon(home.path());
     let mut remote = node_row();
     remote["id"] = json!("21000000-0000-4000-8000-000000000003");
     remote["ref"] = json!(6);
@@ -121,6 +131,7 @@ async fn nodes_list_preserves_tool_refusal_even_in_json_mode() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
     let context = context(home.path(), daemon.url());
+    let _claim = claim_daemon(home.path());
     daemon.enqueue(
         "POST",
         LIST,

@@ -130,7 +130,7 @@ pub(super) struct Invocation<'a> {
     pub(super) config: Option<&'a str>,
 }
 
-/// Read the root options of `arguments`, which hold at least one word.
+/// Read the root options of `arguments`.
 ///
 /// # Errors
 ///

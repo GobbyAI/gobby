@@ -191,9 +191,6 @@ pub fn dispatch(arguments: &[String]) -> i32 {
 
 /// Runs one operator command line.
 pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
-    if arguments.is_empty() {
-        return not_ported("without a command");
-    }
     let Invocation {
         verb,
         arguments: rest,

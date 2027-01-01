@@ -252,20 +252,27 @@ fn an_unknown_command_gets_clicks_suggestion() {
 #[test]
 fn a_listed_command_without_a_native_verb_says_so() {
     let gobby = Gobby::new();
-    for (arguments, subject) in [
-        (&["agents", "--help"][..], "agents"),
-        (&["pipelines", "list"], "pipelines"),
-    ] {
-        assert_eq!(
-            gobby.run(arguments),
-            (
-                1,
-                String::new(),
-                format!("Error: gobby {subject} is not ported yet.\n")
-            ),
-            "{arguments:?}"
-        );
+    assert_eq!(
+        gobby.run(&["pipelines", "list"]),
+        (
+            1,
+            String::new(),
+            "Error: gobby pipelines is not ported yet.\n".to_owned()
+        )
+    );
+}
+
+#[test]
+fn root_config_reaches_status_lease_and_agents() {
+    let gobby = Gobby::new();
+    for command in ["status", "lease"] {
+        let (exit, stdout, stderr) = gobby.run(&["--config", "real.yaml", command, "--help"]);
+        assert_eq!((exit, stderr.as_str()), (0, ""), "{command}: {stderr}");
+        assert!(stdout.starts_with(&format!("Usage: gobby {command} ")), "{stdout}");
     }
+    let (exit, stdout, stderr) = gobby.run(&["--config", "real.yaml", "agents"]);
+    assert_eq!((exit, stdout.as_str()), (2, ""), "{stderr}");
+    assert!(stderr.starts_with("Usage: gobby agents "), "{stderr}");
 }
 
 #[cfg(unix)]

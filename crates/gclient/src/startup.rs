@@ -678,10 +678,13 @@ fn arm_session<B: ModeBackend>(
 
 pub fn run() -> anyhow::Result<()> {
     let mut invocation = std::env::args_os();
+    let operator = invocation
+        .next()
+        .is_some_and(|program| crate::command::operator_dispatch::is_operator_program(&program));
+    // Without arguments both names open the workspace.
     if invocation
         .next()
-        .is_some_and(|program| crate::command::operator_dispatch::is_operator_program(&program))
-        || invocation.next().is_some_and(|verb| verb == "wakes")
+        .is_some_and(|word| operator || word == "wakes")
     {
         let arguments: Vec<String> = std::env::args().skip(1).collect();
         std::process::exit(crate::command::operator_dispatch::dispatch(&arguments));
