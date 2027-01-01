@@ -529,7 +529,7 @@ async fn a_pane_that_joined_after_the_check_stops_the_close() -> Result<()> {
         ("workspace.close", "workspace", WORKSPACE),
     ] {
         let joined = Uuid::new_v4();
-        let arguments = Map::from_iter([(field.to_owned(), json!(id))]);
+        let arguments = serde_json::Map::from_iter([(field.to_owned(), json!(id))]);
         let request = WorkspaceOperation { name, arguments };
         let sweeper = &desk.service.sweeper;
         let Ok(closing) = sweeper.closing(&desk.service.store, &request).await else {

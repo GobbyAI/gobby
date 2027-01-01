@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::super::layout::Axis;
 use super::super::model::Error;
-use super::super::occupancy::{SpawnOwners, Uncertain};
+use super::super::occupancy::{Scope, SpawnOwners, Uncertain, read_panes};
 use super::super::ops;
 use super::fixture::Fixture;
 use super::{FIRST, HOME, LOCAL_MACHINE, PROJECT, SECOND, TAB};

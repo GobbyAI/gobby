@@ -3,10 +3,6 @@ pub(crate) mod mcp;
 mod model;
 pub(crate) mod occupancy;
 pub(crate) mod operations;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
-)]
 mod ops;
 pub mod pane_io;
 pub(crate) mod pane_labels;
