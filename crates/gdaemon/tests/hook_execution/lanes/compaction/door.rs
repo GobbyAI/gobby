@@ -17,7 +17,7 @@ use gobby_daemon::front_door::hook_execution::lanes::{
 };
 use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
 use gobby_daemon::front_door::hook_runtime::policy::{
-    PolicySeams, UnboundActivation, UnboundPendingContexts, UnboundRunTermination, rule_pass,
+    PolicySeams, UnboundActivation, UnboundRunTermination, rule_pass,
 };
 use gobby_daemon::hook_handlers::compaction::{
     CompactionAttention, CompactionEffect, CompactionPorts, CompactionSummaries, CompactionTarget,
@@ -290,7 +290,6 @@ pub(in super::super) fn installed_pass(hub: &Hub, config: ConfigEpoch) -> Result
             registrations: Arc::new(NativeToolsSlot::default()),
             helpers: Arc::new(Unused),
             runs: Arc::new(UnboundRunTermination::default()),
-            pending_tool_contexts: Arc::new(UnboundPendingContexts),
             activation: Arc::new(UnboundActivation),
             inline_tools: NativeToolsSlot::default(),
             composer: None,
