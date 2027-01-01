@@ -2283,7 +2283,11 @@ async fn rejected_target_write_keeps_the_successor_mirror_offset() -> Result<()>
     let arguments = json!({"channel": channel.name, "conversation_id": conversation});
     bind_session(&tools, context(), &channel, session).await?;
     let start = rig.config(&channel).await?["telegram_agent_target_starts"][&conversation].clone();
-    assert_eq!(start["offset"], attached.len(), "the attachment's own start");
+    assert_eq!(
+        start["offset"],
+        attached.len(),
+        "the attachment's own start"
+    );
     let detached = tools
         .call(
             "gobby-communications",

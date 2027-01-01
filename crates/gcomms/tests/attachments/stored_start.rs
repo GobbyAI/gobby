@@ -371,10 +371,7 @@ async fn a_missing_start_is_stored_only_for_the_targets_own_session() -> anyhow:
     }
     for enabled in [false, true] {
         let set = "UPDATE comms_channels SET enabled = $2 WHERE id = $1";
-        rig.db
-            .client
-            .execute(set, &[&CHANNEL_ID, &enabled])
-            .await?;
+        rig.db.client.execute(set, &[&CHANNEL_ID, &enabled]).await?;
         assert_eq!(write(CHAT, HOLDER).await.is_ok(), enabled);
         if !enabled {
             assert_eq!(rig.config().await?, before);
