@@ -2,7 +2,7 @@ mod layout;
 pub(crate) mod mcp;
 mod model;
 pub(crate) mod occupancy;
-mod operations;
+pub(crate) mod operations;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")

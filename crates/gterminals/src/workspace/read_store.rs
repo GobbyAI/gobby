@@ -130,7 +130,7 @@ impl WorkspaceReadStore {
                 )))
             })
             .await
-            .map_err(WorkspaceOpError::from)
+            .map_err(|error: Error| error.into())
     }
 
     pub async fn list(&self, node: Option<&str>) -> Result<Value, WorkspaceOpError> {
