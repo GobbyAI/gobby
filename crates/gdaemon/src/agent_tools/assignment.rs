@@ -1,20 +1,22 @@
 use std::sync::Arc;
 
-use gobby_agents::messaging::admission::{MessagingService, SendMessage, Target};
+use gobby_agents::messaging::admission::{MessagingService, SendFailure, SendMessage, Target};
 use gobby_agents::messaging::mailbox::Mailbox;
 use gobby_core::daemon_git::DaemonGit;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::family::Extensions;
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::mcp::{LauncherScope, ToolCaller};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_tasks::{AssignmentNotifier, AssignmentNotifierPort, CheckoutProbePort};
 use serde_json::{Map, Value, json};
+use tokio_postgres::error::{DbError, ErrorPosition};
 use uuid::Uuid;
 
 use super::attachment_facts::MailboxFacts;
 use super::attachment_wakes::WorkerWake;
+use crate::auth_family::status::psycopg_text;
 use crate::task_checkout_probe::GitCheckoutProbe;
 
 /// Put the assignment notifier, and the probe that reads a claimant's earlier edits, in the
@@ -108,7 +110,7 @@ impl AssignmentNotifier for MailboxAssignment {
             ]);
             let response = self
                 .service
-                .send(SendMessage {
+                .send_keeping_failure(SendMessage {
                     caller: ToolCaller::DaemonOwned {
                         launcher: LauncherScope::unbound(),
                     },
@@ -121,13 +123,53 @@ impl AssignmentNotifier for MailboxAssignment {
                     metadata: Some(metadata),
                     project_id: Some(project_id),
                 })
-                .await?;
+                .await
+                .map_err(with_database_text)?;
             if let Some(error) = response.error {
                 return Err(DomainError::new(DomainErrorClass::Validation, error));
             }
             Ok(())
         })
     }
+}
+
+/// The claim answer's warning shows a failed write in the database's words, as Python's
+/// `_warning_from_exception` does (`tasks_lifecycle_routes.py:73-75`).
+fn with_database_text(failure: SendFailure) -> DomainError {
+    let text = match &failure {
+        SendFailure::Database(
+            TransactionError::Server(error) | TransactionError::IndeterminateCommit(error),
+        ) => match error.as_db_error() {
+            Some(reported) => Some(libpq_text(reported)),
+            None => psycopg_text(error),
+        },
+        _ => None,
+    };
+    match text {
+        Some(text) => DomainError::new(DomainErrorClass::Internal, text),
+        None => failure.into(),
+    }
+}
+
+/// A server error as libpq words it for psycopg, without the severity. The `LINE` excerpt is
+/// left out: it quotes the statement, and Python's statement is not this one.
+fn libpq_text(error: &DbError) -> String {
+    let query = match error.position() {
+        Some(ErrorPosition::Internal { query, .. }) => Some(query.as_str()),
+        _ => None,
+    };
+    let mut text = error.message().to_owned();
+    for (label, value) in [
+        ("DETAIL", error.detail()),
+        ("HINT", error.hint()),
+        ("QUERY", query),
+        ("CONTEXT", error.where_()),
+    ] {
+        if let Some(value) = value {
+            text.push_str(&format!("\n{label}:  {value}"));
+        }
+    }
+    text.trim().to_owned()
 }
 
 fn nonblank<'a>(value: &'a Value, fallback: &'static str) -> &'a str {

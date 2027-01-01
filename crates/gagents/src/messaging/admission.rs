@@ -233,13 +233,24 @@ impl MessagingService {
         request: SendMessage,
         attachment: &AttachmentDraft<'_>,
     ) -> Result<SendResult, DomainError> {
-        self.send_inner(request, Some(attachment), None, true).await
+        Ok(self
+            .send_inner(request, Some(attachment), None, true)
+            .await?)
     }
 
     /// Resolve, admit and durably write one send, then dispatch its owed wakes (Python
     /// `MailboxService.send` behind the `send_message` sender checks). A refusal is a result
     /// with its `error_code`; `Err` is a validation or storage failure.
     pub async fn send(&self, request: SendMessage) -> Result<SendResult, DomainError> {
+        Ok(self.send_inner(request, None, None, false).await?)
+    }
+
+    /// [`Self::send`] for a caller whose answer carries the database's own text, as Python's
+    /// does. Every other caller takes the safe text.
+    pub async fn send_keeping_failure(
+        &self,
+        request: SendMessage,
+    ) -> Result<SendResult, SendFailure> {
         self.send_inner(request, None, None, false).await
     }
 
@@ -248,7 +259,7 @@ impl MessagingService {
         &self,
         request: SendMessage,
     ) -> Result<SendResult, DomainError> {
-        self.send_inner(request, None, None, true).await
+        Ok(self.send_inner(request, None, None, true).await?)
     }
 
     /// Send a daemon notice and keep its committed wake state available through a deadline.
@@ -257,8 +268,9 @@ impl MessagingService {
         request: SendMessage,
         progress: &mut NoticeWakeProgress,
     ) -> Result<SendResult, DomainError> {
-        self.send_inner(request, None, Some((None, progress)), false)
-            .await
+        Ok(self
+            .send_inner(request, None, Some((None, progress)), false)
+            .await?)
     }
 
     /// Send a post-admission daemon BACK with a commit-time stop and HOLD fence.
@@ -276,8 +288,9 @@ impl MessagingService {
             hold_content,
             is_stopping,
         };
-        self.send_inner(request, None, Some((Some(fence), progress)), false)
-            .await
+        Ok(self
+            .send_inner(request, None, Some((Some(fence), progress)), false)
+            .await?)
     }
 
     async fn send_inner(
@@ -286,7 +299,7 @@ impl MessagingService {
         attachment: Option<&AttachmentDraft<'_>>,
         mut notice: Option<(Option<BackFence<'_>>, &mut NoticeWakeProgress)>,
         preserve_content: bool,
-    ) -> Result<SendResult, DomainError> {
+    ) -> Result<SendResult, SendFailure> {
         if let Some((_, progress)) = &mut notice {
             **progress = NoticeWakeProgress::default();
         }
@@ -307,10 +320,9 @@ impl MessagingService {
             content.trim()
         };
         if content.trim().is_empty() {
-            return Err(DomainError::new(
-                DomainErrorClass::Validation,
-                "content is required",
-            ));
+            return Err(
+                DomainError::new(DomainErrorClass::Validation, "content is required").into(),
+            );
         }
         let system = system_session_id(self.machine_id);
         // The system sender and daemon-owned execution are the daemon (`recipient_policy`).
@@ -421,8 +433,7 @@ impl MessagingService {
                 .transaction(Some(&SystemSessionBootstrap), async |tx| {
                     ensure_system_session_in(tx, self.machine_id).await
                 })
-                .await
-                .map_err(BootstrapError::into_domain)?;
+                .await?;
         }
         let wakes = match (notice, attachment) {
             (Some((fence, progress)), _) => {
@@ -470,6 +481,49 @@ fn refused(code: &'static str, error: &str) -> SendResult {
         ..SendResult::default()
     }
 }
+
+/// Why a send failed. A failed write keeps its database error for
+/// [`MessagingService::send_keeping_failure`]; converting to [`DomainError`] drops its text.
+#[derive(Debug)]
+pub enum SendFailure {
+    Domain(DomainError),
+    Database(TransactionError),
+}
+
+impl From<DomainError> for SendFailure {
+    fn from(error: DomainError) -> Self {
+        Self::Domain(error)
+    }
+}
+
+impl From<BootstrapError> for SendFailure {
+    fn from(error: BootstrapError) -> Self {
+        match error {
+            BootstrapError::Transaction(error) => Self::Database(error),
+            identity => Self::Domain(identity.into_domain()),
+        }
+    }
+}
+
+impl From<SendFailure> for DomainError {
+    fn from(failure: SendFailure) -> Self {
+        match failure {
+            SendFailure::Domain(error) => error,
+            SendFailure::Database(error) => Self::internal(error),
+        }
+    }
+}
+
+impl std::fmt::Display for SendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Domain(error) => error.fmt(f),
+            Self::Database(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SendFailure {}
 
 /// Why the system session bootstrap did not commit.
 pub(super) enum BootstrapError {
