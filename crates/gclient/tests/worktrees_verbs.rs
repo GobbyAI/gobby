@@ -342,7 +342,7 @@ async fn release_sync_and_delete_use_the_resolved_local_worktree() {
 
     let requests = daemon.requests();
     assert_eq!(requests.len(), 2 * cases.len());
-    for ((_, tool, body), pair) in cases.iter().zip(requests.chunks_exact(2)) {
+    for ((_, tool, body), pair) in cases.iter().zip(requests.as_chunks::<2>().0) {
         assert_eq!(pair[0].target, lookup);
         assert_eq!(
             pair[1].target,
