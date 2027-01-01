@@ -15,7 +15,7 @@ enum Call {
 #[derive(Default)]
 struct Effects {
     calls: Vec<Call>,
-    listings: VecDeque<Vec<String>>,
+    listings: VecDeque<Result<Vec<String>, QuiesceError>>,
     turns: VecDeque<Result<TurnOutcome, QuiesceError>>,
 }
 
@@ -29,7 +29,7 @@ fn child(target: ThreadTarget<'_>) -> Option<String> {
 impl QuiesceEffects for Effects {
     async fn descendants(&mut self) -> Result<Vec<String>, QuiesceError> {
         self.calls.push(Call::List);
-        Ok(self.listings.pop_front().expect("unexpected list"))
+        self.listings.pop_front().expect("unexpected list")
     }
 
     async fn interrupt_if_active(
@@ -53,9 +53,9 @@ async fn quiesce_tree_repeats_until_idle_before_cleaning_loaded_threads() {
     use TurnOutcome::{Idle, Interrupted, NotLoaded};
     let mut effects = Effects {
         listings: VecDeque::from([
-            vec![CHILD.into(), SAVED_CHILD.into()],
-            vec![CHILD.into(), SAVED_CHILD.into()],
-            vec![CHILD.into(), SAVED_CHILD.into()],
+            Ok(vec![CHILD.into(), SAVED_CHILD.into()]),
+            Ok(vec![CHILD.into(), SAVED_CHILD.into()]),
+            Ok(vec![CHILD.into(), SAVED_CHILD.into()]),
         ]),
         turns: [
             Interrupted,
@@ -89,7 +89,7 @@ async fn quiesce_tree_repeats_until_idle_before_cleaning_loaded_threads() {
 #[tokio::test]
 async fn quiesce_tree_stops_at_the_first_failed_effect_recheck() {
     let mut effects = Effects {
-        listings: VecDeque::from([vec![CHILD.into(), "fixture-sibling".into()]]),
+        listings: VecDeque::from([Ok(vec![CHILD.into(), "fixture-sibling".into()])]),
         turns: VecDeque::from([
             Ok(TurnOutcome::Interrupted),
             Err(QuiesceError::AuthorityRefused),
@@ -112,11 +112,43 @@ async fn quiesce_tree_stops_at_the_first_failed_effect_recheck() {
 }
 
 #[tokio::test]
-async fn quiesce_tree_proven_unloaded_root_needs_no_further_requests() {
+async fn quiesce_tree_unloaded_root_still_drains_loaded_descendants() {
+    use TurnOutcome::{Idle, Interrupted, NotLoaded};
     let mut effects = Effects {
+        listings: VecDeque::from([Ok(vec![CHILD.into()]), Ok(vec![CHILD.into()])]),
+        turns: VecDeque::from([Ok(NotLoaded), Ok(Interrupted), Ok(NotLoaded), Ok(Idle)]),
+        ..Effects::default()
+    };
+    assert_eq!(
+        quiesce_tree(&mut effects).await,
+        Ok(()),
+        "an unloaded root can still have a loaded descendant"
+    );
+    assert_eq!(
+        effects.calls,
+        [
+            Call::InterruptIfActive(None),
+            Call::List,
+            Call::InterruptIfActive(Some(CHILD.into())),
+            Call::InterruptIfActive(None),
+            Call::List,
+            Call::InterruptIfActive(Some(CHILD.into())),
+            Call::Clean(Some(CHILD.into())),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn quiesce_tree_unloaded_root_with_incomplete_listing_is_undetermined() {
+    let mut effects = Effects {
+        listings: VecDeque::from([Err(QuiesceError::EnumerationUndetermined)]),
         turns: VecDeque::from([Ok(TurnOutcome::NotLoaded)]),
         ..Effects::default()
     };
-    assert_eq!(quiesce_tree(&mut effects).await, Ok(()), "unloaded root");
-    assert_eq!(effects.calls, [Call::InterruptIfActive(None)]);
+    assert_eq!(
+        quiesce_tree(&mut effects).await,
+        Err(QuiesceError::EnumerationUndetermined),
+        "an unloaded root cannot turn an incomplete listing into success"
+    );
+    assert_eq!(effects.calls, [Call::InterruptIfActive(None), Call::List]);
 }
