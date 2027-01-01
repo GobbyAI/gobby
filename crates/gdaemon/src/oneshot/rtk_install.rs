@@ -228,7 +228,10 @@ fn probe_managed(
     };
     let probe = admitted_probe(runner, target, home);
     let current_bin = managed_bin(home, false)?;
-    ensure!(bin.same_directory(&current_bin)?, "RTK bin directory changed");
+    ensure!(
+        bin.same_directory(&current_bin)?,
+        "RTK bin directory changed"
+    );
     if lock.is_none() {
         // An installer can create the persistent lock after the read-only lookup starts.
         ensure!(
@@ -239,7 +242,9 @@ fn probe_managed(
             "RTK installation changed during legacy probe"
         );
     } else {
-        let name = target.file_name().context("RTK executable name is unavailable")?;
+        let name = target
+            .file_name()
+            .context("RTK executable name is unavailable")?;
         ensure!(
             current_bin.open_owned_admitted(name)?.identity() == executable.identity(),
             "RTK executable changed during probe"
@@ -520,11 +525,18 @@ enum ManagedInstall {
 }
 
 fn inspect_managed(bin: &HeldFolder, target: &Path) -> Result<ManagedInstall> {
-    let bin_path = target.parent().context("RTK executable has no parent directory")?;
-    let executable_name = target.file_name().context("RTK executable name is unavailable")?;
+    let bin_path = target
+        .parent()
+        .context("RTK executable has no parent directory")?;
+    let executable_name = target
+        .file_name()
+        .context("RTK executable name is unavailable")?;
     let sidecar = OsStr::new(MANAGED_SIDECAR);
     for name in bin.names()? {
-        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(STAGE_PREFIX)) else {
+        let Some(suffix) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(STAGE_PREFIX))
+        else {
             continue;
         };
         if uuid::Uuid::try_parse(suffix).is_err() {
@@ -532,7 +544,9 @@ fn inspect_managed(bin: &HeldFolder, target: &Path) -> Result<ManagedInstall> {
         }
         let entries = bin.private_folder(&name)?.names()?;
         let contains = |name: &OsStr| entries.iter().any(|entry| entry == name);
-        if BACKUP_NAMES.iter().any(|backup| contains(OsStr::new(backup)))
+        if BACKUP_NAMES
+            .iter()
+            .any(|backup| contains(OsStr::new(backup)))
             || (contains(sidecar) && !contains(executable_name))
         {
             bail!(
@@ -551,7 +565,10 @@ fn inspect_managed(bin: &HeldFolder, target: &Path) -> Result<ManagedInstall> {
             let bytes = bounded_bytes(record.get(), MAX_RECORD_BYTES)?;
             let metadata: ManagedRecord =
                 serde_json::from_slice(&bytes).context("invalid RTK ownership record")?;
-            ensure!(metadata.path == target, "RTK ownership record names another path");
+            ensure!(
+                metadata.path == target,
+                "RTK ownership record names another path"
+            );
             let hash = bounded_digest(binary.get())?;
             ensure!(
                 metadata.sha256 == format!("{hash:x}"),
