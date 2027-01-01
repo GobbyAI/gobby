@@ -10,13 +10,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use gobby_core::postgres_pool::Pool;
 use serde_json::Value;
 use tokio_postgres::IsolationLevel;
 use uuid::Uuid;
 
 use crate::{
     model::normalize_timestamps,
-    store::{MemoryStore, RECORD, StoreError, decode},
+    store::{RECORD, StoreError, decode},
 };
 
 pub(crate) use path::default_backup_path;
@@ -40,13 +41,45 @@ pub(crate) enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+/// An offline backup failure safe to display without exposing database diagnostics.
+#[derive(Debug)]
+pub struct BackupFileError(Error);
+
+impl std::fmt::Display for BackupFileError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Error::Store(_) => formatter.write_str("could not read memories for backup"),
+            error => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for BackupFileError {}
+
+/// Write a JSONL snapshot from an already opened local hub.
+///
+/// # Errors
+///
+/// Returns a backup error if the snapshot or file write fails, or if a scoped
+/// snapshot would overwrite another project's backup.
+pub async fn backup_to_path(
+    pool: &Pool,
+    path: &Path,
+    project: Option<Uuid>,
+) -> std::result::Result<usize, BackupFileError> {
+    let project = project.map(|id| id.to_string());
+    export(pool, path, project.as_deref(), std::future::ready(()))
+        .await
+        .map_err(BackupFileError)
+}
+
 pub(crate) async fn export(
-    store: &MemoryStore,
+    pool: &Pool,
     path: &Path,
     project: Option<&str>,
     after_first_page: impl Future<Output = ()> + Send,
 ) -> Result<usize> {
-    let records = snapshot(store, project, after_first_page).await?;
+    let records = snapshot(pool, project, after_first_page).await?;
     let count = records.len();
     let path = path.to_owned();
     let project = project.map(str::to_owned);
@@ -56,12 +89,12 @@ pub(crate) async fn export(
 }
 
 async fn snapshot(
-    store: &MemoryStore,
+    pool: &Pool,
     project: Option<&str>,
     after_first_page: impl Future<Output = ()> + Send,
 ) -> Result<Vec<Value>> {
     const PAGE_SIZE: i64 = 1000;
-    let mut connection = store.pool().get().await.map_err(StoreError::from)?;
+    let mut connection = pool.get().await.map_err(StoreError::from)?;
     let transaction = connection
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)

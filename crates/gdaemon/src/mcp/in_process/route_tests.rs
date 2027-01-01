@@ -1308,10 +1308,10 @@ async fn native_mem2_gateway_denies_unverified_crossrefs_and_reports_unbound_too
         let answer = registry
             .call("gobby-memory", tool, ToolContext::default(), arguments)
             .await;
-        let expected_code = match tool {
-            "get_related_memories" => "FORBIDDEN",
-            "search_knowledge_graph" => "unavailable",
-            _ => "memory_unavailable",
+        let expected_code = if tool == "get_related_memories" {
+            "FORBIDDEN"
+        } else {
+            "unavailable"
         };
         if !matches!(&answer, Err(ToolError::Failed { code, .. }) if code == expected_code) {
             differences.push(format!(
@@ -1375,18 +1375,10 @@ async fn production_memory_tools_refuse_when_selected_native_while_unbound() {
         let expected = if MemoryFamily::dream_tool_read_only(tool).is_some() {
             json!({"success": false, "error": "memory dream coordinator is unavailable"})
         } else {
-            let (error, error_code) = match tool {
-                "densify_knowledge_graph_cooccurrence"
-                | "rebuild_crossrefs"
-                | "rebuild_knowledge_graph"
-                | "recluster_knowledge_graph_entities"
-                | "reindex_embeddings" => ("Memory tools are unavailable", "memory_unavailable"),
-                _ => ("Memory tools are not active", "unavailable"),
-            };
             json!({
                 "success": false,
-                "error": error,
-                "error_code": error_code,
+                "error": "Memory tools are not active",
+                "error_code": "unavailable",
                 "server_name": SERVER,
                 "tool_name": tool,
                 "fallback_suggestions": [],

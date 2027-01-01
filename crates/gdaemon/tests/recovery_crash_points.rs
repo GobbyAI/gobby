@@ -466,6 +466,7 @@ fn seed_step(
             let mut bootstrap: Value = serde_json::from_str(&gobby_runtime::json::dumps(&yaml))
                 .map_err(|_| "convert fixture bootstrap to JSON".to_owned())?;
             bootstrap["front_door"]["routes"]["hooks"] = json!("proxy");
+            bootstrap["front_door"]["routes"]["memory"] = json!("proxy");
             std::fs::write(path, bootstrap.to_string())
                 .map_err(|error| format!("pin the Python hook drain: {error}"))?;
         }

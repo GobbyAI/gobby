@@ -13,6 +13,8 @@ use crate::common::gw2_harness::{
 use crate::mcp_gw2_agent::{CALL_PATH, assert_blocked, post};
 use crate::mcp_gw2_harness::create_rule;
 
+#[path = "memory_serve/backend_change.rs"]
+mod backend_change;
 #[path = "memory_serve/maintenance_tools.rs"]
 mod maintenance_tools;
 #[path = "memory_serve/read_tools.rs"]
@@ -41,8 +43,7 @@ fn native_mem2_writes_obey_gateway_policy_before_dispatch() {
         "recluster_knowledge_graph_entities",
         "reindex_embeddings",
     ];
-    let keys = writes.map(|tool| format!("{RECORDS}:{tool}"));
-    let daemon = memory_serve(false, &keys.each_ref().map(String::as_str));
+    let daemon = memory_serve(true, &[]);
     let agent = daemon.agent_session(SEED_PROJECT_ID);
     create_rule(
         &daemon,
@@ -203,13 +204,18 @@ fn memory_serve(native: bool, tools: &[&str]) -> GatewayHarness {
     memory_serve_seeded(native, tools, |_| Ok(()))
 }
 
-fn select_native_fixture_route(context: &SeedContext<'_>, family: &str) -> Result<(), String> {
-    let path = context.home.join("bootstrap.yaml");
+/// Names `family`'s backend in the fixture's bootstrap file, or removes the entry.
+fn write_fixture_route(home: &Path, family: &str, backend: Option<&str>) -> Result<(), String> {
+    let path = home.join("bootstrap.yaml");
     let contents = fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let yaml = gobby_runtime::yaml::load(&contents).map_err(|error| error.to_string())?;
     let mut bootstrap: Value = serde_json::from_str(&gobby_runtime::json::dumps(&yaml))
         .map_err(|error| error.to_string())?;
-    bootstrap["front_door"]["routes"][family] = json!("native");
+    match (backend, &mut bootstrap["front_door"]["routes"]) {
+        (Some(backend), routes) => routes[family] = json!(backend),
+        (None, Value::Object(routes)) => drop(routes.remove(family)),
+        (None, _) => {}
+    }
     fs::write(path, bootstrap.to_string()).map_err(|error| error.to_string())
 }
 
@@ -279,9 +285,8 @@ fn start_memory_serve(
     GatewayHarness::start_with_native_tools(
         HarnessOptions {
             configure: Some(Box::new(move |context| {
-                if native {
-                    select_native_fixture_route(context, "memory")?;
-                }
+                let backend = if native { "native" } else { "proxy" };
+                write_fixture_route(context.home, "memory", Some(backend))?;
                 seed(context)
             })),
             backend_script: Some(POLICY_PROBE_BOOTSTRAP),
@@ -296,16 +301,11 @@ fn start_memory_serve(
 fn memory_recovery_has_one_owner_for_each_serve_selection() {
     let mut differences = Vec::new();
     let mut observations = Vec::new();
-    for (label, native_http, tools) in [
-        ("Proxy", false, &[][..]),
-        ("HTTP only", true, &[][..]),
-        ("MCP only", false, &["gobby-memory:memory_stats"][..]),
-        ("both Native", true, &["gobby-memory:memory_stats"][..]),
-    ] {
+    for (label, native) in [("Proxy", false), ("Native", true)] {
         let orphan = uuid::Uuid::new_v4().to_string();
         let seed_orphan = orphan.clone();
         let (observed, witness) = mpsc::channel();
-        let daemon = start_memory_serve(native_http, tools, move |context| {
+        let daemon = start_memory_serve(native, &[], move |context| {
             seed_applied_config(context)?;
             let (connection, locker) = lock_recovery_fixture(context.database_url, &seed_orphan)
                 .map_err(|error| error.to_string())?;
@@ -335,7 +335,7 @@ fn memory_recovery_has_one_owner_for_each_serve_selection() {
         observations.push(format!(
             "{label}: first observed claimants {owners:?}, final statuses {statuses:?}, Python recovery calls {python_calls}",
         ));
-        let (expected_owner, expected_python_calls) = if native_http {
+        let (expected_owner, expected_python_calls) = if native {
             ("Rust daemon", 0)
         } else {
             ("Python worker", 1)
@@ -448,7 +448,7 @@ fn ran_in_python(daemon: &GatewayHarness, server: &str, name: &str) -> bool {
 
 #[test]
 fn worker_serve_connects_native_memory_record_tools() {
-    let daemon = memory_serve(false, &["gobby-memory:memory_stats"]);
+    let daemon = memory_serve(true, &[]);
     let (status, stats) = tool(&daemon, RECORDS, STATS, json!({}));
     assert_eq!(status, 200, "{stats}");
     assert!(stats["result"]["stats"].is_object(), "{stats}");
@@ -493,8 +493,8 @@ fn worker_serve_connects_native_memory_crossrefs() {
 }
 
 #[test]
-fn worker_serve_refuses_selected_native_dream_tools_until_bound() {
-    let daemon = memory_serve(false, &["gobby-memory:memory_dream_status"]);
+fn worker_serve_connects_native_memory_dream_tools() {
+    let daemon = memory_serve_seeded(true, &[], seed_applied_config);
     let run_id = seed_dream_run(&daemon);
     let (status, dream) = tool(
         &daemon,
@@ -503,10 +503,10 @@ fn worker_serve_refuses_selected_native_dream_tools_until_bound() {
         json!({"run_id": run_id}),
     );
     assert_eq!(status, 200, "{dream}");
-    assert_eq!(
-        dream,
-        json!({"success": false, "error": "memory dream coordinator is unavailable"})
-    );
+    assert!(dream.to_string().contains(&run_id), "{dream}");
+    for answer in [&dream, &dream["result"]] {
+        assert_ne!(answer["success"], false, "{dream}");
+    }
     assert!(!ran_in_python(&daemon, RECORDS, "memory_dream_status"));
     daemon.teardown();
 }
@@ -719,7 +719,7 @@ const BACKUP_TOOLS: [&str; 2] = [
 
 fn memory_backup_configurable_serve() -> GatewayHarness {
     memory_serve_seeded(true, &BACKUP_TOOLS, |context| {
-        select_native_fixture_route(context, "runtime")
+        write_fixture_route(context.home, "runtime", Some("native"))
     })
 }
 

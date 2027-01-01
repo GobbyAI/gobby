@@ -4728,6 +4728,16 @@
           "default": true,
           "description": "Refresh provider capability catalogs at daemon start and every 24 hours. Each refresh launches the installed provider CLIs."
         },
+        "python_worker.place_wait_ms": {
+          "type": "integer",
+          "namespace": "python_worker",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 1000,
+          "description": "Milliseconds that the transcript deliveries of one read may wait in total for a free place in the Python worker's queue, from 0 to 4000. A reply that finds no place is kept and delivered on a later read."
+        },
         "python_worker.queue_capacity": {
           "type": "integer",
           "namespace": "python_worker",

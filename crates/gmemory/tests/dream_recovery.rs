@@ -32,7 +32,7 @@ use gobby_memory::{
     MEMORY, MemoryFamily,
     dream::{
         Admission, DreamPlanner, DreamPlannerRequest, DreamRunRequest, DreamServiceConfig,
-        DreamServiceError, DreamSweepConfig, MemoryDreamService,
+        DreamServiceError, DreamSweepConfig, MemoryDreamService, NightlyDreamError,
     },
 };
 use gobby_test_support::{
@@ -752,6 +752,59 @@ fn scoped_dream() -> DreamRunRequest {
         project_id: Some(PROJECT),
         dry_run: true,
         ..DreamRunRequest::default()
+    }
+}
+
+/// A suspended or stopped service refuses the calls that run in their caller, like a trigger.
+#[tokio::test]
+async fn direct_dream_calls_are_refused_while_suspended_or_stopped() {
+    for stopped in [false, true] {
+        let db = database().await;
+        seed_runnable_dream(&db).await;
+        let daemon = Daemon::over(armed_pool(&db), Handles::Both);
+        daemon.start_family().await;
+        let (service, pause) = paused_service(&daemon.pool, false);
+        assert!(daemon.family.bind_dream_http(Arc::clone(&service)));
+        if stopped {
+            service.shutdown().await.expect("stop the service");
+        } else {
+            daemon.lease.send_replace(LeaseState::Lost);
+            RouteFamily::<()>::deactivate(&daemon.family, StopMode::Stop)
+                .await
+                .expect("suspend the service");
+        }
+        let before = daemon.snapshot().await;
+
+        // A run that is let in finds its planner released and ends, so only the refusal decides.
+        let everything = DreamRunRequest::default();
+        pause.release.notify_one();
+        let run = tokio::time::timeout(WAIT, service.run(&scoped_dream()))
+            .await
+            .expect("the scoped run ended");
+        pause.release.notify_one();
+        let all = tokio::time::timeout(WAIT, service.run_all_due_projects(&everything))
+            .await
+            .expect("the aggregate run ended");
+        pause.release.notify_one();
+        let nightly = tokio::time::timeout(WAIT, service.run_nightly())
+            .await
+            .expect("the nightly run ended");
+
+        assert_eq!(
+            [
+                matches!(run, Err(DreamServiceError::ShuttingDown)),
+                matches!(all, Err(DreamServiceError::ShuttingDown)),
+                matches!(
+                    nightly,
+                    Err(NightlyDreamError::Admission(
+                        DreamServiceError::ShuttingDown
+                    ))
+                ),
+            ],
+            [true; 3],
+            "stopped: {stopped}, scoped: {run:?}, aggregate: {all:?}, nightly: {nightly:?}"
+        );
+        assert_eq!(daemon.snapshot().await, before, "stopped: {stopped}");
     }
 }
 

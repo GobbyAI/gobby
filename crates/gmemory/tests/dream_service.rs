@@ -128,14 +128,22 @@ async fn nightly_config_uses_the_protected_runtime_budget() {
         },
         ..DreamServiceConfig::default()
     };
-    let service = MemoryDreamService::new(Arc::clone(&pool), Planner::default(), config);
+    let service = Arc::new(MemoryDreamService::new(
+        Arc::clone(&pool),
+        Planner::default(),
+        config,
+    ));
     assert_eq!(
         service.nightly_action_config().unwrap(),
         json!({
             "handler": "memory.dream", "restart_protected": true, "timeout_seconds": 440.0,
         })
     );
-    let defaults = MemoryDreamService::new(pool, Planner::default(), DreamServiceConfig::default());
+    let defaults = Arc::new(MemoryDreamService::new(
+        pool,
+        Planner::default(),
+        DreamServiceConfig::default(),
+    ));
     assert_eq!(
         defaults.nightly_action_config().unwrap()["timeout_seconds"],
         16_200.0
@@ -148,12 +156,14 @@ async fn nightly_runs_inline_and_reports_durable_scope_results() {
     let planner = Planner::default();
     let context = FamilyContext::unconfigured();
     publish_nightly_fixture_config(&context, json!({})).await;
-    let service = MemoryDreamService::new(
-        Arc::clone(&pool),
-        planner.clone(),
-        DreamServiceConfig::default(),
-    )
-    .with_context(context);
+    let service = Arc::new(
+        MemoryDreamService::new(
+            Arc::clone(&pool),
+            planner.clone(),
+            DreamServiceConfig::default(),
+        )
+        .with_context(context),
+    );
     let output = service
         .run_nightly()
         .await
@@ -219,12 +229,14 @@ async fn nightly_config_skip_message(values: Option<Value>) -> String {
     if let Some(values) = values {
         publish_nightly_fixture_config(&context, values).await;
     }
-    let service = MemoryDreamService::new(
-        Arc::clone(&pool),
-        planner.clone(),
-        DreamServiceConfig::default(),
-    )
-    .with_context(context);
+    let service = Arc::new(
+        MemoryDreamService::new(
+            Arc::clone(&pool),
+            planner.clone(),
+            DreamServiceConfig::default(),
+        )
+        .with_context(context),
+    );
     let snapshot = async || {
         let db = pool.get().await.expect("connect to the fixture database");
         let row = db
@@ -256,7 +268,11 @@ async fn nightly_config_skip_message(values: Option<Value>) -> String {
 async fn nightly_coalesces_or_skips_an_active_run() {
     let (_db, pool) = setup().await;
     let store = DreamStore::new(Arc::clone(&pool));
-    let service = MemoryDreamService::new(pool, Planner::default(), DreamServiceConfig::default());
+    let service = Arc::new(MemoryDreamService::new(
+        pool,
+        Planner::default(),
+        DreamServiceConfig::default(),
+    ));
     let admitted = service
         .admit_all_due_projects(&DreamRunRequest::default())
         .await
@@ -300,7 +316,7 @@ async fn nightly_coalesces_or_skips_an_active_run() {
 #[tokio::test]
 async fn nightly_reports_partial_windows_and_failed_sweeps() {
     let (_db, pool) = setup().await;
-    let partial = MemoryDreamService::new(
+    let partial = Arc::new(MemoryDreamService::new(
         Arc::clone(&pool),
         Planner::default(),
         DreamServiceConfig {
@@ -310,12 +326,12 @@ async fn nightly_reports_partial_windows_and_failed_sweeps() {
             },
             ..DreamServiceConfig::default()
         },
-    );
+    ));
     assert_eq!(
         partial.run_nightly().await.unwrap(),
         "memory dream: 0 target(s), 0 mutation(s) total, stopped: window_exhausted; 0 noops, 0 skipped, 0 errors"
     );
-    let failed = MemoryDreamService::new(
+    let failed = Arc::new(MemoryDreamService::new(
         pool,
         Planner::default(),
         DreamServiceConfig {
@@ -326,7 +342,7 @@ async fn nightly_reports_partial_windows_and_failed_sweeps() {
             },
             ..DreamServiceConfig::default()
         },
-    );
+    ));
     let error = failed
         .run_nightly()
         .await
@@ -341,7 +357,11 @@ async fn nightly_reports_partial_windows_and_failed_sweeps() {
 #[tokio::test]
 async fn service_admits_the_effective_scope() {
     let (_db, pool) = setup().await;
-    let service = MemoryDreamService::new(pool, Planner::default(), DreamServiceConfig::default());
+    let service = Arc::new(MemoryDreamService::new(
+        pool,
+        Planner::default(),
+        DreamServiceConfig::default(),
+    ));
     let request = DreamRunRequest {
         project_id: Some(PROJECT),
         ..DreamRunRequest::default()
@@ -378,7 +398,7 @@ async fn aggregate_interleaves_due_scopes() {
         },
         ..DreamServiceConfig::default()
     };
-    let service = MemoryDreamService::new(pool, planner.clone(), config);
+    let service = Arc::new(MemoryDreamService::new(pool, planner.clone(), config));
     let aggregate = service
         .run_all_due_projects(&DreamRunRequest::default())
         .await
@@ -433,7 +453,11 @@ async fn reports_render_scope_results() {
         .finish_run(current, RunEnding::Completed, &json!({"noops": 3}), None)
         .await
         .expect("complete current run");
-    let service = MemoryDreamService::new(pool, Planner::default(), DreamServiceConfig::default());
+    let service = Arc::new(MemoryDreamService::new(
+        pool,
+        Planner::default(),
+        DreamServiceConfig::default(),
+    ));
     let report = service
         .render_report(current)
         .await
@@ -464,7 +488,11 @@ async fn project_preview_stores_a_bounded_plan_without_stamping_memories() {
         },
         ..DreamServiceConfig::default()
     };
-    let service = MemoryDreamService::new(Arc::clone(&pool), planner.clone(), config);
+    let service = Arc::new(MemoryDreamService::new(
+        Arc::clone(&pool),
+        planner.clone(),
+        config,
+    ));
     let run = service
         .run(&DreamRunRequest {
             project_id: Some(PROJECT),
@@ -547,7 +575,7 @@ async fn report_metadata_failure_does_not_fail_the_aggregate() {
     )
     .await;
     let missing_root = std::env::temp_dir().join(Uuid::new_v4().to_string());
-    let service = MemoryDreamService::new(
+    let service = Arc::new(MemoryDreamService::new(
         Arc::clone(&pool),
         Planner::default(),
         DreamServiceConfig {
@@ -561,7 +589,7 @@ async fn report_metadata_failure_does_not_fail_the_aggregate() {
             report_roots: [(PROJECT, missing_root)].into(),
             ..DreamServiceConfig::default()
         },
-    );
+    ));
     let result = service
         .run_all_due_projects(&DreamRunRequest::default())
         .await
@@ -586,7 +614,7 @@ async fn report_metadata_failure_does_not_fail_the_aggregate() {
 async fn resumed_scope_work(partial: bool) -> Vec<Value> {
     let (_db, pool) = setup().await;
     let planner = Planner::default();
-    let service = MemoryDreamService::new(
+    let service = Arc::new(MemoryDreamService::new(
         Arc::clone(&pool),
         planner.clone(),
         DreamServiceConfig {
@@ -599,7 +627,7 @@ async fn resumed_scope_work(partial: bool) -> Vec<Value> {
             },
             ..DreamServiceConfig::default()
         },
-    );
+    ));
     let request = DreamRunRequest::default();
     let Admission::Admitted(parent) = service
         .admit_all_due_projects(&request)

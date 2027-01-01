@@ -1227,6 +1227,15 @@ fn compare(
                 }
                 values.insert(namespace.to_owned(), defaults);
             }
+            let worker = values
+                .get_mut("python_worker")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| format!("the recording must contain {path}/python_worker"))?;
+            if worker.insert("place_wait_ms".into(), json!(1000)).is_some() {
+                return Err(format!(
+                    "the config values recording now contains {path}/python_worker/place_wait_ms"
+                ));
+            }
         }
     }
     let mut expected = normalize_document(

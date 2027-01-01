@@ -350,12 +350,14 @@ async fn admitted_dream_keeps_its_planner_profile_and_candidates() {
         });
         values[key] = initial;
         let fixture = Fixture::new(values.clone(), vec![json!({"actions": []})]);
-        let service = MemoryDreamService::new(
-            Arc::clone(&pool),
-            ServiceDreamPlanner::new(fixture.context.clone()),
-            DreamServiceConfig::default(),
-        )
-        .with_context(fixture.context.clone());
+        let service = Arc::new(
+            MemoryDreamService::new(
+                Arc::clone(&pool),
+                ServiceDreamPlanner::new(fixture.context.clone()),
+                DreamServiceConfig::default(),
+            )
+            .with_context(fixture.context.clone()),
+        );
         let request = DreamRunRequest {
             project_id: Some(project),
             dry_run: true,

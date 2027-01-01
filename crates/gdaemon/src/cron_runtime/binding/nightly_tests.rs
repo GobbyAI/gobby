@@ -8,6 +8,8 @@ use tokio::sync::mpsc;
 const HANDLER: &str = "code-index:nightly-repair";
 
 #[cfg(unix)]
+mod dream_handoff;
+#[cfg(unix)]
 mod lease_loss;
 
 #[tokio::test]

@@ -11,6 +11,7 @@ const ADMISSION_ATTEMPTS: usize = 3;
 const PLATFORM_TRUTH_SCOPE: &str = "__gobby_platform__";
 const INTERRUPTED_RESTART_ERROR: &str =
     "Interrupted: daemon restarted while the dream run was in progress";
+const INTERRUPTED_CANCELLED_ERROR: &str = "Interrupted: dream run cancelled before completion";
 pub(super) const RESTART_RESUME_PENDING: &str = "_restart_resume_pending";
 
 pub(super) const RUN_COLUMNS: &str =
@@ -230,6 +231,34 @@ impl DreamStore {
         self.interrupt_active_runs(true).await
     }
 
+    pub(super) async fn interrupt_cancelled_run(&self, id: Uuid) -> Result<(), DreamStoreError> {
+        let completed_at = SystemTime::now();
+        self.pool
+            .fenced_transaction(None, async |tx| {
+                if interrupt_run(tx, id, completed_at, INTERRUPTED_CANCELLED_ERROR).await? {
+                    let children = tx
+                        .query(
+                            "SELECT id FROM memory_dream_runs
+                             WHERE options ->> 'aggregate_run_id' = $1
+                               AND status IN ('running', 'started')",
+                            &[&id.to_string()],
+                        )
+                        .await?;
+                    for child in children {
+                        interrupt_run(
+                            tx,
+                            child.try_get(0)?,
+                            completed_at,
+                            INTERRUPTED_CANCELLED_ERROR,
+                        )
+                        .await?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
+
     async fn interrupt_active_runs(&self, fenced: bool) -> Result<Vec<Uuid>, DreamStoreError> {
         let rows = self
             .pool
@@ -246,11 +275,15 @@ impl DreamStore {
             let id: Uuid = row.try_get(0)?;
             let changed = if fenced {
                 self.pool
-                    .fenced_transaction(None, async |tx| interrupt_run(tx, id, completed_at).await)
+                    .fenced_transaction(None, async |tx| {
+                        interrupt_run(tx, id, completed_at, INTERRUPTED_RESTART_ERROR).await
+                    })
                     .await?
             } else {
                 self.pool
-                    .transaction(None, async |tx| interrupt_run(tx, id, completed_at).await)
+                    .transaction(None, async |tx| {
+                        interrupt_run(tx, id, completed_at, INTERRUPTED_RESTART_ERROR).await
+                    })
                     .await?
             };
             if changed {
@@ -412,6 +445,7 @@ async fn interrupt_run(
     tx: &Transaction<'_>,
     id: Uuid,
     completed_at: SystemTime,
+    reason: &str,
 ) -> Result<bool, DreamStoreError> {
     let Some(run) = lock_run(tx, id).await? else {
         return Ok(false);
@@ -426,7 +460,7 @@ async fn interrupt_run(
         run,
         RunEnding::Interrupted,
         (None, None),
-        Some(INTERRUPTED_RESTART_ERROR),
+        Some(reason),
         completed_at,
         restart_pending,
     )

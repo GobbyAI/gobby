@@ -525,7 +525,7 @@ async fn execute(
                 execution.terminal,
                 &intent,
                 recorded.state,
-                Some(&recorded.admitted),
+                &recorded.admitted,
                 Some(bound),
                 still_eligible,
             )

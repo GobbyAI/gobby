@@ -32,17 +32,14 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const CLAIMS: &[RouteClaim] = &[
-    read_claim(checkout_queries::WORKTREES),
-    read_claim(checkout_queries::WORKTREE_STATS),
-    RouteClaim {
-        method: Some(Method::GET),
-        path: PathMatch::Exact(checkout_queries::OPERATOR_WORKTREES),
-        gate: Gate::AfterRefusal,
-        credential: Credential::AfterAuthenticate,
-        peer: PeerRule::LoopbackOnly,
-        kind: Kind::Any,
-    },
-    read_claim(checkout_queries::CLONES),
+    read_claim(checkout_queries::WORKTREES, PeerRule::Any),
+    read_claim(checkout_queries::WORKTREE_STATS, PeerRule::Any),
+    read_claim(checkout_queries::OPERATOR_WORKTREES, PeerRule::LoopbackOnly),
+    read_claim(
+        checkout_queries::OPERATOR_CLAIM_SESSION,
+        PeerRule::LoopbackOnly,
+    ),
+    read_claim(checkout_queries::CLONES, PeerRule::Any),
     RouteClaim {
         method: Some(Method::POST),
         path: PathMatch::Exact(checkout_cleanup::HTTP_PATH),
@@ -90,13 +87,13 @@ const fn sync_claim(path: &'static str) -> RouteClaim {
     }
 }
 
-const fn read_claim(path: &'static str) -> RouteClaim {
+const fn read_claim(path: &'static str, peer: PeerRule) -> RouteClaim {
     RouteClaim {
         method: Some(Method::GET),
         path: PathMatch::Exact(path),
         gate: Gate::AfterRefusal,
         credential: Credential::AfterAuthenticate,
-        peer: PeerRule::Any,
+        peer,
         kind: Kind::Any,
     }
 }
@@ -229,12 +226,12 @@ const AGENT_CLAIMS: &[RouteClaim] = &[
     spawn_claim(SPAWN_PREVIEW),
     agent_mutation_routes::CLAIM,
     agent_mutation_routes::CLEANUP_CLAIM,
-    read_claim(OPERATOR_RUNS),
-    read_claim(OPERATOR_RUN_DETAIL),
-    read_claim(OPERATOR_RUN_STATS),
-    read_claim(OPERATOR_STEPS),
-    read_claim(OPERATOR_CHECK),
-    read_claim(CLEANUP_PREVIEW),
+    read_claim(OPERATOR_RUNS, PeerRule::Any),
+    read_claim(OPERATOR_RUN_DETAIL, PeerRule::Any),
+    read_claim(OPERATOR_RUN_STATS, PeerRule::Any),
+    read_claim(OPERATOR_STEPS, PeerRule::Any),
+    read_claim(OPERATOR_CHECK, PeerRule::Any),
+    read_claim(CLEANUP_PREVIEW, PeerRule::Any),
 ];
 
 /// The agents family, registered and left with Python by default.

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gobby_agents::ending_violation_count;
 use gobby_agents::runs::AgentRunRow;
@@ -15,6 +16,9 @@ use tokio_postgres::Client;
 use uuid::Uuid;
 
 use crate::front_door::hook_execution::lanes::LaneHandles;
+
+/// The deadline of the exit status read, the one Python's worktree status gives each command.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct Facts {
     variables: Value,
@@ -134,7 +138,7 @@ async fn dirty_paths(
         return Some(Vec::new());
     }
     let checkout = Checkout::open(&root).await.ok()?;
-    let (_, mut dirty) = checkout.dirty_paths().await.ok()?;
+    let (_, mut dirty) = checkout.dirty_paths(STATUS_TIMEOUT).await.ok()?;
     if !attributed.is_empty() && !attributed.contains(".") {
         dirty.retain(|path| {
             attributed

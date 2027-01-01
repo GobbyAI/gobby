@@ -149,7 +149,9 @@ pub(super) async fn settle_lost_tui(
 ) -> anyhow::Result<bool> {
     let gone = match tui_birth {
         Err(ProbeError::Gone) => true,
-        Ok(birth) => birth.is_finite() && (birth - seat.tui.create_time).abs() >= 1.0,
+        Ok(birth) => {
+            birth.is_finite() && birth > 0.0 && (birth - seat.tui.create_time).abs() >= 1.0
+        }
         Err(ProbeError::Unreadable) => false,
     };
     if !gone || seat.machine_id != monitor.machine_id {

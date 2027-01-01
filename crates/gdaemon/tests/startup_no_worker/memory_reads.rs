@@ -8,10 +8,18 @@ const RELATED: &str = "get_related_memories";
 const GRAPH: &str = "search_knowledge_graph";
 const SIGNING_KEY: [u8; 32] = [0x4d; 32];
 
-fn serve(run: &RunDatabase, database: &mut postgres::Client) -> Result<(Boot, FixtureRoot)> {
-    let root = memory_fixture_root(run.url(), true)?;
+/// Starts without a Python worker. `route` is the Memory entry of the bootstrap file.
+fn serve(
+    run: &RunDatabase,
+    database: &mut postgres::Client,
+    route: Option<&str>,
+) -> Result<(Boot, FixtureRoot)> {
+    let root = FixtureRoot::new(run.url());
     let path = root.bootstrap_path();
     let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    if let Some(route) = route {
+        bootstrap["front_door"]["routes"]["memory"] = json!(route);
+    }
     bootstrap["hub"] = json!(true);
     bootstrap["front_door"]["routes"]["auth"] = json!("native");
     bootstrap["front_door"]["routes"]["hooks"] = json!("native");
@@ -113,13 +121,56 @@ fn initialize_database() -> Result<(RunDatabase, postgres::Client)> {
     Ok((run, database))
 }
 
+/// The status and body of the Memory statistics route for the operator.
+fn stats(root: &FixtureRoot) -> Result<(u16, Value)> {
+    let credential = std::fs::read_to_string(root.path().join("break_glass"))?;
+    let headers = format!("X-Gobby-Break-Glass: {}\r\n", credential.trim());
+    get_with_headers(root.ports.http, "/api/memories/stats", &headers).context("Memory statistics")
+}
+
 #[test]
-fn memory_reads_stay_on_proxy_by_default() -> Result<()> {
+fn memory_runs_natively_by_default() -> Result<()> {
     let (run, mut database) = initialize_database()?;
     let (project, _) = seed_projects(&mut database)?;
-    let (_boot, root) = serve(&run, &mut database)?;
+    let (_boot, root) = serve(&run, &mut database, None)?;
     let session = seed_session(&mut database, project)?;
     let memory = Uuid::new_v4();
+    database.execute(
+        "INSERT INTO memories (id, project_id, content) VALUES ($1, $2, 'Read by default')",
+        &[&memory, &project],
+    )?;
+
+    let (status, body) = stats(&root)?;
+    assert_eq!(status, 200, "{body}");
+    let arguments = json!({"memory_id": memory, "session_id": session.id});
+    let (status, body) = call(&root, &session, GET, arguments)?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["result"]["memory"]["content"], "Read by default",
+        "{body}"
+    );
+    for (tool, arguments) in [
+        (RELATED, json!({"memory_id": memory})),
+        (GRAPH, json!({"query": "Archive"})),
+    ] {
+        let (status, body) = call(&root, &session, tool, arguments)?;
+        assert_ne!(status, 503, "{tool}: {body}");
+        assert!(body.get("backend").is_none(), "{tool}: {body}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_explicit_proxy_route_keeps_memory_on_python() -> Result<()> {
+    let (run, mut database) = initialize_database()?;
+    let (project, _) = seed_projects(&mut database)?;
+    let (_boot, root) = serve(&run, &mut database, Some("proxy"))?;
+    let session = seed_session(&mut database, project)?;
+    let memory = Uuid::new_v4();
+
+    let (status, body) = stats(&root)?;
+    assert_eq!(status, 503, "{body}");
+    assert_ne!(body["code"], "memory_unavailable", "{body}");
     for (tool, arguments) in [
         (GET, json!({"memory_id": memory, "session_id": session.id})),
         (RELATED, json!({"memory_id": memory})),
