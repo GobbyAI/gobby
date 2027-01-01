@@ -269,8 +269,12 @@ pub(crate) fn install(extensions: &mut Extensions) {
         return;
     };
     let pool = Arc::clone(&handles.pool);
-    let host = GtermRunHost::new(Arc::clone(&pool), handles.home.clone(), handles.hub);
-    let terminals = RunTerminals::new(Arc::clone(&pool), Arc::new(host), Arc::new(System));
+    let terminals = extensions.get::<RunTerminals>().unwrap_or_else(|| {
+        let host = GtermRunHost::new(Arc::clone(&pool), handles.home.clone(), handles.hub);
+        let terminals = RunTerminals::new(Arc::clone(&pool), Arc::new(host), Arc::new(System));
+        extensions.insert_shared(Arc::clone(&terminals));
+        terminals
+    });
     let sessions = status_sink_from(
         Arc::clone(&handles.publisher),
         Some(Arc::clone(&handles.status)),

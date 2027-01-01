@@ -25,6 +25,8 @@ use crate::{checkout_gate::Principal, deletion::Kind};
 pub(crate) const WORKTREES: &str = "/api/source-control/worktrees";
 pub(crate) const WORKTREE_STATS: &str = "/api/source-control/worktrees/stats";
 pub(crate) const OPERATOR_WORKTREES: &str = "/api/source-control/worktrees/operator";
+pub(crate) const OPERATOR_CLAIM_SESSION: &str =
+    "/api/source-control/worktrees/operator/claim-session";
 pub(crate) const CLONES: &str = "/api/source-control/clones";
 
 #[derive(Clone, Copy)]
@@ -423,7 +425,7 @@ fn invalid_limit(kind: Kind, server: &str, tool: &str, limit: &Value) -> Value {
 pub(crate) fn is_http_path(path: &str) -> bool {
     matches!(
         path,
-        WORKTREES | WORKTREE_STATS | OPERATOR_WORKTREES | CLONES
+        WORKTREES | WORKTREE_STATS | OPERATOR_WORKTREES | OPERATOR_CLAIM_SESSION | CLONES
     )
 }
 
@@ -433,8 +435,8 @@ pub(crate) async fn http(
     path: &str,
     query: Option<&str>,
 ) -> Result<Value, DomainError> {
-    if path == OPERATOR_WORKTREES {
-        return operator::read(ctx, caller, query).await;
+    if matches!(path, OPERATOR_WORKTREES | OPERATOR_CLAIM_SESSION) {
+        return operator::read(ctx, caller, path, query).await;
     }
     let mut project = None;
     let mut machine = None;

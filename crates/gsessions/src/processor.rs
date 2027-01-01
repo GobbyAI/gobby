@@ -400,6 +400,7 @@ impl Processor {
         }
         for registration in self.inner.registrations() {
             registration.progress().completion = None;
+            registration.kept.forget();
         }
     }
 
@@ -934,6 +935,7 @@ impl Inner {
         let _active = self.active.read().await;
         let _turn = registration.turn.lock().await;
         if let Some(reason) = self.refusal(registration) {
+            registration.kept.forget();
             return match reason {
                 REGISTERING | GENERATION_LOST => {
                     Err(DomainError::new(DomainErrorClass::Unavailable, reason))

@@ -3078,6 +3078,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 1048576,
+      "description": "Maximum bytes accepted for a node release manifest",
+      "key": "gobby-daemon.node_release_manifest_max_bytes",
+      "machineExport": false,
+      "namespace": "gobby-daemon",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": true,
       "description": "Enable gobby-tasks internal MCP server",
       "key": "gobby-tasks.enabled",
@@ -5437,6 +5449,18 @@
     },
     {
       "activation": "live",
+      "daemonKey": true,
+      "default": 15,
+      "description": "Maximum seconds for one node setup service manager command",
+      "key": "node.service_command_timeout_seconds",
+      "machineExport": true,
+      "namespace": "node",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
       "daemonKey": false,
       "default": 1048576,
       "description": "Maximum project marker bytes read when admitting a node checkout.",
@@ -5611,6 +5635,18 @@
       "namespace": "provider_capabilities",
       "secrecy": "none",
       "type": "boolean",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": false,
+      "default": 1000,
+      "description": "Milliseconds that the transcript deliveries of one read may wait in total for a free place in the Python worker's queue, from 0 to 4000. A reply that finds no place is kept and delivered on a later read.",
+      "key": "python_worker.place_wait_ms",
+      "machineExport": false,
+      "namespace": "python_worker",
+      "secrecy": "none",
+      "type": "integer",
       "visibility": "public"
     },
     {

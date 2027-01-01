@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::capture::{
     EndedRun, RunTerminal, RunTermination, StopEffect, StopFailure, StoppedTerminal, StoredEnding,
-    capture_then_stop, end_stopped_run,
+    end_stopped_run, stop_and_end_run,
 };
 use crate::effects::EffectFailure;
 use crate::runs::completion::{
@@ -68,15 +68,18 @@ pub async fn end_structured_run(
         sandbox_violations: request.sandbox_violations,
         held_terminals: request.held_terminals,
     };
-    let stopped = match terminal {
-        Some(terminal) => capture_then_stop(pool, terminal, &termination.intent).await?,
-        None => StoppedTerminal {
-            effect: StopEffect::AlreadyAbsent,
-            captured: None,
-        },
+    let (ended, stored) = match terminal {
+        Some(terminal) => {
+            stop_and_end_run(pool, terminal, sessions, &termination, Some(&result)).await?
+        }
+        None => {
+            let absent = StoppedTerminal {
+                effect: StopEffect::AlreadyAbsent,
+                captured: None,
+            };
+            end_stopped_run(pool, sessions, &termination, &absent, Some(&result)).await?
+        }
     };
-    let (ended, stored) =
-        end_stopped_run(pool, sessions, &termination, &stopped, Some(&result)).await?;
     if ended.status == RunStatus::Queued {
         return Err(StopFailure::NotActive {
             status: ended.status,

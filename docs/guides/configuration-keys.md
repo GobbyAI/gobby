@@ -329,6 +329,12 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `databases.qdrant.port` | `integer` | `6333` | — | restart_required | public | HTTP port for Qdrant server |
 | `databases.qdrant.url` | `string or null` | `null` | — or null | restart_required | public | URL for Qdrant server (Docker-managed). |
 
+### gobby-daemon
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `gobby-daemon.node_release_manifest_max_bytes` | `integer` | `1048576` | ≥ `1`, ≤ `18446744073709551615` | live | public | Maximum bytes accepted for a node release manifest |
+
 ### gobby-tasks
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
@@ -592,6 +598,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `node.enrollment_max_response_bytes` | `integer` | `65536` | ≥ `1`, ≤ `18446744073709551615` | live | public | Maximum bytes accepted for a node enrollment response |
+| `node.service_command_timeout_seconds` | `integer` | `15` | ≥ `1`, ≤ `18446744073709551615` | live | public | Maximum seconds for one node setup service manager command |
 
 ### node_checkouts
 
@@ -635,6 +642,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
+| `python_worker.place_wait_ms` | `integer` | `1000` | ≥ `0`, ≤ `4000` | restart_required | public | Milliseconds that the transcript deliveries of one read may wait in total for a free place in the Python worker's queue, from 0 to 4000. A reply that finds no place is kept and delivered on a later read. |
 | `python_worker.queue_capacity` | `integer` | `4` | ≥ `1`, ≤ `64` | restart_required | public | Calls that can wait for the Python worker, from 1 to 64. The worker serves one call at a time, so a longer queue adds waiting. |
 
 ### recommend_tools

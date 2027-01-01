@@ -23,6 +23,19 @@ pub mod projects;
 #[path = "tasks.rs"]
 pub mod tasks;
 
+/// Read the canonical ID from the nearest project marker, matching Python's cwd lookup.
+pub(super) fn project_json_id(cwd: &Path) -> Option<String> {
+    let resolved = cwd.canonicalize().ok();
+    let start = resolved.as_deref().unwrap_or(cwd);
+    let marker = start
+        .ancestors()
+        .map(|directory| directory.join(".gobby").join("project.json"))
+        .find(|marker| marker.exists())?;
+    let marker: Value = serde_json::from_slice(&std::fs::read(marker).ok()?).ok()?;
+    let id = Uuid::parse_str(marker.get("id")?.as_str()?).ok()?;
+    Some(id.to_string())
+}
+
 #[cfg(test)]
 #[path = "../../tests/support/cli_golden.rs"]
 pub(crate) mod cli_golden;
@@ -424,7 +437,7 @@ impl OperatorClient {
         Self::read_reply(response).await.map(Fetched::Refused)
     }
 
-    async fn send(
+    pub(super) async fn send(
         &self,
         method: Method,
         path: &[&str],
@@ -520,7 +533,7 @@ impl OperatorClient {
         Ok(Some(bytes))
     }
 
-    async fn read_reply(response: Response) -> Result<OperatorReply, CommandError> {
+    pub(super) async fn read_reply(response: Response) -> Result<OperatorReply, CommandError> {
         let status = response.status();
         let bytes = if is_gateway_failure(status) {
             Vec::new()

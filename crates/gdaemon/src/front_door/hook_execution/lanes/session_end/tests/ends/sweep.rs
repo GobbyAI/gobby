@@ -98,6 +98,7 @@ pub(super) fn hook_door_with_extensions(
             driver: Arc::new(AllowEnd(None)),
             tools: handles.tools.clone(),
             activation: Arc::new(UnboundActivation),
+            composer: None,
         });
     }
     extensions.insert::<Arc<dyn CompletionDelivery>>(deliveries.clone());

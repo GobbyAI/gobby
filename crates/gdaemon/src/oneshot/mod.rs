@@ -11,11 +11,14 @@
 //! hold the hub's address or row values.
 
 mod auth_credentials;
+pub mod build_sweep;
 pub mod content_sync;
 pub mod datastores;
+mod files_migrate;
 pub mod handoff_guard;
 pub mod hub_backup;
 pub mod managed_services;
+mod memory_backup;
 pub mod pack;
 pub mod postgres_admin;
 pub mod postgres_backup;
@@ -26,6 +29,7 @@ mod srt_install;
 pub mod start_proof;
 pub mod status_read;
 pub mod stop_signal;
+mod tasks_backup;
 pub mod token_ledger;
 pub mod ui;
 
@@ -92,9 +96,18 @@ pub enum Oneshot {
     /// Start, stop, install or report the managed datastore services.
     #[command(hide = true)]
     ManagedServices(managed_services::Options),
+    /// Write a machine-local memory backup.
+    #[command(hide = true)]
+    MemoryBackup(memory_backup::Options),
     /// Back up or restore the hub database.
     #[command(hide = true)]
     PostgresBackup(postgres_backup::Options),
+    /// Write a machine-local task backup.
+    #[command(hide = true)]
+    TasksBackup(tasks_backup::Options),
+    /// Move leftover hub files into the provisioned files home.
+    #[command(hide = true)]
+    FilesMigrate,
     /// Inspect or modify the offline secret store.
     #[command(hide = true)]
     Secrets(secrets::Options),
@@ -110,6 +123,9 @@ pub enum Oneshot {
     /// Back up every hub datastore, or restore one backup.
     #[command(hide = true)]
     HubBackup(hub_backup::Options),
+    /// Report or remove eligible Cargo build artifacts.
+    #[command(hide = true)]
+    BuildSweep(build_sweep::Options),
     /// Write an archive of this installation.
     #[command(hide = true)]
     Pack(pack::Options),
@@ -140,12 +156,16 @@ impl Oneshot {
             Self::TokenLedgerAudit(options) => token_ledger::audit(options),
             Self::PostgresAdmin(options) => postgres_admin::run(options, caller),
             Self::ManagedServices(options) => managed_services::run(options, caller),
+            Self::MemoryBackup(options) => memory_backup::run(options, caller),
             Self::PostgresBackup(options) => postgres_backup::run(options, caller),
+            Self::TasksBackup(options) => tasks_backup::run(options, caller),
+            Self::FilesMigrate => files_migrate::run(),
             Self::Secrets(options) => secrets::run(options),
             Self::Datastores(options) => datastores::run(options, caller),
             Self::ProviderHookSettings => provider_hook_settings::run(caller),
             Self::SrtInstall => srt_install::run(caller),
             Self::HubBackup(options) => hub_backup::run(options, caller),
+            Self::BuildSweep(options) => build_sweep::run(options, caller),
             Self::Pack(options) => pack::run(options, caller),
             Self::Unpack(options) => pack::run_unpack(options, caller),
             Self::ContentSync(options) => content_sync::run(options, caller),

@@ -54,11 +54,21 @@ pub const REPLAYED_HOLD_REASON: &str =
     "Approval was not asked: this hook was replayed from the inbox.";
 
 /// Logs a replay cut at its time limit.
-fn log_cut(stage: &str, source: &str, hook_type: &str, waited: Duration, elapsed: Duration) {
+fn log_cut(
+    stage: &str,
+    source: &str,
+    hook_type: &str,
+    waited: Duration,
+    elapsed: Duration,
+    cutoff: Option<super::AdmissionCutoff>,
+) {
     let event_type = logged_event_type(source, hook_type);
     let waited_ms = waited.as_millis();
     let elapsed_ms = elapsed.as_millis();
-    tracing::warn!(target: LOG, stage, event_type, waited_ms, elapsed_ms, "replayed hook cut at its time limit");
+    let (holder_operation, holder_held_ms) = cutoff
+        .and_then(|cutoff| cutoff.holder_operation_and_age())
+        .unzip();
+    tracing::warn!(target: LOG, stage, event_type, waited_ms, elapsed_ms, holder_operation, holder_held_ms, "replayed hook cut at its time limit");
 }
 
 impl Door {
@@ -116,11 +126,22 @@ impl Door {
         let deadline = started + timeout;
         let slot = match &session {
             None => None,
-            Some(session) => match self.admission.acquire(session, timeout, deadline).await {
-                Some(slot) => Some(slot),
-                None => {
+            Some(session) => match self
+                .admission
+                .acquire_for(session, timeout, deadline, "owed_replay")
+                .await
+            {
+                Ok(slot) => Some(slot),
+                Err(cutoff) => {
                     let waited = started.elapsed();
-                    log_cut("session_admission", &source, &hook_type, waited, waited);
+                    log_cut(
+                        "session_admission",
+                        &source,
+                        &hook_type,
+                        waited,
+                        waited,
+                        Some(cutoff),
+                    );
                     pending.release().await;
                     return ReplayOutcome::AdapterTimeout;
                 }
@@ -165,7 +186,14 @@ impl Door {
             result = fenced => (Instant::now() < deadline).then_some(result),
         };
         let Some(result) = result else {
-            log_cut("execution", &source, &hook_type, waited, started.elapsed());
+            log_cut(
+                "execution",
+                &source,
+                &hook_type,
+                waited,
+                started.elapsed(),
+                None,
+            );
             pending.release().await;
             return ReplayOutcome::AdapterTimeout;
         };

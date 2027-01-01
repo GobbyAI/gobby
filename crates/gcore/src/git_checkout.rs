@@ -156,7 +156,9 @@ impl Checkout {
     /// `git status --porcelain`. Unavailable when the index holds a gitlink, whose submodule
     /// the read does not enter.
     pub async fn has_uncommitted(&self) -> Result<bool, Unavailable> {
-        let stdout = self.porcelain_status("--untracked-files=no").await?;
+        let stdout = self
+            .porcelain_status("--untracked-files=no", STATUS_TIMEOUT)
+            .await?;
         Ok(stdout
             .split(|&byte| byte == 0)
             .filter(|record| !record.is_empty())
@@ -168,8 +170,10 @@ impl Checkout {
     }
 
     /// Hold the checkout used to observe repository-relative paths with pending changes.
-    pub async fn dirty_paths(&self) -> Result<(File, Vec<String>), Unavailable> {
-        let stdout = self.porcelain_status("--untracked-files=all").await?;
+    pub async fn dirty_paths(&self, timeout: Duration) -> Result<(File, Vec<String>), Unavailable> {
+        let stdout = self
+            .porcelain_status("--untracked-files=all", timeout)
+            .await?;
         let root = self.root.try_clone().map_err(|_| Unavailable)?;
         let paths = changes::status_records(&stdout)?
             .into_iter()
@@ -312,7 +316,11 @@ impl Checkout {
         Ok(!unmerged.is_empty())
     }
 
-    async fn porcelain_status(&self, untracked: &str) -> Result<Vec<u8>, Unavailable> {
+    async fn porcelain_status(
+        &self,
+        untracked: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, Unavailable> {
         if self.holds_gitlink {
             return Err(Unavailable);
         }
@@ -326,7 +334,7 @@ impl Checkout {
                     "--no-renames",
                     "--ignore-submodules=all",
                 ],
-                STATUS_TIMEOUT,
+                timeout,
             )
             .await?,
         )

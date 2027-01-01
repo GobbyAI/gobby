@@ -312,6 +312,9 @@ pub(crate) async fn hook_extensions_for_backend(
             runs: Arc::new(UnboundRunTermination::default()),
             pending_tool_contexts: Arc::new(UnboundPendingContexts),
             activation,
+            composer: extensions
+                .get::<crate::wake_host::NativeComposerLedger>()
+                .map(|ledger| Arc::clone(&ledger.0)),
         },
         commands,
         audit,
@@ -331,6 +334,7 @@ pub(crate) async fn hook_extensions_for_backend(
             driver: Arc::clone(&passes.hook.driver),
             tools: Arc::clone(&passes.hook.tools),
             activation: Arc::clone(&passes.hook.activation),
+            composer: passes.hook.composer.clone(),
         });
     }
     let slot = Arc::new(OnceLock::new());

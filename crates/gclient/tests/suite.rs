@@ -29,17 +29,29 @@ mod command_mode;
 #[path = "node_pane_refusal.rs"]
 mod node_pane_refusal;
 
+#[path = "nodes_verbs.rs"]
+mod nodes_verbs;
+
 #[path = "config_verb.rs"]
 mod config_verb;
 
 #[path = "embeddings_verbs.rs"]
 mod embeddings_verbs;
 
+#[path = "hooks_run_operator.rs"]
+mod hooks_run_operator;
+
+#[path = "webhook_verbs.rs"]
+mod webhook_verbs;
+
 #[path = "feedback_verbs.rs"]
 mod feedback_verbs;
 
 #[path = "skills_verbs.rs"]
 mod skills_verbs;
+
+#[path = "memory_dream_verbs.rs"]
+mod memory_dream_verbs;
 
 #[path = "memory_record_verbs.rs"]
 mod memory_record_verbs;
@@ -76,6 +88,9 @@ mod v1b_install_srt;
 mod v1b_sync;
 
 #[cfg(unix)]
+mod build_sweep_verb;
+
+#[cfg(unix)]
 #[path = "v1b_provider_hooks.rs"]
 mod v1b_provider_hooks;
 
@@ -84,6 +99,9 @@ mod v1b_ui_verbs;
 
 #[path = "sessions_verbs.rs"]
 mod sessions_verbs;
+
+#[path = "agents_verbs.rs"]
+mod agents_verbs;
 
 #[path = "sessions_dirty_paths.rs"]
 mod sessions_dirty_paths;
@@ -157,6 +175,9 @@ mod operator_dispatch;
 
 #[path = "worktrees_verbs.rs"]
 mod worktrees_verbs;
+
+#[path = "workspaces_verbs.rs"]
+mod workspaces_verbs;
 
 #[path = "outage_direct_input.rs"]
 mod outage_direct_input;

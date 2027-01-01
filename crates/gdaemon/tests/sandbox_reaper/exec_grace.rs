@@ -7,7 +7,7 @@
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gobby_daemon::nodes::agents::sandbox::reaper::EXEC_GRACE_MARKER;
 use tempfile::TempDir;
@@ -193,6 +193,37 @@ fn a_later_reap_removes_kept_roots_only_past_the_grace() -> TestResult {
         fs::read_to_string(outside.path().join("auth.json"))?,
         "token"
     );
+    Ok(())
+}
+
+/// The startup sweep prunes and marks a leftover root as a run's end does. A mark that is
+/// already there keeps its age, and one past the grace is removed.
+#[test]
+fn the_startup_sweep_keeps_the_exec_grace() -> TestResult {
+    let home = Home::new()?;
+    let outside = outside()?;
+    let leftover = Root::new(home.sandbox_root(RUN), outside.path())?;
+    let roots = [leftover.path.clone()];
+
+    let first = home.reaper().reap_stale(RUN, &roots);
+
+    assert_eq!((first.removed_roots, first.retained_roots), (0, 1));
+    assert!(leftover.hook.exists() && leftover.launcher.exists());
+    assert!(!leftover.path.join("assets/settings.json").exists());
+
+    age(&leftover.marker(), PAST_GRACE / 4)?;
+    let marked = fs::metadata(leftover.marker())?.modified()?;
+    let second = home.reaper().reap_stale(RUN, &roots);
+    let within = home.reaper().reap_expired(SystemTime::now());
+
+    assert_eq!((second.retained_roots, within.removed_roots), (1, 0));
+    assert_eq!(fs::metadata(leftover.marker())?.modified()?, marked);
+
+    age(&leftover.marker(), PAST_GRACE)?;
+    let past = home.reaper().reap_expired(SystemTime::now());
+
+    assert_eq!(past.removed_roots, 1);
+    assert!(absent(&leftover.path));
     Ok(())
 }
 

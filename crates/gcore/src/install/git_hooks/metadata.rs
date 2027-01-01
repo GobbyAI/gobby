@@ -94,13 +94,12 @@ pub(super) fn copy_flags(_source: &File, _destination: &File) -> io::Result<()> 
 
 #[cfg(target_os = "linux")]
 fn copy_attributes(source: &File, destination: &File) -> io::Result<()> {
-    use rustix::fs::{
-        XattrFlags, fgetxattr, fgetxattr_query, flistxattr, flistxattr_query, fsetxattr,
-    };
+    use rustix::fs::{XattrFlags, fgetxattr, flistxattr, fsetxattr};
     use rustix::io::Errno;
 
+    // On Linux, a zero-length buffer queries the required size.
     let list = || {
-        let mut names = vec![0; flistxattr_query(source)?];
+        let mut names = vec![0; flistxattr(source, &mut [0_u8; 0])?];
         let count = flistxattr(source, names.as_mut_slice())?;
         if count > names.len() {
             return Err(Errno::RANGE);
@@ -118,7 +117,7 @@ fn copy_attributes(source: &File, destination: &File) -> io::Result<()> {
         .filter(|name| !name.is_empty())
     {
         let copy = || {
-            let mut value = vec![0; fgetxattr_query(source, name)?];
+            let mut value = vec![0; fgetxattr(source, name, &mut [0_u8; 0])?];
             let count = fgetxattr(source, name, value.as_mut_slice())?;
             let value = value.get(..count).ok_or(Errno::RANGE)?;
             fsetxattr(destination, name, value, XattrFlags::empty())

@@ -29,6 +29,18 @@ const SUBCOMMANDS: [&str; 14] = [
 
 const AGENT_TOKEN: &str = "GOBBY_AGENT_API_TOKEN";
 
+#[test]
+fn memory_backup_requires_a_local_output_before_opening_the_hub() -> anyhow::Result<()> {
+    let hub = Hub::listening()?;
+    let output = hub.run(&["memory-backup"])?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--output"), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(!hub.was_contacted()?);
+    Ok(())
+}
+
 /// A home whose hub address is a listener that this test owns.
 struct Hub {
     home: TempDir,
@@ -96,5 +108,25 @@ fn subcommand_help_is_hidden_and_does_not_contact_the_hub() -> anyhow::Result<()
         assert!(own_help.status.success(), "{name} is not registered");
         assert!(!hub.was_contacted()?, "{name} --help opened the hub");
     }
+    Ok(())
+}
+
+#[test]
+fn tasks_backup_rejects_an_invalid_project_before_opening_the_hub() -> anyhow::Result<()> {
+    let hub = Hub::listening()?;
+    let path = hub.home.path().join("tasks.jsonl");
+    let output = hub.run(&[
+        "tasks-backup",
+        "--output",
+        path.to_str().expect("UTF-8 fixture path"),
+        "--project-id",
+        "invalid-project",
+    ])?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--project-id"), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(!path.exists());
+    assert!(!hub.was_contacted()?);
     Ok(())
 }

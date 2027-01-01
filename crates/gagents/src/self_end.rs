@@ -44,7 +44,7 @@ use crate::runs::store::HubRuns;
 use crate::runs::{AgentRunRow, RunReadError, RunRowRead, RunStatus, TerminalAction};
 use crate::structured_end::{ClaimRelease, settle};
 use crate::termination::{
-    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent,
+    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent, bind_intent,
     status_from_stored, store_intent, stored_text,
 };
 use crate::termination_execution::Refusal;
@@ -61,7 +61,7 @@ const CHANGED: &str = "agent run changed before its termination was recorded";
 
 /// What ending the caller's run needs from the daemon.
 pub struct SelfEnd {
-    pub pool: Pool,
+    pub pool: Arc<Pool>,
     pub terminal: Arc<dyn RunTerminal>,
     pub delivery: Arc<dyn CompletionDelivery>,
     pub claims: Arc<dyn ClaimRelease>,
@@ -213,11 +213,7 @@ pub async fn end_agent_run(
             return json!({"success": false, "error": error, "error_code": "invalid_handoff"});
         }
     };
-    let run = match execution
-        .pool
-        .transaction(None, async |tx| lookup(tx, caller).await)
-        .await
-    {
+    let run = match read_end_run(&execution.pool, caller).await {
         Ok(Ok(run)) => run,
         Ok(Err(answer)) => return answer,
         Err(_) => return json!({"success": false, "error": "agent run lookup failed"}),
@@ -310,6 +306,21 @@ async fn end_own_run(
             "self_end_interrupted",
         ))
     })
+}
+
+/// Read the run authorized by the trusted tool context for collecting exit facts.
+///
+/// The end operation checks the binding again before it stores the handoff.
+///
+/// # Errors
+///
+/// Returns a storage error when the caller's run cannot be read.
+pub async fn read_end_run(
+    pool: &Pool,
+    caller: Caller,
+) -> Result<Result<AgentRunRow, Value>, RunReadError> {
+    pool.transaction(None, async |tx| lookup(tx, caller).await)
+        .await
 }
 
 /// The job's work. `None` when the caller went away before anything was recorded.
@@ -544,14 +555,7 @@ async fn lock(
             let IntentOutcome::Recorded(state) = store_intent(tx, intent).await? else {
                 return changed();
             };
-            let requested_at: Option<SystemTime> = tx
-                .query_one(
-                    "SELECT termination_requested_at FROM agent_runs WHERE id = $1",
-                    &[&run.id],
-                )
-                .await?
-                .get(0);
-            admitted.requested_at = Some(requested_at);
+            admitted.requested_at = Some(bind_intent(tx, run.id).await?);
             let running = match terminal.state {
                 State::Exited => None,
                 State::Pending | State::Live | State::Orphaned => Some(state),
@@ -562,6 +566,7 @@ async fn lock(
             if !matches!(store_intent(tx, intent).await?, IntentOutcome::Recorded(_)) {
                 return changed();
             }
+            bind_intent(tx, run.id).await?;
             // Its node may already have stopped the run when another request is stored.
             admitted.requested_at = None;
             Way::Node(TerminalIncarnation::from(terminal))
@@ -623,7 +628,7 @@ async fn finish(
                     execution.terminal.as_ref(),
                     intent,
                     state,
-                    Some(&admitted),
+                    &admitted,
                     Some(&bound),
                 )
                 .await

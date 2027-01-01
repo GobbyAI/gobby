@@ -5,10 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
 use gobby_agents::effects::{
-    CheckoutQuery, CheckoutRead, CheckoutReadReply, CheckoutStatus, CheckoutStatusRequest,
-    DeliveryStage, EffectFailure, EntryKind, FileEntry, GitResult, LocalRemoveOutcome,
-    LocalWorkspaceRemove, MachineEffects, MergeOutcome, RemoveOutcome, WorkspaceMerge,
-    WorkspaceRemove,
+    CheckoutQuery, CheckoutRead, CheckoutReadReply, DeliveryStage, EffectFailure, EntryKind,
+    FileEntry, GitResult, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects, MergeOutcome,
+    RemoveOutcome, WorkspaceMerge, WorkspaceRemove,
 };
 use gobby_core::family::Extensions;
 use gobby_core::hook_ledger::EpochScope;
@@ -65,14 +64,6 @@ impl MachineEffects for Node {
         _: WorkspaceRemove,
     ) -> BoxFut<'_, Result<RemoveOutcome, EffectFailure>> {
         panic!("a hook read requested a workspace removal")
-    }
-
-    fn checkout_status(
-        &self,
-        _: Uuid,
-        _: CheckoutStatusRequest,
-    ) -> BoxFut<'_, Result<CheckoutStatus, EffectFailure>> {
-        panic!("a hook read requested checkout.status")
     }
 
     fn checkout_read(

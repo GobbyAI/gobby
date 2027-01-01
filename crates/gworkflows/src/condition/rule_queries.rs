@@ -96,6 +96,17 @@ pub trait SessionQueries {
         project_id: Option<&'a str>,
     ) -> QueryFuture<'a, Option<SessionRecord>>;
 
+    /// The session a reference names from `project_id`, which may belong to another project:
+    /// the project resolves the reference and does not filter its answer. A reader that does
+    /// not override this answers within `project_id`.
+    fn named_session<'a>(
+        &'a mut self,
+        reference: &'a str,
+        project_id: Option<&'a str>,
+    ) -> QueryFuture<'a, Option<SessionRecord>> {
+        self.session(reference, project_id)
+    }
+
     /// Whether an undelivered message waits for the session.
     fn has_pending_messages<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool>;
 

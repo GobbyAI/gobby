@@ -1,16 +1,18 @@
 //! Lifetime machine slots fence channel publication and bookkeeping.
 use crate::node_commands::{
-    CONTRACT_VERSION, CommandFrame, ErrReply, ErrorBody, FalseFlag, OkReply, ReplyFrame,
-    ReplyResult, ReplyTag, Stage, skills::encoded_fits,
+    CONTRACT_VERSION, CommandFrame, ErrReply, ErrorBody, FalseFlag, MergeCommand, OkReply,
+    ReplyFrame, ReplyResult, ReplyTag, Stage, skills::encoded_fits,
 };
 use crate::nodes::release_frames::Refusal;
 use chrono::{DateTime, Utc};
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use std::{
     collections::HashMap,
     future::Future,
     sync::{Arc, Mutex},
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 pub mod release_target_cache;
@@ -50,6 +52,13 @@ struct PendingGuard {
     pending: Pending,
 }
 
+pub(crate) enum FencedRequestError {
+    NotQueued,
+    QueueTimedOut,
+    AuthorityLost,
+    ReplyLost,
+}
+
 impl Drop for PendingGuard {
     fn drop(&mut self) {
         if let Some(entries) = self
@@ -86,6 +95,49 @@ impl CommandSender {
         {
             return None;
         }
+        let _guard = self.reserve_request(id)?;
+        let (reply, receiver) = oneshot::channel();
+        self.sender
+            .send(OutboundCommand { frame, reply })
+            .await
+            .ok()?;
+        receiver.await.ok()
+    }
+
+    /// Wait for queue capacity without holding the fence, then check and enqueue atomically.
+    pub(crate) async fn request_merge(
+        &self,
+        id: Uuid,
+        frame: MergeCommand,
+        pool: &Pool,
+        fence: &FenceCapture,
+        deadline: Instant,
+    ) -> Result<ReplyFrame, FencedRequestError> {
+        let _guard = self
+            .reserve_request(id)
+            .ok_or(FencedRequestError::NotQueued)?;
+        let permit = timeout_at(deadline, self.sender.reserve()).await;
+        let (reply, receiver) = oneshot::channel();
+        fence
+            .with_current_binding(pool, || -> Result<(), FencedRequestError> {
+                let permit = permit
+                    .map_err(|_| FencedRequestError::QueueTimedOut)?
+                    .map_err(|_| FencedRequestError::NotQueued)?;
+                permit.send(OutboundCommand {
+                    frame: CommandFrame::Merge(frame),
+                    reply,
+                });
+                Ok(())
+            })
+            .map_err(|_| FencedRequestError::AuthorityLost)??;
+        timeout_at(deadline, receiver)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(FencedRequestError::ReplyLost)
+    }
+
+    fn reserve_request(&self, id: Uuid) -> Option<PendingGuard> {
         if let std::collections::hash_map::Entry::Vacant(entry) = self
             .pending
             .lock()
@@ -97,16 +149,10 @@ impl CommandSender {
         } else {
             return None;
         }
-        let _guard = PendingGuard {
+        Some(PendingGuard {
             id,
             pending: self.pending.clone(),
-        };
-        let (reply, receiver) = oneshot::channel();
-        self.sender
-            .send(OutboundCommand { frame, reply })
-            .await
-            .ok()?;
-        receiver.await.ok()
+        })
     }
 
     fn close(&self) {
@@ -221,6 +267,7 @@ impl Drop for CommandReceiver {
 #[derive(Default)]
 pub struct Registry {
     slots: Mutex<HashMap<Uuid, Slot>>,
+    release_target_cache: release_target_cache::ReleaseTargetCache,
 }
 
 /// The last contract refusal for a machine awaiting an admitted channel.
@@ -265,6 +312,11 @@ pub enum PersistOutcome<T> {
 }
 
 impl Registry {
+    /// The release target cache shared by this hub's channel and machine views.
+    pub fn release_target_cache(&self) -> &release_target_cache::ReleaseTargetCache {
+        &self.release_target_cache
+    }
+
     pub fn register(
         &self,
         machine: Uuid,
