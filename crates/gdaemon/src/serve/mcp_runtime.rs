@@ -27,21 +27,26 @@ pub(crate) async fn install_mcp_runtime(
     parts: gobby_core::family::ContextParts,
     activation: &[ActivationEntry<FrontDoorState>],
 ) -> Result<gobby_core::family::ContextParts, gobby_core::family::lifecycle::StartFailure> {
-    install_mcp_runtime_with_pipeline_cut(
-        parts,
-        activation,
-        crate::pipeline_host::recovery::cut_active,
-    )
-    .await
+    install_runtime(parts, activation, pipeline_route_is_native(activation)).await
 }
 
+#[cfg(test)]
 async fn install_mcp_runtime_with_pipeline_cut(
-    mut parts: ContextParts,
+    parts: ContextParts,
     activation: &[ActivationEntry<FrontDoorState>],
     pipeline_cut: impl FnOnce(&FamilyContext) -> bool,
 ) -> Result<ContextParts, StartFailure> {
+    let native_pipelines =
+        pipeline_runtime_owner(activation, pipeline_cut(&serving_context(&parts)))?;
+    install_runtime(parts, activation, native_pipelines).await
+}
+
+async fn install_runtime(
+    mut parts: ContextParts,
+    activation: &[ActivationEntry<FrontDoorState>],
+    native_pipelines: bool,
+) -> Result<ContextParts, StartFailure> {
     let ctx = serving_context(&parts);
-    let native_pipelines = pipeline_runtime_owner(activation, pipeline_cut(&ctx))?;
     gobby_workflows::registry::bind_export_home(&ctx);
     mcp::registry_hook::fill_native_tools(&ctx);
     if activation.iter().any(|entry| {
@@ -93,15 +98,19 @@ pub(crate) fn pipeline_runtime_owner(
     activation: &[ActivationEntry<FrontDoorState>],
     recovery_cut: bool,
 ) -> Result<bool, StartFailure> {
-    let native = activation
-        .iter()
-        .any(|entry| entry.family.name() == PIPELINES && entry.backend == RouteBackend::Native);
+    let native = pipeline_route_is_native(activation);
     if native != recovery_cut {
         return Err(pipeline_start_failure(
             "pipeline runtime owner mismatch between the family route and recovery cut",
         ));
     }
     Ok(native)
+}
+
+fn pipeline_route_is_native(activation: &[ActivationEntry<FrontDoorState>]) -> bool {
+    activation
+        .iter()
+        .any(|entry| entry.family.name() == PIPELINES && entry.backend == RouteBackend::Native)
 }
 
 fn serving_context(parts: &ContextParts) -> FamilyContext {

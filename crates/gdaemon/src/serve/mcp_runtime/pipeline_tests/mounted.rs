@@ -10,7 +10,7 @@ use gobby_core::hub_identity::{
     ensure_personal_project, ensure_system_session, require_sole_user, system_session_id,
     upsert_machine_seen,
 };
-use gobby_core::mcp::{LauncherScope, ToolRegistry};
+use gobby_core::mcp::LauncherScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project::PERSONAL_PROJECT_ID;
@@ -19,6 +19,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_pipelines::executions::{CreateExecution, ExecutionStatus, ExecutionStore};
 use gobby_pipelines::executor::ExecError;
+use gobby_pipelines::http::executions::PipelineExecutions;
 use gobby_pipelines::runs::RunRequest;
 use gobby_pipelines::store::{CreateDefinition, DefinitionSource, PipelineStore};
 use gobby_sessions::StatusWorker;
@@ -31,7 +32,7 @@ use uuid::Uuid;
 
 use super::{
     BTreeMap, FAMILIES, FAMILY, FamilyContext, PipelineRuntime, RecoveryRegistry, RecoverySlot,
-    RouteBackend, activation_plan, install_mcp_runtime_with_pipeline_cut, parts,
+    RouteBackend, activation_plan, install_mcp_runtime, parts,
 };
 use crate::completion_delivery::{DeliveryStop, hub_ports, serve_completion};
 use crate::front_door::hook_runtime::gateway_slot::GatewaySlot;
@@ -41,9 +42,11 @@ use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::caller_sessions::HubCallerSessions;
 use crate::mcp::intercept::NativeTools;
-use crate::mcp::registry_hook::NativeToolsSlot;
-use crate::mcp::routing::BackendTable;
+use crate::mcp::registry_hook::pipeline_executions::{NativeKeys, StartupDefinitions};
+use crate::mcp::registry_hook::{ServeDeps, production_registry};
+use crate::mcp::routing::Backend;
 use crate::serve::admin_ports::{Dirs, build};
+use crate::serve::backend_table;
 use crate::serve::mcp_runtime::{GatewayMount, McpBindHost};
 use crate::startup::StartForm;
 use crate::websocket::broker::{Batch, BroadcastBroker, ConnectionId};
@@ -128,6 +131,15 @@ impl Fixture {
         pool: &Arc<Pool>,
         extend: impl FnOnce(&mut gobby_core::family::Extensions),
     ) -> Result<(FamilyContext, DeliveryStop)> {
+        self.start_on(pool, RouteBackend::Native, extend).await
+    }
+
+    async fn start_on(
+        &self,
+        pool: &Arc<Pool>,
+        backend: RouteBackend,
+        extend: impl FnOnce(&mut gobby_core::family::Extensions),
+    ) -> Result<(FamilyContext, DeliveryStop)> {
         let home = self.home.path();
         let mut parts = parts(home, self.registry.clone());
         parts.serve_pool = Some(Arc::clone(pool));
@@ -145,17 +157,27 @@ impl Fixture {
             pool,
         )
         .context("isolated admin lifecycle ports")?;
+        if backend == RouteBackend::Native {
+            parts
+                .extensions
+                .insert(StartupDefinitions::load(pool).await?);
+        }
+        let registry = production_registry(&mut ServeDeps {
+            pool: Arc::clone(pool),
+            services: &mut parts.extensions,
+            composer_release: None,
+            worker_ops: ops.clone(),
+        })?;
+        let keys = parts.extensions.get::<NativeKeys>();
+        let selected = keys.as_deref().map_or(&[][..], |keys| keys.0.as_slice());
+        let table = backend_table(&registry, selected, None)?;
         let tools = NativeTools::new(
-            ToolRegistry::new(Vec::new())?,
-            BackendTable::new([], None)?,
+            registry,
+            table,
             Arc::new(HubCallerSessions::new(Arc::clone(pool))),
         )
         .with_machine(Some(self.machine.to_string()));
         parts.extensions.insert(tools);
-        parts.extensions.insert(NativeToolsSlot::default());
-        parts
-            .extensions
-            .insert(gobby_pipelines::mcp::executions::RunControlSlot::default());
         parts.extensions.insert(GatewaySlot::default());
         parts.extensions.insert(self.broker.clone());
         parts.extensions.insert(lifecycle);
@@ -177,11 +199,8 @@ impl Fixture {
             RecoveryProgress::default(),
         );
         extend(&mut parts.extensions);
-        let activation = activation_plan(
-            FAMILIES,
-            &BTreeMap::from([(FAMILY.to_owned(), RouteBackend::Native)]),
-        );
-        let startup = install_mcp_runtime_with_pipeline_cut(parts, &activation, |_| true).await;
+        let activation = activation_plan(FAMILIES, &BTreeMap::from([(FAMILY.to_owned(), backend)]));
+        let startup = install_mcp_runtime(parts, &activation).await;
         match startup {
             Ok(parts) => Ok((FamilyContext::new(parts), stop)),
             Err(failure) => {
@@ -285,7 +304,7 @@ fn mounted_pipeline_publishes_to_the_serving_broker() -> Result<()> {
                     description: None,
                     enabled: true,
                     version: "1.0.0".into(),
-                    definition_json: json!({"name": NAME, "type": "pipeline", "steps": [{
+                    definition_json: json!({"name": NAME, "type": "pipeline", "expose_as_tool": true, "steps": [{
                         "id": "gate",
                         "mcp": {"server": "fixture", "tool": "echo"},
                         "approval": {"required": true},
@@ -295,8 +314,32 @@ fn mounted_pipeline_publishes_to_the_serving_broker() -> Result<()> {
                     tags: None,
                 })
                 .await?;
+            let (proxy, proxy_stop) = fixture.start_on(&pool, RouteBackend::Proxy, |_| {}).await?;
+            proxy_stop.stop().await;
+            let proxy_tools = proxy.extension::<NativeTools>().context("Proxy tools")?;
+            let server = "gobby-workflows";
+            let exposed = format!("pipeline:{NAME}");
+            for name in ["run_pipeline", "list_pipelines"] {
+                assert_eq!(proxy_tools.table().backend(server, name), Backend::Proxy);
+            }
+            assert!(proxy_tools.registry().tool(server, &exposed).is_none());
+            assert!(proxy.extension::<PipelineRuntime>().is_none());
+            assert!(proxy.extension::<PipelineExecutions>().is_none());
             let (context, stop) = fixture.start(&pool).await?;
-            let result = receive_pipeline_events(&fixture, &context).await;
+            let result = async {
+                let native = context.extension::<NativeTools>().context("Native tools")?;
+                for name in ["run_pipeline", "list_pipelines", exposed.as_str()] {
+                    assert!(native.registry().tool(server, name).is_some(), "{name}");
+                    assert_eq!(
+                        native.table().backend(server, name),
+                        Backend::Native,
+                        "{name}"
+                    );
+                }
+                assert!(context.extension::<PipelineExecutions>().is_some());
+                receive_pipeline_events(&fixture, &context).await
+            }
+            .await;
             stop.stop().await;
             result
         },

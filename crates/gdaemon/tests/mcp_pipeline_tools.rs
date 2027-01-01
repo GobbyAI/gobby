@@ -387,11 +387,6 @@ fn every_door_answers_a_recorded_call_as_python() {
             let label = format!("{case} {door}");
             let started = rig.executions().len() - before;
             let relayed = rig.fixture.log.relays().len() - relays;
-            if (tool, door) == (ODD, "rest_path") {
-                seen.push((label.clone(), json!("unclaimed"), started, relayed));
-                wanted.push((label, json!("unclaimed"), 0, 1));
-                continue;
-            }
             let runs = usize::from(call[door]["status"] == json!("running"));
             seen.push((label.clone(), outcome(door, &reply), started, relayed));
             wanted.push((label, call[door].clone(), runs, 0));
@@ -414,7 +409,11 @@ fn native_rest_path_rejects_a_slash_name_without_relaying() {
 
     let (status, body) = rig.call("rest_path", ODD, &json!({}));
 
-    assert_eq!(rig.fixture.log.relays(), relays, "response: {status} {body}");
+    assert_eq!(
+        rig.fixture.log.relays(),
+        relays,
+        "response: {status} {body}"
+    );
     assert_eq!(status, 404, "{body}");
     assert_eq!(rig.executions(), before);
 }

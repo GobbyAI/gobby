@@ -75,6 +75,8 @@ pub const SCHEMA_PATH: &str = "/api/mcp/tools/schema";
 pub const SERVER_TOOLS_TEMPLATE: &str = "/api/mcp/{}/tools";
 /// `POST /api/mcp/{server_name}/tools/{tool_name}`.
 pub const PER_TOOL_TEMPLATE: &str = "/api/mcp/{}/tools/{}";
+const EXPOSED_PIPELINE_PATH: &str = "/api/mcp/gobby-workflows/tools/";
+const EXPOSED_PIPELINE_PREFIX: &str = "/api/mcp/gobby-workflows/tools/pipeline:";
 
 /// The header a wrapper marks its calls with, carrying its protocol version.
 pub(super) const WRAPPER_HEADER: &str = "x-gobby-mcp-wrapper-protocol-version";
@@ -149,6 +151,11 @@ pub static REST_CLAIMS: &[RouteClaim] = &[
         PathMatch::Template(PER_TOOL_TEMPLATE),
         Kind::Any,
     ),
+    row(
+        Some(Method::POST),
+        PathMatch::RawPrefix(EXPOSED_PIPELINE_PREFIX),
+        Kind::Any,
+    ),
 ];
 
 /// Whether a request that is not an upgrade is one a REST row claims.
@@ -221,6 +228,17 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
     let path = request_path::of(&request).into_owned();
     if request.method() == Method::GET {
         return list(state, &ready, request, &path).await;
+    }
+    // A per-tool URL accepts a single decoded segment. Slash-bearing names can
+    // still be called with the tool name in the request body.
+    if path.starts_with(EXPOSED_PIPELINE_PREFIX)
+        && let Some(tool) = path.strip_prefix(EXPOSED_PIPELINE_PATH)
+        && tool.contains('/')
+    {
+        if ready.tools.table().backend("gobby-workflows", tool) == Backend::Native {
+            return rest_shapes::answer(StatusCode::NOT_FOUND, &json!({"detail": "Not Found"}));
+        }
+        return proxy::forward(state, request).await;
     }
     let (parts, body) = request.into_parts();
     let (bytes, trailers) = match read_capped_to(body, REQUEST_MAX_BYTES).await {

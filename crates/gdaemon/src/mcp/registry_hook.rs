@@ -32,7 +32,7 @@ use crate::mcp::intercept::NativeTools;
 #[path = "registry_hook/agent_inventory.rs"]
 mod agent_inventory;
 #[path = "registry_hook/pipeline_executions.rs"]
-mod pipeline_executions;
+pub(crate) mod pipeline_executions;
 
 use agent_inventory::EvaluationInventory;
 
@@ -259,12 +259,7 @@ fn production_families_with_broker(
         deps.services,
         inventory,
     ));
-    families.push(Box::new(
-        gobby_pipelines::mcp::PipelineDefinitionTools::new(Arc::new(
-            gobby_pipelines::store::PipelineStore::from_shared_pool(Arc::clone(&deps.pool)),
-        )),
-    ));
-    families.push(Box::new(pipeline_executions::family(deps)));
+    families.extend(pipeline_executions::families(deps));
     if let Some(home) = deps.services.get::<TemplatesHome>() {
         families.push(gobby_templates::mcp::family(
             Arc::clone(&deps.pool),
