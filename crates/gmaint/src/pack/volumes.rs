@@ -84,7 +84,10 @@ impl VolumeNames {
     pub fn installed(home: &Path) -> Result<Self, String> {
         let defaults = || VolumeRole::ALL.map(|role| role.archived_name().to_owned());
         let mut text = Vec::new();
-        let read = open_regular_binary(&home.join(COMPOSE_FILE))
+        // A preview has no claim, so its home can still lead through a link.
+        let read = home
+            .canonicalize()
+            .and_then(|home| open_regular_binary(&home.join(COMPOSE_FILE)))
             .and_then(|file| file.take(METADATA_LIMIT + 1).read_to_end(&mut text));
         match read {
             Ok(size) if size as u64 > METADATA_LIMIT => Err(format!("{COMPOSE_FILE} is too large")),
