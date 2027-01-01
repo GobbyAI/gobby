@@ -1023,6 +1023,9 @@ fn a_second_cancel_settles_a_row_the_first_could_not_write() {
 fn an_owner_cancels_a_running_execution() {
     let Some(fx) = Fixture::new() else { return };
     let (rig, id, dropped) = held(&fx, local());
+    rig.sessions
+        .closed_is_inactive
+        .store(true, Ordering::SeqCst);
     let reply = fx.run(rig.control.cancel(id, Some(&Owner))).expect("reply");
     let short = &id.to_string()[..8];
     assert_eq!(
