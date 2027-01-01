@@ -126,7 +126,8 @@ pub(super) async fn terminate(
         ));
     }
     if as_json {
-        let rendered = dumps(&Json::from(payload), PYTHON).map_err(error)?;
+        let rendered = dumps(&Json::from(payload), PYTHON)
+            .map_err(|_| error("Invalid JSON response from Gobby daemon"))?;
         return Ok(stdout(format!("{rendered}\n")));
     }
     let id = payload["terminal_id"].as_str().ok_or_else(|| {
