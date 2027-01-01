@@ -10,7 +10,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 #[cfg(unix)]
-use crate::common::gw2_harness::{GatewayHarness, HarnessOptions, SEED_MACHINE_ID};
+use crate::common::gw2_harness::{
+    GatewayHarness, HarnessOptions, NATIVE_EXTERNAL_FIXTURE, SEED_MACHINE_ID,
+};
 use crate::http_replay::corpus::{Case, load_manifest};
 use crate::http_replay::v3_manifest;
 
@@ -141,6 +143,8 @@ for path in paths:
         result = {"name": name, "outcome": verdict.outcome, "pointer": verdict.pointer}
         if verdict.outcome != http_corpus.PASSED:
             result.update(recorded=case["response"], actual=actual["response"])
+            if (verdict.pointer or "").startswith("/db_delta/"):
+                result.update(recorded_delta=case["db_delta"], actual_delta=observed["db_delta"])
         if sorted(tags) != expected_tags:
             result.update(outcome="observed tags differ", expected_tags=expected_tags, actual_tags=tags)
     except Exception as error:
@@ -225,11 +229,21 @@ fn replay_mount(native_mount: bool) -> usize {
     let mut compared = 0;
     for (group, cases) in case_groups(&v3_manifest()) {
         let expected: BTreeSet<_> = cases.iter().map(|(name, _)| name.as_str()).collect();
-        let daemon = GatewayHarness::start(HarnessOptions {
-            native_mount,
-            configure: Some(Box::new(move |context| seed_startup(context, &group))),
-            ..HarnessOptions::default()
-        });
+        // The native mount serves external servers itself, which needs the fixture's watchdog host
+        // and server log. The key names no tool, so the `gobby-*` tools keep their backends.
+        let selection: &[&str] = if native_mount {
+            &[NATIVE_EXTERNAL_FIXTURE]
+        } else {
+            &[]
+        };
+        let daemon = GatewayHarness::start_with_native_tools(
+            HarnessOptions {
+                native_mount,
+                configure: Some(Box::new(move |context| seed_startup(context, &group))),
+                ..HarnessOptions::default()
+            },
+            selection,
+        );
         let (url, ws_port, home, project, pid) = daemon.replay_target();
         let output = recorder(&python, &repo, &home, daemon.database_url(), REPLAY)
             .env("DATABASE_URL", &base_database)
