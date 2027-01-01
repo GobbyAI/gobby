@@ -15,8 +15,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use gobby_core::admission::grant::{GrantBearer, RuntimeGrantCaller};
 use gobby_core::admission::{AgentClaims, Caller, Confinement};
 use gobby_core::domain_error::{DomainErrorClass, cli, mcp as mcp_errors};
-use gobby_core::mcp::ToolCaller;
 use gobby_core::grant::{DirectConnections, managed_direct_grant};
+use gobby_core::mcp::ToolCaller;
 use gobby_cron::protection::ProtectedService;
 use gobby_cron::scheduler::{Scheduler, SchedulerConfig};
 use gobby_cron::{mcp, service};
@@ -38,14 +38,36 @@ async fn admitted_cron_history_matches_python_result_and_plain_limit() -> Result
         user_id: Uuid::new_v4().to_string(),
     };
     let arguments = &case.fixture["invocation"]["arguments"];
-    let mut result = mcp::call_admitted(&db.pool, &family, None, &caller, "list_cron_runs", arguments).await?;
-    assert_eq!(result.as_object_mut().context("MCP success")?.remove("success"), Some(Value::Bool(true)));
+    let mut result = mcp::call_admitted(
+        &db.pool,
+        &family,
+        None,
+        &caller,
+        "list_cron_runs",
+        arguments,
+    )
+    .await?;
+    assert_eq!(
+        result
+            .as_object_mut()
+            .context("MCP success")?
+            .remove("success"),
+        Some(Value::Bool(true))
+    );
     case.assert_tool_result(&case.fixture["response"]["result"], &result);
     assert!(result.get("next_cursor").is_none());
 
-    let no_runs = mcp::call_admitted(&db.pool, &family, None, &caller, "list_cron_runs", &json!({
-        "job_id": arguments["job_id"], "limit": 0
-    })).await?;
+    let no_runs = mcp::call_admitted(
+        &db.pool,
+        &family,
+        None,
+        &caller,
+        "list_cron_runs",
+        &json!({
+            "job_id": arguments["job_id"], "limit": 0
+        }),
+    )
+    .await?;
     assert_eq!(no_runs, json!({"success": true, "runs": [], "count": 0}));
     Ok(())
 }
