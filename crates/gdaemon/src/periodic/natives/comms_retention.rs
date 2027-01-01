@@ -215,16 +215,50 @@ mod tests {
         (GROUP, "comms-message-attachment-files"),
     ];
 
+    const OLD_ATTACHMENTS: &str = "comms-old-attachments";
+
     fn registrations() -> Vec<&'static NativeEntry> {
         NATIVE_STEPS
             .iter()
-            .filter(|entry| entry.group == GROUP && entry.family == Some("communications"))
+            .filter(|entry| {
+                entry.group == GROUP
+                    && entry.family == Some("communications")
+                    && entry.step != OLD_ATTACHMENTS
+            })
             .collect()
+    }
+
+    /// The COMMS-2 step is registered once, on its own, and refuses its cut until the switch. It
+    /// refuses to exist without a lease.
+    #[test]
+    fn the_old_attachments_step_is_registered_alone_and_dormant() {
+        let entries: Vec<_> = NATIVE_STEPS
+            .iter()
+            .filter(|entry| entry.group == GROUP && entry.step == OLD_ATTACHMENTS)
+            .collect();
+        let [entry] = entries.as_slice() else {
+            panic!("expected one registration, found {}", entries.len());
+        };
+        let context = NativeContext {
+            database_url: "",
+            home: Path::new("/nonexistent"),
+            fence: None,
+            family: None,
+            native_families: None,
+            clock: None,
+        };
+        let cut = entry.cut.as_ref().expect("the step has a cut");
+        assert_eq!(entry.family, Some("communications"));
+        assert!(entry.hub_only);
+        assert_eq!(entry.cohort, None);
+        assert_eq!(cut.id, "CP-WAVE5-CUT");
+        assert!(!(cut.active)(cut.id, &context), "the step is dormant");
+        assert!((entry.construct)(&context).is_err(), "a fence is required");
     }
 
     /// Both COMMS-1 steps bind together on a hub at the communications family's CP-WAVE3-CUT.
     /// The dormant delivered-mailbox-retention step belongs to the agents family's own
-    /// CP-WAVE2-CUT. The COMMS-2 steps stay with the worker.
+    /// CP-WAVE2-CUT. The COMMS-2 step has its own registration.
     #[test]
     fn registers_the_comms_cohort_once_for_its_cut() {
         let entries: Vec<_> = registrations()
