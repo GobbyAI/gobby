@@ -20,6 +20,7 @@ from gobby.storage.worktrees import LocalWorktreeManager
 from gobby.utils.machine_id import require_machine_id
 from gobby.workflows.checkout_task_attribution import (
     checkout_owned_by_other_claim,
+    checkout_task_at_start,
     checkout_task_selections,
 )
 from gobby.workflows.state_manager import SessionVariableManager
@@ -85,6 +86,23 @@ def edit_event(session: Session, project_id: str, root: Path) -> HookEvent:
     )
 
 
+def share_checkout_maps(variables: SessionVariableManager, session_id: str) -> None:
+    """Store the written checkout maps the way the native daemon does: once, by reference."""
+    saved = variables.get_variables(session_id)
+    maps: dict[str, Any] = {}
+    for call in [*saved.get("task_tool_bindings", {}).values(), saved.get("task_tool_turn")]:
+        if call and call["checkout_tasks"]:
+            key = f"map-{len(maps)}"
+            maps[key] = call["checkout_tasks"]
+            call["checkout_tasks"] = key
+    names = ("task_tool_bindings", "task_tool_turn")
+    variables.merge_variables(
+        session_id,
+        {name: saved[name] for name in names if name in saved} | {"task_tool_checkout_maps": maps},
+    )
+
+
+@pytest.mark.parametrize("shared_map", [False, True])
 @pytest.mark.parametrize(
     "registration,release_selected,native_turn,omit_project",
     [
@@ -106,6 +124,7 @@ def test_checkout_owner_overrides_later_selection_only_in_registered_tree(
     release_selected: bool,
     native_turn: bool,
     omit_project: bool,
+    shared_map: bool,
 ) -> None:
     tasks = LocalTaskManager(temp_db)
     first = tasks.create_task(sample_project["id"], "First checkout owner")
@@ -133,6 +152,8 @@ def test_checkout_owner_overrides_later_selection_only_in_registered_tree(
         event = replace(event, request_id=None, data={**event.data, "item_type": "fileChange"})
     else:
         binding.start(event)
+    if shared_map:
+        share_checkout_maps(variables, session_id)
     if release_selected:
         tasks.release_task_claim(second.id)
     variables.record_edited_files(
@@ -145,6 +166,36 @@ def test_checkout_owner_overrides_later_selection_only_in_registered_tree(
     expected, other = (first.id, second.id) if registration == "leaf" else (second.id, first.id)
     assert task_edited_file_set_for_checkout(saved, expected, str(root)) == {"owned.py"}
     assert task_edited_file_set_for_checkout(saved, other, str(root)) == set()
+
+
+def test_shared_checkout_map_answers_a_shell_call_and_credits_nobody_once_lost(
+    temp_db: HubDatabase,
+    sample_project: dict[str, Any],
+    canonical_task_session: Session,
+    tmp_path: Path,
+) -> None:
+    tasks = LocalTaskManager(temp_db)
+    task = tasks.create_task(sample_project["id"], "Checkout owner")
+    session_id = canonical_task_session.id
+    tasks.claim_task_for_agent(task.id, session_id)
+    root = str(tmp_path)
+    LocalWorktreeManager(temp_db).create(sample_project["id"], "leaf", root, task_id=task.id)
+    variables = SessionVariableManager(temp_db)
+    binding = TaskToolBindings(variables, session_id)
+    event = edit_event(canonical_task_session, sample_project["id"], tmp_path)
+    started = event.timestamp.timestamp()
+    binding.start(event)
+    assert binding.isolated_shell_call(event, root) == (started, True)
+
+    share_checkout_maps(variables, session_id)
+    assert binding.isolated_shell_call(event, root) == (started, True)
+    assert binding.isolated_shell_call(event, "/unregistered") is None
+
+    variables.set_variable(session_id, "task_tool_checkout_maps", {})
+    assert binding.isolated_shell_call(event, root) is None
+    saved = variables.get_variables(session_id)
+    assert checkout_task_at_start(saved, root, started) is None
+    assert checkout_task_at_start(saved, "/unregistered", started) is None
 
 
 @pytest.mark.parametrize("release", [False, True])
