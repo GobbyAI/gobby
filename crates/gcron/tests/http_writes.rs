@@ -855,10 +855,32 @@ async fn operator_cron_create_accepts_handler_and_history_accepts_zero_limit() -
     };
     let forbidden = send(
         &family,
-        request(Method::POST, operator_create, &body, Some(browser))?,
+        request(Method::POST, operator_create, &body, Some(browser.clone()))?,
     )
     .await?;
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    let api_key = Caller::ApiKey {
+        user_id: Uuid::new_v4().to_string(),
+        machine_id: Uuid::new_v4().to_string(),
+        key_id: Uuid::new_v4().to_string(),
+    };
+    let before = snapshot(&db).await?;
+    let mut denied = request(Method::POST, operator_create, &body, Some(api_key.clone()))?;
+    denied.headers_mut().insert("x-gobby-cli", "true".parse()?);
+    assert_eq!(send(&family, denied).await?.status, StatusCode::FORBIDDEN);
+    let mut invalid = body.clone();
+    invalid["cron_expr"] = json!("this is not a cron expression");
+    let invalid = send(&family, request(Method::POST, operator_create, &invalid, Some(Caller::BreakGlass))?).await?;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid.json()?["detail"], "Invalid cron schedule");
+    for project in [Uuid::new_v4().to_string(), "unknown-project".to_owned()] {
+        let mut wrong_project = body.clone();
+        wrong_project["project_id"] = json!(project);
+        let refused = send(&family, request(Method::POST, operator_create, &wrong_project, Some(Caller::BreakGlass))?).await?;
+        assert_eq!(refused.status, StatusCode::NOT_FOUND);
+        assert_eq!(refused.json()?["detail"], format!("Project not found: {project}"));
+    }
+    check_unchanged(&db, &before).await?;
     let created = send(
         &family,
         request(
@@ -877,6 +899,10 @@ async fn operator_cron_create_accepts_handler_and_history_accepts_zero_limit() -
     assert_eq!(job["action_config"], body["action_config"]);
     assert_eq!(job["is_system"], false);
     let operator_runs = format!("/api/cron/operator/jobs/{id}/runs?limit=0");
+    for caller in [browser, api_key] {
+        let denied = send(&family, request(Method::GET, &operator_runs, &Value::Null, Some(caller))?).await?;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    }
     let history = send(
         &family,
         request(

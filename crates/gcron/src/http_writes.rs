@@ -86,8 +86,9 @@ pub(super) async fn create(
     scope: Option<Uuid>,
     body: &Map<String, Value>,
     parts: &Parts,
+    operator: bool,
 ) -> Reply {
-    validate_fields(body, true)?;
+    validate_fields(body, true, operator)?;
     let schedule = body
         .get("schedule_type")
         .and_then(Value::as_str)
@@ -114,6 +115,7 @@ pub(super) async fn create(
         .map_err(|_| http::python::hub_unavailable())?;
     let project_ref = match body.get("project_id").and_then(Value::as_str) {
         Some(project) if !project.is_empty() => Cow::Borrowed(project),
+        _ if operator => Cow::Borrowed(PERSONAL_PROJECT_ID),
         _ => match session_header_project(&parts.headers, &db)
             .await
             .map_err(domain)?
@@ -141,7 +143,14 @@ pub(super) async fn create(
             format!("Project not found: {project_ref}"),
         )
     };
-    let project = Uuid::parse_str(&project_ref).map_err(|_| missing())?;
+    let project = if operator {
+        operator_project(&db, &project_ref)
+            .await
+            .map_err(domain)?
+            .ok_or_else(missing)?
+    } else {
+        Uuid::parse_str(&project_ref).map_err(|_| missing())?
+    };
     if scope.is_some_and(|scope| scope != project)
         || !project_exists(&db, project).await.map_err(domain)?
     {
@@ -149,7 +158,11 @@ pub(super) async fn create(
     }
     let input: CreateJob = serde_json::from_value(json!(body))
         .map_err(|_| detail(Status::UNPROCESSABLE_ENTITY, "Invalid cron job definition"))?;
-    let input = input.into_new(project).map_err(domain)?;
+    let input = if operator {
+        input.into_operator_job(project)
+    } else {
+        input.into_new(project)
+    }.map_err(domain)?;
     drop(db);
     let job = Jobs::create(pool, input, Utc::now())
         .await
@@ -159,6 +172,9 @@ pub(super) async fn create(
                     .detail()
                     .is_some_and(|detail| detail["field"] == "cron_expr") =>
             {
+                if operator {
+                    return detail(Status::BAD_REQUEST, "Invalid cron schedule");
+                }
                 let expr = body["cron_expr"].as_str().unwrap_or_default();
                 detail(
                     Status::BAD_REQUEST,
@@ -176,6 +192,19 @@ pub(super) async fn create(
             _ => domain(error),
         })?;
     super::written_job_reply(pool, job).await
+}
+
+async fn operator_project(db: &Client, selector: &str) -> Result<Option<Uuid>, DomainError> {
+    if let Ok(id) = Uuid::parse_str(selector) {
+        return Ok(Some(id));
+    }
+    let row = db
+        .query_opt("SELECT id FROM projects WHERE name = $1", &[&selector])
+        .await
+        .map_err(DomainError::internal)?;
+    row.map(|row| row.try_get(0))
+        .transpose()
+        .map_err(DomainError::internal)
 }
 
 async fn session_header_project(
@@ -203,7 +232,7 @@ async fn session_header_project(
 pub struct ProjectContext(pub String);
 
 pub(super) fn patch_fields(mut fields: Map<String, Value>) -> Reply<Map<String, Value>> {
-    validate_fields(&fields, false)?;
+    validate_fields(&fields, false, false)?;
     fields.retain(|field, _| is_patch_field(field));
     if fields.is_empty() {
         return Err(detail(Status::BAD_REQUEST, "No fields to update"));
@@ -228,7 +257,7 @@ fn is_patch_field(field: &str) -> bool {
     )
 }
 
-fn validate_fields(fields: &Map<String, Value>, create: bool) -> Reply<()> {
+fn validate_fields(fields: &Map<String, Value>, create: bool, operator: bool) -> Reply<()> {
     if create {
         for field in ["name", "action_type"] {
             if !fields.contains_key(field) {
@@ -253,6 +282,9 @@ fn validate_fields(fields: &Map<String, Value>, create: bool) -> Reply<()> {
         let loc = || json!(["body", field]);
         let error = match field.as_str() {
             "action_type" | "schedule_type" => {
+                if field == "action_type" && operator && value.as_str() == Some("handler") {
+                    continue;
+                }
                 let (allowed, expected) = if field == "action_type" {
                     (
                         ["agent_spawn", "pipeline", "shell"],

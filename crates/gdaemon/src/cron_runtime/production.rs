@@ -213,7 +213,7 @@ fn compose(
     let shell_files = Arc::clone(&files);
     let publisher = ctx.publisher();
     let event_pool = Arc::clone(&pool);
-    let workspace = native_names.contains(&"agent.workspaces");
+    let workspace = native_names.contains(&super::WORKSPACE_HANDLER);
     let binding = CronBinding::new(
         pool,
         move || capture(&config.config_epoch().active_values),
@@ -246,6 +246,7 @@ fn compose(
     .with_domain_worker(exchange)
     .with_authority(authority)
     .with_output_files((*files).clone())
+    .with_system_handler_jobs(ctx.clone())
     .with_native_handlers(native_names, ctx.extension());
     let binding = match ctx.extension::<crate::pipeline_host::PipelineRuntime>() {
         Some(runtime) => binding.with_native_pipeline_control(Arc::clone(&runtime.control)),

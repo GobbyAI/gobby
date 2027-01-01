@@ -2,14 +2,16 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use gobby_core::admission::Caller;
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class};
+use gobby_core::mcp::ToolCaller;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::project::PERSONAL_PROJECT_ID;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
 
 use crate::admission::ManualAdmission;
-use crate::family::ManualRunner;
+use crate::family::{CronFamily, ManualRunner};
 use crate::http_output::{self, CaptureState, ReadSpec};
 use crate::jobs::{JobPatch, JobQuery, Jobs};
 use crate::model::{ActionType, CronJob, CronRun};
@@ -39,26 +41,6 @@ pub async fn call(
 
 /// The MCP owner supplies the recovered scheduler and hub storage capabilities.
 pub async fn call_with_runtime(
-    db: &Pool,
-    project: Uuid,
-    caller: &Caller,
-    tool: &str,
-    arguments: &Value,
-    runtime: Runtime<'_>,
-) -> Result<Value, DomainError> {
-    dispatch(db, project, caller, tool, arguments, runtime)
-        .await
-        .map_err(|error| {
-            if crate::write::is_stale(&error) {
-                DomainError::new(Class::Unavailable, error.message())
-                    .with_detail(json!({"code": crate::write::SCHEDULER_UNAVAILABLE}))
-            } else {
-                error
-            }
-        })
-}
-
-async fn dispatch(
     db: &Pool,
     project: Uuid,
     caller: &Caller,
@@ -97,16 +79,52 @@ async fn dispatch(
         | Caller::Internal { .. }
         | Caller::DaemonOwned { .. } => false,
     };
+    dispatch(db, Some(project), agent, tool, arguments, runtime)
+        .await
+        .map_err(scheduler_error)
+}
+
+/// The native adapter supplies an authenticated dispatch project and caller.
+/// Only an admitted unbound operator may omit the project.
+pub async fn call_admitted(
+    db: &Pool,
+    family: &CronFamily,
+    project: Option<Uuid>,
+    caller: &ToolCaller,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Value, DomainError> {
+    let agent = matches!(caller, ToolCaller::Session { .. } | ToolCaller::Agent { .. });
+    if project.is_none() && !matches!(caller, ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. }) {
+        return Err(DomainError::new(Class::Forbidden, "Cron tool requires a project"));
+    }
+    let runtime = Runtime { manual: family.manual(), files: family.files() };
+    dispatch(db, project, agent, tool, arguments, runtime)
+        .await
+        .map_err(scheduler_error)
+}
+
+fn scheduler_error(error: DomainError) -> DomainError {
+    if crate::write::is_stale(&error) {
+        DomainError::new(Class::Unavailable, error.message())
+            .with_detail(json!({"code": crate::write::SCHEDULER_UNAVAILABLE}))
+    } else {
+        error
+    }
+}
+
+async fn dispatch(
+    db: &Pool,
+    project: Option<Uuid>,
+    agent: bool,
+    tool: &str,
+    arguments: &Value,
+    runtime: Runtime<'_>,
+) -> Result<Value, DomainError> {
     let args = arguments
         .as_object()
         .ok_or_else(|| DomainError::new(Class::Validation, "Invalid cron arguments"))?;
-    if matches!(tool, "create_cron_job" | "list_cron_jobs")
-        && let Some(requested) = optional::<String>(args, "project_id")?
-        && !requested.is_empty()
-        && Uuid::parse_str(&requested).ok() != Some(project)
-    {
-        return Err(DomainError::new(Class::Missing, "Project not found"));
-    }
+    let project = dispatch_project(db, project, tool, args).await?;
     match tool {
         "list_cron_jobs" => {
             let cursor = optional::<String>(args, "cursor")?;
@@ -114,7 +132,7 @@ async fn dispatch(
             let page = Jobs::list(
                 &client,
                 JobQuery {
-                    project_id: Some(project),
+                    project_id: project,
                     enabled: optional(args, "enabled")?,
                     exclude_retired: true,
                     limit: optional(args, "limit")?,
@@ -140,6 +158,7 @@ async fn dispatch(
             if agent && input.action_type == ActionType::Shell {
                 return Err(agent_forbidden());
             }
+            let project = project.ok_or_else(job_missing)?;
             let mut input = input.into_new(project)?;
             let job = crate::write::capture(db)?
                 .scope(async {
@@ -152,6 +171,7 @@ async fn dispatch(
             Ok(json!({"success": true, "job": job}))
         }
         "get_cron_job" => {
+            let project = project.ok_or_else(job_missing)?;
             let id = job_id(args)?;
             let client = db.get().await.map_err(DomainError::internal)?;
             let job = resolve_job(&client, project, &id.to_string())
@@ -160,6 +180,7 @@ async fn dispatch(
             Ok(json!({"success": true, "job": job}))
         }
         "update_cron_job" => {
+            let project = project.ok_or_else(job_missing)?;
             let id = job_id(args)?;
             let mut fields = args.clone();
             fields.remove("job_id");
@@ -191,17 +212,20 @@ async fn dispatch(
         }
         "toggle_cron_job" | "delete_cron_job" | "run_cron_job" if agent => Err(agent_forbidden()),
         "toggle_cron_job" => {
+            let project = project.ok_or_else(job_missing)?;
             let job = Jobs::toggle(db, project, job_id(args)?, Utc::now()).await?;
             let state = if job.enabled { "enabled" } else { "disabled" };
             Ok(json!({"success": true, "job": job.to_brief(), "state": state}))
         }
         "delete_cron_job" => {
+            let project = project.ok_or_else(job_missing)?;
             if !Jobs::delete(db, project, job_id(args)?, runtime.files).await? {
                 return Err(job_missing());
             }
             Ok(json!({"success": true}))
         }
         "run_cron_job" => {
+            let project = project.ok_or_else(job_missing)?;
             let id = job_id(args)?;
             let manual = runtime.manual.ok_or_else(|| {
                 DomainError::new(Class::Unavailable, "Cron scheduler is not available")
@@ -234,13 +258,16 @@ async fn dispatch(
             Ok(json!({"success": true, "run": run}))
         }
         "list_cron_runs" => {
+            let Some(project) = project else {
+                return Ok(json!({"success": true, "count": 0, "runs": [], "next_cursor": null}));
+            };
             let cursor = optional::<String>(args, "cursor")?;
             let client = db.get().await.map_err(DomainError::internal)?;
             let page = Runs::list(
                 &client,
                 project,
                 job_id(args)?,
-                optional(args, "limit")?,
+                optional(args, "limit")?.or(Some(20)),
                 cursor.as_deref(),
             )
             .await?;
@@ -250,6 +277,7 @@ async fn dispatch(
             )
         }
         "get_cron_run_output" => {
+            let project = project.ok_or_else(job_missing)?;
             let run = optional::<Uuid>(args, "run_id")?
                 .ok_or_else(|| DomainError::new(Class::Validation, "Missing cron field run_id"))?;
             let spec = ReadSpec::window(optional(args, "offset")?, optional(args, "length")?)?;
@@ -260,6 +288,40 @@ async fn dispatch(
         }
         _ => Err(DomainError::new(Class::Missing, "Cron tool not found")),
     }
+}
+
+async fn dispatch_project(
+    db: &Pool,
+    bound: Option<Uuid>,
+    tool: &str,
+    args: &Map<String, Value>,
+) -> Result<Option<Uuid>, DomainError> {
+    if matches!(tool, "create_cron_job" | "list_cron_jobs") {
+        if let Some(requested) = optional::<String>(args, "project_id")?.filter(|id| !id.is_empty()) {
+            let requested = Uuid::parse_str(&requested)
+                .map_err(|_| DomainError::new(Class::Missing, "Project not found"))?;
+            if bound.is_some_and(|project| project != requested) {
+                return Err(DomainError::new(Class::Missing, "Project not found"));
+            }
+            return Ok(Some(requested));
+        }
+        return Ok(bound.or_else(|| {
+            (tool == "create_cron_job").then(|| {
+                Uuid::parse_str(PERSONAL_PROJECT_ID).expect("Personal has a fixed UUID")
+            })
+        }));
+    }
+    if bound.is_some() || !matches!(tool,
+        "get_cron_job" | "update_cron_job" | "toggle_cron_job" | "delete_cron_job" | "run_cron_job" | "list_cron_runs"
+    ) {
+        return Ok(bound);
+    }
+    let id = job_id(args)?;
+    let client = db.get().await.map_err(DomainError::internal)?;
+    let row = client.query_opt("SELECT project_id FROM cron_jobs WHERE id = $1", &[&id])
+        .await
+        .map_err(DomainError::internal)?;
+    row.map(|row| row.try_get(0)).transpose().map_err(DomainError::internal)
 }
 
 fn effective_caller(caller: &Caller) -> &Caller {

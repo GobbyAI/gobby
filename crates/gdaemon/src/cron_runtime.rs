@@ -1,10 +1,14 @@
 mod actions;
 mod binding;
+mod operator;
 mod production;
+mod system_handler_jobs;
+pub(crate) use operator::operator_service;
 pub use production::NativeCronHandlers;
 pub(crate) use production::{
     bind_production, check_output_schema, install_output_files, scheduler_cut,
 };
+pub(crate) use system_handler_jobs::{NIGHTLY_HANDLER, WORKSPACE_HANDLER, nightly_cut};
 
 #[cfg(test)]
 #[allow(dead_code)]

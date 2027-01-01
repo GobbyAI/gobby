@@ -20,6 +20,7 @@ use crate::write::write;
 
 use self::deletion::{Selection, delete_jobs};
 
+pub(crate) const SYSTEM_JOB_REQUIRED: &str = "This operation requires a system-managed cron job";
 const MIN_INTERVAL_SECONDS: i64 = 60;
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 200;
@@ -49,6 +50,13 @@ pub struct NewJob {
     pub action_type: ActionType,
     pub action_config: Map<String, Value>,
     pub enabled: bool,
+}
+
+/// Fields kept from the existing row when a daemon handler is reconciled.
+#[derive(Clone, Copy)]
+pub enum HandlerSchedule {
+    PreserveEnabledAndTimezone,
+    FollowConfiguration,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,6 +105,15 @@ impl Jobs {
         .as_ref()
         .map(CronJob::from_row)
         .transpose()
+    }
+
+    pub(crate) async fn by_name(db: &Client, name: &str) -> Result<Option<CronJob>, DomainError> {
+        db.query_opt("SELECT * FROM cron_jobs WHERE name = $1", &[&name])
+            .await
+            .map_err(storage_error)?
+            .as_ref()
+            .map(CronJob::from_row)
+            .transpose()
     }
 
     pub async fn create(
@@ -279,6 +296,28 @@ impl Jobs {
         input: NewJob,
         now: DateTime<Utc>,
     ) -> Result<CronJob, DomainError> {
+        Self::reconcile_definition(db, input, now, None).await
+    }
+
+    /// Reconcile a named daemon handler during scheduler recovery.
+    pub async fn reconcile_daemon_handler(
+        db: &Pool,
+        input: NewJob,
+        now: DateTime<Utc>,
+        schedule: HandlerSchedule,
+    ) -> Result<CronJob, DomainError> {
+        if !input.name.starts_with("gobby:") || input.action_type != ActionType::Handler {
+            return Err(validation("A system handler requires a reserved job name"));
+        }
+        Self::reconcile_definition(db, input, now, Some(schedule)).await
+    }
+
+    async fn reconcile_definition(
+        db: &Pool,
+        input: NewJob,
+        now: DateTime<Utc>,
+        handler_schedule: Option<HandlerSchedule>,
+    ) -> Result<CronJob, DomainError> {
         crate::write::capture(db)?
             .scope(async {
                 let mut desired = job_from_input(input, now, true).await;
@@ -297,13 +336,29 @@ impl Jobs {
                         .await
                         .map_err(storage_error)?
                         .ok_or_else(|| missing("Cron job"))?;
-                    let existing = CronJob::from_row(&row)?;
+                    let mut existing = CronJob::from_row(&row)?;
+                    let id = row.try_get("id").map_err(storage_error)?;
+                    if handler_schedule.is_some() && !existing.is_system {
+                        tx.execute("UPDATE cron_jobs SET is_system = TRUE WHERE id = $1", &[&id])
+                            .await
+                            .map_err(storage_error)?;
+                        existing.is_system = true;
+                    }
                     require_system(&existing)?;
-                    let fields = definition_changes(&existing, &desired, now);
+                    if matches!(handler_schedule, Some(HandlerSchedule::PreserveEnabledAndTimezone)) {
+                        desired.timezone.clone_from(&existing.timezone);
+                    }
+                    let mut fields = definition_changes(&existing, &desired, now);
+                    if matches!(handler_schedule, Some(HandlerSchedule::FollowConfiguration))
+                        && existing.enabled != desired.enabled
+                    {
+                        fields.insert("enabled".to_owned(), json!(desired.enabled));
+                        fields.insert("next_run_at".to_owned(), json!(desired.next_run_at));
+                        require_future_if_enabled(&desired, desired.next_run_at)?;
+                    }
                     if fields.is_empty() {
                         return Ok(existing);
                     }
-                    let id = row.try_get("id").map_err(storage_error)?;
                     save(tx, id, fields, now).await
                 })
                 .await
@@ -709,9 +764,7 @@ pub(crate) fn retired(name: &str) -> bool {
 
 fn require_system(job: &CronJob) -> Result<(), DomainError> {
     if !job.is_system {
-        return Err(forbidden(
-            "This operation requires a system-managed cron job",
-        ));
+        return Err(forbidden(SYSTEM_JOB_REQUIRED));
     }
     Ok(())
 }

@@ -36,6 +36,7 @@ use super::routing::Dispatch;
 use crate::front_door::internal_call::VerifiedCredential;
 
 pub mod config;
+pub(super) mod cron;
 mod decisions;
 pub use decisions::DecisionsFamily;
 mod external_call;
@@ -141,20 +142,25 @@ pub fn dispatch_tool_scope(
 
 /// The project and caller bound to a live native invocation.
 pub(super) fn admitted_tool_project(context: &ToolContext) -> Option<(Uuid, &ToolCaller)> {
+    let (project, caller) = admitted_tool_scope(context)?;
+    Some((project?, caller))
+}
+
+fn admitted_tool_scope(context: &ToolContext) -> Option<(Option<Uuid>, &ToolCaller)> {
     let caller = context.caller.as_ref()?;
-    let project = context.project_id.as_deref()?;
+    let project = context.project_id.as_deref();
     let lease = context.dispatch_authority.as_ref()?.receipt::<Lease>()?;
     let receipt = lease.0.upgrade()?;
     if &receipt.caller != caller
         || receipt.session_id != context.session_id
-        || receipt.dispatch_project_id.as_deref() != Some(project)
+        || receipt.dispatch_project_id.as_deref() != project
         || receipt.ended.load(Ordering::Acquire)
     {
         return None;
     }
-    let project = Uuid::parse_str(project).ok()?;
+    let project = project.map(Uuid::parse_str).transpose().ok()?;
     if let ToolCaller::Session { project_id, .. } | ToolCaller::Agent { project_id, .. } = caller
-        && Uuid::parse_str(project_id).ok() != Some(project)
+        && Uuid::parse_str(project_id).ok().is_none_or(|bound| Some(bound) != project)
     {
         return None;
     }
