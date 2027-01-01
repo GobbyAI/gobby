@@ -21,6 +21,8 @@ pub mod postgres_admin;
 pub mod postgres_backup;
 pub mod project_init;
 mod provider_hook_settings;
+#[cfg(test)]
+mod rtk_install;
 pub mod secrets;
 mod srt_install;
 pub mod start_proof;
