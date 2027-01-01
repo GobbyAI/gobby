@@ -21,7 +21,7 @@ use gobby_core::recovery_step::{RecoveryProgress, StepInput, StepOutput};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_pipelines::executions::{CreateExecution, ExecutionStatus, ExecutionStore};
-use gobby_pipelines::executor::ExecError;
+use gobby_pipelines::executor::{ApprovalRequired, ExecError};
 use gobby_pipelines::http::executions::PipelineExecutions;
 use gobby_pipelines::runs::RunRequest;
 use gobby_pipelines::store::{CreateDefinition, DefinitionSource, PipelineStore};
@@ -65,6 +65,8 @@ use crate::websocket::subscriptions::EntryMode;
 
 #[path = "mounted/terminal.rs"]
 mod terminal;
+#[path = "mounted/websocket.rs"]
+mod websocket;
 
 const DEPLOYMENT: &str = "pipeline-mount-fixture";
 const NAME: &str = "fixture-mounted-pipeline";
@@ -326,23 +328,7 @@ fn mounted_pipeline_publishes_to_the_serving_broker() -> Result<()> {
         |url| fixture.prepare(url),
         async |pool| {
             pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
-            PipelineStore::from_shared_pool(Arc::clone(&pool))
-                .create(CreateDefinition {
-                    project_id: Some(fixture.project),
-                    name: NAME.into(),
-                    description: None,
-                    enabled: true,
-                    version: "1.0.0".into(),
-                    definition_json: json!({"name": NAME, "type": "pipeline", "expose_as_tool": true, "steps": [{
-                        "id": "gate",
-                        "mcp": {"server": "fixture", "tool": "echo"},
-                        "approval": {"required": true},
-                    }]}),
-                    canvas_json: None,
-                    source: DefinitionSource::Custom,
-                    tags: None,
-                })
-                .await?;
+            create_approval_pipeline(&pool, fixture.project).await?;
             let (proxy, proxy_stop) = fixture.start_on(&pool, RouteBackend::Proxy, |_| {}).await?;
             proxy_stop.stop().await;
             let proxy_tools = proxy.extension::<NativeTools>().context("Proxy tools")?;
@@ -416,9 +402,6 @@ async fn mounted_execution_post_refuses_missing_project(
 }
 
 async fn receive_pipeline_events(fixture: &Fixture, context: &FamilyContext) -> Result<()> {
-    let runtime = context
-        .extension::<PipelineRuntime>()
-        .context("serve startup must publish the native pipeline runtime")?;
     let broker = &fixture.broker;
     let (send, mut receive) = mpsc::unbounded_channel::<Message>();
     let sink = futures_util::sink::unfold(send, |send, frame| async move {
@@ -436,21 +419,7 @@ async fn receive_pipeline_events(fixture: &Fixture, context: &FamilyContext) -> 
         )
         .map_err(|error| anyhow::anyhow!("register fixture subscriber: {error:?}"))?;
     broker.add_subscriptions(socket.id(), vec!["pipeline_event".into()]);
-    let settled = runtime
-        .control
-        .run_foreground(RunRequest {
-            name: NAME.into(),
-            inputs: Map::new(),
-            project_id: fixture.project,
-            session_id: Some(system_session_id(fixture.machine)),
-            continuation_prompt: None,
-            launcher: LauncherScope::bound(Some(fixture.user.to_string())),
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("start fixture pipeline: {error}"))?;
-    let Err(ExecError::ApprovalRequired(approval)) = settled else {
-        anyhow::bail!("pipeline must reach its synthetic approval gate");
-    };
+    let approval = run_to_approval(fixture, context).await?;
     let marker = "fixture pipeline publication boundary";
     broker.reply(
         &socket,
@@ -481,4 +450,47 @@ async fn receive_pipeline_events(fixture: &Fixture, context: &FamilyContext) -> 
         assert_eq!(event["execution_id"], json!(approval.execution_id));
     }
     Ok(())
+}
+
+async fn create_approval_pipeline(pool: &Arc<Pool>, project: Uuid) -> Result<()> {
+    PipelineStore::from_shared_pool(Arc::clone(pool))
+        .create(CreateDefinition {
+            project_id: Some(project),
+            name: NAME.into(),
+            description: None,
+            enabled: true,
+            version: "1.0.0".into(),
+            definition_json: json!({"name": NAME, "type": "pipeline", "expose_as_tool": true, "steps": [{
+                "id": "gate",
+                "mcp": {"server": "fixture", "tool": "echo"},
+                "approval": {"required": true},
+            }]}),
+            canvas_json: None,
+            source: DefinitionSource::Custom,
+            tags: None,
+        })
+        .await?;
+    Ok(())
+}
+
+async fn run_to_approval(fixture: &Fixture, context: &FamilyContext) -> Result<ApprovalRequired> {
+    let runtime = context
+        .extension::<PipelineRuntime>()
+        .context("serve startup must publish the native pipeline runtime")?;
+    let settled = runtime
+        .control
+        .run_foreground(RunRequest {
+            name: NAME.into(),
+            inputs: Map::new(),
+            project_id: fixture.project,
+            session_id: Some(system_session_id(fixture.machine)),
+            continuation_prompt: None,
+            launcher: LauncherScope::bound(Some(fixture.user.to_string())),
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("start fixture pipeline: {error}"))?;
+    let Err(ExecError::ApprovalRequired(approval)) = settled else {
+        anyhow::bail!("pipeline must reach its synthetic approval gate");
+    };
+    Ok(approval)
 }
