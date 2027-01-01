@@ -306,6 +306,62 @@ async fn terminal_recovery_prepare_refuses_an_identical_new_staged_inode() -> an
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn terminal_recovery_acl_refuses_inherited_journal_access() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let staged = prepare_staged_index(&fixture).await?;
+    let plan = recovery_plan(&staged.original_tip, staged.imported.checkpoint());
+    let directory = fixture.worktree_metadata();
+    add_recovery_acl(
+        &directory,
+        "everyone allow list,search,directory_inherit,file_inherit",
+    )?;
+
+    let result = prepare_recovery(&fixture, &staged, &plan).await;
+    assert!(matches!(result, Err(TerminalIndexError::Unavailable)));
+    assert!(
+        !directory
+            .join(".gobby-terminal-publication/pending.json")
+            .try_exists()?
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn terminal_recovery_acl_refuses_manifest_access() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let staged = prepare_staged_index(&fixture).await?;
+    let plan = recovery_plan(&staged.original_tip, staged.imported.checkpoint());
+    let protected = |path: &std::path::Path| fixture.protected_metadata_fixture(path);
+    prepare_recovery(&fixture, &staged, &plan).await?;
+    let manifest = fixture
+        .worktree_metadata()
+        .join(".gobby-terminal-publication/pending.json");
+    let bytes = fs::read(&manifest)?;
+    add_recovery_acl(&manifest, "everyone allow read")?;
+
+    let result = staged.held.reopen_terminal_recovery(&plan, &protected);
+    assert!(matches!(result, Err(TerminalIndexError::Unavailable)));
+    assert_eq!(fs::read(manifest)?, bytes);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn add_recovery_acl(path: &std::path::Path, rule: &str) -> anyhow::Result<()> {
+    let output = std::process::Command::new("/bin/chmod")
+        .args(["+a", rule])
+        .arg(path)
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "chmod failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 async fn prepare_recovery(
     fixture: &Fixture,
     staged: &StagedIndex,
