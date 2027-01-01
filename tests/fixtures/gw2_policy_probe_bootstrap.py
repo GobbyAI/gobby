@@ -441,6 +441,8 @@ def main() -> None:
         raise RuntimeError("The policy probe bootstrap requires an isolated test process")
     sys.path.insert(0, str(REPO))
     home = Path(os.environ["GOBBY_HOME"])
+    if (home / "legacy-mcp-inventory").is_file():
+        os.environ.pop("GOBBY_MCP_INVENTORY_ORDER", None)
     install(home)
     threading.Thread(target=_publish_secret, args=(home,), daemon=True).start()
     from tests.e2e import readiness_bootstrap

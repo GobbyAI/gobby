@@ -243,7 +243,7 @@ impl BackendSupervisor {
                     .map_err(|error| {
                         WorkerStartError::from_exchange(OP, error, WorkerStartError::Initialize)
                     })?;
-                let entries: std::collections::BTreeMap<String, Vec<(String, serde_json::Value)>> =
+                let mut inventory: super::super::worker_ops::McpInventory =
                     serde_json::from_value(inventory).map_err(|error| {
                         WorkerStartError::PhaseFailed {
                             phase: OP,
@@ -251,12 +251,25 @@ impl BackendSupervisor {
                             error_type: "InvalidMcpInventory".into(),
                         }
                     })?;
-                session.mcp_inventory = Some(
-                    entries
+                for tools in inventory.values_mut() {
+                    let mut entries: Vec<_> = std::mem::take(tools)
                         .into_iter()
-                        .map(|(server, tools)| (server, tools.into_iter().collect()))
-                        .collect(),
-                );
+                        .map(|(name, mut tool)| {
+                            let position = tool
+                                .as_object_mut()
+                                .and_then(|metadata| {
+                                    metadata.shift_remove("_gobby_registration_position")
+                                })
+                                .and_then(|number| number.as_u64())
+                                .unwrap_or(u64::MAX);
+                            (position, name, tool)
+                        })
+                        .collect();
+                    // Legacy workers send no positions. Their entries stay alphabetical.
+                    entries.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+                    tools.extend(entries.into_iter().map(|(_, name, tool)| (name, tool)));
+                }
+                session.mcp_inventory = Some(inventory);
             }
             self.refresh_worker_config().await;
             if let Some(focus) = &self.terminal_focus {

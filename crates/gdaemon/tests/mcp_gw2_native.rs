@@ -1968,6 +1968,10 @@ fn worker_owned_schemas_are_described_with_native_external_enabled() {
         let schema = reply.get("tool").unwrap_or(&reply);
         assert_eq!(schema["name"], tool, "{reply}");
         assert_eq!(schema["inputSchema"]["type"], "object", "{reply}");
+        assert!(
+            schema.get("_gobby_registration_position").is_none(),
+            "{reply}"
+        );
         let wrapped = harness.mcp_tool(
             &mcp,
             "get_tool_schema",
@@ -1976,6 +1980,12 @@ fn worker_owned_schemas_are_described_with_native_external_enabled() {
         let wrapped = ownership_payload(&wrapped);
         assert_eq!(wrapped["success"], true, "{wrapped}");
         assert_eq!(wrapped["tool"]["name"], tool, "{wrapped}");
+        assert!(
+            wrapped["tool"]
+                .get("_gobby_registration_position")
+                .is_none(),
+            "{wrapped}"
+        );
         assert_eq!(
             wrapped["tool"]["inputSchema"]["type"], "object",
             "{wrapped}"

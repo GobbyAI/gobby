@@ -43,6 +43,7 @@ from gobby.storage.sessions import SessionManager
 from gobby.utils.session_context import cli_internal_request
 from gobby.worker import mcp_policy
 from gobby.worker.decode import JsonObject
+from gobby.worker.gate import owner_scope
 from gobby.worker.ops import DomainOp
 from gobby.workflows.state_manager import SessionVariableManager
 from gobby.workflows.tool_context import WorkflowToolContextMixin
@@ -199,6 +200,37 @@ def _notes_registry(sink: list[dict[str, Any]]) -> InternalToolRegistry:
         note,
     )
     return registry
+
+
+async def test_internal_inventory_only_marks_order_for_a_supporting_daemon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = _notes_registry([])
+
+    def annotate() -> dict[str, bool]:
+        return {"annotated": True}
+
+    registry.register("annotate", "Annotate a synthetic note", {"type": "object"}, annotate)
+    manager = InternalRegistryManager()
+    manager.add_registry(registry)
+    owner = SimpleNamespace(
+        http_server=SimpleNamespace(tool_proxy=SimpleNamespace(internal_manager=manager))
+    )
+    legacy = {
+        name: {**entry, **(registry.get_schema(name) or {})}
+        for name, entry in zip(("note", "annotate"), registry.list_tools(), strict=True)
+    }
+
+    monkeypatch.delenv("GOBBY_MCP_INVENTORY_ORDER", raising=False)
+    with owner_scope(owner):
+        assert mcp_policy.mcp_internal_inventory() == {NOTES: legacy}
+        monkeypatch.setenv("GOBBY_MCP_INVENTORY_ORDER", "1")
+        assert mcp_policy.mcp_internal_inventory() == {
+            NOTES: {
+                "note": {**legacy["note"], "_gobby_registration_position": 0},
+                "annotate": {**legacy["annotate"], "_gobby_registration_position": 1},
+            }
+        }
 
 
 def _task_registry(sink: list[dict[str, Any]]) -> InternalToolRegistry:

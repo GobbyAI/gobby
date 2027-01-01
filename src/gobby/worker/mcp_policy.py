@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -554,7 +555,7 @@ def encode_policy_reply(reply: dict[str, object]) -> bytes:
     return encoded
 
 
-def mcp_internal_inventory() -> dict[str, list[tuple[str, dict[str, Any]]]]:
+def mcp_internal_inventory() -> dict[str, dict[str, dict[str, Any]]]:
     """Capture internal registry metadata for this generation before dispatch opens."""
     from gobby.worker.gate import current_owner
 
@@ -563,14 +564,20 @@ def mcp_internal_inventory() -> dict[str, list[tuple[str, dict[str, Any]]]]:
     manager = getattr(service, "internal_manager", None)
     if manager is None:
         raise RuntimeError("MCP internal inventory is unavailable")
-    # The worker encoder sorts object keys. Keep registration order in arrays.
-    return {
-        registry.name: [
-            (entry["name"], {**entry, **(registry.get_schema(entry["name"]) or {})})
-            for entry in registry.list_tools()
-        ]
-        for registry in manager.get_all_registries()
-    }
+    # An older daemon can restart this worker before cutover. Send position only
+    # when the daemon launches us with support for stripping it from tool schemas.
+    ordered = os.environ.get("GOBBY_MCP_INVENTORY_ORDER") == "1"
+    inventory: dict[str, dict[str, dict[str, Any]]] = {}
+    for registry in manager.get_all_registries():
+        tools: dict[str, dict[str, Any]] = {}
+        for position, entry in enumerate(registry.list_tools()):
+            name = entry["name"]
+            metadata = {**entry, **(registry.get_schema(name) or {})}
+            if ordered:
+                metadata["_gobby_registration_position"] = position
+            tools[name] = metadata
+        inventory[registry.name] = tools
+    return inventory
 
 
 def _context() -> PolicyContext:
