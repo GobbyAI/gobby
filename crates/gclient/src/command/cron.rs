@@ -14,6 +14,10 @@ use super::CommandError;
 #[path = "../../tests/cron_verb.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "../../tests/cron_operator_verb.rs"]
+mod operator_tests;
+
 const HELP: &str = "Usage: gobby cron [OPTIONS] COMMAND [ARGS]...
 
   Manage cron jobs.
