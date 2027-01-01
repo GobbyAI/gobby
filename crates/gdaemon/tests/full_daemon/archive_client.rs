@@ -12,7 +12,7 @@ use std::process::Command;
 use anyhow::Context as _;
 use gobby_core::pid_file::{CheckedDaemonIdentity, ProcessPresence, read_checked_daemon};
 use gobby_core::process_identity::signal_verified_unix_process;
-use gobby_test_support::http_sender::get_status;
+use gobby_test_support::http_sender::agent;
 use serde_json::json;
 
 use super::{GDAEMON, SEED_PATH, admission_open, start_daemon, test_hub, wait_for};
@@ -214,12 +214,19 @@ fn unpack_replaces_a_running_daemon() -> anyhow::Result<()> {
     assert_eq!(original.presence(), ProcessPresence::Gone);
     assert_eq!(restarted.presence(), ProcessPresence::Same);
     // Like Python's, the client's start ends with the startup progress. Admission opens after it.
-    assert!(
-        wait_for(|| admission_open(&daemon)),
-        "the new daemon opened its admission"
-    );
-    let status = get_status(&format!("{}/api/auth/status", daemon.front_door()))?;
-    assert_eq!(status, 200, "the new daemon serves the same port");
+    let opened = wait_for(|| admission_open(&daemon));
+    let response = agent()
+        .get(&format!("{}/api/auth/status", daemon.front_door()))
+        .call()
+        .or_else(|error| {
+            error
+                .into_response()
+                .context("the new daemon did not answer")
+        })?;
+    let status = response.status();
+    let body = response.into_string()?;
+    assert!(opened, "the new daemon stayed closed: {status} {body}");
+    assert_eq!(status, 200, "the new daemon serves the same port: {body}");
 
     drop(replacement);
     assert_eq!(restarted.presence(), ProcessPresence::Gone);
