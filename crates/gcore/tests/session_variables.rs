@@ -11,7 +11,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::{LockTarget, Pool, PoolSettings, TransactionError};
+use gobby_core::postgres_pool::{LockTarget, Pool, PoolSettings, Transaction, TransactionError};
 use gobby_core::schema::SchemaRunner;
 use gobby_core::session_variables::{
     SessionVariableError, SessionVariableMutation, SessionVariableTransfer, UNLOCKED_TOOLS,
@@ -257,6 +257,44 @@ impl Hub {
             merge_variables_in(txn, session_id, &updates).await
         }))
         .expect("the merge commits");
+    }
+
+    /// The variables a mutation of `keys` sees, without writing.
+    fn scoped(&self, session_id: Uuid, keys: &[&str]) -> Value {
+        let pool = self.pool();
+        self.block_on(pool.transaction(None, async |txn| {
+            mutate_in(txn, session_id, keys, false, |variables| {
+                (Value::Object(variables.clone()), false)
+            })
+            .await
+        }))
+        .expect("the scoped read")
+    }
+
+    /// How many out-of-line blocks of `session_variables` one transaction reads.
+    fn toast_blocks(&mut self, read: impl AsyncFnOnce(&Transaction<'_>)) -> i64 {
+        let before = self.toast_blocks_so_far();
+        let pool = self.pool();
+        self.block_on(pool.transaction(None, async |txn| {
+            read(txn).await;
+            // The server reports this transaction's counters before it answers the commit.
+            txn.query_one("SELECT pg_stat_force_next_flush()", &[])
+                .await?;
+            Ok::<_, TransactionError>(())
+        }))
+        .expect("the counted read commits");
+        self.toast_blocks_so_far() - before
+    }
+
+    fn toast_blocks_so_far(&mut self) -> i64 {
+        self.client
+            .query_one(
+                "SELECT toast_blks_read + toast_blks_hit FROM pg_statio_user_tables \
+                 WHERE relid = 'session_variables'::regclass",
+                &[],
+            )
+            .expect("read the block counters")
+            .get(0)
     }
 
     /// The stored row as (variables, whether updated_at moved past the seed), or none.
@@ -726,6 +764,78 @@ fn set_append_and_merge_with_nothing_write_nothing() {
     hub.set_append(unseeded, "fixture_tags", &[], true);
     hub.merge(unseeded, json!({}));
     assert_eq!(hub.row(unseeded), None);
+}
+
+#[test]
+fn a_scoped_read_gives_the_stored_keys_of_an_object_root_only() {
+    let Some(mut hub) = hub() else { return };
+    let shared_maps = include_str!("../../gworkflows/tests/fixtures/shared_checkout_maps.json");
+    let object = r#"{"fixture_text": "x", "fixture_null": null, "fixture_outside": 1}"#;
+    // Python's projection reads the same. An array root that holds a requested name and a
+    // string root equal to one have no keys.
+    for (row, expected) in [
+        (
+            Some(Some(object)),
+            json!({"fixture_text": "x", "fixture_null": null}),
+        ),
+        (
+            Some(Some(shared_maps)),
+            serde_json::from_str(shared_maps).expect("the shared fixture is JSON"),
+        ),
+        (Some(Some("{}")), json!({})),
+        (Some(Some(r#"["fixture_text"]"#)), json!({})),
+        (Some(Some(r#""fixture_text""#)), json!({})),
+        (Some(Some("null")), json!({})),
+        (Some(None), json!({})),
+        (None, json!({})),
+    ] {
+        let session_id = hub.session();
+        if let Some(payload) = row {
+            hub.seed(session_id, payload);
+        }
+        let stored: Value = serde_json::from_str(shared_maps).unwrap();
+        let mut keys = vec!["fixture_text", "fixture_null", "fixture_missing"];
+        keys.extend(stored.as_object().unwrap().keys().map(String::as_str));
+        assert_eq!(hub.scoped(session_id, &keys), expected, "row {row:?}");
+    }
+}
+
+#[test]
+fn a_scoped_read_unpacks_the_stored_state_once() {
+    let Some(mut hub) = hub() else { return };
+    let session_id = hub.session();
+    let names: Vec<String> = (0..12).map(|index| format!("fixture_{index}")).collect();
+    let mut state: serde_json::Map<String, Value> =
+        names.iter().map(|name| (name.clone(), json!(1))).collect();
+    // Text that does not compress, so the state is stored out of line in many blocks.
+    let noise: String = (0..20_000).map(|_| Uuid::new_v4().to_string()).collect();
+    state.insert("fixture_noise".to_string(), json!(noise));
+    hub.seed(session_id, Some(&Value::Object(state).to_string()));
+
+    let whole = hub.toast_blocks(async |txn| {
+        txn.query_one(
+            "SELECT length(variables::text) FROM session_variables WHERE session_id = $1",
+            &[&session_id],
+        )
+        .await
+        .expect("read the whole state");
+    });
+    assert!(
+        whole > 50,
+        "the state is stored out of line: {whole} blocks"
+    );
+    for count in [1, names.len()] {
+        let keys: Vec<&str> = names[..count].iter().map(String::as_str).collect();
+        let scoped = hub.toast_blocks(async |txn| {
+            let read = mutate_in(txn, session_id, &keys, false, |variables| {
+                (variables.len(), false)
+            })
+            .await
+            .expect("the scoped read");
+            assert_eq!(read, count);
+        });
+        assert_eq!(scoped, whole, "blocks for {count} keys");
+    }
 }
 
 // The cases below pin `SessionVariableTransfer` (protocol.py:292-301), its keys
