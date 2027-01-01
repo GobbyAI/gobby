@@ -214,6 +214,8 @@ impl GatewayPolicy {
             .insert("tool_output".into(), input.result.clone());
         let mut helpers = HookRuleHelperQueries::new(
             HookRuleSessionQueries::new(&self.pool, ProjectScope::Confined(row.project_id))
+                .with_local_project_context(origin.machine == self.hub)
+                .with_composer(self.composer.as_deref())
                 .with_host(self.host.clone()),
             hook_definition_reads(Arc::clone(&self.pool))(),
         );

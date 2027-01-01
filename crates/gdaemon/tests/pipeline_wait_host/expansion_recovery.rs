@@ -23,6 +23,8 @@ use tokio::sync::{Notify, watch};
 
 use super::*;
 
+#[path = "expansion_recovery/cancel_receipt.rs"]
+mod cancel_receipt;
 #[path = "expansion_recovery/preflight.rs"]
 mod preflight;
 #[path = "expansion_recovery/tools.rs"]

@@ -753,6 +753,7 @@ async fn startup_waits_for_predecessor(order: RecoveryOrder) -> Result<()> {
         frames.clone(),
         Some(Bindings::new()),
         db.turns.clone(),
+        None,
     );
 
     let config: tokio_postgres::Config = scoped.parse()?;
@@ -1351,6 +1352,7 @@ mod worker_creation {
             driver: Arc::new(Allow),
             tools: lanes.tools.clone(),
             activation: Arc::new(UnboundActivation),
+            composer: None,
         });
         extensions.insert(lanes);
         let build_context = |(config_publisher, config), extensions| {

@@ -162,16 +162,24 @@ def receipt_value(document, pointer):
     return document
 
 def synthetic_tool_definitions(case):
-    if case["kind"] != "mcp":
+    inline = bool(case.get("expected_inline_memory"))
+    if case["kind"] != "mcp" and not inline:
         return {}
-    invocation = case["invocation"]
-    tools = [f"{invocation['server']}:{invocation['tool']}"]
+    if inline:
+        fixture_agent = "synthetic-memory-rule-seat"
+        allowed_tools = ["Read"]
+        tools = ["gobby-memory:surface_memories"]
+    else:
+        fixture_agent = "synthetic-memory-seat"
+        allowed_tools = ["mcp__gobby__call_tool"]
+        invocation = case["invocation"]
+        tools = [f"{invocation['server']}:{invocation['tool']}"]
     if case["name"] == "memory_mcp_retire_review_lesson_ok":
         tools.append("gobby-review-learning:record_review_lesson")
     definitions = {}
     for step in case.get("seed", []):
         principal = step.get("principal", {})
-        if principal.get("agent") != "synthetic-memory-seat":
+        if principal.get("agent") != fixture_agent:
             continue
         label = principal["label"]
         principal["agent"] = f"memory-replay-{case_project_id(case['name'])}-{label}"
@@ -180,11 +188,14 @@ def synthetic_tool_definitions(case):
             "body": {
                 "surfaces": ["persona"],
                 "prompts": {"persona": "Replay one isolated Memory contract case."},
-                "workflows": {"rule_selectors": {}},
+                "workflows": {
+                    "rules": ["memory-acceptance-probe"] if inline else [],
+                    "rule_selectors": {},
+                },
             },
             "step_workflow": {"steps": [{
                 "name": "replay",
-                "allowed_tools": ["mcp__gobby__call_tool"],
+                "allowed_tools": allowed_tools,
                 "allowed_mcp_tools": tools,
             }]},
         }
@@ -203,6 +214,17 @@ def install_tool_steps(database_url, definitions, principals):
             )
     finally:
         database.close()
+
+def missing_definition_outcome(run, exchange):
+    body = exchange.get("body", {})
+    with run.connect() as connection:
+        (runs,) = connection.execute("SELECT count(*) FROM memory_dream_runs").fetchone()
+    passed = (
+        exchange.get("status") == 200 and isinstance(body, dict)
+        and body.get("success") is False and body.get("error_code") == "TOOL_BLOCKED"
+        and "[unresolved-agent-definition]" in str(body.get("error", "")) and runs == 0
+    )
+    return {"outcome": "passed" if passed else "missing_definition_not_blocked", "dream_runs": runs}
 
 signal.alarm(1200)
 url, ws_port, project, pid, *paths = sys.argv[1:]
@@ -282,6 +304,18 @@ for path in paths:
 
         def prepare_callers(principals):
             install_tool_steps(database_url, definitions, principals)
+            for label, definition in definitions.items():
+                principal = principals[label]
+                if principal.run_id is None:
+                    continue
+                with run.connect() as connection:
+                    registered = connection.execute(
+                        "UPDATE agent_runs SET agent_name = %s "
+                        "WHERE id = %s AND child_session_id = %s AND agent_name IS NULL RETURNING id",
+                        (definition["name"], principal.run_id, principal.session_id),
+                    ).fetchone()
+                    if registered is None:
+                        raise RuntimeError("Replay agent run has no unnamed matching row")
             if surface_id:
                 surface_caller = principals["caller"]
                 surface_principals["caller"] = surface_caller
@@ -394,8 +428,9 @@ for path in paths:
             elif name == "memory_mcp_create_memory_ok":
                 # This replay replaces the recording session with an unbound operator.
                 case["response"]["result"]["memory"]["created_by_agent"] = None
-            elif tool == "surface_memories" and mcp_caller == "cookie:caller":
-                case["response"]["result"].pop("reshow_after_injections", None)
+        definitions = {} if missing_definition else synthetic_tool_definitions(case)
+        if mcp_caller == "agent_run:caller" and name == "memory_mcp_create_memory_ok":
+            case["response"]["result"]["memory"]["created_by_agent"] = definitions["caller"]["name"]
         expected = case["response"]
         refused = (
             expected["status"] >= 400 if case["kind"] == "http" else expected["success"] is False
@@ -410,7 +445,6 @@ for path in paths:
                 for table, key in refusal_tables
             )
         phase = "observe_case"
-        definitions = {} if missing_definition else synthetic_tool_definitions(case)
         actual, tags = observe_template(
             run, daemon, case, operator=operator, scratch=scratch,
             after_pass_observation=policy["after_pass_observation"],
@@ -421,12 +455,14 @@ for path in paths:
         phase = "compare_case"
         response = actual["response"]
         if missing_definition:
-            result = {"outcome": "missing_definition_not_blocked"}
+            result = missing_definition_outcome(run, evidence.exchange)
         elif surface_id:
             answer = response.get("result", {})
+            reshow_after_injections = expected["result"]["reshow_after_injections"]
             if (response.get("success") is not True or answer.get("trigger") != "task"
                     or answer.get("count") != 1
                     or [memory["id"] for memory in answer.get("memories", [])] != [surface_id]
+                    or answer.get("reshow_after_injections") != reshow_after_injections
                     or recall_stages()[before_recall:] != ["search"]):
                 result = {"outcome": "session_surface_index_missing"}
             else:
@@ -435,13 +471,21 @@ for path in paths:
                 invocation["arguments"]["session_id"] = surface_caller.session_id
                 headers = {**operator, "X-Gobby-Project-Id": surface_caller.project_id}
                 key_evidence = ReplayEvidence(registry, policy["RESPONSE_SECRET_FIELDS"])
+                operator_path = f"/api/mcp/{invocation['server']}/tools/{invocation['tool']}"
                 with httpx.Client(base_url=url, transport=key_evidence, timeout=20) as client:
-                    key_reply = send_mcp_rest(client, invocation, operator=headers)
-                empty_index = {"trigger": "task", "count": 0, "memories": []}
-                passed = (key_reply.get("success") is True
-                          and key_reply.get("result") == empty_index
-                          and recall_stages()[before_recall:] == ["search", "no_search"])
-                result = {"outcome": "passed" if passed else "api_key_surface_not_empty_or_searched"}
+                    client.post(operator_path, headers=headers, json=invocation["arguments"])
+                key_reply = key_evidence.exchange["body"]
+                stages = recall_stages()[before_recall:]
+                passed = (key_evidence.exchange["status"] == 200
+                          and isinstance(key_reply, dict)
+                          and key_reply.get("success") is True
+                          and key_reply.get("result") == answer
+                          and stages == ["search", "search"])
+                result = {"outcome": "passed"} if passed else {
+                    "outcome": "api_key_named_session_surface_mismatch",
+                    "operator_exchange": key_evidence.exchange,
+                    "recall_stages": stages,
+                }
         elif marker := case.get("expected_inline_memory"):
             text = response.get("body", {}).get("hookSpecificOutput", {}).get("additionalContext", "")
             passed = response["status"] == 200 and '<memory-index trigger="turn">' in text and marker in text
@@ -529,15 +573,7 @@ for path in paths:
             ],
         }
         if missing_definition and isinstance(error, NormalizationError):
-            body = exchange.get("body", {})
-            with run.connect() as connection:
-                (runs,) = connection.execute("SELECT count(*) FROM memory_dream_runs").fetchone()
-            if (
-                exchange.get("status") == 200 and isinstance(body, dict)
-                and body.get("success") is False and body.get("error_code") == "TOOL_BLOCKED"
-                and "[unresolved-agent-definition]" in str(body.get("error", "")) and runs == 0
-            ):
-                result = {"outcome": "passed"}
+            result = missing_definition_outcome(run, exchange)
     finally:
         evidence.close()
     if result["outcome"] != "passed":
@@ -1582,10 +1618,13 @@ impl NoWorker {
     }
 
     fn stop(mut self) -> Result<()> {
-        ensure!(
-            self.child.try_wait()?.is_none(),
-            "memory serve exited early"
-        );
+        if let Some(status) = self.child.try_wait()? {
+            let stderr = match fs::read(self.root.path().join("memory-serve.stderr")) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(error) => format!("could not read child stderr: {error}"),
+            };
+            anyhow::bail!("memory serve exited early: {status}\nstderr:\n{stderr}");
+        }
         let result = Command::new("/bin/kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()?;
@@ -2127,6 +2166,21 @@ fn assert_proxy_replay(scope: ReplayScope<'_>) -> Result<()> {
         })),
         ..HarnessOptions::default()
     });
+    if matches!(scope, ReplayScope::Isolated(HTTP_DREAM_START)) {
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        loop {
+            let (status, health) = gateway.get("/api/health");
+            let admission = &health["gdaemon"]["admission"];
+            if admission["state"] == "open" {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Proxy worker admission did not open within {BOOT_TIMEOUT:?}: HTTP {status}, admission {admission}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     let (url, ws_port, home, project, pid) = gateway.replay_target();
     let result = replay_recorded_cases(
         ReplayTarget {

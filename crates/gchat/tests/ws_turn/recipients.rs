@@ -455,3 +455,67 @@ async fn queued_web_chat_wake_keeps_its_fence_across_the_mailbox_check() -> anyh
     assert!(host.events.lock().expect("events").is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn a_fresh_web_chat_wake_survives_a_queued_wake_of_the_replaced_generation()
+-> anyhow::Result<()> {
+    let pool = Pool::build(
+        &database_url_for_tests()?,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-chat-wake-test".into(),
+            acquire_timeout: WAIT,
+        },
+    )?
+    .with_fence(WriteFence::new("chat-wake-test", 1));
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    register(&runtime, SHARED, SESSION);
+
+    let checking = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let held = Arc::new({
+        let (checking, release) = (checking.clone(), release.clone());
+        move || -> BoxFut<'static, bool> {
+            let (checking, release) = (checking.clone(), release.clone());
+            Box::pin(async move {
+                checking.notify_one();
+                release.notified().await;
+                true
+            })
+        }
+    });
+    assert!(runtime.queue_web_chat_wake_with_admission(
+        target(SHARED, SESSION),
+        WebChatWakeAdmission {
+            fence: Some(pool.capture_fence()),
+            still_pending: held,
+        },
+    ));
+    tokio::time::timeout(WAIT, checking.notified()).await?;
+
+    pool.rebind_fence(WriteFence::new("chat-wake-test", 2));
+    assert!(runtime.queue_web_chat_wake_with_admission(
+        target(SHARED, SESSION),
+        WebChatWakeAdmission {
+            fence: Some(pool.capture_fence()),
+            still_pending: Arc::new(|| Box::pin(async { true })),
+        },
+    ));
+    release.notify_one();
+
+    tokio::time::timeout(WAIT, host.started.notified())
+        .await
+        .map_err(|_| anyhow::anyhow!("the retired wake swallowed the fresh one"))?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), host.started.notified())
+            .await
+            .is_err(),
+        "one fresh wake must start one hidden turn"
+    );
+    assert_eq!(
+        *host.events.lock().expect("events"),
+        [Event::WakePrepared, Event::WakeStream]
+    );
+    Ok(())
+}

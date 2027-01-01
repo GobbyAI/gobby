@@ -23,6 +23,8 @@ use tokio::process::Command;
 
 #[cfg(unix)]
 pub mod custody;
+#[cfg(unix)]
+pub mod source;
 
 /// Resolves the workspace record a spawn asks for. `None` means `none` mode,
 /// which runs in `source_root` with no record.

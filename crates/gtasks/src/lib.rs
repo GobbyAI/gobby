@@ -32,7 +32,7 @@ pub mod targets;
 pub mod write;
 
 pub use graph::{DependencyDirection, dependency_cycles, dependency_tree};
-pub use http::claim::{AssignmentNotifier, AssignmentNotifierPort};
+pub use http::claim::{AssignmentNotifier, AssignmentNotifierPort, CheckoutProbePort};
 pub use hub::list_cross_project_tasks;
 pub use model::task_projections;
 pub use query::{TaskLineageError, TaskQueue, list_task_ids, queue_task_ids, task_lineage};

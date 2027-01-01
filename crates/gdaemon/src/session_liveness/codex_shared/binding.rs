@@ -1,3 +1,4 @@
+use std::future::Future;
 #[cfg(unix)]
 use std::path::Path;
 use std::sync::{
@@ -135,6 +136,11 @@ impl CheckedQueue<'_> {
         } else {
             Err(CheckedActionError::AuthorityRefused)
         }
+    }
+
+    /// Refresh the exact idle seat before reserving a wake. Adding checks again.
+    pub(crate) async fn preflight_add(&self) -> Result<(), CheckedActionError> {
+        self.require(QueueOperation::Add).await
     }
 
     pub(crate) async fn queue_list(
@@ -316,7 +322,7 @@ impl PassiveWorker {
             is_running,
             &LiveWindows,
             async |thread, purpose| {
-                tokio::time::timeout(budget, self.read_thread(thread, purpose))
+                tokio::time::timeout(budget, self.read_thread(&thread, purpose))
                     .await
                     .ok()
                     .flatten()
@@ -366,15 +372,18 @@ impl PassiveWorker {
     }
 }
 
-pub(crate) async fn read_joined(
+pub(crate) async fn read_joined<F>(
     pool: &Pool,
     key: SeatKey,
     authority: ReadAuthority,
     purpose: CodexThreadSeatRead,
     is_running: impl Fn(Seat) -> bool,
     windows: &impl HostWindows,
-    read: impl AsyncFn(&str, CodexThreadSeatRead) -> Option<ProviderRead>,
-) -> anyhow::Result<CodexThreadSeatLookup> {
+    read: impl FnOnce(String, CodexThreadSeatRead) -> F,
+) -> anyhow::Result<CodexThreadSeatLookup>
+where
+    F: Future<Output = Option<ProviderRead>>,
+{
     let ReadAuthority::Passive { worker, generation } = authority else {
         return Ok(CodexThreadSeatLookup::Unknown);
     };
@@ -384,7 +393,7 @@ pub(crate) async fn read_joined(
     if !current_processes(&seat, worker, &is_running, windows).await {
         return Ok(CodexThreadSeatLookup::Unknown);
     }
-    let Some(observation) = read(&seat.thread_id, purpose).await else {
+    let Some(observation) = read(seat.thread_id.clone(), purpose).await else {
         return Ok(CodexThreadSeatLookup::Unknown);
     };
     if !current_processes(&seat, worker, &is_running, windows).await

@@ -21,7 +21,7 @@ impl TranscriptBinding {
 
 /// Orders reservation and admission against managed attachment mutations.
 pub struct TranscriptBindingGuard<'a> {
-    bindings: &'a ConversationBindings,
+    pub(super) bindings: &'a ConversationBindings,
     _gate: OwnedMutexGuard<()>,
 }
 

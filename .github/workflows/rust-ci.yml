@@ -252,6 +252,10 @@ jobs:
           key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ matrix.target }}-cargo-
 
+      # First and by itself, so an error in a later crate cannot hide its result.
+      - name: Check gobby-core with its tests
+        run: cargo check -p gobby-core --all-targets --locked --target ${{ matrix.target }}
+
       - name: Check workspace
         run: cargo check --workspace --all-targets --locked --target ${{ matrix.target }}
 

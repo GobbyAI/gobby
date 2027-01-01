@@ -349,24 +349,42 @@ impl Service {
         let Ok(template_names) = store::template_names(&self.pool, &ids).await else {
             return Reply::unavailable();
         };
-        let mut entries = Vec::new();
-        if let Some(native) = self.registry.as_ref().and_then(|slot| slot.get()) {
-            for (name, _) in native
-                .registry()
-                .servers()
-                .filter(|(name, _)| *name != "gobby")
-            {
-                entries.push(match surface {
-                    Surface::Http => json!({
-                        "name": name, "state": "connected", "transport": "internal",
-                        "connected": true, "available": true
-                    }),
-                    Surface::Tool => json!({
-                        "name": name, "state": "connected", "enabled": true, "transport": "internal"
-                    }),
-                });
-            }
+        let inventory = self
+            .external
+            .as_ref()
+            .and_then(|backend| backend.worker_inventory());
+        if inventory.is_none()
+            && self
+                .external
+                .as_ref()
+                .is_some_and(|backend| backend.requires_worker_inventory())
+        {
+            return Reply::unavailable();
         }
+        let native = self.registry.as_ref().and_then(|slot| slot.get());
+        let internal: std::collections::BTreeSet<&str> = inventory
+            .iter()
+            .flat_map(|inventory| inventory.keys().map(String::as_str))
+            .chain(
+                native
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(|tools| tools.registry().servers().map(|(name, _)| name)),
+            )
+            .filter(|name| *name != "gobby")
+            .collect();
+        let mut entries: Vec<_> = internal
+            .iter()
+            .map(|name| match surface {
+                Surface::Http => json!({
+                    "name": name, "state": "connected", "transport": "internal",
+                    "connected": true, "available": true
+                }),
+                Surface::Tool => json!({
+                    "name": name, "state": "connected", "enabled": true, "transport": "internal"
+                }),
+            })
+            .collect();
         let mut connected = entries.len();
         let connections = self
             .external
@@ -375,6 +393,9 @@ impl Service {
             .unwrap_or_default();
         let listing_timeout = self.listing_timeout();
         for row in rows {
+            if internal.contains(row.name.as_str()) {
+                continue;
+            }
             let template = row.template_id.and_then(|id| template_names.get(&id));
             let connection = connections.get(&row.id).copied().filter(|_| row.enabled);
             connected += usize::from(connection.is_some_and(|status| status.connected));

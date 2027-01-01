@@ -54,6 +54,7 @@ pub mod processing;
 pub mod processing_host;
 pub mod processor;
 mod processor_effects;
+mod processor_host;
 mod processor_transcripts;
 mod processor_usage;
 pub mod progress;

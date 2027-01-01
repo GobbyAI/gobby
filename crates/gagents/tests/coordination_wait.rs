@@ -842,6 +842,7 @@ fn acknowledgment_rechecks_machine_after_waiting_on_the_waiter() -> Result<()> {
 
 mod delivery_worker {
     use std::future::{Future, ready};
+    use std::num::NonZeroU64;
     use std::sync::Arc;
 
     use gobby_agents::coordination_wait::worker::{CoordinationDelivery, run};
@@ -1276,8 +1277,10 @@ mod delivery_worker {
                 recording_mailbox(mailbox_pool(url, Duration::from_secs(5))?, false);
             assert!(!refused.deliver(&mailbox, FOREIGN).await);
 
-            let exhausted = mailbox_pool(url, Duration::from_millis(200))?;
+            // Only the refused delivery gets the short limit: connecting may take longer on a busy host.
+            let exhausted = mailbox_pool(url, Duration::from_secs(5))?;
             let held = (exhausted.get().await?, exhausted.get().await?);
+            exhausted.set_acquire_timeout_ms(NonZeroU64::new(200).expect("not zero"));
             let (unavailable, _) = recording_mailbox(Arc::clone(&exhausted), false);
             assert!(!failed.deliver(&unavailable, MACHINE).await);
             drop(held);

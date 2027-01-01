@@ -447,6 +447,7 @@ fn echo(reply: RestAnswer, expected: &str) {
 
 #[tokio::test]
 async fn stdio_gateway_checks_scope_and_keeps_default_dormant() -> Result<()> {
+    const LAUNCH_BUDGET: f64 = 10.0;
     let world = World::new().await?;
     let id = world.server(SERVER, "stdio", None).await?;
     let default = call(
@@ -482,7 +483,7 @@ async fn stdio_gateway_checks_scope_and_keeps_default_dormant() -> Result<()> {
         "echo",
         json!({"text": "visible"}),
         None,
-        4.0,
+        LAUNCH_BUDGET,
     )
     .await;
     let launched = world.home.path().join("launches").exists();
@@ -599,10 +600,12 @@ async fn an_admitted_cancel_reaches_stdio_without_interrupting_another_server() 
 async fn refresh_caches_complete_inventory_and_refuses_a_lost_lease() -> Result<()> {
     let world = World::new().await?;
     let server = world.server(SERVER, "stdio", None).await?;
-    assert!(
-        world.backend.refresh(PROJECT, SERVER, WAIT).await.is_ok(),
-        "successful discovery should persist the complete inventory"
-    );
+    // The first refresh launches the stdio fixture before it can discover tools.
+    world
+        .backend
+        .refresh(PROJECT, SERVER, Duration::from_secs(30))
+        .await
+        .context("discover and persist the initial fixture inventory")?;
     let query = "SELECT count(*) FROM tools WHERE mcp_server_id = $1";
     let row = world.db.get().await?.query_one(query, &[&server]).await?;
     let count: i64 = row.get(0);

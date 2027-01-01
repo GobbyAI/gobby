@@ -45,9 +45,15 @@ pub(super) async fn read_project(
         }
         None => None,
     };
+    // A named path is authoritative: without metadata only the parent's project stands in.
     let id = explicit_project
         .or_else(|| parent.and_then(|facts| facts.project_id))
-        .or_else(|| super::context_project(ctx));
+        .or_else(|| {
+            explicit_path
+                .is_none()
+                .then(|| super::context_project(ctx))
+                .flatten()
+        });
     let caller_machine = ctx.machine_id.as_deref().and_then(|id| id.parse().ok());
     let parent_machine = parent.map(|facts| facts.machine_id);
     let machine = match (explicit_project, caller_machine, parent_machine) {

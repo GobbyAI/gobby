@@ -13,7 +13,10 @@ use gobby_agents::messaging::WakeDispatcher;
 use gobby_agents::messaging::wake::{LiveWakeDispatcher, WAKE_PROMPT, WakeRequest};
 use gobby_agents::turn::DatabaseTurnReducer;
 use gobby_chat::lifecycle::LifecyclePort;
+use gobby_chat::ws_heartbeat::ChatRuntime;
+use gobby_comms::telegram_questions::TelegramQuestionController;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::comms_mirror_read::CommsMirrorRead;
 use gobby_core::domain_error::DomainError;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
 use gobby_core::recovery_step::{RecoveryRegistry, RecoverySlot, StepTiming};
@@ -51,7 +54,7 @@ use crate::native_seat_repair::SystemProbe;
 use crate::run_terminal::GtermRunHost;
 use crate::wake_host::replay::{self, Dispatch, WakeReplay};
 use crate::wake_host::{
-    ComposerFeed, NativeAttentionHost, NativeWebChatWake, SeatForeground, SlotRoute,
+    ComposerFeed, FencedWebChatWake, NativeAttentionHost, SeatForeground, SlotRoute,
     TerminalHandles, TranscriptTurn, focus_observer,
 };
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
@@ -169,11 +172,23 @@ async fn install_with_processor(
     let mut handles = lane_handles(ctx, parts, &inputs);
     let mut composer_feed = None;
     let mut replay = None;
+    // Replay and the focus observer exist before the chat runtime, which is bound below.
+    let web_chat = Arc::new(FencedWebChatWake::new(Arc::clone(&inputs.pool), hub));
+    parts.extensions.insert_shared(Arc::clone(&web_chat));
     let wake_host = Arc::new_cyclic(|host| {
-        let terminal = handles
-            .as_ref()
-            .and_then(|handles| terminal_handles(ctx, handles, host.clone(), &mut composer_feed));
-        let sink = match bind_wake_replay(ctx, parts, &inputs, host.clone(), handles.as_mut()) {
+        let terminal = handles.as_ref().and_then(|handles| {
+            let web_chat = Arc::clone(&web_chat);
+            terminal_handles(ctx, handles, host.clone(), web_chat, &mut composer_feed)
+        });
+        let sink = match bind_wake_replay(
+            ctx,
+            parts,
+            &inputs,
+            host.clone(),
+            handles.as_mut(),
+            Arc::clone(&web_chat),
+            native_chat,
+        ) {
             Some((coordinator, worker)) => {
                 replay = Some(coordinator);
                 status_sink_from(ctx.publisher(), Some(worker), ctx.extension())
@@ -198,6 +213,9 @@ async fn install_with_processor(
     }
     if native_chat {
         crate::chat_hosts::runtime::publish(ctx, parts)?;
+        if let Some(runtime) = parts.extensions.get::<ChatRuntime>() {
+            web_chat.bind(&runtime);
+        }
     }
     let hold_open_interactions = interactions(ctx, parts).await;
     served.holds = parts.extensions.get::<WebChatStart>();
@@ -220,7 +238,7 @@ async fn install_with_processor(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if has_lane_handles {
         crate::unhealthy_ports::install(&mut parts.extensions);
-        crate::run_cleanup::install(&mut parts.extensions);
+        crate::run_cleanup::install(&mut parts.extensions, hub);
     }
     Ok(())
 }
@@ -280,6 +298,8 @@ fn bind_wake_replay(
     inputs: &HookExtensionInputs,
     host: Weak<NativeAttentionHost>,
     handles: Option<&mut LaneHandles>,
+    web_chat: Arc<FencedWebChatWake>,
+    native_chat: bool,
 ) -> Option<(Arc<WakeReplay>, Arc<StatusWorker>)> {
     if !replay::owner_cut(ctx) {
         return None;
@@ -292,6 +312,7 @@ fn bind_wake_replay(
     let dispatch: Arc<Dispatch> = Arc::new(move |session| -> BoxFut<'static, _> {
         let host = host.clone();
         let dispatcher = Arc::clone(&dispatcher);
+        let web_chat = Arc::clone(&web_chat);
         Box::pin(async move {
             let host = host.upgrade().ok_or_else(|| {
                 DomainError::internal(std::io::Error::other("attention host has stopped"))
@@ -299,7 +320,7 @@ fn bind_wake_replay(
             dispatcher
                 .dispatch(
                     host.as_ref(),
-                    &NativeWebChatWake,
+                    &*web_chat,
                     WakeRequest {
                         session,
                         prompt: WAKE_PROMPT,
@@ -317,6 +338,11 @@ fn bind_wake_replay(
             move |session| processor.refresh_for_wake(session),
             ctx.config_publisher(),
         )
+    } else {
+        replay
+    };
+    let replay = if native_chat {
+        replay.with_web_chat_recheck(ctx.config_publisher())
     } else {
         replay
     };
@@ -466,7 +492,10 @@ fn lane_handles(
         "AdminLifecyclePorts",
     );
     Some(LaneHandles {
-        comms_mirror_read: None,
+        // None until the native communications owner is published.
+        comms_mirror_read: ctx
+            .extension::<Arc<dyn CommsMirrorRead>>()
+            .map(|read| Arc::clone(&*read)),
         // Installed only when Voice runs natively, so None until then.
         attached_speech: ctx.extension::<AttachedSpeech>(),
         pool: Arc::clone(&inputs.pool),
@@ -501,6 +530,7 @@ fn terminal_handles(
     ctx: &FamilyContext,
     handles: &LaneHandles,
     host: Weak<NativeAttentionHost>,
+    web_chat: Arc<FencedWebChatWake>,
     feed: &mut Option<ComposerFeed>,
 ) -> Option<TerminalHandles> {
     let slot = present(
@@ -508,7 +538,7 @@ fn terminal_handles(
         LANES_UNBOUND,
         "TerminalRouteSlot",
     )?;
-    let observer = focus_observer(host, Arc::clone(&handles.wake), Arc::new(NativeWebChatWake));
+    let observer = focus_observer(host, Arc::clone(&handles.wake), web_chat);
     let (ledger, probe) =
         if let Some(owner) = ctx.extension::<crate::wake_host::NativeComposerLedger>() {
             let ledger = Arc::clone(&owner.0);
@@ -649,6 +679,7 @@ fn web_chat_start(ctx: &FamilyContext, parts: &ContextParts) -> Option<Arc<WebCh
         ))),
         Some(Arc::clone(&*lookup)),
         Arc::new(DatabaseTurnReducer::new(pool, status_sink(ctx))),
+        ctx.extension::<TelegramQuestionController>(),
     );
     if let Err(error) = startup::register(&registry, Arc::clone(&start)) {
         tracing::warn!(target: TARGET, ?error, "web-chat start registration refused");

@@ -25,6 +25,7 @@ async fn interrupt_child(action: &str) -> anyhow::Result<OperatorOutput> {
     let temporary = tempfile::tempdir()?;
     let home = temporary.path();
     let context = OperatorContext {
+        config_path: None,
         cwd: home.to_owned(),
         gobby_home: home.to_owned(),
         bin_dir: home.to_owned(),

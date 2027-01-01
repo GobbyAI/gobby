@@ -9,24 +9,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{FenceCapture, Pool};
-use gobby_core::route_family::BoxFut;
 use serde::Serialize;
-use serde_json::{Map, Value};
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::processor_effects::{self, Published};
+pub use crate::processor_host::{
+    LiveLedger, ProcessorEvent, ProcessorHost, ProcessorSession, QuotaSignal,
+};
 use crate::processor_transcripts::{
-    Completion, PassOutcome, Progress, Registration, TurnLock, blocking, run_pass,
+    Completion, PassOutcome, Progress, Registration, TurnLock, blocking, run_pass, save_completion,
 };
 use crate::processor_usage::store_counts;
 use crate::register::LIVE_STATUSES;
-use crate::transcript_mirror::TranscriptMirror;
-use crate::transcript_processing::ModelWindows;
 use crate::transcript_service::MISSING_TRANSCRIPT_PATH;
 use crate::transcripts::message_stats::MessageStats;
 use crate::transcripts::reader::cli_format;
@@ -79,13 +77,6 @@ impl SessionFlushResult {
     }
 }
 
-/// Session row fields required before opening a transcript.
-pub struct ProcessorSession {
-    pub machine_id: Uuid,
-    pub source: String,
-    pub transcript_path: Option<PathBuf>,
-}
-
 /// A session's registration and durable tail progress.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProcessorState {
@@ -101,85 +92,6 @@ pub struct ProcessorState {
     pub stats: Option<MessageStats>,
     /// The last pass that moved the offset ended at the end of the transcript.
     pub caught_up: bool,
-}
-
-/// What a processing pass reports to its owner.
-#[derive(Debug, PartialEq, Eq)]
-pub enum ProcessorEvent {
-    Revive(Uuid),
-    Touch(Uuid),
-    EndInterruptedTurn {
-        session_id: Uuid,
-        source: String,
-        cursor: u64,
-    },
-    /// A `token_event` or `session_usage_updated` frame whose rows are committed.
-    Usage(Value),
-    /// A committed write changed the session's reasoning effort or model.
-    SessionUpdated(Uuid),
-    /// A committed write changed the session's last assistant text or cleared its status
-    /// line.
-    ActivityLineChanged(Uuid),
-    /// One rendered message for the attached session's speech feed, after its mirror.
-    /// `complete` is false for the open group. A failed feed never stops the
-    /// `SessionMessage` that follows it.
-    Speech {
-        session_id: Uuid,
-        message: Value,
-        complete: bool,
-    },
-    /// The `session_message` broadcast of one rendered message, after its `Speech`.
-    SessionMessage {
-        session_id: Uuid,
-        message: Value,
-        complete: bool,
-    },
-}
-
-/// Where a pass stores the stats and usage it reads.
-pub struct LiveLedger<'a> {
-    pub pool: &'a Pool,
-    pub windows: &'a dyn ModelWindows,
-}
-
-/// One fresh transcript record that may carry a provider's quota reading.
-#[derive(Debug, PartialEq, Eq)]
-pub struct QuotaSignal {
-    pub record: Map<String, Value>,
-    pub observed_at: DateTime<Utc>,
-    /// The record's byte offset in the transcript.
-    pub cursor: u64,
-}
-
-/// The owner's lookups, effects and clocks for the dormant processor.
-pub trait ProcessorHost: Send + Sync {
-    /// Without a ledger a pass stores no stats or usage.
-    fn ledger(&self) -> Option<LiveLedger<'_>>;
-    fn wall_clock(&self) -> DateTime<Utc>;
-    /// Whether the record holds a reading of this provider's quota.
-    fn reads_quota(&self, provider: &str, signal: &QuotaSignal) -> bool;
-    /// The session's current turn generation.
-    fn turn_generation(&self, id: Uuid) -> BoxFut<'_, Result<i64, DomainError>>;
-    /// Takes the quota readings of one pass, in transcript order. The owner keeps the
-    /// newest one per component. `source_key` is `session:generation`.
-    fn observe_quota<'a>(
-        &'a self,
-        provider: &'a str,
-        source_key: String,
-        signals: Vec<QuotaSignal>,
-    ) -> BoxFut<'a, Result<(), DomainError>>;
-    fn local_machine(&self) -> Uuid;
-    /// The folders a transcript may be read from.
-    fn transcript_roots(&self) -> Vec<PathBuf>;
-    fn session(&self, id: Uuid) -> BoxFut<'_, Result<Option<ProcessorSession>, DomainError>>;
-    fn observe(&self, event: ProcessorEvent) -> BoxFut<'_, Result<(), DomainError>>;
-    /// The transcript mirror's owner. None is Python's processor without a communications
-    /// manager: no mirror, retry, floor or delivery lookup, while speech and broadcast run.
-    fn transcript_mirror(&self) -> Option<&dyn TranscriptMirror> {
-        None
-    }
-    fn now(&self) -> Duration;
-    fn sleep(&self, delay: Duration) -> BoxFut<'_, ()>;
 }
 
 /// A dormant processor instance. Dropping it ends the poll loop.
@@ -556,7 +468,7 @@ impl Processor {
                 return Ok(SessionFlushResult::flushed());
             }
             if let Some(published) = inner.finish_pending_turn(&registration) {
-                processor_effects::publish(inner.host.as_ref(), &registration, published).await;
+                inner.publish_completion(&registration, published).await;
                 return Ok(SessionFlushResult::flushed());
             }
             if inner.host.now() >= deadline {
@@ -836,6 +748,7 @@ impl Inner {
             self.cache_dir.clone(),
             source.to_owned(),
         );
+        let mirrored = self.host.transcript_mirror().is_some();
         let open_fence = fence.cloned();
         let progress = blocking(move || {
             check_generation(open_fence.as_ref())?;
@@ -845,6 +758,7 @@ impl Inner {
                 &cache_dir,
                 &open_source,
                 session_id,
+                mirrored,
                 require_readable,
             ))
         })
@@ -949,11 +863,20 @@ impl Inner {
                 && pending
                 && let Some(published) = self.finish_pending_turn(registration)
             {
-                processor_effects::publish(self.host.as_ref(), registration, published).await;
+                self.publish_completion(registration, published).await;
             }
             Ok(pass.caught_up)
         })
         .await
+    }
+
+    /// Publishes the group a turn completion closed. The publication stands when the save
+    /// after it fails; the next pass saves again.
+    async fn publish_completion(&self, registration: &Registration, published: Published) {
+        let host = self.host.as_ref();
+        processor_effects::publish(host, registration, published).await;
+        let fence = self.generation_fence();
+        let _ = save_completion(host, &self.cache_dir, registration, fence.as_ref()).await;
     }
 
     async fn pass(

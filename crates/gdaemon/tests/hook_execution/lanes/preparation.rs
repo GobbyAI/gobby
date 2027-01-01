@@ -82,6 +82,7 @@ fn door_with_handles<D: RuleDriver + 'static>(
         driver: Arc::clone(pass) as Arc<dyn RuleDriver>,
         tools: Arc::new(NativeToolsSlot::default()),
         activation: Arc::new(UnboundActivation),
+        composer: None,
     });
     extensions.insert(hub.transcripts.clone());
     extensions.insert(CwdMarkerCheckouts(Checkouts::new(admitted)));

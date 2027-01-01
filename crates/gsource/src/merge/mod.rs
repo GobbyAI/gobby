@@ -21,6 +21,7 @@ pub use lifecycle::merge_status;
 mod landscape;
 #[cfg(unix)]
 mod operation;
+pub(crate) mod operator;
 #[cfg(unix)]
 mod repository;
 #[cfg(unix)]
@@ -31,6 +32,8 @@ mod tools;
 mod verification;
 #[cfg(unix)]
 pub use tools::{MergeFamily, MergeResolver};
+#[cfg(unix)]
+pub type MergeResolverSlot = std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn MergeResolver>>>;
 
 #[cfg(test)]
 mod tests;

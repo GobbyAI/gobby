@@ -32,20 +32,34 @@ const OBS_HELD_BACK: &[(&str, &str)] = &[
 
 /// The steps, by group and name, that are registered and held back: each predicate refuses its
 /// own cut. `terminal-run-sessions` waits for a production host terminal. The three cleanup steps
-/// wait for `CP-WAVE2-CUT`. Whoever activates a held step removes it from this list.
+/// wait for `CP-WAVE2-CUT`. The pipeline steps wait for a mounted pipeline runtime.
+/// Whoever activates a held step removes it from this list.
 const HELD_BACK: &[(&str, &str)] = &[
     ("mcp-oauth-keepalive", "oauth-keepalive"),
     ("remote-run-reconcile", "remote-run-reconcile"),
     ("tool-result-cleanup", "tool-result-cleanup"),
     ("agent-monitor", "terminal-run-sessions"),
     ("agent-monitor", "dispatch-mutex-refresh"),
+    ("agent-monitor", "parked-non-task-resume"),
     ("agent-monitor", "reconcile-pending-terminations"),
     ("agent-monitor", "initialization-timeout"),
+    ("agent-monitor", "trust-prompts"),
+    ("agent-monitor", "loop-prompts"),
+    ("agent-monitor", "approval-prompts"),
+    ("agent-monitor", "queued-continuation-prompts"),
+    ("agent-monitor", "periodic-enters"),
+    ("agent-monitor", "daemon-stop-orphans"),
+    ("agent-monitor", "provider-stalls"),
+    ("agent-monitor", "autonomous-stuck-agents"),
     #[cfg(unix)]
     ("agent-monitor", "acknowledged-stale-sweep"),
     ("zombie-message-cleanup", "zombie-message-cleanup"),
     ("comms-message-cleanup", "delivered-mailbox-retention"),
+    ("comms-message-cleanup", "comms-old-attachments"),
     ("session-expire", "prompt-file-cleanup"),
+    ("session-expire", "compact-workflow-prune"),
+    ("approval-timeout-expiry", "approval-timeout-expiry"),
+    ("system-automation", "pipeline-maintenance"),
     ("expired-isolation-cleanup", "expired-worktrees"),
     ("expired-isolation-cleanup", "expired-clones"),
     ("expired-isolation-cleanup", "remote-workspace-expiry"),
@@ -495,6 +509,56 @@ fn native_cuts_match_the_loop_list() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[test]
+fn loop_prompts_and_daemon_stop_orphans_have_dormant_native_entries() {
+    let steps = ["loop-prompts", "daemon-stop-orphans"];
+    let missing: Vec<_> = steps
+        .iter()
+        .filter(|&&step| {
+            !registered().any(|entry| entry.group == "agent-monitor" && entry.step == step)
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "missing agent-monitor entries: {missing:?}"
+    );
+
+    let family = family_with_serve_pool();
+    let context = NativeContext {
+        database_url: "",
+        home: Path::new("/unused"),
+        fence: None,
+        family: Some(&family),
+        native_families: None,
+        clock: None,
+    };
+    for step in steps {
+        let mut entries =
+            registered().filter(|entry| entry.group == "agent-monitor" && entry.step == step);
+        let entry = entries
+            .next()
+            .unwrap_or_else(|| panic!("missing native entry for {step}"));
+        assert!(
+            entries.next().is_none(),
+            "duplicate native entry for {step}"
+        );
+        assert_eq!(entry.family, Some("agents"), "{step}");
+        assert!(
+            entry.spec.is_none(),
+            "{step} uses the existing monitor group"
+        );
+        let cut = entry
+            .cut
+            .as_ref()
+            .expect("the step declares an activation cut");
+        assert!(!(cut.active)(cut.id, &context), "{step} must stay dormant");
+        assert!(
+            (entry.construct)(&context).is_err(),
+            "{step} requires a lease fence"
+        );
+    }
+}
+
 /// A step that does nothing: only its place in the group is under test.
 struct Idle;
 
@@ -566,6 +630,55 @@ fn the_dispatch_lease_renewal_is_dormant_and_keeps_its_place() {
     let bound = registry.groups().remove(0);
     assert_eq!(step_names(&bound), step_names(&unbound));
     assert_eq!(bound.native_error_rule(STEP), Some((true, "monitor-pass")));
+}
+
+/// The parked run resume is registered once, held back, and refuses to exist without the spawn
+/// slot. Bound, it keeps the error rule of the step it replaces.
+#[test]
+fn the_parked_run_resume_is_dormant_and_keeps_its_place() {
+    const GROUP: &str = "agent-monitor";
+    const STEP: &str = "parked-non-task-resume";
+    let entries: Vec<_> = NATIVE_STEPS
+        .iter()
+        .filter(|entry| entry.group == GROUP && entry.step == STEP)
+        .collect();
+    let [entry] = entries.as_slice() else {
+        panic!(
+            "expected one parked run resume registration, found {}",
+            entries.len()
+        );
+    };
+    let family = family_with_serve_pool();
+    let context = NativeContext {
+        database_url: "",
+        home: Path::new("/unused"),
+        fence: None,
+        family: Some(&family),
+        native_families: None,
+        clock: None,
+    };
+    let cut = entry.cut.as_ref().expect("the resume has a cut");
+    assert_eq!(entry.family, Some("agents"));
+    assert!(entry.spec.is_none(), "it overlays the agent-monitor group");
+    assert!(entry.cadence.is_none(), "the group owns the cadence");
+    assert!(
+        !(cut.active)(cut.id, &context),
+        "the resume remains dormant"
+    );
+    assert!(
+        (entry.construct)(&context).is_err(),
+        "the spawn slot is required"
+    );
+
+    let registry = Registry::new(vec![group(GROUP)]);
+    registry
+        .bind_native(STEP, Arc::new(Idle))
+        .expect("the group has the step");
+    let bound = registry.groups().remove(0);
+    assert_eq!(
+        bound.native_error_rule(STEP),
+        Some((false, "resume-callback"))
+    );
 }
 
 #[test]

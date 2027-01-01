@@ -560,6 +560,49 @@ def test_turn_cleanup_prunes_completed_bindings(
     assert calls["codex:background"]["pending"] is True
 
 
+def test_cleanup_drops_shared_checkout_maps_with_their_last_reference(
+    temp_db: HubDatabase, canonical_task_session: Session
+) -> None:
+    session_id = canonical_task_session.id
+    variables = SessionVariableManager(temp_db)
+    bindings = TaskToolBindings(variables, session_id)
+    event = HookEvent(
+        event_type=HookEventType.BEFORE_TOOL,
+        source=SessionSource.CODEX,
+        session_id=canonical_task_session.external_id,
+        request_id="background",
+        timestamp=datetime.now(UTC),
+        data={"tool_name": "Bash", "turn_id": "turn"},
+    )
+    bindings.begin_turn(event)
+    bindings.start(event)
+    bindings.complete(replace(event, data={"_verification_pending": True}))
+    bindings.start(replace(event, request_id="finished"))
+    saved = variables.get_variables(session_id)
+    calls, turn = saved["task_tool_bindings"], saved["task_tool_turn"]
+    calls["codex:background"]["checkout_tasks"] = "background"
+    calls["codex:finished"]["checkout_tasks"] = "finished"
+    turn["checkout_tasks"] = "turn"
+    maps = {name: {f"/{name}": None} for name in ("background", "finished", "turn")}
+    variables.merge_variables(
+        session_id,
+        {
+            "task_tool_bindings": calls,
+            "task_tool_turn": turn,
+            "task_tool_checkout_maps": maps,
+        },
+    )
+
+    for boundary, kept in (
+        ("prompt", {"background", "turn"}),
+        ("turn_end", {"background"}),
+        ("session_end", set[str]()),
+    ):
+        bindings.clear_pending(boundary)
+        saved = variables.get_variables(session_id)
+        assert saved["task_tool_checkout_maps"] == {name: maps[name] for name in kept}, boundary
+
+
 def test_turn_binding_failure_still_resets_subagent_state(
     temp_db: HubDatabase,
     canonical_task_session: Session,

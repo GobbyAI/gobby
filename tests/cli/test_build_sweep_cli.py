@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -302,6 +303,42 @@ def test_cargo_target_accepts_only_verified_auxiliary_output(
         assert payload.read_bytes() == b"test output", result.output
 
 
+def _capture_workspace_lsof(target: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    diagnostics: list[str] = []
+    probe = ["lsof", "-nP", "-F0pf", "+D", str(target)]
+
+    def run(
+        command: list[str],
+        *,
+        capture_output: bool,
+        timeout: int,
+        check: bool,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        try:
+            result = subprocess.run(
+                command, capture_output=capture_output, timeout=timeout, check=check, env=env
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            if command == probe:
+                diagnostics.append(f"fixture lsof raised {type(exc).__name__}")
+            raise
+        if command == probe:
+            # The requested stdout fields contain only PIDs and descriptor IDs.
+            # Warnings can include unrelated mount paths, so omit those paths.
+            stderr = re.sub(rb"/[^\r\n]*", b"<path omitted>", result.stderr[:512])
+            diagnostics.append(
+                f"fixture lsof exit={result.returncode} sweeper_pid={os.getpid()} "
+                f"stdout[:512]={result.stdout[:512]!r} stderr[:512]={stderr!r}"
+            )
+        return result
+
+    monkeypatch.setattr(
+        sweep, "subprocess", SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
+    )
+    return diagnostics
+
+
 @pytest.mark.skipif(
     shutil.which("cargo") is None or shutil.which("lsof") is None,
     reason="requires a local Cargo build and open-file probe",
@@ -314,6 +351,11 @@ def test_apply_removes_real_cargo_profile_without_following_links(
     target.parent.mkdir(parents=True)
     source = tmp_path / "crate"
     (source / "src").mkdir(parents=True)
+    # Use the checkout's Cargo layout even when CI defaults to a newer toolchain.
+    shutil.copyfile(
+        Path(__file__).resolve().parents[2] / "rust-toolchain.toml",
+        source / "rust-toolchain.toml",
+    )
     (source / "Cargo.toml").write_text(
         '[package]\nname = "sweep-fixture"\nversion = "0.1.0"\nedition = "2021"\n'
     )
@@ -350,14 +392,16 @@ def test_apply_removes_real_cargo_profile_without_following_links(
     (generated.parent / "linked-file").symlink_to(outside_file)
     (generated.parent / "linked-directory").symlink_to(outside_dir, target_is_directory=True)
     _use_workspace(monkeypatch, project, {7: True})
+    diagnostics = _capture_workspace_lsof(target, monkeypatch)
 
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
 
-    assert result.exit_code == 0, result.output
+    detail = "\n".join([result.output, *diagnostics])
+    assert result.exit_code == 0, detail
     assert outside_file.read_bytes() == b"external file\x00"
     assert list(outside_dir.iterdir()) == [outside_child]
     assert outside_child.read_bytes() == b"external directory payload\xff"
-    assert not target.exists(), result.output
+    assert not target.exists(), detail
 
 
 def test_cargo_tag_requires_rustc_metadata(
@@ -489,6 +533,7 @@ def test_a_process_with_an_open_artifact_keeps_the_target(
     target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
     _use_workspace(monkeypatch, project, {7: True})
     artifact = target / "debug" / "deps" / "example-0123456789abcdef.d"
+    diagnostics = _capture_workspace_lsof(target, monkeypatch)
     script = (
         "import sys\nwith open(sys.argv[1], 'rb'):\n print('open', flush=True)\n sys.stdin.read()"
     )
@@ -499,15 +544,17 @@ def test_a_process_with_an_open_artifact_keeps_the_target(
     ) as process:
         assert process.stdout is not None and process.stdout.readline() == b"open\n"
         busy = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
-        assert busy.exit_code == 0, busy.output
-        assert "folder is in use" in busy.output
-        assert artifact.is_file()
+        detail = "\n".join([busy.output, *diagnostics])
+        assert busy.exit_code == 0, detail
+        assert "folder is in use" in busy.output, detail
+        assert artifact.is_file(), detail
         process.communicate(timeout=5)
 
     idle = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
-    assert idle.exit_code == 0, idle.output
-    assert "removed" in idle.output
-    assert not target.exists()
+    detail = "\n".join([idle.output, *diagnostics])
+    assert idle.exit_code == 0, detail
+    assert "removed" in idle.output, detail
+    assert not target.exists(), detail
 
 
 @pytest.mark.skipif(shutil.which("lsof") is None, reason="requires the local open-file probe")

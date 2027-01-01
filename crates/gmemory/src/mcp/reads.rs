@@ -1,5 +1,6 @@
 //! Plain memory reads, before gateway binding.
 
+use gobby_core::route_family::boxed;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
@@ -20,8 +21,8 @@ pub(crate) async fn invoke(
     let project_id = project_id.filter(|id| !id.is_empty());
     let current = project_id.unwrap_or(gobby_core::project::PERSONAL_PROJECT_ID);
     let result = match tool {
-        ReadTool::List => list(store, current, arguments).await,
-        ReadTool::Search => search(store, current, arguments).await,
+        ReadTool::List => boxed(|| list(store, current, arguments)).await,
+        ReadTool::Search => boxed(|| search(store, current, arguments)).await,
         ReadTool::Stats => store
             .stats_for_mcp(project_id)
             .await

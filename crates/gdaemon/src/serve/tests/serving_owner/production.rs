@@ -90,7 +90,7 @@ async fn fixture_tool(_: ToolContext, _: Value) -> Result<Value, ToolError> {
 
 #[derive(Clone, Copy)]
 enum Scenario {
-    DefaultProxy,
+    Proxy,
     Success,
     ToolWriteFails,
     CaptureChanges,
@@ -588,10 +588,10 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) -> Vec<(Strin
         BackendTable::new([], None).unwrap(),
         Arc::new(HubCallerSessions::new(Arc::clone(&pool))),
     ));
-    let routes = if matches!(scenario, Scenario::DefaultProxy) {
-        BTreeMap::new()
+    let routes = if matches!(scenario, Scenario::Proxy) {
+        BTreeMap::from([("memory".to_owned(), RouteBackend::Proxy)])
     } else {
-        BTreeMap::from([("memory".to_owned(), RouteBackend::Native)])
+        BTreeMap::new()
     };
     let activation = activation_plan(&[&gobby_memory::MEMORY], &routes);
     let context = FamilyContext::new(
@@ -616,16 +616,16 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) -> Vec<(Strin
     );
     let consumer = context.extension::<ServingConsumer>();
     let slot = context.extension::<EmbeddingServingSlot>();
-    if matches!(scenario, Scenario::DefaultProxy) {
+    if matches!(scenario, Scenario::Proxy) {
         server.abort();
         assert_eq!(activation[0].backend, RouteBackend::Proxy);
         assert!(
             consumer.is_none(),
-            "default memory must preserve Python ownership"
+            "Proxy memory must preserve Python ownership"
         );
         assert!(
             slot.is_none(),
-            "default memory must not install a native serving slot"
+            "Proxy memory must not install a native serving slot"
         );
         assert_eq!(fixture.writes.load(Ordering::Relaxed), 0);
         return acknowledgements(&pool, id).await;
@@ -807,9 +807,9 @@ fn vector_app(fixture: &Arc<VectorFixture>) -> Router {
 }
 
 #[test]
-fn cold_r4_leaves_default_proxy_memory_dormant() {
+fn cold_r4_leaves_proxy_memory_dormant() {
     with_hub(async |pool, id| {
-        let acks = cold_start(pool, id, Scenario::DefaultProxy).await;
+        let acks = cold_start(pool, id, Scenario::Proxy).await;
         assert!(acks.is_empty());
     });
 }

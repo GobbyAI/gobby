@@ -1,9 +1,11 @@
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
-use gobby_core::periodic::NativeStop;
+use gobby_core::family::FamilyContext;
+use gobby_core::periodic::{NativeContext, NativeStop};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::telemetry::{Sample, SampleValue, Telemetry};
@@ -38,6 +40,15 @@ fn oracle() -> Value {
 
 #[test]
 fn overlays_match_the_default_python_slots_and_pipeline_cut() {
+    let family = FamilyContext::unconfigured();
+    let context = NativeContext {
+        database_url: "",
+        home: Path::new("/unused"),
+        fence: None,
+        family: Some(&family),
+        native_families: None,
+        clock: None,
+    };
     let groups = crate::periodic::steps::groups();
     for (group, step) in [
         ("approval-timeout-expiry", "approval-timeout-expiry"),
@@ -60,7 +71,9 @@ fn overlays_match_the_default_python_slots_and_pipeline_cut() {
         assert!(native.hub_only);
         assert!(native.spec.is_none());
         assert_eq!(native.family, Some("pipelines"));
-        assert_eq!(native.cut.as_ref().map(|cut| cut.id), Some("CP-WAVE4-CUT"));
+        let cut = native.cut.as_ref().expect("pipeline cut");
+        assert_eq!(cut.id, "CP-WAVE4-CUT");
+        assert!(!(cut.active)(cut.id, &context));
     }
 }
 
@@ -796,6 +809,61 @@ async fn heartbeat_replays_the_python_execution_claim_and_count_results() -> Res
         .map(|row| (row.get::<_, String>(0), json!(row.get::<_, bool>(1))))
         .collect::<Map<_, _>>();
     assert_eq!(Value::Object(claim_state), expected["claims_retained"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn heartbeat_preserves_an_execution_whose_owner_becomes_live_before_the_write() -> Result<()>
+{
+    let fixture = Fixture::open().await?;
+    fixture.seed_claim_owners().await?;
+    let mut client = fixture.pool.get().await?;
+    let stalled_at = fixture.at - TimeDelta::seconds(121);
+    let execution: Uuid = client
+        .query_one(
+            "INSERT INTO pipeline_executions (id, pipeline_name, project_id, status, updated_at, session_id)
+             VALUES (gen_random_uuid(), 'owner-became-live', $1, 'running', $2, $3)
+             RETURNING id",
+            &[&PROJECT, &stalled_at, &STOPPED_OWNER],
+        )
+        .await?
+        .try_get(0)?;
+    let held = client.transaction().await?;
+    let blocker: i32 = held
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .try_get(0)?;
+    held.query_one(
+        "SELECT id FROM pipeline_executions WHERE id = $1 FOR NO KEY UPDATE",
+        &[&execution],
+    )
+    .await?;
+
+    let telemetry = Telemetry::new();
+    let (heartbeat, revive_owner) = tokio::join!(
+        fixture.maintenance.heartbeat(fixture.at, None, &telemetry),
+        async {
+            wait_for_row_lock_waiter(&fixture, blocker).await?;
+            held.execute(
+                "UPDATE sessions SET status = 'active' WHERE id = $1",
+                &[&STOPPED_OWNER],
+            )
+            .await?;
+            held.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        },
+    );
+    revive_owner?;
+    let pass = heartbeat?;
+    let row = client
+        .query_one(
+            "SELECT status, updated_at FROM pipeline_executions WHERE id = $1",
+            &[&execution],
+        )
+        .await?;
+    assert_eq!(row.try_get::<_, String>(0)?, "running");
+    assert_eq!(row.try_get::<_, DateTime<Utc>>(1)?, stalled_at);
+    assert_eq!(pass.stalled_failed, 0);
     Ok(())
 }
 

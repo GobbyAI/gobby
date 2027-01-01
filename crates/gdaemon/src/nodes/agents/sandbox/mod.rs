@@ -17,6 +17,8 @@ mod grok_home;
 mod monitor;
 #[cfg(unix)]
 pub use monitor::snapshot as monitor_snapshot;
+#[cfg(unix)]
+pub(crate) use monitor::started::{MONITORS, MONITORS_END};
 mod operator_account;
 mod paths;
 #[cfg(unix)]
@@ -305,6 +307,10 @@ pub(crate) fn safe_component(value: &str, limit: usize, fallback: &str) -> Strin
 /// The cargo target component for a checkout combines its name and a digest of its resolved path.
 pub fn checkout_component(checkout: &Path) -> String {
     let canonical = paths::resolve_nonstrict(checkout);
+    checkout_component_for_canonical(&canonical)
+}
+
+pub(crate) fn checkout_component_for_canonical(canonical: &Path) -> String {
     let name = canonical
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

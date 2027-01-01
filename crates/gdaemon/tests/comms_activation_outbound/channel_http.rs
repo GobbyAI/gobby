@@ -7,7 +7,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use axum::http::{Method, StatusCode};
 use gobby_comms::adapter::AdapterError;
+use gobby_comms::attachments::TranscriptPoint;
 use gobby_comms::runtime::ActiveChannels;
+use gobby_comms::store;
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -16,7 +18,7 @@ use super::channel_fixtures::{
     CHANNELS, ChannelRig, FAILURE_SECRET, PRIVATE, RAW_FAILURE, REDACTED_FAILURE, Seen, answered,
     ask, path, same_channel,
 };
-use super::fixtures::WAIT;
+use super::fixtures::{WAIT, take_lease};
 use super::report;
 
 const NOT_FOUND: &str = "Channel not found";
@@ -268,6 +270,81 @@ async fn each_route_admits_only_its_callers() -> Result<()> {
         }
     }
     report(&wrong);
+    Ok(())
+}
+
+/// #27264 S7, row 21: an update keeps the stored start of a target it leaves alone, drops the
+/// start of one it changes, and takes no start from the request.
+#[tokio::test]
+async fn an_update_keeps_only_the_start_of_an_unchanged_target() -> Result<()> {
+    const TARGETS: &str = "telegram_agent_targets";
+    const STARTS: &str = "telegram_agent_target_starts";
+    let rig = ChannelRig::open().await?;
+    take_lease(&rig.pool, 1).await?;
+    let token = json!({"bot_token": "$secret:FIXTURE_TOKEN"});
+    let channel = rig.active("http-starts", "telegram", token).await?;
+    let [kept, moved, successor] = std::array::from_fn(|_| Uuid::new_v4());
+    for (conversation, session, offset) in [("dm:1", kept, 500), ("dm:2", moved, 700)] {
+        let start = TranscriptPoint {
+            device: 1,
+            inode: 2,
+            offset,
+        };
+        store::set_telegram_agent_target(
+            &rig.pool,
+            channel.id,
+            conversation,
+            Some(session),
+            Some(start),
+            &[],
+        )
+        .await?;
+    }
+    let before = rig.row(channel.id).await?["config_json"].clone();
+    let start = before[STARTS]["dm:1"].clone();
+    assert_eq!(start["offset"], 500, "the start stored with its target");
+
+    let (status, answer) = rig.put(&channel, json!({"name": "http-renamed"})).await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(rig.row(channel.id).await?["config_json"], before);
+
+    let forged = json!({"session": successor, "device": 1, "inode": 2, "offset": 0,
+                        "attached_at": start["attached_at"]});
+    let targets = json!({"dm:1": kept, "dm:2": successor});
+    let sent = json!({TARGETS: targets, "note": "new",
+                      STARTS: {"dm:1": forged, "dm:2": forged, "dm:3": forged}});
+    let (status, answer) = rig.put(&channel, json!({"config": sent})).await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        rig.row(channel.id).await?["config_json"],
+        json!({"bot_token": "$secret:FIXTURE_TOKEN", "note": "new",
+               TARGETS: targets, STARTS: {"dm:1": start}})
+    );
+
+    let without = json!({"config": {"note": "last"}});
+    let (status, answer) = rig.put(&channel, without).await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let after = rig.row(channel.id).await?["config_json"].clone();
+    assert_eq!(after[TARGETS], Value::Null);
+    assert_eq!(after[STARTS]["dm:1"], Value::Null, "no target, no start");
+    Ok(())
+}
+
+/// #27264 S7, row 26: a new channel takes no start from the request either.
+#[tokio::test]
+async fn a_new_channel_takes_no_start_from_the_request() -> Result<()> {
+    let rig = ChannelRig::open().await?;
+    let forged = json!({"dm:1": {"session": Uuid::new_v4(), "device": 1, "inode": 2,
+                                 "offset": 0, "attached_at": "2026-01-02T03:04:05Z"}});
+    let config = json!({"bot_token": "$secret:FIXTURE_TOKEN", "note": "kept",
+                        "telegram_agent_target_starts": forged});
+    let body = json!({"channel_type": "telegram", "name": "http-forged", "config": config});
+    let (status, answer) = rig.ask(Method::POST, CHANNELS, body).await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        rig.named("http-forged").await?["config_json"],
+        json!({"bot_token": "$secret:FIXTURE_TOKEN", "note": "kept"})
+    );
     Ok(())
 }
 

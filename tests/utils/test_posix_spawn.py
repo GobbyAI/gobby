@@ -86,6 +86,8 @@ _NOT_DAEMON = (
 # the CLI-only functions of modules the daemon imports. A key the scan no longer
 # finds fails the lint.
 _MUST_FORK = {
+    "agents/build_sweep.py::_check_workspace_git_index": "`gobby build-sweep` only",
+    "agents/build_sweep.py::_workspace_folder_in_use": "`gobby build-sweep` only",
     "agents/srt_monitor.py::_node_executable": (
         "own process group to kill launcher descendants after the bounded Node identity probe"
     ),

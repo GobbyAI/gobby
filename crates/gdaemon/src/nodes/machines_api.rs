@@ -91,8 +91,9 @@ async fn list(State(native): State<NativeRoutes>, headers: HeaderMap) -> Respons
                 &[&user],
             )
             .await?;
+        let target_release = target_release(registry);
         rows.iter()
-            .map(|row| machine(row, registry))
+            .map(|row| machine(row, registry, target_release.as_deref()))
             .collect::<anyhow::Result<Vec<_>>>()
     }
     .await;
@@ -122,14 +123,15 @@ async fn item(
     };
     let result = async {
         let client = pool.get().await?;
-        client
+        let row = client
             .query_opt(
                 &format!("SELECT {COLUMNS} FROM machines WHERE owner_user_id=$1 AND id=$2"),
                 &[&user, &id],
             )
-            .await?
-            .as_ref()
-            .map(|row| machine(row, registry))
+            .await?;
+        let target_release = target_release(registry);
+        row.as_ref()
+            .map(|row| machine(row, registry, target_release.as_deref()))
             .transpose()
     }
     .await;
@@ -142,8 +144,28 @@ async fn item(
     }
 }
 
-fn machine(row: &Row, registry: Option<&Registry>) -> anyhow::Result<Value> {
+fn target_release(registry: Option<&Registry>) -> Option<String> {
+    registry
+        .and_then(|registry| registry.release_target_cache().current())
+        .map(|version| version.to_string())
+}
+
+fn machine(
+    row: &Row,
+    registry: Option<&Registry>,
+    target_release: Option<&str>,
+) -> anyhow::Result<Value> {
     let id: Uuid = row.try_get("id")?;
+    let readiness = registry
+        .map(|registry| registry.readiness(id))
+        .unwrap_or_default();
+    let refusal = readiness.refusal.map(|record| {
+        json!({
+            "reason": record.refusal.reason,
+            "message": record.refusal.message,
+            "at": record.at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        })
+    });
     Ok(json!({
         "id": id.to_string(),
         "ref": row.try_get::<_, Option<i32>>("ref")?,
@@ -155,7 +177,9 @@ fn machine(row: &Row, registry: Option<&Registry>) -> anyhow::Result<Value> {
         "last_seen": timestamp(row, "last_seen")?,
         "last_heartbeat_at": timestamp(row, "last_heartbeat_at")?,
         "node_version": row.try_get::<_, Option<String>>("node_version")?,
-        "connected": registry.is_some_and(|registry| registry.is_connected(id)),
+        "connected": readiness.connected,
+        "target_release": target_release,
+        "refusal": refusal,
     }))
 }
 

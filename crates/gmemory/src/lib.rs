@@ -22,6 +22,7 @@ pub mod session_reads;
 mod store;
 mod write;
 
+pub use backup::{BackupFileError, MemoryRestoreError, PreparedMemoryRestore, backup_to_path};
 pub use mcp::write_tools::BeforeMemoryWrite;
 
 use std::sync::{Arc, OnceLock};
@@ -30,6 +31,7 @@ use axum::{
     Router,
     http::{Method, request::Parts},
 };
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::{
     admission::{Admission, BrowserScope, ObjectScope},
     family::{
@@ -37,7 +39,7 @@ use gobby_core::{
         lifecycle::{Activation, FamilyMode, HookError, StopFailure, StopMode},
     },
     mcp::{ToolContext, ToolError},
-    route_family::{BoxFut, RouteFamily},
+    route_family::{BoxFut, RouteFamily, boxed},
 };
 use projection_repair::Gate;
 use serde_json::Value;
@@ -143,7 +145,24 @@ impl MemoryFamily {
         mcp::dream_tools::dispatch(binding, tool, context, arguments).await
     }
 
-    /// The one gate for dream routes and tools: a bound service and this spawn's recovery.
+    /// Run the nightly dream and interrupt the admitted run when cron requests a stop.
+    pub async fn run_nightly_dream(
+        &self,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<String, dream::NightlyDreamError> {
+        // Before this spawn's reconcile a run could join one that its dead owner left active.
+        let service = self
+            .dream_binding()
+            .get()
+            .filter(|_| self.admits_dreams())
+            .ok_or_else(|| {
+                dream::NightlyDreamError::Failed(dream::service::UNAVAILABLE.to_owned())
+            })?;
+        Arc::clone(service).run_nightly(stop).await
+    }
+
+    /// The one gate for dream routes, tools and nightly runs: a bound service and this spawn's
+    /// recovery.
     fn admits_dreams(&self) -> bool {
         let admits = if self.serves_native_http() {
             Gate::admits_served_dreams
@@ -240,7 +259,7 @@ impl MemoryFamily {
         after_first_page: impl std::future::Future<Output = ()> + Send,
     ) -> Result<usize, BackupFixtureError> {
         let store = self.record_store().ok_or(BackupFixtureError::Unavailable)?;
-        backup::export(store, path, project, after_first_page)
+        backup::export(store.pool(), path, project, after_first_page)
             .await
             .map_err(|_| BackupFixtureError::Failed)
     }
@@ -289,16 +308,28 @@ impl MemoryFamily {
         use mcp::read_requests::ReadTool;
         let store = self.record_store()?;
         if tool == mcp::review_tools::LIST_CHECK_KEYS {
-            return Some(mcp::review_tools::list_check_keys(store, project_id?, arguments).await);
+            let project = project_id?;
+            return Some(
+                boxed(|| mcp::review_tools::list_check_keys(store, project, arguments)).await,
+            );
         }
         if tool == mcp::review_tools::RECALL_BY_CLASS {
-            return Some(mcp::review_tools::recall_by_class(store, project_id?, &arguments).await);
+            let project = project_id?;
+            return Some(
+                boxed(|| mcp::review_tools::recall_by_class(store, project, &arguments)).await,
+            );
         }
         if tool == mcp::review_files::RECALL_FOR_FILES {
-            return Some(mcp::review_files::recall_for_files(store, project_id?, &arguments).await);
+            let project = project_id?;
+            return Some(
+                boxed(|| mcp::review_files::recall_for_files(store, project, &arguments)).await,
+            );
         }
         if tool == mcp::review_context::RECALL_CONTEXT {
-            return Some(mcp::review_context::recall_context(store, project_id?, &arguments).await);
+            let project = project_id?;
+            return Some(
+                boxed(|| mcp::review_context::recall_context(store, project, &arguments)).await,
+            );
         }
         let tool = match tool {
             "list_memories" => ReadTool::List,
@@ -306,7 +337,7 @@ impl MemoryFamily {
             "memory_stats" => ReadTool::Stats,
             _ => return None,
         };
-        mcp::reads::invoke(store, tool, project_id, arguments).await
+        boxed(|| mcp::reads::invoke(store, tool, project_id, arguments)).await
     }
 
     /// Serve memory cross-references within the caller's verified scope.
@@ -334,12 +365,7 @@ impl MemoryFamily {
             }
             context
         };
-        let store = self.record_store().ok_or_else(|| ToolError::Failed {
-            code: gobby_core::domain_error::DomainErrorClass::Unavailable
-                .as_str()
-                .into(),
-            message: "Memory tools are not active".into(),
-        })?;
+        let store = self.mcp_record_store()?;
         mcp::mem2_tools::Mem2Tools::new(store.family_context().clone())
             .invoke("get_related_memories", context, arguments)
             .await
@@ -355,34 +381,43 @@ impl MemoryFamily {
     ) -> Option<serde_json::Value> {
         let store = self.record_store()?;
         if tool == mcp::review_record::RECORD_LESSON {
-            return Some(mcp::review_record::record_lesson(store, context, &arguments).await);
+            return Some(
+                boxed(|| mcp::review_record::record_lesson(store, context, &arguments)).await,
+            );
         }
         if tool == mcp::review_retire::RETIRE_LESSON {
-            return Some(mcp::review_retire::retire_lesson(store, context, &arguments).await);
+            return Some(
+                boxed(|| mcp::review_retire::retire_lesson(store, context, &arguments)).await,
+            );
         }
         if tool == mcp::surface::SURFACE_MEMORIES {
-            return Some(mcp::surface::surface_memories(store, context, &arguments).await);
+            return Some(
+                boxed(|| mcp::surface::surface_memories(store, context, &arguments)).await,
+            );
         }
         if tool == mcp::get::GET_MEMORY {
-            return Some(mcp::get::get_memory(store, context, arguments).await);
+            return Some(boxed(|| mcp::get::get_memory(store, context, arguments)).await);
         }
         if tool == mcp::review_closure::REVIEW_TASK_MEMORIES {
             return Some(
-                mcp::review_closure::review_task_memories(store, context, &arguments).await,
+                boxed(|| mcp::review_closure::review_task_memories(store, context, &arguments))
+                    .await,
             );
         }
         if let Some(tool) = mcp::backup_tools::BackupTool::from_name(tool) {
             let response = if matches!(self.records, Records::Serve { .. }) {
-                tool.serve(
-                    self.state(),
-                    store,
-                    context,
-                    arguments,
-                    self.startup_directory.as_deref(),
-                )
+                boxed(|| {
+                    tool.serve(
+                        self.state(),
+                        store,
+                        context,
+                        arguments,
+                        self.startup_directory.as_deref(),
+                    )
+                })
                 .await
             } else {
-                tool.invoke(self.backup_fixture.as_ref(), self.state(), store, arguments)
+                boxed(|| tool.invoke(self.backup_fixture.as_ref(), self.state(), store, arguments))
                     .await
             };
             return Some(response);
@@ -414,7 +449,12 @@ impl MemoryFamily {
     ) -> Option<serde_json::Value> {
         let tool = mcp::write_tools::WriteTool::from_name(tool)?;
         let store = self.record_store()?;
-        Some(mcp::write_tools::invoke(store, tool, context, arguments, policy, before_write).await)
+        Some(
+            boxed(|| {
+                mcp::write_tools::invoke(store, tool, context, arguments, policy, before_write)
+            })
+            .await,
+        )
     }
 
     /// Resolve a memory reference in an isolated record fixture.
@@ -489,12 +529,7 @@ impl MemoryFamily {
         context: &ToolContext,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, ToolError> {
-        let store = self.record_store().ok_or_else(|| ToolError::Failed {
-            code: gobby_core::domain_error::DomainErrorClass::Unavailable
-                .as_str()
-                .into(),
-            message: "Memory tools are not active".into(),
-        })?;
+        let store = self.mcp_record_store()?;
         let has_verified_project = context
             .project_id
             .as_deref()
@@ -522,11 +557,7 @@ impl MemoryFamily {
         context: &ToolContext,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, ToolError> {
-        let unavailable = || ToolError::Failed {
-            code: "memory_unavailable".into(),
-            message: "Memory tools are unavailable".into(),
-        };
-        let store = self.record_store().ok_or_else(unavailable)?;
+        let store = self.mcp_record_store()?;
         let family = store.family_context();
         let binding = self.maintenance();
         let service = binding
@@ -536,11 +567,23 @@ impl MemoryFamily {
                 let service = graph::Maintenance::new(family)?;
                 Some(binding.get_or_init(|| service))
             })
-            .ok_or_else(unavailable)?;
+            .ok_or_else(|| ToolError::Failed {
+                code: "memory_unavailable".into(),
+                message: "Memory tools are unavailable".into(),
+            })?;
         mcp::mem2_tools::Mem2Tools::new(family.clone())
             .with_maintenance(Arc::clone(service))
             .invoke(tool, context, arguments)
             .await
+    }
+
+    fn mcp_record_store(&self) -> Result<&MemoryStore, ToolError> {
+        self.record_store().ok_or_else(|| ToolError::Failed {
+            code: gobby_core::domain_error::DomainErrorClass::Unavailable
+                .as_str()
+                .into(),
+            message: "Memory tools are not active".into(),
+        })
     }
 
     fn record_store(&self) -> Option<&MemoryStore> {
@@ -558,6 +601,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
         "memory"
     }
 
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
+    }
+
     fn prefixes(&self) -> &'static [&'static str] {
         &[http::PREFIX, dream_http::PREFIX]
     }
@@ -566,6 +613,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
         if let Records::Serve { http_native } = self.records {
             return http_native
                 && (http::record_request(&parts.method, &parts.uri)
+                    || http::restore_upload::claims(&parts.method, parts.uri.path())
                     || http::graph_read_request(&parts.method, parts.uri.path())
                     || graph::maintenance_claims(&parts.method, parts.uri.path())
                     || dream_http::claims(&parts.method, parts.uri.path()));
@@ -594,10 +642,13 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
                     Some(Arc::clone(self.gate())),
                 ));
                 if http_native {
-                    router.merge(graph::maintenance_router(
-                        Arc::clone(self.maintenance()),
-                        Some((Arc::clone(self.state()), Arc::clone(self.gate()))),
-                    ))
+                    let ready = (Arc::clone(self.state()), Arc::clone(self.gate()));
+                    router
+                        .merge(graph::maintenance_router(
+                            Arc::clone(self.maintenance()),
+                            Some(ready.clone()),
+                        ))
+                        .merge(http::restore_upload::router(ready))
                 } else {
                     router
                 }

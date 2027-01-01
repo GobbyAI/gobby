@@ -1,15 +1,18 @@
 //! The default dormant web-chat answer and the fenced adapter for a live chat binding.
 
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use chrono::Utc;
 use gobby_agents::host::WakeEffect;
 use gobby_agents::messaging::wake::WebChatWake;
 use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_chat::ws_turn::wake::WebChatWakeAdmission;
-use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use uuid::Uuid;
+
+#[cfg(test)]
+mod tests;
 
 /// The daemon's web chat wake seam for `LiveWakeDispatcher`.
 pub struct NativeWebChatWake;
@@ -20,40 +23,39 @@ impl WebChatWake for NativeWebChatWake {
     }
 }
 
-/// A web-chat wake bound to one serving generation. Constructing it does not
-/// register it with either the live dispatcher or the replay service.
+/// The process's web-chat wake. It answers like an absent chat until `bind`, and takes the
+/// fence at each wake because one process serves several generations.
 pub struct FencedWebChatWake {
-    runtime: Weak<ChatRuntime>,
+    runtime: OnceLock<Weak<ChatRuntime>>,
     pool: Arc<Pool>,
     machine: Uuid,
-    fence: FenceCapture,
 }
 
 impl FencedWebChatWake {
-    pub fn new(
-        runtime: &Arc<ChatRuntime>,
-        pool: Arc<Pool>,
-        machine: Uuid,
-        fence: FenceCapture,
-    ) -> Self {
+    pub fn new(pool: Arc<Pool>, machine: Uuid) -> Self {
         Self {
-            runtime: Arc::downgrade(runtime),
+            runtime: OnceLock::new(),
             pool,
             machine,
-            fence,
         }
+    }
+
+    /// Attach the published chat runtime. A process publishes one, so the first binding stays.
+    pub fn bind(&self, runtime: &Arc<ChatRuntime>) {
+        let _ = self.runtime.set(Arc::downgrade(runtime));
     }
 }
 
 impl WebChatWake for FencedWebChatWake {
     fn wake_web_chat(&self, session: Uuid) -> BoxFut<'_, WakeEffect> {
         Box::pin(async move {
-            if self.fence.with_current_binding(&self.pool, || ()).is_err() {
-                return WakeEffect::Refused("write_fence_revoked");
-            }
-            let Some(runtime) = self.runtime.upgrade() else {
+            let Some(runtime) = self.runtime.get().and_then(Weak::upgrade) else {
                 return WakeEffect::Failed("no_live_web_chat_session");
             };
+            let fence = self.pool.effective_capture();
+            if fence.with_current_binding(&self.pool, || ()).is_err() {
+                return WakeEffect::Refused("write_fence_revoked");
+            }
             let Some(target) = runtime.wake_target(session) else {
                 return WakeEffect::Failed("no_live_web_chat_session");
             };
@@ -67,7 +69,7 @@ impl WebChatWake for FencedWebChatWake {
                 Box::pin(async move { pending_for_chat(&pool, machine, project, session).await })
             });
             let admission = WebChatWakeAdmission {
-                fence: Some(self.fence.clone()),
+                fence: Some(fence),
                 still_pending,
             };
             if runtime.queue_web_chat_wake_with_admission(target, admission) {

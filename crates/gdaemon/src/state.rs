@@ -215,7 +215,7 @@ impl RuntimeState {
         pool: Option<Arc<Pool>>,
         runner: RunnerMode,
     ) -> Result<Option<(Arc<Self>, BackendSupervisor)>> {
-        Self::prepare_claimed(bootstrap, home, secret, pool, runner, None)
+        Self::prepare_claimed(bootstrap, home, secret, pool, runner, false, None)
     }
 
     /// [`Self::prepare_with_runner`] holding `claim`, an adopted inherited claim, or claiming
@@ -226,6 +226,7 @@ impl RuntimeState {
         secret: &str,
         pool: Option<Arc<Pool>>,
         runner: RunnerMode,
+        native_external_mcp: bool,
         claim: Option<PidFileClaim>,
     ) -> Result<Option<(Arc<Self>, BackendSupervisor)>> {
         if bootstrap.mode == RunMode::Node {
@@ -262,12 +263,16 @@ impl RuntimeState {
             config
                 .environment
                 .insert("GOBBY_TERMINAL_ROUTE".into(), route.into());
+            config.environment.insert(
+                "GOBBY_NATIVE_EXTERNAL_MCP".into(),
+                if native_external_mcp { "1" } else { "0" }.into(),
+            );
             config
         };
         #[cfg(windows)]
         let config = BackendConfig::native(home);
         #[cfg(windows)]
-        let _ = secret;
+        let _ = (secret, native_external_mcp);
         let write_token = config.write_token.clone();
         let mut supervisor = BackendSupervisor::with_runner(lease.clone(), claim, config, runner);
         // The Rust runner fences its predecessors on the held lease; Python's worker runs its
@@ -320,6 +325,12 @@ impl RuntimeState {
             .extension::<gobby_chat::ws_heartbeat::ChatRuntime>()
         {
             supervisor.bind_chat(runtime, serve_pool.clone());
+        }
+        if let Some(runtime) = families
+            .ctx
+            .extension::<crate::pipeline_host::PipelineRuntime>()
+        {
+            supervisor.bind_pipeline(Arc::clone(&runtime.control));
         }
         #[cfg(unix)]
         let spawn_binding = families
@@ -457,6 +468,29 @@ impl RuntimeState {
             .await;
             if started && stopped.is_ok() {
                 supervisor.teardown_phase("services_stopped");
+            }
+            // The listing needs the pool the revoke closes.
+            #[cfg(unix)]
+            {
+                use crate::nodes::agents::sandbox::{MONITORS, MONITORS_END};
+                let end = supervisor.teardown_end(MONITORS_END).or(uncommitted_end);
+                let runs_listed = async {
+                    let Some(pool) = &serve_pool else {
+                        return false;
+                    };
+                    pool.read_snapshot(async |tx| {
+                        tx.query(
+                            "SELECT id FROM agent_runs WHERE status IN ('pending', 'running')",
+                            &[],
+                        )
+                        .await
+                    })
+                    .await
+                    .is_ok()
+                };
+                MONITORS
+                    .end_at_stop(outcome.as_ref().ok().copied(), end, &home, runs_listed)
+                    .await;
             }
             // Until the old epoch rotates, a write still bound to it would pass its check, so
             // the revoke precedes a failed stop's error too.

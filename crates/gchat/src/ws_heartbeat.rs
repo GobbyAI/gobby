@@ -19,6 +19,7 @@ use crate::ws_config::{
 };
 use crate::ws_decisions::{DecisionHost, decision_claim};
 use crate::ws_observe::{ObserveRuntime, observe_claim};
+use crate::ws_turn::wake::WebChatWakeAdmission;
 use crate::ws_turn::{ActiveTurn, TurnHost, TurnIdentity, turn_claim};
 
 const HEARTBEAT: &str = "heartbeat";
@@ -71,8 +72,8 @@ pub(crate) struct ChatState {
     pub(crate) provider_modes: HashMap<String, ChatMode>,
     pub(crate) active_turns: HashMap<String, ActiveTurn>,
     pub(crate) pending_turns: HashMap<String, crate::ws_turn::PendingTurn>,
-    /// Each entry has a worker. The flag says whether another wake is queued.
-    pub(crate) web_chat_wakes: HashMap<TurnIdentity, bool>,
+    /// Each entry has a worker. The admission is that of the newest queued wake, if one waits.
+    pub(crate) web_chat_wakes: HashMap<TurnIdentity, Option<WebChatWakeAdmission>>,
     /// The tool context a live conversation owes its next prompt, for one whole identity.
     pub(crate) tool_contexts: HashMap<String, (TurnIdentity, ContextQueue)>,
 }

@@ -74,6 +74,9 @@ const SECRET_VECTOR: &str = include_str!("../../gruntime/tests/fixtures/secret_s
 const UNDIALED_URL: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test_undialed";
 /// How long a boot may take to bind or to exit.
 const BOOT_WAIT: Duration = Duration::from_secs(20);
+// Template publication performs serial database writes before reporting ready.
+// Match STARTUP_READINESS_TIMEOUT_SECONDS used by the gobby start progress poll.
+const TEMPLATE_BOOT_WAIT: Duration = Duration::from_secs(300);
 /// How long a boot that applies the whole schema may take to accept connections.
 const SCHEMA_BOOT_WAIT: Duration = Duration::from_secs(75);
 /// How long a failing boot may take to exit.
@@ -171,7 +174,10 @@ fn ungated_native_hook_carries_mail_once_before_acknowledgement() -> Result<()> 
     )?;
     let mut boot = boot(&root, "mail");
     wait_accept(&mut boot, root.ports.http);
-    let row = wait_for_row(&mut boot, root.ports.http, BOOT_WAIT).map_err(anyhow::Error::msg)?;
+    let row = wait_for_row_matching(&mut boot, root.ports.http, BOOT_WAIT, |row| {
+        row["done"] == true
+    })
+    .map_err(anyhow::Error::msg)?;
     assert_eq!(row["done"], true);
 
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -513,11 +519,20 @@ fn assert_admitted_without_a_worker(
     port: u16,
     run: &RunDatabase,
 ) -> Result<()> {
+    assert_admitted_without_a_worker_within(root, port, run, BOOT_WAIT)
+}
+
+fn assert_admitted_without_a_worker_within(
+    root: &FixtureRoot,
+    port: u16,
+    run: &RunDatabase,
+    within: Duration,
+) -> Result<()> {
     let started = Instant::now();
     let mut answers: Vec<String> = Vec::new();
     let row = loop {
         match get(port, "/api/admin/startup-progress") {
-            Some((200, body)) => break Some(body),
+            Some((200, body)) if body["done"] == true => break Some(body),
             Some(answer) => {
                 let answer = format!("{answer:?}");
                 if !answers.contains(&answer) {
@@ -526,13 +541,13 @@ fn assert_admitted_without_a_worker(
             }
             None => {}
         }
-        if started.elapsed() >= BOOT_WAIT {
+        if started.elapsed() >= within {
             break None;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
     let row = row.with_context(|| {
-        format!("the native row answers 200 within {BOOT_WAIT:?}; it answered: {answers:?}")
+        format!("the native row reports done within {within:?}; it answered: {answers:?}")
     })?;
     assert_eq!(row["done"], Value::Bool(true), "the start is done: {row}");
 
@@ -769,7 +784,7 @@ fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
         let mut boot = boot_with(&root, name, &fixture_path(), |command| {
             command.arg("--publish-embedded-templates");
         });
-        assert_admitted_without_a_worker(&root, root.ports.http, &run)
+        assert_admitted_without_a_worker_within(&root, root.ports.http, &run, TEMPLATE_BOOT_WAIT)
             .with_context(|| format!("Native fixture stderr:\n{}", boot.stderr()))?;
         wait_for_content_marker(&mut boot, &root, name, "embedded-publication-complete")?;
         Ok(boot)
@@ -845,7 +860,7 @@ fn no_worker_start_imports_landed_definitions_after_template_publication() -> Re
     let mut boot = boot_with(&root, "landed-start", &fixture_path(), |command| {
         command.args(["--publish-embedded-templates", "--import-landed"]);
     });
-    assert_admitted_without_a_worker(&root, root.ports.http, &run)
+    assert_admitted_without_a_worker_within(&root, root.ports.http, &run, TEMPLATE_BOOT_WAIT)
         .with_context(|| format!("Native fixture stderr:\n{}", boot.stderr()))?;
     wait_for_content_marker(&mut boot, &root, "landed-start", "landed-import-complete")?;
     assert!(root.path().join("embedded-publication-complete").exists());
@@ -1007,6 +1022,34 @@ fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() ->
     assert_admitted_without_a_worker(&root, root.ports.http, &run)
 }
 
+#[test]
+fn no_worker_start_refuses_an_existing_database_from_a_fresh_home() -> Result<()> {
+    let Some(run) = ready_database() else {
+        anyhow::bail!("workerless restart refusal test requires the isolated hub");
+    };
+    seed(&mut client(run.url())?, true)?;
+    let original = FixtureRoot::new(run.url());
+    let mut first = boot(&original, "first");
+    wait_for_row_matching(&mut first, original.ports.http, BOOT_WAIT, |row| {
+        row["done"] == true
+    })
+    .map_err(|seen| anyhow::anyhow!("first start did not finish: {seen}\n{}", first.stderr()))?;
+    drop(first);
+
+    let other = FixtureRoot::new(run.url());
+    assert!(!other.path().join(".secret_kek").exists());
+    let mut second = boot(&other, "second");
+    let seen = watch(&mut second, other.ports.http, BOOT_WAIT, false);
+    let stderr = second.stderr();
+    assert!(
+        stderr.contains("Error: active configuration bindings are unavailable"),
+        "the second home cannot open the existing database's bindings ({seen:?}):\n{stderr}"
+    );
+    assert_exit_1(&seen);
+    assert!(!other.path().join(".secret_kek").exists());
+    Ok(())
+}
+
 /// Python resolves a relative home before it creates the key there. A home that contains `..`
 /// is served without a key, because the sandbox policy could deny another directory. Only a
 /// Rust-mode start creates a key, so this boots the Rust-mode example.
@@ -1128,27 +1171,28 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         "/api/memories/graph/rebuild",
         "/api/memories/graph/clear",
     ];
-    let Some(run) = ready_database() else {
-        anyhow::bail!("memory serve wiring test requires the isolated hub");
-    };
-    let mut database = client(run.url())?;
-    seed(&mut database, true)?;
-    let project = Uuid::new_v4();
-    let orphan = Uuid::new_v4();
-    let memory = Uuid::new_v4();
-    database.execute(
-        "INSERT INTO projects (id, name) VALUES ($1, 'native memory composition')",
-        &[&project],
-    )?;
-    database.execute(
-        "INSERT INTO memory_dream_runs (id, project_id, status) VALUES ($1, $2, 'running')",
-        &[&orphan, &project],
-    )?;
-    database.execute(
-        "INSERT INTO memories (id, project_id, content) VALUES ($1, $2, 'maintenance fixture')",
-        &[&memory, &project],
-    )?;
     for native in [false, true] {
+        // One database per home: a second home cannot open the first one's secret store.
+        let Some(run) = ready_database() else {
+            anyhow::bail!("memory serve wiring test requires the isolated hub");
+        };
+        let mut database = client(run.url())?;
+        seed(&mut database, true)?;
+        let project = Uuid::new_v4();
+        let orphan = Uuid::new_v4();
+        let memory = Uuid::new_v4();
+        database.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'native memory composition')",
+            &[&project],
+        )?;
+        database.execute(
+            "INSERT INTO memory_dream_runs (id, project_id, status) VALUES ($1, $2, 'running')",
+            &[&orphan, &project],
+        )?;
+        database.execute(
+            "INSERT INTO memories (id, project_id, content) VALUES ($1, $2, 'maintenance fixture')",
+            &[&memory, &project],
+        )?;
         let root = memory_fixture_root(run.url(), native)?;
         let signing_key = [0x7a; 32];
         if native {
@@ -1495,9 +1539,9 @@ fn wait_for_dream_recovery(
         if usable {
             return row["restart_recovery_pending"] == false;
         }
-        // Pending alone also describes a round that has not reached the step yet.
+        // A failed Dream reconcile leaves the daemon ready with memory refused.
         row["done"] == true
-            && row["restart_recovery_pending"] == true
+            && row["restart_recovery_pending"] == false
             && std::fs::read_to_string(&recovery_log).is_ok_and(|log| {
                 log.contains(
                     "recovery step memory_dream_reconcile failed: native recovery step failed",
@@ -1656,28 +1700,28 @@ fn memory_maintenance_agent(
 
 fn memory_fixture_root(url: &str, native: bool) -> Result<FixtureRoot> {
     let root = FixtureRoot::new(url);
-    if native {
-        let path = root.bootstrap_path();
-        let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        bootstrap["front_door"]["routes"]["memory"] = "native".into();
-        std::fs::write(path, serde_json::to_vec(&bootstrap)?)?;
-    }
+    let path = root.bootstrap_path();
+    let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let backend = if native { "native" } else { "proxy" };
+    bootstrap["front_door"]["routes"]["memory"] = backend.into();
+    std::fs::write(path, serde_json::to_vec(&bootstrap)?)?;
     Ok(root)
 }
 
 #[test]
 fn no_worker_memory_retention_stays_withheld_without_core_services() -> Result<()> {
-    let Some(run) = ready_database() else {
-        anyhow::bail!("memory retention test requires the isolated hub");
-    };
-    let mut database = client(run.url())?;
-    seed(&mut database, true)?;
-    let project = Uuid::new_v4();
-    database.execute(
-        "INSERT INTO projects (id, name) VALUES ($1, 'native retention composition')",
-        &[&project],
-    )?;
     for native in [true, false] {
+        // One database per home: a second home cannot open the first one's secret store.
+        let Some(run) = ready_database() else {
+            anyhow::bail!("memory retention test requires the isolated hub");
+        };
+        let mut database = client(run.url())?;
+        seed(&mut database, true)?;
+        let project = Uuid::new_v4();
+        database.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'native retention composition')",
+            &[&project],
+        )?;
         let expired = Uuid::new_v4();
         database.execute(
             "INSERT INTO memories (id, project_id, content, dream_action, deleted_at)
@@ -2165,12 +2209,14 @@ fn hub_step_shows_on_the_live_row() -> Result<()> {
     let mut boot = boot(&root, "boot");
     wait_accept(&mut boot, root.ports.http);
 
-    let row = wait_for_row(&mut boot, root.ports.http, BOOT_WAIT);
+    let row = wait_for_row_matching(&mut boot, root.ports.http, BOOT_WAIT, |row| {
+        row["done"] == true
+    });
 
     let body = match row {
         Ok(body) => body,
         Err(seen) => panic!(
-            "the native row answers 200 within {BOOT_WAIT:?}; it answered:\n{seen}\n\
+            "the native row reports done within {BOOT_WAIT:?}; it answered:\n{seen}\n\
              fixture stderr:\n{}",
             boot.stderr()
         ),
@@ -2284,10 +2330,13 @@ fn admitted_no_worker_boot_forwards_nothing_to_the_backend_target() -> Result<()
     let mut boot = boot(&root, "boot");
     wait_accept(&mut boot, root.ports.http);
 
-    let row = match wait_for_row(&mut boot, root.ports.http, BOOT_WAIT) {
+    let ready = wait_for_row_matching(&mut boot, root.ports.http, BOOT_WAIT, |row| {
+        row["done"] == true
+    });
+    let row = match ready {
         Ok(body) => body,
         Err(seen) => panic!(
-            "the native row answers 200 within {BOOT_WAIT:?}; it answered:\n{seen}\n\
+            "the native row reports done within {BOOT_WAIT:?}; it answered:\n{seen}\n\
              fixture stderr:\n{}",
             boot.stderr()
         ),

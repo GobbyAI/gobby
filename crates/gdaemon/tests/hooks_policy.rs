@@ -4,6 +4,9 @@
 
 #[path = "hooks_policy/allow_audit.rs"]
 mod allow_audit;
+#[cfg(unix)]
+#[path = "hooks_policy/composer_readers.rs"]
+mod composer_readers;
 #[path = "hooks_policy/direct_completion.rs"]
 mod direct_completion;
 #[path = "hooks_policy/flip_lifecycle.rs"]
@@ -16,6 +19,8 @@ mod gateway_admission;
 mod gateway_agreement;
 #[path = "hooks_policy/gateway_boundary.rs"]
 mod gateway_boundary;
+#[path = "hooks_policy/grok_witness.rs"]
+mod grok_witness;
 #[path = "hooks_policy/host_lending.rs"]
 mod host_lending;
 #[path = "hooks_policy/injected_text.rs"]
@@ -36,6 +41,8 @@ mod remote_checkout;
 mod run_successor;
 #[path = "hooks_policy/runtime_state.rs"]
 mod runtime_state;
+#[path = "hooks_policy/spawn_readers.rs"]
+mod spawn_readers;
 #[path = "hooks_policy/step_helper_reads.rs"]
 mod step_helper_reads;
 #[path = "hooks_policy/terminal_denial_recheck.rs"]
@@ -480,9 +487,9 @@ fn helper_queries_fail_closed() -> Result<()> {
             Err(HelperError::UnavailableReader)
         );
         assert_eq!(
-            queries.live_terminal(SESSION).await,
+            queries.composer(SESSION).await,
             Err(HelperError::UnavailableReader),
-            "a read the session owner does not serve stays unavailable"
+            "a composer state without a ledger stays unavailable"
         );
     });
     Ok(())
@@ -1605,6 +1612,7 @@ fn seams_with_config(hub: &Hub, config: watch::Receiver<ConfigEpoch>) -> PolicyS
         pending_tool_contexts: Arc::new(NotPending),
         activation: Arc::new(UnboundActivation),
         inline_tools: NativeToolsSlot::default(),
+        composer: None,
     }
 }
 

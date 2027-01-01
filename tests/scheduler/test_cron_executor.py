@@ -1067,6 +1067,50 @@ async def test_worker_actions_make_independent_progress_and_release_cancels_owne
 
 
 @pytest.mark.asyncio
+async def test_worker_project_purge_refuses_a_different_claim_handler(
+    cron_storage: CronJobStorage,
+    executor: CronExecutor,
+) -> None:
+    scheduler = CronScheduler(cron_storage, executor, static_cron_capture(CronConfig()))
+    owner = SimpleNamespace(cron_scheduler=scheduler)
+    handler_name = "test-other-handler"
+    handled: list[str] = []
+
+    async def handler(job: CronJob) -> str:
+        handled.append(job.id)
+        return "other action finished"
+
+    executor.register_handler(handler_name, handler)
+    job = cron_storage.create_job(
+        project_id=PROJECT_ID,
+        name="Purge worker fixture",
+        schedule_type="cron",
+        action_type="handler",
+        action_config={"handler": handler_name},
+        cron_expr="0 * * * *",
+    )
+    run = cron_storage.create_run(job.id, scheduler_owner=scheduler._scheduler_owner)
+    assert run is not None
+    claim = cron_actions.NativeCronClaim(
+        run.id, job.project_id, run.machine_id, scheduler._scheduler_owner
+    )
+    invoke = resolve(OPS["cron.project_purge"])
+
+    with owner_scope(owner):
+        invoke(claim=claim)
+        try:
+            task = cron_actions._work(executor, claim).task
+            assert task is not None
+            await task
+            outcome = cron_actions.action_poll(claim=claim)
+            assert outcome["status"] == "failed"
+            assert outcome["error"] == "cron action does not match an active unlinked claim"
+            assert handled == []
+        finally:
+            cron_actions.action_release(claim=claim)
+
+
+@pytest.mark.asyncio
 async def test_worker_agent_spawn_persists_its_child_link(
     cron_storage: CronJobStorage, temp_db: HubDatabase
 ) -> None:

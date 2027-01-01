@@ -356,34 +356,20 @@ async fn reads_answer_every_caller_class_as_python() {
         let operator =
             stable(read(family, path, Some(Admission::Admitted(Caller::BreakGlass))).await);
         assert_eq!(operator.0, StatusCode::OK, "{path}");
-        for (name, admission) in [("api key", api_key()), ("browser", browser())] {
+        for (name, admission) in [
+            ("api key", api_key()),
+            ("browser", browser()),
+            ("managed browser", managed_browser()),
+        ] {
             assert_eq!(
                 stable(read(family, path, Some(admission)).await),
                 operator,
                 "{name} reads {path} as Python shows it"
             );
         }
-        let separator = if path.contains('?') { '&' } else { '?' };
-        let scoped_path = if path.contains("project_id=") {
-            path.clone()
-        } else {
-            format!("{path}{separator}project_id={PROJECT}")
-        };
-        assert_eq!(
-            stable(read(family, path, Some(managed_browser())).await),
-            stable(
-                read(
-                    family,
-                    &scoped_path,
-                    Some(Admission::Admitted(Caller::BreakGlass))
-                )
-                .await
-            ),
-            "managed browser reads {path} in its verified project"
-        );
     }
 
-    // The verified project applies to unfiltered lists and to full and short IDs.
+    // An omitted selector stays unfiltered. A matching selector scopes lists and lookups.
     let ids = |body: &Value| -> Vec<String> {
         body["memories"]
             .as_array()
@@ -393,7 +379,9 @@ async fn reads_answer_every_caller_class_as_python() {
             .collect()
     };
     let (_, defaulted) = read(family, "/api/memories", Some(managed_browser())).await;
-    assert_eq!(ids(&defaulted), [MEMORY]);
+    let mut default_ids = ids(&defaulted);
+    default_ids.sort_unstable();
+    assert_eq!(default_ids, [MEMORY, FOREIGN_MEMORY]);
     let (_, own) = read(
         family,
         &format!("/api/memories?project_id={PROJECT}"),
@@ -405,7 +393,7 @@ async fn reads_answer_every_caller_class_as_python() {
         assert_eq!(
             read(
                 family,
-                &format!("/api/memories/{id}"),
+                &format!("/api/memories/{id}?project_id={PROJECT}"),
                 Some(managed_browser())
             )
             .await,
@@ -419,7 +407,7 @@ async fn reads_answer_every_caller_class_as_python() {
     .await;
     let (status, global) = read(
         family,
-        &format!("/api/memories/{FOREIGN_MEMORY}"),
+        &format!("/api/memories/{FOREIGN_MEMORY}?project_id={PROJECT}"),
         Some(managed_browser()),
     )
     .await;
@@ -438,17 +426,19 @@ async fn managed_browser_stats_keep_the_vector_count() {
         .start(&context)
         .await
         .expect("start the record fixture");
-    let operator = read(
-        family,
-        &format!("/api/memories/stats?project_id={PROJECT}"),
-        Some(Admission::Admitted(Caller::BreakGlass)),
-    )
-    .await;
-    assert_eq!(operator.0, StatusCode::OK);
-    assert_eq!(operator.1["vector_count"], 7);
-    let browser = read(family, "/api/memories/stats", Some(managed_browser())).await;
-    assert_eq!(browser.1["vector_count"], 7);
-    assert_eq!(browser, operator);
+    for path in [
+        "/api/memories/stats".to_owned(),
+        format!("/api/memories/stats?project_id={PROJECT}"),
+    ] {
+        let operator = read(family, &path, Some(Admission::Admitted(Caller::BreakGlass))).await;
+        assert_eq!(operator.0, StatusCode::OK);
+        assert_eq!(operator.1["vector_count"], 7);
+        let browser = read(family, &path, Some(managed_browser())).await;
+        assert_eq!(
+            browser, operator,
+            "managed browser reads {path} as Python shows it"
+        );
+    }
 }
 
 // Malformed record queries (memory-family, #26005 orders 5208/5209). Python's FastAPI answers a

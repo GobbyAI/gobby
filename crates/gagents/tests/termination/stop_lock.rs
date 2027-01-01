@@ -312,6 +312,43 @@ fn a_run_write_during_the_capture_before_an_admitted_stop_goes_through() {
 }
 
 #[test]
+fn quiesce_runs_outside_the_run_lock() {
+    let (written, run) = retry_with_writer("quiesce", "", write_without_waiting());
+    assert_eq!(written, [Ok(1)], "quiesce must let the run writer through");
+    assert_eq!(run["status"], json!("error"));
+}
+
+#[test]
+fn unstopped_thread_keeps_the_pane() {
+    let (fixture, candidate) = seeded();
+    let failure = EffectFailure {
+        code: "codex_thread_not_stopped".to_owned(),
+        stage: None,
+    };
+    let terminal = FakeTerminal {
+        quiesce_failure: Mutex::new(Some(failure.clone())),
+        ..FakeTerminal::live()
+    };
+    let first = retried(&fixture, &terminal, &candidate);
+    let after_refusal = stored_run(&fixture, RUN);
+    let first_effects = terminal.effects();
+    let second = retried(&fixture, &terminal, &candidate);
+    fixture.teardown();
+
+    assert!(
+        matches!(&first, Err(StopFailure::Stop(Some(reported))) if *reported == failure),
+        "quiesce refusal must prevent the pane stop: {first:?}"
+    );
+    assert!(!first_effects.contains(&"stop"));
+    assert_eq!(after_refusal["status"], json!("running"));
+    assert_eq!(
+        after_refusal["pending_terminal_reason"],
+        json!(TERMINATE_REASON)
+    );
+    assert!(ended_here(&second), "retry after quiesce: {second:?}");
+}
+
+#[test]
 fn a_run_write_with_a_shorter_lock_deadline_rolls_back() {
     let (written, run) =
         retry_with_writer("stop", "SET LOCAL lock_timeout = '100ms'", plain_write());

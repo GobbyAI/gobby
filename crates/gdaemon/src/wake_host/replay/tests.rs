@@ -17,12 +17,14 @@ use gobby_core::recovery_step::{
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_sessions::events::{StatusEffects, StatusTransition};
-use gobby_sessions::{StatusWorker, mutate::update_status_in, status_sink_from};
+use gobby_sessions::mutate::{STATUS_TRANSITION_OP, StatusSink, update_status_in};
+use gobby_sessions::{StatusWorker, status_sink_from};
 use serde_json::Value;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::{Dispatch, WakeReplay, admission};
+use crate::front_door::sessions::with_status_listener;
 use crate::lifecycle::recovery::RECOVERY_ORDER;
 use crate::wake_host::record::record_wake;
 use crate::wake_host::tests::{Hub, LOCAL, NODE, PROJECT, id};
@@ -114,7 +116,8 @@ fn recorder(hub: &Hub) -> (WakeReplay, Arc<Mutex<Vec<Uuid>>>) {
     )
 }
 
-fn web_chat_recheck_config() -> Arc<gobby_core::family::ConfigEpochPublisher> {
+pub(in crate::wake_host) fn web_chat_recheck_config()
+-> Arc<gobby_core::family::ConfigEpochPublisher> {
     config_channel(ConfigEpoch {
         revision: 1,
         active_values: Arc::new(serde_json::Map::from_iter([(
@@ -762,6 +765,58 @@ async fn committed_status_reaches_the_wake_through_its_subscription() -> Result<
         .context("the committed update must reach the replay dispatcher")?;
     assert_eq!(recipient, Some(session));
     replay.close().await?;
+    Ok(())
+}
+
+/// The communications owner listens beside the previous worker: both get one committed change
+/// once, and neither hears of it before the commit or of any other op. Without a listener the
+/// worker is as before.
+#[tokio::test]
+async fn one_committed_status_reaches_the_listener_and_the_worker_once() -> Result<()> {
+    let (hub, _fence) = fixture().await?;
+    let session = id(14);
+    hub.session(session, "active", 0, "terminal", None).await?;
+    for (listening, status) in [(false, "paused"), (true, "idle")] {
+        let worked = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let ops = Arc::clone(&worked);
+        let previous = StatusWorker(Arc::new(move |op, params| {
+            ops.lock().unwrap().push((op, params["status"].clone()));
+        }));
+        let effects = Arc::clone(&heard);
+        let listener: Option<StatusSink> = listening.then(|| {
+            Arc::new(move |effect: StatusEffects| {
+                let change = effect.transition.map(|change| {
+                    let owner = (change.session_id, change.project_id);
+                    (owner, change.status)
+                });
+                let ids = (effect.session_id, effect.project_id);
+                effects.lock().unwrap().push((ids, change));
+            }) as StatusSink
+        });
+        let worker = Arc::new(with_status_listener(previous, listener));
+        let context = FamilyContext::unconfigured();
+        let sink = status_sink_from(context.publisher(), Some(Arc::clone(&worker)), None);
+        hub.pool
+            .transaction(None, async |tx| -> Result<()> {
+                update_status_in(tx, session, status, None, sink).await?;
+                assert!(worked.lock().unwrap().is_empty(), "before commit");
+                assert!(heard.lock().unwrap().is_empty(), "before commit");
+                Ok(())
+            })
+            .await?;
+        (worker.0)("synthetic.other_op", serde_json::json!({"status": "other"}));
+
+        let worked = worked.lock().unwrap().clone();
+        let expected = [
+            (STATUS_TRANSITION_OP, Value::from(status)),
+            ("synthetic.other_op", Value::from("other")),
+        ];
+        assert_eq!(worked, expected);
+        let owner = (session, PROJECT);
+        let change = listening.then(|| (owner, Some((owner, status.to_owned()))));
+        assert_eq!(*heard.lock().unwrap(), Vec::from_iter(change));
+    }
     Ok(())
 }
 

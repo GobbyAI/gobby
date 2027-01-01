@@ -147,6 +147,7 @@ impl QueuedPass<'_> {
         let inventory = tools.as_deref().map(|tools| ServerInventory {
             pool: self.pool,
             registry: tools.registry(),
+            worker: tools.worker_inventory(),
         });
 
         let mut results = Vec::new();

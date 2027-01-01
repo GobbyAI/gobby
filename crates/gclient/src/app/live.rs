@@ -41,6 +41,7 @@ impl Workspace<LiveDaemon> {
             sidebar_stamps: SidebarStamps::default(),
             pending_attention: None,
             gobby_home: None,
+            selected_bootstrap: None,
             launch_dir: None,
             frame_delivery: FrameDelivery::Auto,
             lifecycle: None,

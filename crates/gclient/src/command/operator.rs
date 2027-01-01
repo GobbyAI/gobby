@@ -23,6 +23,19 @@ pub mod projects;
 #[path = "tasks.rs"]
 pub mod tasks;
 
+/// Read the canonical ID from the nearest project marker, matching Python's cwd lookup.
+pub(super) fn project_json_id(cwd: &Path) -> Option<String> {
+    let resolved = cwd.canonicalize().ok();
+    let start = resolved.as_deref().unwrap_or(cwd);
+    let marker = start
+        .ancestors()
+        .map(|directory| directory.join(".gobby").join("project.json"))
+        .find(|marker| marker.exists())?;
+    let marker: Value = serde_json::from_slice(&std::fs::read(marker).ok()?).ok()?;
+    let id = Uuid::parse_str(marker.get("id")?.as_str()?).ok()?;
+    Some(id.to_string())
+}
+
 #[cfg(test)]
 #[path = "../../tests/support/cli_golden.rs"]
 pub(crate) mod cli_golden;
@@ -148,34 +161,44 @@ impl OperatorClient {
     pub(super) fn for_local_listener(
         base_url: &str,
         gobby_home: &Path,
+        bootstrap_path: &Path,
     ) -> Result<Self, CommandError> {
-        Self::with_local_listener(Self::parse_daemon_url(base_url)?, gobby_home)
+        Self::with_local_listener(
+            Self::parse_daemon_url(base_url)?,
+            gobby_home,
+            bootstrap_path,
+        )
     }
 
     pub(super) fn for_operator_context(
         base_url: &str,
         gobby_home: &Path,
+        bootstrap_path: &Path,
     ) -> Result<Self, CommandError> {
         let base_url = Self::parse_daemon_url(base_url)?;
         if LocalOperatorListener::local_listener_ip(&base_url).is_some() {
-            return Self::with_local_listener(base_url, gobby_home);
+            return Self::with_local_listener(base_url, gobby_home, bootstrap_path);
         }
         if base_url.scheme() != "https" {
             return Err(CommandError::connection(
                 "Remote Gobby daemon URLs must use HTTPS",
             ));
         }
-        let token = gobby_core::local_token::read_api_key_for(gobby_home).ok();
+        let token = gobby_core::local_token::read_api_key_for_bootstrap(bootstrap_path).ok();
         Self::with_credential(base_url, token.as_deref().map(str::trim), None)
     }
 
-    fn with_local_listener(mut base_url: Url, gobby_home: &Path) -> Result<Self, CommandError> {
+    fn with_local_listener(
+        mut base_url: Url,
+        gobby_home: &Path,
+        bootstrap_path: &Path,
+    ) -> Result<Self, CommandError> {
         let address = LocalOperatorListener::loopback_address(&mut base_url)?;
         let local_listener = LocalOperatorListener {
             address,
             pid_file: gobby_home.join("gobby.pid"),
         };
-        let token = gobby_core::local_token::read_api_key_for(gobby_home).ok();
+        let token = gobby_core::local_token::read_api_key_for_bootstrap(bootstrap_path).ok();
         Self::with_credential(
             base_url,
             token.as_deref().map(str::trim),
@@ -424,7 +447,7 @@ impl OperatorClient {
         Self::read_reply(response).await.map(Fetched::Refused)
     }
 
-    async fn send(
+    pub(super) async fn send(
         &self,
         method: Method,
         path: &[&str],
@@ -520,7 +543,7 @@ impl OperatorClient {
         Ok(Some(bytes))
     }
 
-    async fn read_reply(response: Response) -> Result<OperatorReply, CommandError> {
+    pub(super) async fn read_reply(response: Response) -> Result<OperatorReply, CommandError> {
         let status = response.status();
         let bytes = if is_gateway_failure(status) {
             Vec::new()
@@ -677,11 +700,17 @@ mod listener_tests {
         )
         .expect("fake bootstrap token");
 
-        let secure = OperatorClient::for_operator_context("https://192.0.2.10:8765", home.path())
-            .expect("accept a remote HTTPS daemon URL");
+        let bootstrap = home.path().join("bootstrap.yaml");
+        let secure = OperatorClient::for_operator_context(
+            "https://192.0.2.10:8765",
+            home.path(),
+            &bootstrap,
+        )
+        .expect("accept a remote HTTPS daemon URL");
         assert!(secure.has_credential());
 
-        let result = OperatorClient::for_operator_context("http://192.0.2.10:8765", home.path());
+        let result =
+            OperatorClient::for_operator_context("http://192.0.2.10:8765", home.path(), &bootstrap);
         assert!(result.is_err_and(|error| error.message.contains("HTTPS")));
     }
 
@@ -694,8 +723,12 @@ mod listener_tests {
             "api_key: fixture-token\n",
         )
         .expect("fake bootstrap token");
-        let client = OperatorClient::for_operator_context(daemon.url(), home.path())
-            .expect("valid local daemon URL");
+        let client = OperatorClient::for_operator_context(
+            daemon.url(),
+            home.path(),
+            &home.path().join("bootstrap.yaml"),
+        )
+        .expect("valid local daemon URL");
         daemon.enqueue(
             "POST",
             "/api/admin/shutdown/checked?force=false&terminals=false",

@@ -420,7 +420,12 @@ async def run_gobby(
     from contextlib import suppress
 
     from gobby.cli.utils import get_gobby_home
-    from gobby.config.bootstrap import load_bootstrap, node_daemon_refusal, resolve_bootstrap_path
+    from gobby.config.bootstrap import (
+        load_bootstrap,
+        node_daemon_refusal,
+        resolve_bootstrap_path,
+        worker_bootstrap_selection,
+    )
     from gobby.deployment import deployment_token
     from gobby.runner_backend import read_supervisor_pipe, supervisor_fd, watch_supervisor
     from gobby.runner_pid_file import SupervisedPidOwnership, claim_pid_file, probe_daemon_lock
@@ -433,14 +438,19 @@ async def run_gobby(
     from gobby.utils.local_token import bind_daemon_bootstrap, daemon_bootstrap_path
     from gobby.utils.machine_id import require_machine_id
 
+    selected_worker_bootstrap = None
     if worker is not None:
+        native_path = os.environ.pop("GOBBY_BOOTSTRAP_PATH", None)
+        if config_path is not None and native_path and Path(native_path) == config_path:
+            selected_worker_bootstrap = config_path
         # Armed first, before any runner pool exists, with the epoch of the lease gdaemon
         # held at spawn: every runner pool then fences its writes against it.
         write_fence.arm(worker.fencing_epoch)
     try:
-        bootstrap = load_bootstrap(
-            str(config_path) if config_path else None, resolve_database_url=True
-        )
+        with worker_bootstrap_selection(selected_worker_bootstrap):
+            bootstrap = load_bootstrap(
+                str(config_path) if config_path else None, resolve_database_url=True
+            )
         if refusal := node_daemon_refusal(bootstrap):
             raise StartRefusal(refusal)
         if platform_error := unsupported_platform_error():
@@ -473,7 +483,11 @@ async def run_gobby(
 
         # The worker binds no daemon bootstrap, so name the credential's home as Python mode's
         # bound bootstrap would: the directory of the resolved bootstrap file.
-        credential_home = resolve_bootstrap_path(str(config_path) if config_path else None).parent
+        credential_home = (
+            get_gobby_home()
+            if selected_worker_bootstrap is not None
+            else resolve_bootstrap_path(str(config_path) if config_path else None).parent
+        )
         try:
             await asyncio.to_thread(ensure_break_glass_credential, credential_home)
         except Exception:
@@ -485,7 +499,10 @@ async def run_gobby(
             await asyncio.to_thread(worker_lease.bind)
             # The worker's HTTP startup refuses to run until this has published a record.
             await probe_and_publish_agy_support()
-            await serve_worker(worker, config_path=config_path, verbose=verbose, lease=worker_lease)
+            with worker_bootstrap_selection(selected_worker_bootstrap):
+                await serve_worker(
+                    worker, config_path=config_path, verbose=verbose, lease=worker_lease
+                )
         except asyncio.CancelledError:
             # http_serve cancels this task when its bound listener ends unannounced. That
             # cancel exits the worker 1, as Python mode exits on listener loss; any other

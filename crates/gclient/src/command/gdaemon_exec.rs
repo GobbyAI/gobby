@@ -16,6 +16,7 @@ use super::CommandError;
 #[derive(Debug)]
 pub struct Gdaemon {
     path: PathBuf,
+    config_path: Option<PathBuf>,
 }
 
 /// What a one-shot wrote to standard output, and its exit code.
@@ -42,7 +43,10 @@ impl Gdaemon {
             )
             .map(|directory| directory.join(&name))
             .find(|candidate| is_executable(candidate))
-            .map(|path| Self { path })
+            .map(|path| Self {
+                path,
+                config_path: None,
+            })
             .ok_or_else(|| {
                 CommandError::connection(
                     "Error: gdaemon is not installed: it is neither in Gobby's binary directory \
@@ -53,6 +57,11 @@ impl Gdaemon {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(super) fn with_config_path(mut self, config_path: Option<PathBuf>) -> Self {
+        self.config_path = config_path;
+        self
     }
 
     /// Runs a one-shot on this process's own streams and returns its exit code.
@@ -147,6 +156,7 @@ impl Gdaemon {
     {
         let mut command = Command::new(&self.path);
         command.args(arguments).envs(environment.iter().copied());
+        set_config_path(command.as_std_mut(), self.config_path.as_deref());
         command
     }
 
@@ -156,6 +166,14 @@ impl Gdaemon {
             self.path.display()
         ))
     }
+}
+
+pub(crate) fn set_config_path(command: &mut std::process::Command, path: Option<&Path>) {
+    let name = gobby_core::bootstrap::BOOTSTRAP_PATH_ENV;
+    match path {
+        Some(path) => command.env(name, path),
+        None => command.env_remove(name),
+    };
 }
 
 /// The child's exit code. One that a signal ended reports 128 plus the signal, as a shell does.

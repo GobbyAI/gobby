@@ -185,6 +185,7 @@ fn a_held_audit_of_a_background_command_ends() -> anyhow::Result<()> {
             driver: driver.clone(),
             tools: Arc::new(NativeToolsSlot::default()),
             activation: Arc::new(UnboundActivation),
+            composer: None,
         });
         extensions.insert(LaneHandles {
             comms_mirror_read: None,

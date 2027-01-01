@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gobby_core::mcp::ToolRegistry;
 
 use super::dispatch::{NoPostDispatch, PostDispatch};
-use super::external::ExternalBackend;
+use super::external::{ExternalBackend, WorkerInventorySnapshot, WorkerInventoryUnavailable};
 use super::intercept::CallerSessions;
 use super::leases::Leases;
 use super::proxy_backend::ProxyBackend;
@@ -39,9 +39,53 @@ impl NativeTools {
     }
 
     pub(super) fn external_for(&self, server: &str) -> Option<&Arc<ExternalBackend>> {
-        self.external
-            .as_ref()
-            .filter(|_| self.registry.tools(server).next().is_none())
+        let target = self.internal_alias(server);
+        self.external.as_ref().filter(|backend| {
+            !self
+                .registry
+                .servers()
+                .any(|(name, _)| name == server || name == target)
+                && backend.owns_external_namespace(target)
+                && (server == target || backend.owns_external_namespace(server))
+        })
+    }
+
+    pub(super) fn is_internal_server(&self, server: &str) -> bool {
+        let target = self.internal_alias(server);
+        self.registry
+            .servers()
+            .any(|(name, _)| name == server || name == target)
+            || self.worker_inventory().is_some_and(|inventory| {
+                inventory.contains_key(server) || inventory.contains_key(target)
+            })
+    }
+
+    pub(super) fn internal_alias<'a>(&'a self, server: &'a str) -> &'a str {
+        self.table.aliases().target(server).unwrap_or(server)
+    }
+
+    pub(crate) fn worker_inventory(
+        &self,
+    ) -> Option<Arc<crate::lifecycle::worker_ops::McpInventory>> {
+        self.external()
+            .and_then(|backend| backend.worker_inventory())
+    }
+
+    pub(crate) fn worker_inventory_snapshot(
+        &self,
+    ) -> Result<WorkerInventorySnapshot, WorkerInventoryUnavailable> {
+        match &self.external {
+            Some(backend) => backend.worker_inventory_snapshot(),
+            None => Ok(WorkerInventorySnapshot::default()),
+        }
+    }
+
+    pub(super) fn has_worker_tool(&self, server: &str, tool: &str) -> bool {
+        self.worker_inventory().is_some_and(|inventory| {
+            inventory
+                .get(self.internal_alias(server))
+                .is_some_and(|tools| tools.contains_key(tool))
+        })
     }
 
     /// Native tools over `registry`, routed by `table`, with caller sessions resolved by

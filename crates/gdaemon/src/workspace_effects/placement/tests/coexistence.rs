@@ -203,6 +203,7 @@ async fn joint_workspace_routes_share_the_restored_read_service() -> Result<()> 
         }),
         ..ToolContext::default()
     };
+    assert_native_node_inventory(&pool, &tool_registry, &context).await?;
     for (tool, arguments) in [
         ("get_workspace", json!({})),
         ("get_workspace", json!({"workspace": null})),
@@ -268,6 +269,118 @@ async fn joint_workspace_routes_share_the_restored_read_service() -> Result<()> 
     assert!(ws["snapshot"]["seq"].as_u64().is_some_and(|seq| seq > 0));
     assert_label_event(&broker, &read, &ws).await?;
     assert_locked_read_frees_the_fence(&fixture, &read, &connection, &sender).await
+}
+
+async fn assert_native_node_inventory(
+    pool: &Pool,
+    registry: &gobby_core::mcp::ToolRegistry,
+    context: &gobby_core::mcp::ToolContext,
+) -> Result<()> {
+    let remote = Uuid::from_u128(81);
+    let foreign_owner = Uuid::from_u128(91);
+    let foreign_node = Uuid::from_u128(92);
+    let conn = pool.get().await?;
+    conn.execute(
+        "INSERT INTO users (id, email, name, password_hash)
+         VALUES ($1, 'foreign-inventory@example.test', 'Foreign', 'fixture')",
+        &[&foreign_owner],
+    )
+    .await?;
+    conn.execute(
+        "INSERT INTO machines (id, hostname, owner_user_id) VALUES ($1, 'foreign', $2)",
+        &[&foreign_node, &foreign_owner],
+    )
+    .await?;
+    conn.execute(
+        "UPDATE machines SET first_seen = '2026-01-01 00:00:00+00',
+         last_seen = '2026-01-01 00:00:00+00',
+         label = CASE WHEN id = $2 THEN 'Builder' ELSE NULL END
+         WHERE id IN ($1, $2)",
+        &[&MACHINE, &remote],
+    )
+    .await?;
+    drop(conn);
+
+    let inventory = registry
+        .call("gobby-workspaces", "list_nodes", context.clone(), json!({}))
+        .await?;
+    let nodes = inventory["nodes"].as_array().context("nodes array")?;
+    assert_eq!(inventory["success"], true);
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0]["id"], json!(MACHINE));
+    assert_eq!(nodes[0]["local"], true);
+    assert_eq!(
+        nodes[1],
+        json!({
+            "id": remote, "hostname": "remote", "os": null, "label": "Builder",
+            "tailscale_name": null, "owner_user_id": USER,
+            "first_seen": "2026-01-01T00:00:00+00:00", "last_seen": "2026-01-01T00:00:00+00:00",
+            "ref": 9, "local": false,
+        })
+    );
+    for selector in [
+        remote.to_string(),
+        "9".into(),
+        "remote".into(),
+        "Builder".into(),
+    ] {
+        let selected = registry
+            .call(
+                "gobby-workspaces",
+                "list_nodes",
+                context.clone(),
+                json!({"node": selector}),
+            )
+            .await?;
+        assert_eq!(selected, json!({"success": true, "nodes": [&nodes[1]]}));
+    }
+    for selector in [foreign_node.to_string(), Uuid::from_u128(93).to_string()] {
+        let refused = registry
+            .call(
+                "gobby-workspaces",
+                "list_nodes",
+                context.clone(),
+                json!({"node": selector}),
+            )
+            .await?;
+        assert_eq!(
+            refused,
+            json!({
+                "success": false, "code": "not_found", "error": format!("Node '{selector}' not found")
+            })
+        );
+    }
+    let overflow = "2147483648";
+    let conn = pool.get().await?;
+    conn.execute(
+        "UPDATE machines SET label = CASE WHEN id = $1 THEN '+9' ELSE $3 END
+         WHERE id IN ($1, $2)",
+        &[&MACHINE, &remote, &overflow],
+    )
+    .await?;
+    drop(conn);
+    let signed = registry
+        .call(
+            "gobby-workspaces",
+            "list_nodes",
+            context.clone(),
+            json!({"node": "+9"}),
+        )
+        .await?;
+    assert_eq!(signed["nodes"][0]["id"], json!(MACHINE));
+    let oversized_ref = registry
+        .call(
+            "gobby-workspaces",
+            "list_nodes",
+            context.clone(),
+            json!({"node": overflow}),
+        )
+        .await?;
+    assert_eq!(
+        oversized_ref,
+        json!({"success": false, "code": "not_found", "error": "Node '2147483648' not found"})
+    );
+    Ok(())
 }
 
 /// While another session keeps the workspace rows locked, a sweeping snapshot answers with an

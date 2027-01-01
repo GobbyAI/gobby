@@ -172,7 +172,7 @@ async fn revert(State(state): State<DreamBinding>, Path(raw_id): Path<String>) -
         Ok(bound) => bound,
         Err(reply) => return reply,
     };
-    match service.revert(id).await {
+    match Arc::clone(service).revert(id).await {
         Ok(result) if result["success"] == true => (StatusCode::OK, Json(result)),
         Ok(result) => {
             let status = match result["status"].as_str() {
@@ -185,6 +185,7 @@ async fn revert(State(state): State<DreamBinding>, Path(raw_id): Path<String>) -
             }
         }
         Err(DreamApplyError::UnknownRun(_)) => missing_run(id),
+        Err(DreamApplyError::ShuttingDown) => detail(StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE),
         Err(_) => detail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not revert memory dream run",

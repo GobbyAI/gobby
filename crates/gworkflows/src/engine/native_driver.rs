@@ -635,6 +635,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             driver: self,
             hook_type: event.event_type.as_str(),
             session_source: event.source.as_str(),
+            event: &prepared,
             metadata: &prepared.metadata,
             classes: tool_classes,
             project,
@@ -783,6 +784,7 @@ struct Runner<'d, S, T> {
     hook_type: &'static str,
     /// The admitting adapter's session source (`HookEvent.source`), read as `source`.
     session_source: &'static str,
+    event: &'d HookEvent,
     metadata: &'d Map<String, Value>,
     classes: &'d ToolClassPolicy,
     project: PassProject,

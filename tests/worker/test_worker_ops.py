@@ -368,6 +368,7 @@ def test_op_table_at_this_head() -> None:
         "cron.memory_dream",
         "cron.agent_workspaces",
         "cron.feedback_review",
+        "cron.project_purge",
         "cron.action_poll",
         "cron.pipeline_continue",
         "cron.pipeline_poll",

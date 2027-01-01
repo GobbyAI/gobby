@@ -180,7 +180,7 @@ impl Workspace<LiveDaemon> {
             let (cols, rows) = pane.viewport();
             (locator, cols, rows)
         };
-        let gobby_home = self.gobby_home.clone();
+        let bootstrap = self.bootstrap_path();
         let pane = self.panes.get_mut(&pane_id).expect("pane exists");
         let terminal_id = pane.terminal_id.clone();
         // The failed source is never polled again, whatever state it left.
@@ -226,7 +226,7 @@ impl Workspace<LiveDaemon> {
                 }
                 let attempt = tokio::time::timeout(
                     deadline.saturating_duration_since(Instant::now()),
-                    connect_host(gobby_home.as_deref(), &locator, cols, rows),
+                    connect_host(bootstrap.as_deref(), &locator, cols, rows),
                 );
                 tokio::select! {
                     biased;
@@ -363,13 +363,13 @@ fn host_connect_is_transient(error: &FrameError) -> bool {
 }
 
 async fn connect_host(
-    gobby_home: Option<&std::path::Path>,
+    bootstrap: Option<&std::path::Path>,
     locator: &AttachLocator,
     cols: u16,
     rows: u16,
 ) -> Result<UnixSocketFrameSource, FrameError> {
-    match gobby_home {
-        Some(home) => UnixSocketFrameSource::from_gobby_home(home, locator, cols, rows).await,
+    match bootstrap {
+        Some(path) => UnixSocketFrameSource::from_bootstrap(path, locator, cols, rows).await,
         None => UnixSocketFrameSource::from_env(locator, cols, rows).await,
     }
 }

@@ -44,32 +44,35 @@ const MEMORY: &str = "gobby-memory";
 const RELATED: &str = "get_related_memories";
 
 #[test]
-fn serve_owns_the_external_mcp_dispatch_only_on_explicit_admission() {
-    for (native_tools, proxied_dispatches) in [(&[][..], 1), (&[NATIVE_EXTERNAL_FIXTURE][..], 0)] {
-        let harness = external_harness(native_tools);
-        let agent = harness.agent_session(SEED_PROJECT_ID);
-        let before = mark(&harness);
-        assert_completed(
-            &call_recording(&harness, &agent, "reply", "daemon-owned fixture"),
-            "daemon-owned fixture",
-        );
-        assert_eq!(events(&harness, &before, "op").len(), 1, "one policy pass");
-        assert_eq!(
-            events(&harness, &before, "dispatch").len(),
-            proxied_dispatches,
-            "the worker dispatches only without explicit native admission",
-        );
-        let pid = harness.recording_server_pid();
-        let child = process_birth_identity(pid).expect("the server stays alive for reuse");
-        drop(harness);
-        assert!(
-            poll_fixture(Instant::now() + Duration::from_secs(5), || {
-                (process_birth_identity(pid).as_ref() != Some(&child)).then_some(())
-            })
-            .is_some(),
-            "the daemon shut down the stdio child",
-        );
-    }
+fn production_serve_owns_the_external_mcp_dispatch_by_default() {
+    let harness = GatewayHarness::start_production(HarnessOptions {
+        configure: Some(Box::new(|context| {
+            crate::mcp_gw2_stdio::configure_proxy_hooks(context.home)?;
+            seed_recording_server(context)?;
+            seed_recording_template(context)
+        })),
+        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+        native_mount: false,
+        connect_fixture: false,
+    });
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let before = mark(&harness);
+    assert_completed(
+        &call_recording(&harness, &agent, "reply", "daemon-owned fixture"),
+        "daemon-owned fixture",
+    );
+    assert_eq!(events(&harness, &before, "op").len(), 1, "one policy pass");
+    assert!(events(&harness, &before, "dispatch").is_empty());
+    let pid = harness.recording_server_pid();
+    let child = process_birth_identity(pid).expect("the server stays alive for reuse");
+    drop(harness);
+    assert!(
+        poll_fixture(Instant::now() + Duration::from_secs(5), || {
+            (process_birth_identity(pid).as_ref() != Some(&child)).then_some(())
+        })
+        .is_some(),
+        "the daemon shut down the stdio child",
+    );
 }
 
 fn external_harness(native_tools: &[&str]) -> GatewayHarness {
@@ -381,8 +384,16 @@ fn wait_for_connected(harness: &GatewayHarness, prefix: &str, connected: bool) {
     .unwrap_or_else(|| panic!("no add answered connected={connected} after {added} adds"));
 }
 
+#[path = "mcp_gw2_native/managed_gmcp.rs"]
+mod managed_gmcp;
+#[path = "mcp_gw2_native/native_cold_evaluation.rs"]
+mod native_cold_evaluation;
 #[path = "mcp_gw2_native_deadline.rs"]
 mod native_deadline;
+#[path = "mcp_gw2_native_external_cut.rs"]
+mod native_external_cut;
+#[path = "mcp_gw2_native_rule_calls.rs"]
+mod native_rule_calls;
 #[path = "mcp_gw2_native_successor.rs"]
 mod native_successor;
 #[path = "mcp_gw2_native_task_reads.rs"]
@@ -1165,7 +1176,7 @@ fn assert_related_memory_dispatch_project(
     harness: &GatewayHarness,
     session: &str,
     headers: &[(&'static str, String)],
-) {
+) -> (u16, Value) {
     let (status, seeded) = harness.get(&format!("/api/sessions/{session}"));
     assert_eq!(status, 200, "seeded caller: {seeded}");
     let verified_project = seeded["session"]["project_id"]
@@ -1207,13 +1218,13 @@ fn assert_related_memory_dispatch_project(
             .any(|record| { record["event"] == "internal_call" && record["tool_name"] == RELATED }),
         "the native witness must dispatch in Rust"
     );
-    assert_eq!(status, 200, "related memory lookup: {answer}");
     assert!(
         answer
             .to_string()
             .contains(&format!("Memory {missing} not found")),
         "the scoped read reached the nonexistent reference: {answer}"
     );
+    (status, answer)
 }
 
 #[test]
@@ -1225,7 +1236,9 @@ fn related_memory_dispatch_keeps_a_session_bearers_project() {
         ("x-gobby-caller-project-id", caller.project_id.clone()),
         ("x-gobby-session-id", caller.session_id.clone()),
     ];
-    assert_related_memory_dispatch_project(&harness, &caller.session_id, &headers);
+    let (status, answer) =
+        assert_related_memory_dispatch_project(&harness, &caller.session_id, &headers);
+    assert_eq!(status, 200, "related memory lookup: {answer}");
     harness.teardown();
 }
 
@@ -1233,7 +1246,9 @@ fn related_memory_dispatch_keeps_a_session_bearers_project() {
 fn related_memory_dispatch_keeps_an_agent_bearers_project() {
     let harness = related_memory_harness();
     let caller = harness.agent_session(SEED_PROJECT_ID);
-    assert_related_memory_dispatch_project(&harness, &caller.session_id, &caller.headers());
+    let (status, answer) =
+        assert_related_memory_dispatch_project(&harness, &caller.session_id, &caller.headers());
+    assert_eq!(status, 200, "related memory lookup: {answer}");
     harness.teardown();
 }
 
@@ -1756,4 +1771,208 @@ fn the_recorded_calls_of_a_native_tool_replay_with_one_native_dispatch_each() {
         "one decision, and nothing dispatched by Python"
     );
     harness.teardown();
+}
+
+const WORKER_ONLY_SERVER: &str = "fixture-probes";
+const WORKER_ONLY_TOOL: &str = "daemon_execution_probe";
+const MIXED_SERVER: &str = "gobby-agents";
+const MIXED_WORKER_TOOL: &str = "fixture_worker_probe";
+const MIXED_NATIVE_TOOL: &str = "evaluate_spawn";
+const EXTERNAL_SERVER: &str = crate::common::gw2_harness::RECORDING_SERVER;
+
+fn ownership_harness() -> GatewayHarness {
+    GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            configure: Some(Box::new(|context| {
+                crate::mcp_gw2_stdio::configure_proxy_hooks(context.home)?;
+                let path = context.home.join("bootstrap.yaml");
+                let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+                let mut bootstrap: Value =
+                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                bootstrap["front_door"]["routes"]["mcp-registry"] = json!("native");
+                std::fs::write(path, bootstrap.to_string()).map_err(|error| error.to_string())?;
+                seed_project(context, OTHER_PROJECT, "fixture-other")?;
+                seed_recording_server(context)?;
+                seed_recording_template(context)
+            })),
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            connect_fixture: false,
+        },
+        &[NATIVE_EXTERNAL_FIXTURE, "gobby-agents:evaluate_spawn"],
+    )
+}
+
+fn assert_listed_once(rows: &Value, name: &str) {
+    let rows = rows.as_array().expect("an inventory array");
+    assert_eq!(
+        rows.iter().filter(|row| row["name"] == name).count(),
+        1,
+        "expected {name} once in {rows:?}"
+    );
+}
+
+#[test]
+fn worker_owned_tools_are_called_with_native_external_enabled() {
+    let harness = ownership_harness();
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    for (server, tool, owner) in [
+        (WORKER_ONLY_SERVER, WORKER_ONLY_TOOL, WORKER_ONLY_SERVER),
+        (MIXED_SERVER, MIXED_WORKER_TOOL, MIXED_SERVER),
+        ("gobby-agent", MIXED_WORKER_TOOL, MIXED_SERVER),
+    ] {
+        let before = mark(&harness);
+        let (status, reply) = post(
+            &harness,
+            CALL_PATH,
+            &agent.headers(),
+            &json!({"server_name": server, "tool_name": tool, "arguments": {}}),
+        );
+        assert_eq!(status, 200, "{server}:{tool} answered {reply}");
+        assert_eq!(reply["success"], true, "{server}:{tool} answered {reply}");
+        let result = &reply["result"];
+        let probe = result
+            .get("structuredContent")
+            .cloned()
+            .or_else(|| {
+                result["content"][0]["text"]
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            })
+            .unwrap_or_else(|| result.clone());
+        assert_eq!(
+            probe["caller_bound"], true,
+            "the worker saw the bound caller: {reply}"
+        );
+        let hits = events(&harness, &before, "ownership_probe");
+        assert_eq!(
+            hits,
+            [json!({"event": "ownership_probe", "server_name": owner, "tool_name": tool})],
+            "expected one worker dispatch for {server}:{tool}: {hits:?}"
+        );
+    }
+    let (_, unknown) = post(
+        &harness,
+        CALL_PATH,
+        &agent.headers(),
+        &json!({"server_name": "fixture-unknown", "tool_name": WORKER_ONLY_TOOL, "arguments": {}}),
+    );
+    assert_eq!(unknown["error_code"], "SERVER_NOT_FOUND", "{unknown}");
+    harness.teardown();
+}
+
+#[test]
+fn worker_inventory_preserves_scoped_native_external_dispatch() {
+    let harness = ownership_harness();
+    assert_eq!(
+        harness.execute(
+            "UPDATE mcp_servers SET project_id = $1::text::uuid WHERE name = $2",
+            &[&SEED_PROJECT_ID, &EXTERNAL_SERVER],
+        ),
+        1,
+    );
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let foreign = harness.agent_session(OTHER_PROJECT);
+    let before = mark(&harness);
+    let external_calls = harness.recorded_calls().len();
+    let (_, refused) = call_recording(&harness, &foreign, "foreign", "must not dispatch");
+    assert_eq!(refused["error_code"], "SERVER_NOT_FOUND", "{refused}");
+    assert_eq!(harness.recorded_calls().len(), external_calls);
+    assert_completed(
+        &call_recording(&harness, &agent, "owned", "external control"),
+        "external control",
+    );
+    assert_eq!(harness.recorded_calls().len(), external_calls + 1);
+    assert!(events(&harness, &before, "dispatch").is_empty());
+    harness.teardown();
+}
+
+#[test]
+fn worker_owned_servers_are_listed_with_native_external_enabled() {
+    let harness = ownership_harness();
+    let (status, reply) = harness.get("/api/mcp/servers");
+    assert_eq!(status, 200, "server listing answered {reply}");
+    for name in [WORKER_ONLY_SERVER, MIXED_SERVER, EXTERNAL_SERVER] {
+        assert_listed_once(&reply["servers"], name);
+    }
+    harness.teardown();
+}
+
+#[test]
+fn worker_owned_tools_are_listed_with_native_external_enabled() {
+    let harness = ownership_harness();
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let mcp = harness.mcp_session();
+    let (status, passive) = harness.get("/api/mcp/tools");
+    assert_eq!(status, 200, "{passive}");
+    assert_eq!(passive["success"], true, "{passive}");
+    for (server, expected) in [
+        (WORKER_ONLY_SERVER, &[WORKER_ONLY_TOOL][..]),
+        (MIXED_SERVER, &[MIXED_WORKER_TOOL, MIXED_NATIVE_TOOL][..]),
+    ] {
+        let (status, reply) = harness.get(&format!("/api/mcp/{server}/tools"));
+        assert_eq!(status, 200, "tool listing for {server} answered {reply}");
+        assert_eq!(reply["success"], true, "{reply}");
+        let (status, filtered) = harness.get(&format!("/api/mcp/tools?server_filter={server}"));
+        assert_eq!(status, 200, "{filtered}");
+        assert_eq!(filtered["success"], true, "{filtered}");
+        let wrapped = harness.mcp_tool(
+            &mcp,
+            "list_tools",
+            json!({"server_name": server, "session_id": agent.session_id}),
+        );
+        let wrapped = ownership_payload(&wrapped);
+        assert_eq!(wrapped["success"], true, "{wrapped}");
+        for name in expected {
+            assert_listed_once(&reply["tools"], name);
+            assert_listed_once(&passive["tools"][server], name);
+            assert_listed_once(&filtered["tools"][server], name);
+            assert_listed_once(&wrapped["tools"], name);
+        }
+    }
+    harness.teardown();
+}
+
+#[test]
+fn worker_owned_schemas_are_described_with_native_external_enabled() {
+    let harness = ownership_harness();
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let mcp = harness.mcp_session();
+    for (server, tool) in [
+        (WORKER_ONLY_SERVER, WORKER_ONLY_TOOL),
+        (MIXED_SERVER, MIXED_WORKER_TOOL),
+        (MIXED_SERVER, MIXED_NATIVE_TOOL),
+    ] {
+        let (status, reply) = post(
+            &harness,
+            "/api/mcp/tools/schema",
+            &agent.headers(),
+            &json!({"server_name": server, "tool_name": tool}),
+        );
+        assert_eq!(status, 200, "schema for {server}:{tool} answered {reply}");
+        assert_eq!(reply["success"], true, "{reply}");
+        let schema = reply.get("tool").unwrap_or(&reply);
+        assert_eq!(schema["name"], tool, "{reply}");
+        assert_eq!(schema["inputSchema"]["type"], "object", "{reply}");
+        let wrapped = harness.mcp_tool(
+            &mcp,
+            "get_tool_schema",
+            json!({"server_name": server, "tool_name": tool, "session_id": agent.session_id}),
+        );
+        let wrapped = ownership_payload(&wrapped);
+        assert_eq!(wrapped["success"], true, "{wrapped}");
+        assert_eq!(wrapped["tool"]["name"], tool, "{wrapped}");
+        assert_eq!(
+            wrapped["tool"]["inputSchema"]["type"], "object",
+            "{wrapped}"
+        );
+    }
+    harness.teardown();
+}
+
+fn ownership_payload(result: &Value) -> Value {
+    result.get("structuredContent").cloned().unwrap_or_else(|| {
+        serde_json::from_str(result["content"][0]["text"].as_str().expect("wrapper text"))
+            .expect("wrapper payload")
+    })
 }

@@ -640,6 +640,54 @@ fn forced_active() -> Vec<OwnerRow> {
 }
 
 #[test]
+fn every_periodic_owner_names_a_registered_step() {
+    use crate::periodic::{natives, steps};
+
+    let cron_groups = steps::groups();
+    let registered: std::collections::BTreeSet<_> = natives::registered()
+        .map(|entry| entry.step)
+        .chain(
+            cron_groups
+                .iter()
+                .filter_map(|group| crate::cron_runtime::legacy_periodic_step(&group.group)),
+        )
+        .collect();
+    for row in OWNER_TABLE {
+        for &key in row.keys {
+            if let OwnerKey::PeriodicStep(step) = key {
+                assert!(
+                    registered.contains(step),
+                    "{} owns unregistered periodic step {step}",
+                    row.family,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mcp_keepalive_can_prove_its_binding_without_a_worker() -> anyhow::Result<()> {
+    let activation = [ActivationEntry {
+        family: &crate::mcp::operations::MCP_OPERATIONS,
+        backend: RouteBackend::Native,
+    }];
+    let context = FamilyContext::unconfigured();
+    let startup = OwnerKey::Start(StartEntry::McpConnections);
+    let step = "oauth-keepalive";
+    let periodic = OwnerKey::PeriodicStep(step);
+    let dormant = OwnerSnapshot::resolve(OWNER_TABLE, &activation, &context)?;
+    assert!(!dormant.native_owns(startup));
+    assert!(!dormant.native_owns(periodic));
+
+    let active = OwnerSnapshot::resolve(&forced_active(), &activation, &context)?;
+    assert!(active.native_owns(startup));
+    assert!(active.native_owns(periodic));
+    assert!(!active.no_worker_cohort_proven(step, &Default::default(), &|_| false));
+    assert!(active.no_worker_cohort_proven(step, &Default::default(), &|id| id == step));
+    Ok(())
+}
+
+#[test]
 fn production_cron_selects_the_whole_scheduler_cohort_only_on_native() -> anyhow::Result<()> {
     let cron: &'static dyn RouteFamily<()> = &gobby_cron::family::CRON;
     let context = FamilyContext::unconfigured();
@@ -681,6 +729,11 @@ fn production_cron_selects_the_whole_scheduler_cohort_only_on_native() -> anyhow
             "Native must reserve {key:?} even when unbound"
         );
     }
+    assert!(
+        !owners
+            .native_cron_handlers()
+            .contains(&"projects:purge-expired")
+    );
     Ok(())
 }
 
@@ -956,4 +1009,55 @@ fn an_active_dream_reconcile_cut_moves_only_a_native_selection() {
         .expect("the production table validates");
         assert_eq!(owners.native_owns(DREAM_RECONCILE), native, "{backend:?}");
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn nightly_dream_cron_ownership_requires_native_cron_and_memory_http() -> anyhow::Result<()> {
+    use crate::cron_runtime::memory_dream::HANDLER;
+    use crate::mcp::registry_hook::ServeMemory;
+    use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
+
+    for (cron_backend, http_native, expected) in [
+        (RouteBackend::Proxy, true, false),
+        (RouteBackend::Native, false, false),
+        (RouteBackend::Native, true, true),
+    ] {
+        let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(
+            http_native,
+        )));
+        let mut extensions = Extensions::new();
+        extensions.insert(ServeMemory(memory));
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let ctx = FamilyContext::new(ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: None,
+            config,
+            home: Default::default(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        });
+        let entries = [
+            ActivationEntry::<()> {
+                family: memory,
+                backend: RouteBackend::Native,
+            },
+            ActivationEntry {
+                family: &gobby_cron::family::CRON,
+                backend: cron_backend,
+            },
+        ];
+        let owners = OwnerSnapshot::resolve(OWNER_TABLE, &entries, &ctx)?;
+        assert_eq!(
+            owners.native_cron_handlers().contains(&HANDLER),
+            expected,
+            "cron {cron_backend:?}, native Memory HTTP {http_native}"
+        );
+    }
+    Ok(())
 }

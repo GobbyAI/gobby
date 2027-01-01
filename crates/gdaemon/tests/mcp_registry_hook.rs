@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use axum::http::request::Parts;
 use gobby_core::family::{ConfigEpoch, Extensions};
-use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
+use gobby_core::mcp::{
+    ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry, ToolServer,
+};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::mcp::dispatch::CallContext;
@@ -79,7 +81,7 @@ impl ToolFamily for Family {
 
 /// The task and Projects fragments `production_families` composes first, in listing order.
 fn task_and_project_fragments() -> Vec<(String, Vec<String>)> {
-    let expected: [(&str, &[&str]); 13] = [
+    let expected: [(&str, &[&str]); 14] = [
         ("gobby-tasks", &["create_task"]),
         ("gobby-tasks", &["get_task", "list_tasks"]),
         ("gobby-tasks", &["delete_task"]),
@@ -104,6 +106,7 @@ fn task_and_project_fragments() -> Vec<(String, Vec<String>)> {
             &["get_affected_files", "find_file_overlaps"],
         ),
         ("gobby-tasks-ops", &["get_artifacts"]),
+        ("gobby-hub", &["get_machine_id"]),
         ("gobby-hub", &["list_all_projects"]),
         ("gobby-hub", &["list_cross_project_tasks"]),
     ];
@@ -190,6 +193,39 @@ const RULE_WORKFLOW_TOOLS: [&str; 13] = [
     "delete_variable",
 ];
 const SESSION_VARIABLE_TOOLS: [&str; 2] = ["get_variable", "set_variable"];
+
+const AGENT_TOOLS: &[&str] = &[
+    "apply_persona",
+    "apply_agent_definition",
+    "send_attachment",
+    "get_attachment",
+    "get_agent_result",
+    "get_agent_capture",
+    "get_agent_live_output",
+    "get_running_agent",
+    "list_agent_runs",
+    "list_running_agents",
+    "running_agent_stats",
+    "send_message",
+    "get_inter_session_message",
+    "get_inter_session_messages",
+    "can_spawn_agent",
+    "evaluate_spawn",
+    "wait_for_agent",
+    "wait_for_output",
+    "spawn_agent",
+    "checkpoint_agent_worktree",
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    "stop_agent",
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    "kill_agent",
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    "cancel_stale_helpers",
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    "end_agent_run",
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    "unregister_agent",
+];
 
 const METRICS_TOOLS: [&str; 15] = [
     "get_tool_metrics",
@@ -311,6 +347,25 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-workflows".to_owned(),
         pipeline_tools.map(str::to_owned).to_vec(),
     ));
+    let execution_tools = [
+        "run_pipeline",
+        "resume_pipeline",
+        "cancel_pipeline",
+        "fail_pipeline",
+        "approve_pipeline",
+        "reject_pipeline",
+        "get_pipeline_status",
+        "get_step_status",
+        "list_pipeline_executions",
+        "search_pipeline_executions",
+        "clear_pipeline_execution_history",
+        "evaluate_pipeline",
+        "pipeline_eval",
+    ];
+    expected.push((
+        "gobby-workflows".to_owned(),
+        execution_tools.map(str::to_owned).to_vec(),
+    ));
     expected.push(("gobby-workflows".to_owned(), agent_definition_tools()));
     expected.push((
         "gobby".to_owned(),
@@ -318,20 +373,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     ));
     expected.push((
         "gobby-agents".to_owned(),
-        vec![
-            "apply_persona".to_owned(),
-            "apply_agent_definition".to_owned(),
-            "send_attachment".to_owned(),
-            "get_attachment".to_owned(),
-            "send_message".to_owned(),
-            "get_inter_session_message".to_owned(),
-            "get_inter_session_messages".to_owned(),
-            "can_spawn_agent".to_owned(),
-            "evaluate_spawn".to_owned(),
-            "wait_for_agent".to_owned(),
-            "wait_for_output".to_owned(),
-            "spawn_agent".to_owned(),
-        ],
+        AGENT_TOOLS.iter().copied().map(str::to_owned).collect(),
     ));
     expected.push((
         "gobby-communications".to_owned(),
@@ -346,7 +388,13 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     ));
     expected.push((
         "gobby-config".to_owned(),
-        vec!["patch_config_values".to_owned()],
+        [
+            "get_config_schema",
+            "get_config_values",
+            "patch_config_values",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
     ));
     expected.push((
         "gobby-results".to_owned(),
@@ -380,6 +428,8 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "regenerate_coverage_manifest",
             "delete_plan",
             "validate_plan",
+            "list_plan_review_evidence",
+            "get_coverage_snapshot",
             "prepare_plan_review_round",
             "get_plan_review_snapshot",
             "bind_static_review_seats",
@@ -421,6 +471,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     assert_eq!(
         hub,
         [
+            "get_machine_id",
             "list_all_projects",
             "list_cross_project_tasks",
             "list_cross_project_sessions",
@@ -433,6 +484,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         .collect();
     let mut listed = RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec();
     listed.extend(pipeline_tools.map(str::to_owned));
+    listed.extend(execution_tools.map(str::to_owned));
     listed.extend(agent_definition_tools());
     assert_eq!(workflows, listed);
     let routed: BTreeMap<ToolKey, Backend> = BackendTable::compiled_default(&registry)
@@ -761,24 +813,19 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
             "Agent spawning - start, monitor, and manage subagents"
         ))
     );
-    assert!(registry.tools("gobby-agents").map(|tool| tool.name()).eq([
-        "apply_persona",
-        "apply_agent_definition",
-        "send_attachment",
-        "get_attachment",
-        "send_message",
-        "get_inter_session_message",
-        "get_inter_session_messages",
-        "can_spawn_agent",
-        "evaluate_spawn",
-        "wait_for_agent",
-        "wait_for_output",
-        "spawn_agent",
-    ]));
+    let names = registry.tools("gobby-agents").map(|tool| tool.name());
+    assert!(names.eq(AGENT_TOOLS.iter().copied()));
     let backends = BackendTable::compiled_default(&registry);
     for (name, read_only) in [
         ("send_attachment", false),
         ("get_attachment", true),
+        ("get_agent_result", true),
+        ("get_agent_capture", true),
+        ("get_agent_live_output", true),
+        ("get_running_agent", true),
+        ("list_agent_runs", true),
+        ("list_running_agents", true),
+        ("running_agent_stats", true),
         ("send_message", false),
         ("get_inter_session_message", true),
         ("get_inter_session_messages", true),
@@ -907,6 +954,83 @@ async fn hook_registration_policy_reads_production_read_only_flags() {
         slot.is_read_only("unknown_server", "capture_output").await,
     ];
     assert_eq!(read_only, [Ok(true), Ok(false), Ok(false), Ok(false)]);
+    for (server, tool) in [
+        ("gobby-config", "get_config_schema"),
+        ("gobby-config", "get_config_values"),
+        ("gobby-hub", "get_machine_id"),
+    ] {
+        assert_eq!(slot.is_read_only(server, tool).await, Ok(true), "{tool}");
+    }
+}
+
+/// A Python tool that raises answers its exception's text as an execution error.
+#[cfg(unix)]
+fn execution_error(answer: Result<Value, ToolError>) -> String {
+    match answer {
+        Err(ToolError::Failed { code, message }) if code == "EXECUTION_ERROR" => message,
+        other => panic!("no execution error: {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn config_values_before_the_runtime_is_ready_are_an_execution_error() {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
+    let answer = registry
+        .call(
+            "gobby-config",
+            "get_config_values",
+            ToolContext::default(),
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        execution_error(answer),
+        "Configuration runtime is not ready"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_machine_id_tool_reads_the_served_homes_file() {
+    const MACHINE: &str = "27722000-0000-4000-8000-000000000001";
+    let home = tempfile::tempdir().expect("home");
+    let file = home.path().join("machine_id");
+    let mut services = Extensions::new();
+    let mut deps = serve_deps(&mut services);
+    deps.services.insert(TemplatesHome(home.path().to_owned()));
+    let registry = production_registry(&mut deps).expect("registry");
+    let call = || {
+        registry.call(
+            "gobby-hub",
+            "get_machine_id",
+            ToolContext::default(),
+            json!({}),
+        )
+    };
+    let missing = json!({
+        "success": false,
+        "error": "machine_id not found - daemon may not have initialized properly",
+    });
+    assert_eq!(call().await.expect("an absent file"), missing);
+    std::fs::write(&file, "\n").expect("empty machine id");
+    assert_eq!(call().await.expect("an empty file"), missing);
+    std::fs::write(&file, format!("{MACHINE}\n")).expect("machine id");
+    assert_eq!(
+        call().await.expect("a machine id"),
+        json!({"success": true, "machine_id": MACHINE})
+    );
+    const FAILED: &str = "Failed to retrieve or create machine ID: ";
+    std::fs::write(&file, "7".repeat(4097)).expect("an oversized machine id");
+    assert!(execution_error(call().await).starts_with(FAILED));
+    std::fs::remove_file(&file).expect("remove the machine id");
+    let made = std::process::Command::new("mkfifo").arg(&file).status();
+    assert!(made.expect("mkfifo").success());
+    assert!(execution_error(call().await).starts_with(FAILED));
+    std::fs::remove_file(&file).expect("remove the pipe");
+    std::fs::create_dir(&file).expect("an unreadable machine id");
+    assert!(execution_error(call().await).starts_with(FAILED));
 }
 
 fn serve_deps(services: &mut Extensions) -> ServeDeps<'_> {

@@ -9,9 +9,11 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
-use super::{cwd_project, get, items, marker_id, printed, reply_body, OUTSIDE_PROJECT};
+use super::{cwd_project, get, items, printed, reply_body, OUTSIDE_PROJECT};
 use crate::command::daemon_probe::HEALTH_PATH;
-use crate::command::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
+use crate::command::operator::{
+    escape_terminal_text, project_json_id, OperatorClient, OperatorOutput,
+};
 use crate::command::operator_dispatch::OperatorContext;
 use crate::command::rollback::python_repr;
 use crate::command::CommandError;
@@ -62,7 +64,7 @@ pub(super) async fn auth(
     }
 
     listener.verify().await?;
-    let key = gobby_core::local_token::read_api_key_for(&context.gobby_home).ok();
+    let key = context.daemon_api_key();
     let client = OperatorClient::new(url.as_str(), key.as_deref().map(str::trim))?;
     let project = if global {
         None
@@ -197,7 +199,7 @@ pub(super) async fn shape(
     let project = if global {
         None
     } else {
-        Some(marker_id(&context.cwd).ok_or_else(|| refusal(OUTSIDE_PROJECT))?)
+        Some(project_json_id(&context.cwd).ok_or_else(|| refusal(OUTSIDE_PROJECT))?)
     };
     let mut child = command(context, name, project.as_deref(), &["--shape"])?
         .stdout(Stdio::piped())

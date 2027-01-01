@@ -1909,6 +1909,10 @@ def _key_cases(probe: ProbeKey, seen: set[str]) -> list[dict[str, object]]:
     else:
         seen.add(fingerprint)
         texts.extend((*GENERIC_PROBES, *_schema_probes(schema), NON_FINITE_PROBE))
+    if probe.key == "hooks.agy_acp_guard_timeout_ms":
+        # Exercise the guard deadline's field limits as well as its shared scalar schema.
+        deadline = _validated_annotation(CONFIG_REGISTRY.resolve(probe.key))
+        texts.extend(_schema_probes(TypeAdapter(deadline).core_schema))
     return [_answer(probe.key, text) for text in dict.fromkeys(texts)]
 
 

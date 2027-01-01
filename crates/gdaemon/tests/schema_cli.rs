@@ -447,6 +447,36 @@ fn data_preflight_cli_preserves_initialized_schema_version() -> Result<()> {
     Ok(())
 }
 
+/// The preflight runs before a daemon is stopped, so it refuses the routes the start refuses.
+/// The explicit pair passes that check and reaches the hub, which refuses the password.
+#[test]
+fn preflight_refuses_native_memory_without_native_hooks() -> Result<()> {
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let wrong_password = with_wrong_password(&database_url);
+    for (routes, expected) in [
+        ("{hooks: proxy}", "set front_door.routes.memory to proxy"),
+        ("{hooks: proxy, memory: proxy}", SCHEMA_CONNECT_REFUSED),
+    ] {
+        let home = SchemaChildHome::new()?;
+        let mut command = schema_child_command(gdaemon_program(), &home, &wrong_password);
+        command.args(["schema", "preflight"]);
+        assert_schema_child_isolation(&home, &command, &wrong_password);
+        let gobby_home = explicit_env(&command, "GOBBY_HOME").context("GOBBY_HOME is set")?;
+        gobby_core::durable_file::durable_replace(
+            &gobby_home.join("bootstrap.yaml"),
+            format!("front_door:\n  routes: {routes}\n").as_bytes(),
+            0o600,
+        )?;
+        let output = command.output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success(), "{routes}: {stderr}");
+        assert!(stderr.contains(expected), "{routes}: {stderr}");
+    }
+    Ok(())
+}
+
 struct ScratchSchema {
     database_url: String,
     name: String,

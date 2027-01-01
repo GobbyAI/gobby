@@ -10,9 +10,12 @@ use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
 use crate::common::gw2_harness::{
-    AgentSession, GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_PROJECT_ID,
-    seed_project,
+    AgentSession, GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_MACHINE_ID,
+    SEED_PROJECT_ID, seed_project,
 };
+
+#[path = "config_hub_read_tools.rs"]
+mod config_hub_read_tools;
 
 const PATH: &str = "/api/config/values";
 const AUTH_EVENT: &str = "config_patch_authorization";
@@ -723,6 +726,80 @@ fn mcp_config_patch_uses_only_its_installed_authorization_policy() {
             event["path"] != MCP_PATH && event["tool_name"] != "patch_config_values"
         }),
         "the native registry serves every patch"
+    );
+    daemon.teardown();
+}
+
+/// The token's run names the caller through its live child session. A foreign key keeps the row
+/// until that link is empty, so this proves the refusal on this route, ahead of the policy.
+/// The policy's own check for a missing row is not reached here.
+#[test]
+fn mcp_config_patch_refuses_a_live_run_without_a_child_session_before_the_policy() {
+    let daemon = GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            native_mount: true,
+            ..config_options("native")
+        },
+        &[MCP_TOOL],
+    );
+    let agent = daemon.agent_session(SEED_PROJECT_ID);
+    install_rule(
+        &daemon,
+        "fixture-gone-session-permit",
+        AUTH_EVENT,
+        &agent,
+        json!([{"type": "set_permission_response", "permission_decision": "allow"}]),
+    );
+    let other = daemon.agent_session(SEED_PROJECT_ID);
+
+    let initial = stored_config(&daemon);
+    let body = mcp_patch(
+        &daemon,
+        agent_headers(&agent),
+        initial.0,
+        PUBLIC_KEY,
+        json!(1234),
+    );
+    assert!(
+        body.get("error").is_none(),
+        "the permit holds while the row exists: {body}"
+    );
+    let permitted = stored_config(&daemon);
+    assert_eq!(permitted.0, initial.0 + 1);
+    assert_eq!(permitted.1[PUBLIC_KEY]["value"], "1234");
+
+    assert_eq!(
+        daemon.execute(
+            "UPDATE agent_runs SET parent_session_id = $1::text::uuid, child_session_id = NULL
+             WHERE id = $2::text::uuid",
+            &[&other.session_id, &agent.run_id],
+        ),
+        1
+    );
+    assert_eq!(
+        daemon.execute(
+            "DELETE FROM sessions WHERE id = $1::text::uuid",
+            &[&agent.session_id],
+        ),
+        1
+    );
+
+    let refused = daemon.request(
+        "POST",
+        MCP_PATH,
+        agent_headers(&agent),
+        json!({"expected_revision": permitted.0, "values": {PUBLIC_KEY: 2345}}),
+    );
+    assert_eq!(
+        refused,
+        (403, json!({"detail": "Invalid agent run identity"}))
+    );
+    assert_eq!(stored_config(&daemon), permitted);
+    assert!(
+        daemon.backend_log().iter().all(|event| {
+            event["path"] != MCP_PATH && event["tool_name"] != "patch_config_values"
+        }),
+        "the refused patch never reaches the worker"
     );
     daemon.teardown();
 }

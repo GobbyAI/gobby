@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::time::{sleep, timeout};
 
-use crate::active_reads::MASKED_SECRET;
+use crate::active_reads::{self, MASKED_SECRET};
 use crate::config::{active_state, json_response};
 use crate::config_documents::{dynamic_segment_follows, restore_structured};
 use crate::config_write::{self, Committed, ConfigWrite, ConfigWriteError, MAX_REVISION};
@@ -149,6 +149,24 @@ impl ConfigPatcher {
             state: RuntimeFamily::new(pool, context.home().to_owned()).state,
             publisher: context.config_publisher(),
         }
+    }
+
+    /// The masked public values the HTTP route answers, or its error's message.
+    pub async fn values(&self) -> Result<Value, String> {
+        let response = active_reads::values(State(Arc::clone(&self.state))).await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or_default();
+        if status == StatusCode::OK {
+            return Ok(body);
+        }
+        let message = [&body["error"]["message"], &body["message"], &body["detail"]]
+            .into_iter()
+            .find_map(Value::as_str);
+        Err(message.unwrap_or("Internal server error").to_owned())
     }
 
     /// The tool input schema of the patch's fields, as Python publishes it.

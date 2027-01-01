@@ -593,6 +593,7 @@ impl BackendSupervisor {
         } = worker;
         let generation = session.generation();
         let owner_proof = session.take_owner_proof();
+        let mcp_inventory = session.mcp_inventory.take();
         // The driver and op client inherit the fence registered before the handshake.
         let (exchange, client) = ExchangeDriver::spawn_fenced(
             link,
@@ -623,12 +624,15 @@ impl BackendSupervisor {
         // A replaced generation's driver retires as it drops.
         drop(lock(&self.lease_work.attached).replace(exchange));
         self.lease_work.exchange.send_replace(Some(client.clone()));
-        self.lease_work.ops.send_replace(Some(WorkerOpClient::new(
-            client.clone(),
-            generation,
-            flag,
-            self.lease_work.retire.clone(),
-        )));
+        self.lease_work.ops.send_replace(Some(
+            WorkerOpClient::new(
+                client.clone(),
+                generation,
+                flag,
+                self.lease_work.retire.clone(),
+            )
+            .with_mcp_inventory(mcp_inventory),
+        ));
         if let Some(focus) = &self.terminal_focus {
             focus.forward(self.lease_work.ops.subscribe(), generation);
         }

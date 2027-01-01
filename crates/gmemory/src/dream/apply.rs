@@ -28,6 +28,8 @@ pub enum DreamApplyError {
     Json(#[from] serde_json::Error),
     #[error("dream snapshot returned an invalid timestamp")]
     Timestamp(#[from] chrono::ParseError),
+    #[error("memory dream service is shutting down")]
+    ShuttingDown,
     #[error("unknown dream run: {0}")]
     UnknownRun(Uuid),
     #[error("dream run {0} no longer accepts actions")]

@@ -7,7 +7,7 @@ use gobby_core::acp::{
 };
 use serde_json::{Value, json};
 
-use super::{permission_callback, tool_name};
+use super::{provider_permission_callback, tool_name};
 use crate::hosts::interactions::extract_marked_plan;
 use crate::hosts::state::Callbacks;
 use crate::turn_hooks::{ToolCall, ToolGate, ToolInput, ToolResult};
@@ -18,10 +18,21 @@ use crate::ws_config::ChatMode;
 use crate::ws_reconnect::ReconnectPlan;
 use crate::ws_turn::{TurnChunk, TurnCompletion, TurnOutput, TurnRequest, TurnUsage};
 
+pub(super) const AGY_REWRITE_RETRY: &str = "Retry rewritten command";
+
+pub(super) struct PromptContext {
+    pub(super) first_prompt: Arc<Mutex<Option<String>>>,
+    pub(super) rewrite_guidance: Arc<Mutex<Option<String>>>,
+}
+
 #[derive(Default)]
 pub(super) struct ToolObservations {
     grok: bool,
+    agy: bool,
     allowed: Arc<Mutex<HashMap<String, ToolCall>>>,
+    rejected: Arc<Mutex<HashSet<String>>>,
+    rewrites: Arc<Mutex<Vec<(String, String)>>>,
+    agy_announced: HashSet<String>,
     shown: HashSet<String>,
     completed: HashSet<String>,
     suppressed: HashMap<String, Option<ToolCall>>,
@@ -46,13 +57,16 @@ impl ToolObservations {
     pub(super) fn new(provider: &str) -> Self {
         Self {
             grok: provider == "grok",
+            agy: provider == "agy",
             ..Self::default()
         }
     }
 
     pub(super) fn permission(&self, callbacks: Callbacks, turn: String) -> PreToolCallback {
-        let callback = permission_callback(callbacks, turn);
+        let callback = provider_permission_callback(callbacks, turn, self.agy);
         let allowed = self.allowed.clone();
+        let rejected = self.rejected.clone();
+        let rewrites = self.rewrites.clone();
         Arc::new(move |request| {
             let call = request.tool_use_id.as_ref().map(|id| ToolCall {
                 name: tool_name(&request.tool_name).to_owned(),
@@ -61,9 +75,20 @@ impl ToolObservations {
             });
             let callback = callback.clone();
             let allowed = allowed.clone();
+            let rejected = rejected.clone();
+            let rewrites = rewrites.clone();
             Box::pin(async move {
                 let response = callback(request).await?;
                 if !matches!(response, Some(PreToolDecision::Allow { .. })) {
+                    if let Some(id) = call.and_then(|call| call.tool_use_id) {
+                        if let Some(PreToolDecision::Deny {
+                            reason: Some(command),
+                        }) = &response
+                        {
+                            lock(&rewrites).push((id.clone(), command.clone()));
+                        }
+                        lock(&rejected).insert(id);
+                    }
                     return Ok(response);
                 }
                 let deny = Some(PreToolDecision::Deny { reason: None });
@@ -93,6 +118,22 @@ impl ToolObservations {
             return Err(StreamFailure::UnapprovedTool);
         };
         let admitted = lock(&self.allowed).get(id).cloned();
+        if self.agy {
+            if admitted.is_none() && !terminal && data["agy_preflight"] == true {
+                self.agy_announced.insert(id.to_owned());
+                return Ok(());
+            }
+            if admitted.is_none()
+                && lock(&self.rejected).contains(id)
+                && ((terminal && data["success"] == false)
+                    || (!terminal && data["raw_output"].is_null()))
+            {
+                return Ok(());
+            }
+            if admitted.is_none() || data["agy_shape_unproved"] == true {
+                return Err(StreamFailure::UnapprovedTool);
+            }
+        }
         let suppressed = self.suppressed.get(id);
         let previous = admitted
             .as_ref()
@@ -311,11 +352,13 @@ fn matches_report(call: &ToolCall, name: Option<&str>, input: &Value) -> bool {
 pub(super) fn prompt_input(
     request: &TurnRequest,
     first_prompt: &Mutex<Option<String>>,
+    rewrite_guidance: Option<&str>,
 ) -> PromptInput {
     let system_prompt = lock(first_prompt);
     let context = [
         system_prompt.as_deref(),
         request.injected_context.as_deref(),
+        rewrite_guidance,
     ]
     .into_iter()
     .flatten()
@@ -365,7 +408,7 @@ pub(super) async fn stream(
     output: &mut TurnOutput<'_>,
     callbacks: Callbacks,
     mut tools: ToolObservations,
-    first_prompt: Arc<Mutex<Option<String>>>,
+    context: PromptContext,
 ) -> Result<TurnCompletion, StreamFailure> {
     let mut delivered = false;
     let mut chunk_seen = false;
@@ -373,7 +416,7 @@ pub(super) async fn stream(
     while let Some(event) = prompt.next().await {
         let event = event.map_err(stream_error)?;
         if !delivered && delivery_proof(&event) {
-            *lock(&first_prompt) = None;
+            *lock(&context.first_prompt) = None;
             callbacks
                 .prompt_delivered(&request.request_id)
                 .await
@@ -390,6 +433,52 @@ pub(super) async fn stream(
                 .into());
             }
             AcpEvent::Result { stats } => {
+                if tools.agy {
+                    let allowed = lock(&tools.allowed);
+                    let rejected = lock(&tools.rejected);
+                    if tools
+                        .agy_announced
+                        .iter()
+                        .any(|id| !allowed.contains_key(id) && !rejected.contains(id))
+                    {
+                        return Err(StreamFailure::UnapprovedTool);
+                    }
+                }
+                let rewrites = std::mem::take(&mut *lock(&tools.rewrites));
+                let mut commands = Vec::new();
+                for (id, command) in rewrites {
+                    let safe = prompt.redact_diagnostic(&command) == command;
+                    let error = if safe {
+                        format!(
+                            "Gobby refused the original command. Proposed command: {}. Send \"{AGY_REWRITE_RETRY}\" to request a fresh policy decision.",
+                            json!(command)
+                        )
+                    } else {
+                        "Gobby refused the original command. The proposed replacement contains credentials.".to_owned()
+                    };
+                    emit(
+                        output,
+                        TurnEvent::ToolResult(ToolResultEvent {
+                            tool_call_id: id,
+                            success: false,
+                            result: None,
+                            error: Some(error),
+                            locations: None,
+                            content_blocks: None,
+                            raw_output: None,
+                        }),
+                    )
+                    .await?;
+                    if safe {
+                        commands.push(command);
+                    }
+                }
+                if !commands.is_empty() {
+                    *lock(&context.rewrite_guidance) = Some(format!(
+                        "Gobby rejected rewritten shell requests in the previous turn. If the user asks to continue, submit the relevant command from this JSON array as a new tool request for evaluation. Commands: {}",
+                        json!(commands)
+                    ));
+                }
                 let plan = structured_plan
                     .or_else(|| extract_marked_plan(&output.text()).map(str::to_owned));
                 if let Some(content) = plan.filter(|text| !text.is_empty())
@@ -445,6 +534,9 @@ pub(super) async fn stream(
                     .await?
             }
             AcpEvent::Provider { event_type, data } => {
+                if tools.agy && event_type == "current_mode_update" {
+                    continue;
+                }
                 if matches!(event_type.as_str(), "plan_update" | "plan") {
                     structured_plan = plan_text(&data);
                 } else if event_type == "tool_update" {

@@ -114,9 +114,12 @@ fn isolated_native_tool_binding_and_outcome_write_only_admitted_session_variable
             owner["task_tool_bindings"]["codex:fixture"]["pending"],
             false
         );
+        let checkouts = owner["task_tool_bindings"]["codex:fixture"]["checkout_tasks"]
+            .as_str()
+            .expect("the binding refers to its checkout map");
         assert_eq!(
-            owner["task_tool_bindings"]["codex:fixture"]["checkout_tasks"],
-            json!({(root): null})
+            owner["task_tool_checkout_maps"],
+            json!({(checkouts): {(root): null}})
         );
         assert_eq!(owner["open_tool_errors"][0]["count"], 1);
         assert_eq!(owner["unrelated"], json!({"kept": true}));

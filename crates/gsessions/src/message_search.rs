@@ -24,8 +24,8 @@ use crate::transcript_store::literal_row;
 use crate::transcripts::search::{SearchMatch, search_rendered};
 use crate::transcripts::window::{WindowOrder, WindowRequest};
 
-/// The rendered groups one call scans across every searched session.
-const SEARCH_GROUP_BUDGET: usize = 2000;
+/// Maximum rendered groups a search may scan across all session owners.
+pub const SEARCH_GROUP_BUDGET: usize = 2000;
 /// The sessions one multi-session call searches.
 const MAX_SEARCH_SESSIONS: usize = 100;
 
