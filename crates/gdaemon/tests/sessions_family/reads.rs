@@ -190,8 +190,8 @@ fn a_confined_browser_reads_only_its_own_project() -> anyhow::Result<()> {
         )
         .await;
         assert_eq!(
-            (status, &body["code"]),
-            (403, &json!("browser_authority_refused"))
+            (status, body),
+            (403, json!({"error": "Browser project mismatch"}))
         );
 
         for suffix in ["", "/changes", "/changes/diff?path=README.md"] {
