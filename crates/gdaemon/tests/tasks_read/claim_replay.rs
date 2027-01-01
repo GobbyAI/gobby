@@ -57,6 +57,7 @@ impl FramePublisher for Recorder {
 /// The front door over one database, with the production Tasks family and no Python behind it.
 struct Door {
     door: FrontDoor,
+    url: String,
     pool: Arc<Pool>,
     frames: Arc<Recorder>,
     registry: Arc<BrowserTestingRegistry>,
@@ -144,6 +145,7 @@ impl Door {
         let table = RouteTable::new(&families, &routes, &state);
         Ok(Self {
             door: FrontDoor::new(state, table),
+            url: url.to_owned(),
             pool,
             frames,
             registry,
@@ -178,8 +180,14 @@ impl Door {
                 self.session(project, &format!("{case}/{label}"), principals)
                     .await?;
             } else if let Some(file) = step["sql"].as_str() {
-                self.sql(&std::fs::read_to_string(v3_dir().join("seeds").join(file))?)
-                    .await?;
+                // A seed may create a trigger, which the fenced pool's role may not.
+                let statements = std::fs::read_to_string(v3_dir().join("seeds").join(file))?;
+                let url = self.url.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    connect_readwrite_without_grant(&url)?.batch_execute(&statements)?;
+                    Ok(())
+                })
+                .await??;
             } else if let Some(request) = step.get("http") {
                 let credential = request["credential"].as_str().context("seed credential")?;
                 let answer = self.send(request, credential, project).await?;
