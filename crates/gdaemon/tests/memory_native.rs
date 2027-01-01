@@ -1618,10 +1618,13 @@ impl NoWorker {
     }
 
     fn stop(mut self) -> Result<()> {
-        ensure!(
-            self.child.try_wait()?.is_none(),
-            "memory serve exited early"
-        );
+        if let Some(status) = self.child.try_wait()? {
+            let stderr = match fs::read(self.root.path().join("memory-serve.stderr")) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(error) => format!("could not read child stderr: {error}"),
+            };
+            anyhow::bail!("memory serve exited early: {status}\nstderr:\n{stderr}");
+        }
         let result = Command::new("/bin/kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()?;
