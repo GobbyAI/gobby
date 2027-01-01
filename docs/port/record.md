@@ -5563,7 +5563,10 @@ A terminal without an owner is evidence for the run that names it, as in Python.
 difference (data safety, #27762, coordinator ruling `4a14bcc8`): while another pending or running
 run names the same terminal, it is evidence for neither, recovery keeps the run fenced, and a
 parked run keeps its credential. A queued run counts too, as both readers of #27762 asked,
-because it can become pending at any time. Python does not check for the other run.
+because it can become pending at any time (ruling `75d50c3d`). Python does not check for the
+other run. Evidence: the rows for an exited terminal and for the kept credential failed on the
+old code at the queued run, and the row for a live terminal at the pending one. The later runs
+in each row (pending and running, or running) were not shown failing. All pass at `f380b3b8`.
 
 #### Owned rows
 
