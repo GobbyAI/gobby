@@ -1,0 +1,54 @@
+{
+  "clawdhub": {
+    "search_stdout": "- Searching…\ncommit-message  v1.0.0  Generate conventional commits\nfixture-line-audit  v2.1.0  Review code for issues\nplain-slug  Fallback summary\n",
+    "explore_reply": {"skills": [
+      {"slug": "commit-message", "name": "Commit Message", "summary": "Generate commits", "version": "1.0.0"},
+      {"name": "legacy-skill", "description": "Legacy record"}
+    ]}
+  },
+  "skillsmp": {
+    "search_reply": {
+      "success": true,
+      "data": {"skills": [
+        {
+          "id": "owner-react-tool",
+          "name": "react-tool",
+          "description": "Build React tools",
+          "stars": 27,
+          "githubUrl": "https://github.com/owner/repo/tree/main/skills/react-tool"
+        }
+      ]},
+      "meta": {}
+    },
+    "legacy_reply": {"skills": [
+      {"id": "old-id", "name": "old-skill", "description": "Legacy reply", "stars": true, "score": 2.5}
+    ]}
+  },
+  "github_collection": {
+    "contents_reply": [
+      {"name": "commit-message", "type": "dir", "path": "commit-message"},
+      {"name": "fixture-line-audit", "type": "dir", "path": "fixture-line-audit"},
+      {"name": "README.md", "type": "file", "path": "README.md"}
+    ]
+  },
+  "github_topic": {
+    "search_reply": {"items": [{"full_name": "acme/tools", "default_branch": "main"}]},
+    "commit_reply": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    "tree_reply": {"tree": [
+      {"path": "skills/fixture-line-audit/SKILL.md", "type": "blob", "size": 92},
+      {"path": "docs/README.md", "type": "blob", "size": 48}
+    ]}
+  },
+  "claude_plugins": {
+    "search_reply": {"skills": [
+      {
+        "id": "opaque-id",
+        "name": "example-skill",
+        "description": "A fixture skill",
+        "stars": 15,
+        "metadata": {"rawFileUrl": "https://raw.githubusercontent.com/acme/repo/main/SKILL.md"}
+      }
+    ]},
+    "raw_file": "---\nname: example-skill\ndescription: A fixture skill\n---\nUse the sample workflow.\n"
+  }
+}
