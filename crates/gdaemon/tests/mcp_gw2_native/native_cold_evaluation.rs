@@ -130,16 +130,25 @@ fn served_cold_evaluation_uses_scoped_native_inventory_without_worker_connection
             "worker {event}"
         );
     }
+    let worker_log = harness.backend_log();
+    let events_since_evaluation = &worker_log[backend_events..];
     assert!(
-        harness.backend_log()[backend_events..]
+        events_since_evaluation
             .iter()
             .all(|event| event["event"] != "request" || event["path"] != CALL_PATH),
         "evaluation reached the worker on an existing HTTP connection"
     );
     assert_eq!(
-        accepted_connections(&harness),
-        worker_connections,
-        "evaluation opened a worker HTTP connection"
+        events_since_evaluation
+            .iter()
+            .filter(|event| event["event"] == "worker_connection")
+            .count(),
+        0,
+        "evaluation opened a worker HTTP connection; worker events: {:?}",
+        events_since_evaluation
+            .iter()
+            .map(|event| (&event["event"], &event["path"]))
+            .collect::<Vec<_>>(),
     );
 
     // A bare connection proves the probe observes accepts before HTTP routing.

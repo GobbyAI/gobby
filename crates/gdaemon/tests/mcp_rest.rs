@@ -259,10 +259,10 @@ fn counters() -> [u64; 3] {
 // ---------------------------------------------------------------------------------------
 // Claims and dormancy.
 
-/// The five REST routes, as the method and a path each claims, percent-encoded segments
-/// included.
+/// The five gateway REST routes and the native registry collection read.
 fn claimed_requests() -> Vec<(Method, &'static str)> {
     vec![
+        (Method::GET, "/api/mcp/servers"),
         (Method::GET, "/api/mcp/tools"),
         (Method::POST, "/api/mcp/tools/call"),
         (Method::POST, "/api/mcp/tools/schema"),
@@ -274,10 +274,9 @@ fn claimed_requests() -> Vec<(Method, &'static str)> {
     ]
 }
 
-/// Paths beside the five that no REST row claims.
+/// Neighboring paths that no native REST row claims.
 fn unclaimed_requests() -> Vec<(Method, &'static str)> {
     vec![
-        (Method::GET, "/api/mcp/servers"),
         (Method::POST, "/api/mcp/tools/recommend"),
         (Method::POST, "/api/mcp/tools/search"),
         (Method::POST, "/api/mcp/tools/embed"),
@@ -291,11 +290,10 @@ fn unclaimed_requests() -> Vec<(Method, &'static str)> {
     ]
 }
 
-/// On the native mount the rows claim exactly the five REST paths, percent-encoded
-/// segments included: a forged agent bearer is refused there by the front door with
-/// nothing relayed, and every path beside them reaches Python's routes.
+/// The native mount refuses a forged bearer on the gateway and registry claims,
+/// including percent-encoded gateway paths, and relays the neighboring paths to Python.
 #[test]
-fn the_rest_rows_claim_exactly_the_five_paths() {
+fn native_rest_claims_refuse_invalid_bearers_and_relay_neighboring_paths() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
         let fixture = Fixture::new(&hub).await;
