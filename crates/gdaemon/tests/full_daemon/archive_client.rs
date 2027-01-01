@@ -213,6 +213,11 @@ fn unpack_replaces_a_running_daemon() -> anyhow::Result<()> {
         .context("no new daemon holds the singleton")?;
     assert_eq!(original.presence(), ProcessPresence::Gone);
     assert_eq!(restarted.presence(), ProcessPresence::Same);
+    // Like Python's, the client's start ends with the startup progress. Admission opens after it.
+    assert!(
+        wait_for(|| admission_open(&daemon)),
+        "the new daemon opened its admission"
+    );
     let status = get_status(&format!("{}/api/auth/status", daemon.front_door()))?;
     assert_eq!(status, 200, "the new daemon serves the same port");
 
