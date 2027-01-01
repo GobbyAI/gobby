@@ -874,8 +874,9 @@ async fn dispatch_call(
     if tombstoned(ready.cancel, scope, call_id) {
         return cancelled(&rest.server, &rest.tool);
     }
+    let by_name = external && !per_tool;
     if let Some(outcome) = rest
-        .route_scope_refusal(state, ready, &context, scope, call_id, external && !per_tool)
+        .route_scope_refusal(state, ready, &context, scope, call_id, by_name)
         .await
     {
         return outcome;
