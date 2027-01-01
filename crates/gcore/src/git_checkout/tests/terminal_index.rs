@@ -362,6 +362,83 @@ fn add_recovery_acl(path: &std::path::Path, rule: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn prepare_recovery_anchor(fixture: &Fixture) -> anyhow::Result<StagedIndex> {
+    let staged = prepare_staged_index(fixture).await?;
+    let plan = recovery_plan(&staged.original_tip, staged.imported.checkpoint());
+    prepare_recovery(fixture, &staged, &plan).await?;
+    staged.view.advance_terminal_branch(
+        &staged.held,
+        &staged.imported,
+        &TerminalBranchUpdate::new(plan.reference, plan.original),
+        &|path| fixture.protected_metadata_fixture(path),
+    )?;
+    Ok(staged)
+}
+
+#[tokio::test]
+async fn terminal_recovery_anchor_reopens_private_link() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let own = fixture.worktree_metadata();
+    let original_index = fs::read(own.join("index"))?;
+    let staged = prepare_recovery_anchor(&fixture).await?;
+    let journal = own.join(".gobby-terminal-publication");
+    let alias = journal.join("publish-index");
+    fs::hard_link(journal.join("staged-index"), &alias)?;
+
+    let held = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    let plan = recovery_plan(&staged.original_tip, staged.imported.checkpoint());
+    held.reopen_terminal_recovery(&plan, &|path| fixture.protected_metadata_fixture(path))?;
+
+    assert_eq!(fs::read(&alias)?, staged.bytes);
+    assert_eq!(fs::read(own.join("index"))?, original_index);
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_recovery_anchor_reopens_live_index() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let own = fixture.worktree_metadata();
+    let staged = prepare_recovery_anchor(&fixture).await?;
+    let journal = own.join(".gobby-terminal-publication");
+    let anchor = journal.join("staged-index");
+    let alias = journal.join("publish-index");
+    let index = own.join("index");
+    fs::hard_link(&anchor, &alias)?;
+    fs::rename(&alias, &index)?;
+
+    let held = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    let plan = recovery_plan(&staged.original_tip, staged.imported.checkpoint());
+    held.reopen_terminal_recovery(&plan, &|path| fixture.protected_metadata_fixture(path))?;
+
+    assert_eq!(fs::read(&index)?, staged.bytes);
+    assert_eq!(fs::metadata(&anchor)?.ino(), fs::metadata(&index)?.ino());
+    assert!(!alias.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_recovery_anchor_refuses_unexplained_link() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let own = fixture.worktree_metadata();
+    let original_index = fs::read(own.join("index"))?;
+    let staged = prepare_recovery_anchor(&fixture).await?;
+    let journal = own.join(".gobby-terminal-publication");
+    let unknown = journal.join("unexpected-link");
+    fs::hard_link(journal.join("staged-index"), &unknown)?;
+    let pending = fs::read(journal.join("pending.json"))?;
+
+    let held = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    let plan = recovery_plan(&staged.original_tip, staged.imported.checkpoint());
+    let result =
+        held.reopen_terminal_recovery(&plan, &|path| fixture.protected_metadata_fixture(path));
+
+    assert!(matches!(result, Err(TerminalIndexError::Unavailable)));
+    assert_eq!(fs::read(&unknown)?, staged.bytes);
+    assert_eq!(fs::read(journal.join("pending.json"))?, pending);
+    assert_eq!(fs::read(own.join("index"))?, original_index);
+    Ok(())
+}
+
 async fn prepare_recovery(
     fixture: &Fixture,
     staged: &StagedIndex,
