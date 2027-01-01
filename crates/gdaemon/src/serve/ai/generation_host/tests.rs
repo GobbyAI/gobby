@@ -607,6 +607,10 @@ async fn memory_finds_the_handles_serve_registers() {
         !Arc::ptr_eq(&service, &graph),
         "the general service starts no program, so graph extraction has its own"
     );
+    let dream = context
+        .extension::<gobby_memory::serve_handles::DreamGeneration>()
+        .expect("memory finds serve's dream planner service");
+    assert!(Arc::ptr_eq(&graph, &dream.0));
     let slot = gobby_memory::serve_handles::serving_slot(&context)
         .expect("memory finds serve's serving slot");
     assert!(Arc::ptr_eq(&consumer.slot(), &slot));
