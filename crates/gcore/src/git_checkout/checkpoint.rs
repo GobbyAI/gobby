@@ -43,6 +43,7 @@ pub struct ImportedCheckpointObjects {
     verified_existing: usize,
     checkout: CheckoutIdentity,
     object_directory: fs::File,
+    objects: Vec<object_import::ObjectWitness>,
 }
 
 impl ImportedCheckpointObjects {

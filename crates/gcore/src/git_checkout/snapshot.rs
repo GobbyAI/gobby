@@ -23,11 +23,11 @@ mod registered_config;
 const FILE_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
 /// `HEAD`, a loose ref, `gitdir` or `commondir`.
-const LINE_CAP: u64 = 4 * 1024;
+pub(super) const LINE_CAP: u64 = 4 * 1024;
 const CONFIG_CAP: u64 = 1024 * 1024;
 const LIST_CAP: u64 = 64 * 1024 * 1024;
 const INDEX_CAP: u64 = 256 * 1024 * 1024;
-const REF_COUNT_CAP: usize = 100_000;
+pub(super) const REF_COUNT_CAP: usize = 100_000;
 const REF_DEPTH_CAP: usize = 32;
 const GITLINK: u32 = 0o160000;
 
@@ -73,6 +73,26 @@ impl HeldCheckoutGit {
             0,
         )
         .map(File::from)
+    }
+
+    pub(super) fn open_common_directory(&self) -> io::Result<(&Path, File)> {
+        self.confirm()?;
+        Ok((
+            &self.metadata.common_path,
+            File::from(self.metadata.common.try_clone()?),
+        ))
+    }
+
+    pub(super) fn visit_packed_refs(
+        &self,
+        oid_len: usize,
+        visitor: impl FnMut(&[u8]),
+    ) -> io::Result<()> {
+        self.confirm()?;
+        if let Some(bytes) = optional(&self.metadata.common, c"packed-refs", LIST_CAP)? {
+            check_packed_refs(&bytes, oid_len, visitor)?;
+        }
+        self.confirm()
     }
 
     /// Open the checkout's own index for a bounded read by the caller. An absent index is normal.
@@ -219,7 +239,7 @@ pub(super) fn take(
     let refs = open_at(metadata.common.as_raw_fd(), c"refs", DIRECTORY_FLAGS, 0)?;
     mirror_refs(&refs, &directory.join("refs"), hex, 0, &mut 0)?;
     if let Some(packed) = optional(&metadata.common, c"packed-refs", LIST_CAP)? {
-        check_packed_refs(&packed, hex)?;
+        check_packed_refs(&packed, hex, |_| {})?;
         fs::write(directory.join("packed-refs"), packed)?;
     }
     if let Some(shallow) = optional(&metadata.common, c"shallow", LIST_CAP)? {
@@ -643,9 +663,7 @@ fn mirror_refs(
                     return Err(refused());
                 }
                 let content = read_capped(source, &c, LINE_CAP)?;
-                let text = line(&content)?;
-                let target = text.strip_prefix(b"ref: ");
-                if !(is_hex(text, hex) || target.is_some_and(is_ref_name)) {
+                if !valid_loose_ref(&content, hex) {
                     return Err(refused());
                 }
                 fs::write(destination.join(&name), &content)?;
@@ -656,17 +674,26 @@ fn mirror_refs(
     Ok(())
 }
 
-fn check_packed_refs(bytes: &[u8], hex: usize) -> io::Result<()> {
+pub(super) fn valid_loose_ref(bytes: &[u8], hex: usize) -> bool {
+    line(bytes)
+        .is_ok_and(|text| is_hex(text, hex) || text.strip_prefix(b"ref: ").is_some_and(is_ref_name))
+}
+
+fn check_packed_refs(bytes: &[u8], hex: usize, mut visitor: impl FnMut(&[u8])) -> io::Result<()> {
     let header = |line: &[u8]| line.starts_with(b"# pack-refs with:");
     let mut first = true;
     check_lines(bytes, |line| {
-        let valid = (first && header(line))
+        let entry = line.get(..hex).is_some_and(|oid| is_hex(oid, hex))
+            && line.get(hex) == Some(&b' ')
+            && is_ref_name(&line[hex + 1..]);
+        if entry {
+            visitor(&line[hex + 1..]);
+        }
+        let valid = entry
+            || (first && header(line))
             || line
                 .strip_prefix(b"^")
-                .is_some_and(|peeled| is_hex(peeled, hex))
-            || line.get(..hex).is_some_and(|oid| is_hex(oid, hex))
-                && line.get(hex) == Some(&b' ')
-                && is_ref_name(&line[hex + 1..]);
+                .is_some_and(|peeled| is_hex(peeled, hex));
         first = false;
         valid
     })

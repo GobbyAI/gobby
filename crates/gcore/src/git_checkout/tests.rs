@@ -92,6 +92,38 @@ async fn checkpoint_refs_refuse_a_competing_packed_ref() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn checkpoint_refs_refuse_an_existing_ref_to_the_same_object() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let (held, mut view, checkpoint, _) = prepare_checkpoint_objects(&fixture).await?;
+    let imported = view.import_loose_objects(&held, &checkpoint)?;
+    let task = Uuid::new_v4();
+    let reference = CheckpointRef::new(task, NonZeroU64::MIN);
+    let protected = |path: &Path| fixture.protected_metadata_fixture(path);
+    assert_eq!(
+        view.highest_checkpoint_sequence(&held, task, &protected)?,
+        0
+    );
+    git(
+        root,
+        &["update-ref", reference.as_str(), checkpoint.as_str()],
+    )?;
+    let actual = fixture.source.join(".git").join(reference.as_str());
+    let identity = fs::metadata(&actual)?.ino();
+
+    assert_eq!(
+        view.create_checkpoint_ref(&held, &imported, &reference, &protected),
+        Err(CheckpointRefError::Conflict)
+    );
+    assert_eq!(fs::metadata(actual)?.ino(), identity);
+    assert_eq!(
+        git(root, &["rev-parse", reference.as_str()])?.trim_ascii_end(),
+        checkpoint.as_str().as_bytes()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn checkpoint_refs_refuse_a_symbolic_destination_without_dereferencing() -> anyhow::Result<()>
 {
     let fixture = Fixture::new()?;

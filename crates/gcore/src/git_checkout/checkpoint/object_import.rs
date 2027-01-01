@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::fs::{File, Permissions};
 use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::Path;
 
 use flate2::{Decompress, FlushDecompress, Status};
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, linkat, mkdirat, openat};
@@ -24,12 +25,85 @@ const MAX_IMPORT_BYTES: usize = 512 * 1024 * 1024;
 struct ImportCounts {
     inserted: usize,
     verified_existing: usize,
+    objects: Vec<ObjectWitness>,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ObjectName {
     fanout: String,
     suffix: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ObjectStamp {
+    identity: Identity,
+    size: u64,
+    change_time: (i64, i64),
+}
+
+impl ObjectStamp {
+    fn read(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            identity: Identity {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            },
+            size: metadata.len(),
+            change_time: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ObjectWitness {
+    name: ObjectName,
+    fanout: Identity,
+    object: ObjectStamp,
+}
+
+impl ObjectWitness {
+    fn new(name: ObjectName, fanout: &File, object: &File) -> io::Result<Self> {
+        Ok(Self {
+            name,
+            fanout: file_identity(fanout)?,
+            object: ObjectStamp::read(object)?,
+        })
+    }
+}
+
+pub(super) fn verify_import_custody(
+    imported: &ImportedCheckpointObjects,
+    held: &HeldCheckoutGit,
+    common: &Path,
+    protected: &dyn Fn(&Path) -> bool,
+) -> io::Result<()> {
+    if !imported.still_names_store(held) {
+        return Err(invalid());
+    }
+    let directory = &imported.object_directory;
+    let path = common.join("objects");
+    if !protected(&path) {
+        return Err(invalid());
+    }
+    for witness in &imported.objects {
+        let name = &witness.name;
+        let fanout_path = path.join(&name.fanout);
+        if !protected(&fanout_path) || !protected(&fanout_path.join(&name.suffix)) {
+            return Err(invalid());
+        }
+        let fanout = open_directory(directory, &name.fanout)?;
+        let object = open_entry(&fanout, name.suffix.as_ref())?;
+        if file_identity(&fanout)? != witness.fanout
+            || ObjectStamp::read(&object)? != witness.object
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
 }
 
 impl ObjectName {
@@ -77,6 +151,7 @@ pub(super) fn import(
         verified_existing: counts.verified_existing,
         checkout: held.identity().clone(),
         object_directory,
+        objects: counts.objects,
     })
 }
 
@@ -107,6 +182,9 @@ fn import_objects(
         }
         require_entry(&fanout, expected.suffix.as_ref(), &file)?;
         require_entry(&object_directory, expected.fanout.as_ref(), &fanout)?;
+        counts
+            .objects
+            .push(ObjectWitness::new(expected.clone(), &fanout, &file)?);
     }
 
     let mut remaining = MAX_IMPORT_BYTES;
@@ -133,7 +211,7 @@ fn import_objects(
         let fanout = create_fanout(&object_directory, &name.fanout)?;
         require_entry(&object_directory, name.fanout.as_ref(), &fanout)?;
         require_entry(&stage, staged_name, staged.as_file())?;
-        match linkat(
+        let object = match linkat(
             &stage,
             staged_name,
             &fanout,
@@ -142,17 +220,27 @@ fn import_objects(
         ) {
             Ok(()) => {
                 counts.inserted += 1;
-                require_entry(&fanout, name.suffix.as_ref(), staged.as_file())?;
+                let placed = open_entry(&fanout, name.suffix.as_ref())?;
+                if file_identity(&placed)? != file_identity(staged.as_file())? {
+                    return Err(invalid());
+                }
+                placed
             }
             Err(rustix::io::Errno::EXIST) => {
-                verify_match(&fanout, &name, &decoded)?;
+                let existing = verify_match(&fanout, &name, &decoded)?;
                 counts.verified_existing += 1;
+                existing
             }
             Err(error) => return Err(error.into()),
-        }
+        };
+        staged.close()?;
         fanout.sync_all()?;
         object_directory.sync_all()?;
         require_entry(&object_directory, name.fanout.as_ref(), &fanout)?;
+        require_entry(&fanout, name.suffix.as_ref(), &object)?;
+        counts
+            .objects
+            .push(ObjectWitness::new(name, &fanout, &object)?);
     }
     checkout.confirm().map_err(|_| invalid())?;
     Ok(object_directory)
@@ -271,13 +359,14 @@ fn decode(name: &ObjectName, compressed: &[u8]) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-fn verify_match(fanout: &File, name: &ObjectName, expected: &[u8]) -> io::Result<()> {
+fn verify_match(fanout: &File, name: &ObjectName, expected: &[u8]) -> io::Result<File> {
     let (file, bytes) = read_object(fanout, &name.suffix).map_err(|_| ErrorKind::AlreadyExists)?;
     if decode(name, &bytes).map_err(|_| ErrorKind::AlreadyExists)? != expected {
         return Err(ErrorKind::AlreadyExists.into());
     }
     file.sync_all()?;
-    require_entry(fanout, name.suffix.as_ref(), &file)
+    require_entry(fanout, name.suffix.as_ref(), &file)?;
+    Ok(file)
 }
 
 fn create_fanout(objects: &File, name: &str) -> io::Result<File> {
@@ -287,7 +376,7 @@ fn create_fanout(objects: &File, name: &str) -> io::Result<File> {
     }
 }
 
-fn open_directory(parent: &File, name: &str) -> io::Result<File> {
+pub(super) fn open_directory(parent: &File, name: &str) -> io::Result<File> {
     Ok(File::from(openat(
         parent,
         name,
@@ -296,7 +385,7 @@ fn open_directory(parent: &File, name: &str) -> io::Result<File> {
     )?))
 }
 
-fn open_entry(parent: &File, name: &OsStr) -> io::Result<File> {
+pub(super) fn open_entry(parent: &File, name: &OsStr) -> io::Result<File> {
     Ok(File::from(openat(
         parent,
         name,
@@ -305,7 +394,7 @@ fn open_entry(parent: &File, name: &OsStr) -> io::Result<File> {
     )?))
 }
 
-fn require_entry(parent: &File, name: &OsStr, file: &File) -> io::Result<()> {
+pub(super) fn require_entry(parent: &File, name: &OsStr, file: &File) -> io::Result<()> {
     if file_identity(&open_entry(parent, name)?)? != file_identity(file)? {
         return Err(invalid());
     }
