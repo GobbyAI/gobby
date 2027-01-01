@@ -278,6 +278,11 @@ pub trait SessionsHost: Clone + Send + Sync + 'static {
         Box::pin(async { false })
     }
 
+    /// Verify the configured machine bearer and an observed loopback peer for deletion.
+    fn proves_operator_session_delete<'a>(&'a self, _parts: &'a Parts) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
+
     /// Whether the request carries the operator's recovery key from this machine, whatever
     /// other credential it also carries.
     fn presents_recovery_key(&self, parts: &Parts) -> bool;

@@ -120,6 +120,9 @@ mod sessions_verbs;
 #[path = "cron_confirmation.rs"]
 mod cron_confirmation;
 
+#[path = "session_mutation_verbs.rs"]
+mod session_mutation_verbs;
+
 #[path = "agents_verbs.rs"]
 mod agents_verbs;
 

@@ -45,6 +45,7 @@ mod control;
 mod dirty_paths;
 mod generate_summary;
 pub(crate) mod mutations;
+mod operator_delete;
 mod session_artifacts;
 mod terminal_binding;
 mod transcript_bodies;
@@ -56,6 +57,7 @@ pub(crate) fn router<S: SessionsHost>() -> Router<S> {
     mutations::router()
         .merge(variables::router())
         .merge(dirty_paths::router())
+        .merge(operator_delete::router())
         .merge(terminal_binding::router())
         .merge(session_artifacts::router())
         .merge(generate_summary::router())
@@ -71,6 +73,7 @@ pub(crate) fn claims(parts: &axum::http::request::Parts) -> bool {
     mutations::claims(parts)
         || variables::claims(parts)
         || dirty_paths::claims(parts)
+        || operator_delete::claims(parts)
         || terminal_binding::claims(parts)
         || transcripts::claims(parts)
         || session_artifacts::claims(parts)
