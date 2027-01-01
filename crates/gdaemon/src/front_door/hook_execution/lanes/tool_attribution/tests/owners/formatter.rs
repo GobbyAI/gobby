@@ -386,8 +386,7 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
     }
     match case {
         "stale" => {
-            begun["task_tool_bindings"][format!("claude:{CALL}")]["checkout_tasks"][root] =
-                json!(OTHER_TASK);
+            begun["task_tool_checkout_maps"]["map"][root] = json!(OTHER_TASK);
             fixture.seed(OWNER, &begun).await?;
         }
         "overlap" => {

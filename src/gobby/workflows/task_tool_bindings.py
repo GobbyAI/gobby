@@ -24,6 +24,7 @@ from gobby.adapters.codex_impl.native_exec_failures import failed_native_outer_c
 from gobby.hooks.checkout_reads import node_origin
 from gobby.hooks.events import HookEvent, HookEventType, SessionSource, tool_execution_id
 from gobby.tasks.transcript_background import background_job_receipt
+from gobby.workflows.checkout_task_attribution import CHECKOUT_MAPS_VARIABLE, checkout_map
 from gobby.workflows.git_operation_ownership import OPERATIONS_VARIABLE, retire_operation_calls
 from gobby.workflows.state_manager import SessionVariableManager
 from gobby.workflows.task_claim_state import task_selected_at
@@ -417,6 +418,14 @@ class TaskToolBindings:
                 variables["task_tool_bindings"] = kept
                 if ends_turn:
                     variables.pop("task_tool_turn", None)
+            maps = variables.get(CHECKOUT_MAPS_VARIABLE)
+            if isinstance(maps, dict):
+                holders = [*kept.values(), variables.get("task_tool_turn")]
+                used = [call.get("checkout_tasks") for call in holders if isinstance(call, dict)]
+                referenced = {key: value for key, value in maps.items() if key in used}
+                if referenced != maps:
+                    variables[CHECKOUT_MAPS_VARIABLE] = referenced
+                    retired = True
             return None, changed or retired
 
         self.manager._mutate_variables(
@@ -425,6 +434,7 @@ class TaskToolBindings:
             keys=(
                 "task_tool_bindings",
                 "task_tool_turn",
+                CHECKOUT_MAPS_VARIABLE,
                 OPERATIONS_VARIABLE,
                 "claimed_shell_snapshots",
                 "worktree_shell_calls",
@@ -436,14 +446,14 @@ class TaskToolBindings:
         if _call_key(event) is None:
             return None
         variables = self.manager.get_variable_subset(
-            self.session_id, ("task_tool_bindings", "claimed_tasks")
+            self.session_id, ("task_tool_bindings", CHECKOUT_MAPS_VARIABLE, "claimed_tasks")
         )
         key = _matching_key(event, variables)
         call = _bindings(variables).get(key or "", {})
-        selections = call.get("checkout_tasks")
+        selections = checkout_map(variables, call)
         started = call.get("started_at")
         if (
-            not isinstance(selections, dict)
+            selections is None
             or root not in selections
             or not isinstance(started, (int, float))
             or isinstance(started, bool)
@@ -457,7 +467,13 @@ class TaskToolBindings:
     def started_at(self, event: HookEvent) -> float | None:
         variables = self.manager.get_variable_subset(
             self.session_id,
-            ("task_tool_bindings", "task_tool_turn", "task_selection_history", "claimed_tasks"),
+            (
+                "task_tool_bindings",
+                "task_tool_turn",
+                CHECKOUT_MAPS_VARIABLE,
+                "task_selection_history",
+                "claimed_tasks",
+            ),
         )
         key = _matching_key(event, variables)
         calls = _bindings(variables)
@@ -478,10 +494,9 @@ class TaskToolBindings:
             return None
         task_id = call.get("task_id")
         if isinstance(task_id, str) and task_id not in variables.get("claimed_tasks", {}):
-            checkout_tasks = call.get("checkout_tasks", {})
-            if not isinstance(checkout_tasks, dict) or not any(
+            if not any(
                 target in variables.get("claimed_tasks", {})
-                for target in checkout_tasks.values()
+                for target in (checkout_map(variables, call) or {}).values()
                 if isinstance(target, str)
             ):
                 return None
