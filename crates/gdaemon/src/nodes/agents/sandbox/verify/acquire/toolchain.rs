@@ -148,6 +148,10 @@ mod tests {
         assert!(warns(502, DEVELOPERS, 0o755), "another owner");
         assert!(warns(OPERATOR, DEVELOPERS, 0o757), "every account");
         assert!(warns(OPERATOR, DEVELOPERS, 0o775), "a developer group");
+        assert!(
+            warns(OPERATOR, OPERATOR, 0o775),
+            "a group with the operator's number can have other members"
+        );
         assert!(!warns(OPERATOR, DEVELOPERS, 0o755), "a private folder");
         assert!(!warns(0, 0, 0o775), "root's folder");
     }
@@ -187,6 +191,64 @@ mod tests {
         assert_eq!(
             naming(shared_write_warnings(&bin.join("node"), &mut checked)),
             0
+        );
+        Ok(())
+    }
+
+    /// Whoever can write to `shared` can point `bin` at other tools.
+    #[test]
+    fn a_shared_folder_that_holds_a_linked_folder_is_named() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let home = fs::canonicalize(home.path())?;
+        let (shared, private) = (home.join("shared"), home.join("private"));
+        fs::create_dir(&shared)?;
+        fs::create_dir(&private)?;
+        fs::write(private.join("node"), [])?;
+        symlink("../private", shared.join("bin"))?;
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777))?;
+
+        let warnings = shared_write_warnings(&shared.join("bin/node"), &mut HashSet::new());
+
+        let prefix = format!("Warning: {}: ", shared.display());
+        assert!(
+            warnings.iter().any(|line| line.starts_with(&prefix)),
+            "{warnings:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_the_operator_cannot_execute_does_not_hide_a_later_tool() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let (first, second) = (home.path().join("first"), home.path().join("second"));
+        for (folder, mode) in [(&first, 0o611), (&second, 0o755)] {
+            fs::create_dir(folder)?;
+            fs::write(folder.join("node"), [])?;
+            fs::set_permissions(folder.join("node"), fs::Permissions::from_mode(mode))?;
+        }
+
+        let search = std::env::join_paths([&first, &second])?;
+
+        assert_eq!(find_tool(&search, "node"), Some(second.join("node")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_relative_path_entry_is_searched() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let home = fs::canonicalize(home.path())?;
+        fs::write(home.join("node"), [])?;
+        fs::set_permissions(home.join("node"), fs::Permissions::from_mode(0o755))?;
+        let to_root: PathBuf = std::env::current_dir()?
+            .components()
+            .skip(1)
+            .map(|_| "..")
+            .collect();
+        let relative = to_root.join(home.strip_prefix("/")?);
+
+        assert_eq!(
+            find_tool(relative.as_os_str(), "node"),
+            Some(relative.join("node"))
         );
         Ok(())
     }
