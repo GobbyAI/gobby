@@ -211,9 +211,16 @@ async fn held_merge_reads_its_target_and_incoming_attribute_views() -> Result<()
     git(&root, &["add", "nested"], 0)?;
     git(&root, &["commit", "-m", "Nested attribute"], 0)?;
     git(&root, &["switch", "main"], 0)?;
-    let held = Repository::open_landing(&root, TIMEOUT).await?;
-    let incoming = held.oid("refs/heads/incoming").await?;
-    held.landing_preflight(&incoming).await?;
+    let held = Repository::open_landing(&root, TIMEOUT)
+        .await
+        .expect("held landing checkout");
+    let incoming = held
+        .oid("refs/heads/incoming")
+        .await
+        .expect("incoming commit");
+    held.landing_preflight(&incoming)
+        .await
+        .expect("built-in union on both attribute views");
     drop(held);
 
     use crate::checkout_guard::{Change, ChangeError, CheckoutAuthority, GuardedCheckout};
@@ -228,7 +235,9 @@ async fn held_merge_reads_its_target_and_incoming_attribute_views() -> Result<()
         }
     }
 
-    let checkout = GuardedCheckout::open_landing(&root, TIMEOUT).await?;
+    let checkout = GuardedCheckout::open_landing(&root, TIMEOUT)
+        .await
+        .expect("guarded landing checkout");
     let authority = ChangeAttributes(root.join(".git/info/attributes"));
     let refused = checkout.change(&authority, Change::Merge(&incoming)).await;
     assert!(matches!(
