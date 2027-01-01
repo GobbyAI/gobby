@@ -135,7 +135,10 @@ fn transcript_commands_round_trip() {
     for case in cases {
         let name = field(case, "command");
         commands.push(name);
-        let mut payload = corpus["transcript"].as_object().expect("transcript").clone();
+        let mut payload = corpus["transcript"]
+            .as_object()
+            .expect("transcript")
+            .clone();
         payload.extend(case["query"].as_object().expect("command query").clone());
         let mut command = json!({
             "type": "command",
