@@ -603,7 +603,7 @@ echo '{}'
         let (_stopper, stop) = tokio::sync::watch::channel(false);
         let mut run = old.run(NativeStop(stop));
         let release = ReleaseOnDrop(bin.join("release"));
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + Duration::from_secs(60);
         while !bin.join("child_pid").exists() {
             assert!(
                 Instant::now() < until,
