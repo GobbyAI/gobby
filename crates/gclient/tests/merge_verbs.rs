@@ -22,6 +22,7 @@ fn context(home: &Path, cwd: &Path, url: &str) -> OperatorContext {
         cargo_target_dir: None,
         session: None,
         daemon_url: Some(url.to_owned()),
+        config_path: None,
     }
 }
 

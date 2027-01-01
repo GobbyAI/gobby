@@ -196,6 +196,7 @@ fn an_ender_bound_after_the_door_was_built_ends_the_run() -> Result<()> {
         driver: Arc::clone(&pass.driver),
         tools: Arc::clone(&pass.tools),
         activation: Arc::clone(&pass.activation),
+        composer: pass.composer.clone(),
     };
     let port = adapter_execution(context(&hub, &Arc::default(), &Arc::default(), pass)?);
     assert_eq!(decisions(&hub, &port, BLOCKED, 2)?, ["deny", "deny"]);

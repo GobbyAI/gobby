@@ -66,6 +66,7 @@ fn private_context(root: &Path) -> Result<OperatorContext> {
         search_path: std::env::var_os("PATH"),
         session: None,
         daemon_url: None,
+        config_path: None,
         cargo_target_dir: None,
     })
 }
