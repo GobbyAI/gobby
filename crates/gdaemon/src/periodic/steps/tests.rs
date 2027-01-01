@@ -32,7 +32,8 @@ const OBS_HELD_BACK: &[(&str, &str)] = &[
 
 /// The steps, by group and name, that are registered and held back: each predicate refuses its
 /// own cut. `terminal-run-sessions` waits for a production host terminal. The three cleanup steps
-/// wait for `CP-WAVE2-CUT`. Whoever activates a held step removes it from this list.
+/// wait for `CP-WAVE2-CUT`. The pipeline steps wait for a mounted pipeline runtime.
+/// Whoever activates a held step removes it from this list.
 const HELD_BACK: &[(&str, &str)] = &[
     ("mcp-oauth-keepalive", "oauth-keepalive"),
     ("remote-run-reconcile", "remote-run-reconcile"),
@@ -51,6 +52,9 @@ const HELD_BACK: &[(&str, &str)] = &[
     ("zombie-message-cleanup", "zombie-message-cleanup"),
     ("comms-message-cleanup", "delivered-mailbox-retention"),
     ("session-expire", "prompt-file-cleanup"),
+    ("session-expire", "compact-workflow-prune"),
+    ("approval-timeout-expiry", "approval-timeout-expiry"),
+    ("system-automation", "pipeline-maintenance"),
     ("expired-isolation-cleanup", "expired-worktrees"),
     ("expired-isolation-cleanup", "expired-clones"),
     ("expired-isolation-cleanup", "remote-workspace-expiry"),
