@@ -123,6 +123,8 @@ prepare() {
     jq -n --arg release "$daemon_version" --argjson versions "$versions" \
         --argjson members "$members" '{release: $release, versions: $versions, members: $members}' \
         > "$stage/node-inputs/node-release.json"
+    # The release workflow's prepare-bundles job owns this workspace exclusively.
+    # Other callers must also provide a workspace with a single writer.
     local destination=$workspace/node-inputs
     if [[ -e $destination || -L $destination ]]; then
         fail "Bundle input destination already exists: $destination"
