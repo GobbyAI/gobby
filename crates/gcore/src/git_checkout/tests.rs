@@ -12,6 +12,9 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
+#[path = "tests/terminal_branch.rs"]
+mod terminal_branch;
+
 #[tokio::test]
 async fn checkpoint_refs_find_authoritative_maximum_and_create_only() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
