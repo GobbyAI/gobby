@@ -62,6 +62,7 @@ pub(super) struct Repository {
     metadata: Option<MetadataGuard>,
     pub(super) git_dir: PathBuf,
     deadline: Mutex<Instant>,
+    merge_attributes: bool,
 }
 
 fn refused<T>() -> Result<T, Error> {
@@ -70,7 +71,20 @@ fn refused<T>() -> Result<T, Error> {
 
 impl Repository {
     pub(super) async fn open(root: &Path, timeout: Duration) -> Result<Self, Error> {
+        Self::open_with_attributes(root, timeout, false).await
+    }
+
+    pub(super) async fn open_landing(root: &Path, timeout: Duration) -> Result<Self, Error> {
+        Self::open_with_attributes(root, timeout, true).await
+    }
+
+    async fn open_with_attributes(
+        root: &Path,
+        timeout: Duration,
+        merge: bool,
+    ) -> Result<Self, Error> {
         let mut repo = Self::acquire(root, timeout).await?;
+        repo.merge_attributes = merge;
         repo.git_dir = repo.verify().await?;
         Ok(repo)
     }
@@ -133,6 +147,7 @@ impl Repository {
             metadata,
             git_dir: PathBuf::new(),
             deadline: Mutex::new(deadline),
+            merge_attributes: false,
         })
     }
 
@@ -214,8 +229,16 @@ impl Repository {
         args: &[&str],
         env: &[(&str, &OsStr)],
     ) -> Result<GitOutput, Error> {
+        self.run_command_from(directory, git_command(args, env))
+            .await
+    }
+
+    async fn run_command_from(
+        &self,
+        directory: &OwnedFd,
+        command: Command,
+    ) -> Result<GitOutput, Error> {
         self.current()?;
-        let command = git_command(args, env);
         let remaining = self
             .deadline
             .lock()
@@ -362,21 +385,76 @@ impl Repository {
                 return refused();
             }
             if is_attributes_file(name) {
-                let data = if let Some(target) = target {
-                    self.text(&["show", &format!("{target}:{name}")]).await?
+                if let Some(target) = target {
+                    if !self.merge_attributes {
+                        let data = self.text(&["show", &format!("{target}:{name}")]).await?;
+                        if !data.lines().all(admitted_attributes) {
+                            return Err(Error::RefusedSetting("attributes".into()));
+                        }
+                    }
                 } else {
-                    self.read_file(name).await?
-                };
-                if !data.lines().all(admitted_attributes) {
-                    return Err(Error::RefusedSetting("attributes".into()));
+                    let data = self.read_file(name).await?;
+                    if !self.merge_attributes && !data.lines().all(admitted_attributes) {
+                        return Err(Error::RefusedSetting("attributes".into()));
+                    }
                 }
             }
             names.push(name);
         }
+        // A private index gives Git the incoming attributes without switching
+        // the checkout or requiring check-attr --source (Git 2.40).
+        let incoming = target.filter(|_| self.merge_attributes);
+        let tracked = if incoming.is_some() {
+            self.text(&["ls-files", "-z"]).await?
+        } else {
+            String::new()
+        };
+        for name in tracked.split_terminator('\0') {
+            if !safe_git_path(name) {
+                return refused();
+            }
+            names.push(name);
+        }
+        names.sort_unstable();
+        names.dedup();
+        let scratch = incoming
+            .map(|_| tempfile::tempdir().map_err(|_| Error::ExecutionUnavailable))
+            .transpose()?;
+        let index = scratch.as_ref().map(|scratch| scratch.path().join("index"));
+        let env = index
+            .as_ref()
+            .map(|index| [("GIT_INDEX_FILE", index.as_os_str())]);
+        let env = env.as_ref().map_or(&[][..], |env| &env[..]);
+        if let Some(target) = incoming {
+            stdout(
+                self.run_with_env(&["read-tree", "--no-recurse-submodules", target], env)
+                    .await?,
+            )?;
+        }
+        let configured = if self.merge_attributes {
+            Some(self.attribute_config().await?)
+        } else {
+            None
+        };
+        self.check_attribute_view(&names, configured.as_ref(), None)
+            .await?;
+        if incoming.is_some() {
+            self.check_attribute_view(&names, configured.as_ref(), Some(env))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn check_attribute_view(
+        &self,
+        names: &[&str],
+        configured: Option<&BTreeSet<String>>,
+        incoming: Option<&[(&str, &OsStr)]>,
+    ) -> Result<(), Error> {
         // `diff` is left out: a named diff driver runs only through a `diff` setting, and
         // `config` admits none.
         const ATTRS: [&str; 3] = ["filter", "merge", "working-tree-encoding"];
-        let mut rest = names.as_slice();
+        let mut rest = names;
         while !rest.is_empty() {
             let mut bytes = 0;
             let fit = rest.iter().take(ATTR_BATCH).take_while(|name| {
@@ -388,27 +466,90 @@ impl Repository {
             let (batch, after) = rest.split_at(fit.count().max(1));
             rest = after;
             let mut args = vec!["check-attr", "-z"];
+            if incoming.is_some() {
+                args.push("--cached");
+            }
             args.extend(ATTRS);
             args.push("--");
             args.extend_from_slice(batch);
-            let attrs = self.text(&args).await?;
+            let attrs = stdout(
+                self.run_with_env(&args, incoming.unwrap_or_default())
+                    .await?,
+            )?;
             let fields = attrs.split_terminator('\0').collect::<Vec<_>>();
             let asked = batch
                 .iter()
                 .flat_map(|name| ATTRS.map(|attribute| (*name, attribute)));
-            if fields.len() != batch.len() * ATTRS.len() * 3
-                || !fields.as_chunks::<3>().0.iter().zip(asked).all(
-                    |([path, attribute, value], asked)| {
-                        (*path, *attribute) == asked
-                            && (matches!(*value, "unspecified" | "set" | "unset")
-                                || (*attribute == "merge" && built_in_merge(value)))
-                    },
-                )
-            {
+            if fields.len() != batch.len() * ATTRS.len() * 3 {
                 return Err(Error::RefusedSetting("attributes".into()));
+            }
+            for ([path, attribute, value], asked) in fields.as_chunks::<3>().0.iter().zip(asked) {
+                if (*path, *attribute) != asked {
+                    return Err(Error::RefusedSetting("attributes".into()));
+                }
+                let Some(configured) = configured else {
+                    if !matches!(*value, "unspecified" | "set" | "unset")
+                        && !(*attribute == "merge" && matches!(*value, "text" | "binary"))
+                    {
+                        return Err(Error::RefusedSetting("attributes".into()));
+                    }
+                    continue;
+                };
+                let refused = match *attribute {
+                    "filter" => ["clean", "smudge", "process", "required"]
+                        .iter()
+                        .any(|setting| configured.contains(&format!("filter.{value}.{setting}"))),
+                    "merge" => {
+                        configured.contains(&format!("merge.{value}.driver"))
+                            || (*value == "unspecified" && configured.contains("merge.default"))
+                    }
+                    _ => {
+                        !matches!(*value, "unspecified" | "set" | "unset")
+                            && !value.eq_ignore_ascii_case("UTF-16")
+                    }
+                };
+                if refused {
+                    return Err(Error::RefusedSetting(format!("{attribute} at {path}")));
+                }
             }
         }
         Ok(())
+    }
+
+    async fn attribute_config(&self) -> Result<BTreeSet<String>, Error> {
+        // This command reads keys only. Git effects still use the sanitized config.
+        self.config().await?;
+        let refused = || Error::RefusedSetting("effective attribute configuration".into());
+        if std::env::var_os("GIT_CONFIG_PARAMETERS").is_some_and(|value| !value.is_empty())
+            || std::env::var_os("GIT_CONFIG_COUNT")
+                .is_some_and(|value| !value.is_empty() && value != "0")
+        {
+            return Err(refused());
+        }
+        let mut command = clean_git();
+        command.env_remove("GIT_CONFIG_NOSYSTEM");
+        command.env_remove("GIT_CONFIG_GLOBAL");
+        for key in [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_GLOBAL",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        command.args(["config", "--null", "--name-only", "--list", "--includes"]);
+        let result = self
+            .run_command_from(&self.root, command)
+            .await
+            .and_then(stdout)
+            .map_err(|_| refused())?;
+        if !result.ends_with('\0') || result.split_terminator('\0').any(str::is_empty) {
+            return Err(refused());
+        }
+        Ok(result.split_terminator('\0').map(str::to_owned).collect())
     }
 
     /// Every tracked link of a commit, with the blob that holds its target.
@@ -605,6 +746,15 @@ impl Repository {
         .await
     }
 
+    pub(super) async fn recheck_merge_attributes(&self, target: &str) -> Result<(), Error> {
+        if self.merge_attributes {
+            self.check_attrs(None).await?;
+            self.check_attrs(Some(target)).await?;
+            self.config().await?;
+        }
+        Ok(())
+    }
+
     async fn preflight_with(
         &self,
         target: &str,
@@ -779,20 +929,16 @@ fn admitted_setting(key: &str, value: &str) -> bool {
     }
 }
 
-/// Whether one line of an attributes file is free of attributes that hide an overlap, run a
-/// filter or convert text. Split as Git splits it, so no other blank can hide one.
 fn admitted_attributes(line: &str) -> bool {
     let blanks = [' ', '\t', '\r'];
     line.trim_start_matches(blanks).starts_with('#')
         || line.split(blanks).all(|token| {
-            token.strip_prefix("merge=").is_none_or(built_in_merge)
+            token
+                .strip_prefix("merge=")
+                .is_none_or(|name| matches!(name, "text" | "binary"))
                 && !token.starts_with("filter=")
                 && !token.starts_with("working-tree-encoding=")
         })
-}
-
-fn built_in_merge(name: &str) -> bool {
-    matches!(name, "text" | "binary")
 }
 
 fn is_attributes_file(name: &str) -> bool {

@@ -12796,3 +12796,18 @@ The native installer runs the Node and npm that the operator's `PATH` names, as 
 - Outdated graph relations that Python left behind may stay at the cut (Q47, Josh, Dec 31, 2026: "Yes."). Normal rebuilds remove only some of them.
 - Follow-up step after the cut: clear the whole graph and rebuild it completely, after a fresh backup and on Josh's word.
 - Source only. It takes effect with the Memory cut.
+
+### #27741 Local clone and worktree merge attributes (dormant)
+
+The first slice follows Git for unconfigured merge and filter names, built-in union and UTF-16 files. The effective configuration check refuses an applicable configured driver or filter. The next slice must support configured drivers, filters and LFS and bind the checked configuration to execution before switching the native routes. Changing a tracked symlink also remains an open activation condition.
+
+Before switching the routes, verify these additional Python behaviors against the native implementation.
+
+- Fetch origin and pull the target before merging. A later conflict preserves commits pulled from origin. Fetch, checkout and pull failures report their respective steps.
+- When the target has staged changes, record and preserve the source clone's merge into its own branch before attempting the target fast-forward. A later failure leaves that source merge available.
+- Restore the original target branch or detached commit. Report checkout-blocking dirt and refuse a staged index on another branch at inspection.
+- Stash tracked `.gobby/` changes with the index retained. Restore with the index after returning to the original branch. A failed restore returns an exact stash ID from the live checkout's stash list.
+- Return the clone row to active after a failure, including an unreadable target SHA after Git reports success. Apply the transition under the original write lease.
+- Reuse a durable reply only for the same source and target operation. New commits on the clone must be eligible for another merge.
+- Count untracked files in the dirty-path overlap reply and preserve Git's overwrite behavior for ignored files.
+- Preserve the effective Git author and committer, the merge message, and the successful `landing=merge` result when already up to date.

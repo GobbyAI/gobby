@@ -229,11 +229,11 @@ async fn open_repositories(
     root: &Path,
     target_path: &Path,
 ) -> Result<(GuardedCheckout, Option<GuardedCheckout>), GitVerificationError> {
-    let project = GuardedCheckout::open(root, MERGE_TIMEOUT).await?;
+    let project = GuardedCheckout::open_landing(root, MERGE_TIMEOUT).await?;
     if target_path == root {
         return Ok((project, None));
     }
-    let target = GuardedCheckout::open(target_path, MERGE_TIMEOUT).await?;
+    let target = GuardedCheckout::open_landing(target_path, MERGE_TIMEOUT).await?;
     if !project.owns_repository_of(&target) {
         return Err(GitVerificationError::RefusedCheckout);
     }
@@ -393,7 +393,7 @@ async fn perform(
         let index = target.index_entries().await?;
         if !target.is_ancestor(&target_head, &source_head).await? {
             let source_path = PathBuf::from(&names.worktree);
-            let source = GuardedCheckout::open(&source_path, MERGE_TIMEOUT).await?;
+            let source = GuardedCheckout::open_landing(&source_path, MERGE_TIMEOUT).await?;
             if !repositories.project.owns_repository_of(&source)
                 || source.branch().await? != names.source
                 || source.oid("HEAD").await? != source_head
