@@ -511,6 +511,27 @@ mod tests {
     }
 
     #[test]
+    fn codex_update_reports_repeated_outside_edits_without_overwriting_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "# original\n")?;
+        let mut edits = 0;
+
+        let error = super::update_text(&path, |text| {
+            edits += 1;
+            anyhow::ensure!(edits <= 3, "test reached an unexpected fourth attempt");
+            fs::write(&path, format!("# outside edit {edits}\n"))?;
+            Ok(format!("{text}trusted = true\n"))
+        })
+        .expect_err("repeated outside edits must leave the latest user data intact");
+
+        assert_eq!(edits, 3);
+        assert!(format!("{error:#}").contains("config.toml"));
+        assert_eq!(fs::read_to_string(&path)?, "# outside edit 3\n");
+        Ok(())
+    }
+
+    #[test]
     fn rewritten_config_keeps_its_private_mode() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let existing = dir.path().join("claude.json");

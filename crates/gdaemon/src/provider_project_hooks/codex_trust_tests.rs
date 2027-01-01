@@ -18,7 +18,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
-        let temp = tempfile::tempdir()?;
+        Self::in_temp(tempfile::tempdir()?)
+    }
+
+    fn in_temp(temp: TempDir) -> Result<Self> {
         let home = temp.path().join("home");
         let project = home.join(".gobby/worktrees/installed");
         let bin = temp.path().join("bin");
@@ -163,6 +166,39 @@ fn existing_config_preserves_user_state_mode_and_backup_on_repeat() -> Result<()
 }
 
 #[test]
+fn first_run_model_exposure_seeds_missing_and_low_counts() -> Result<()> {
+    let model = gobby_assets::BUNDLED
+        .under("workflows/agents")
+        .filter(|(key, _)| key.ends_with(".yaml"))
+        .find_map(|(_, bytes)| {
+            let definition = serde_yaml::from_slice::<Value>(bytes).ok()?;
+            let model = definition["model"].as_str()?;
+            let provider = definition["provider"].as_str();
+            (provider == Some("codex") || (provider.is_none() && model.starts_with("gpt-")))
+                .then(|| model.to_owned())
+        })
+        .context("a bundled Codex launch model for this fixture")?;
+
+    for (before, expected) in [(None, 4), (Some(1), 4), (Some(7), 7)] {
+        let fixture = Fixture::new()?;
+        if let Some(before) = before {
+            fixture.write_config(&format!(
+                "[tui.model_availability_nux]\n{model:?} = {before}\n"
+            ))?;
+        }
+
+        fixture.install()?;
+
+        let config: DocumentMut = fs::read_to_string(fixture.config())?.parse()?;
+        assert_eq!(
+            config["tui"]["model_availability_nux"][model.as_str()].as_integer(),
+            Some(expected)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_config_surfaces_failure_without_replacing_user_bytes() -> Result<()> {
     let fixture = Fixture::new()?;
     let malformed = "[incomplete";
@@ -282,12 +318,20 @@ fn later_install_prunes_dead_managed_state_and_preserves_other_entries() -> Resu
     let mut fixture = Fixture::new()?;
     fixture.install()?;
     let prior_hook_key = session_end_key(&fixture.hooks(), 0)?;
+    let prior_sibling_key = session_end_key(&fixture.hooks(), 9)?;
+    let malformed_key = format!(
+        "{}:session_end:bad:0",
+        fixture.hooks().canonicalize()?.display()
+    );
     let prior_project = fixture.project.canonicalize()?;
     let prior_project = prior_project.to_str().context("prior project path")?;
     let mut config = fs::read_to_string(fixture.config())?;
-    let foreign_hook_key = prior_hook_key.replacen(":0:0", ":9:0", 1);
+    let foreign_hooks = fixture.home.join("other/.codex/hooks.json");
+    fs::create_dir_all(foreign_hooks.parent().context("live hooks parent")?)?;
+    fs::write(&foreign_hooks, b"{\"hooks\":{}}\n")?;
+    let foreign_hook_key = session_end_key(&foreign_hooks, 9)?;
     config.push_str(&format!(
-        "\n[projects.'/keep']\ntrust_level = 'trusted'\n\n[hooks.state.{foreign_hook_key:?}]\ntrusted_hash = 'foreign'\n"
+        "\n[projects.'/keep']\ntrust_level = 'trusted'\n\n[hooks.state.{foreign_hook_key:?}]\ntrusted_hash = 'foreign'\n\n[hooks.state.{prior_sibling_key:?}]\ntrusted_hash = 'dead-file-sibling'\n\n[hooks.state.{malformed_key:?}]\ntrusted_hash = 'malformed-key'\n"
     ));
     fixture.write_config(&config)?;
     fs::remove_dir_all(&fixture.project)?;
@@ -301,6 +345,8 @@ fn later_install_prunes_dead_managed_state_and_preserves_other_entries() -> Resu
         .as_table_like()
         .context("hook state")?;
     assert!(!state.contains_key(&prior_hook_key));
+    assert!(!state.contains_key(&prior_sibling_key));
+    assert!(state.contains_key(&malformed_key));
     assert_eq!(
         state.get(&foreign_hook_key).context("foreign hook trust")?["trusted_hash"].as_str(),
         Some("foreign")
@@ -315,7 +361,9 @@ fn later_install_prunes_dead_managed_state_and_preserves_other_entries() -> Resu
 
 #[test]
 fn missing_generated_root_preserves_prior_trust() -> Result<()> {
-    let mut fixture = Fixture::new()?;
+    let executable = std::env::current_exe()?;
+    let target = executable.parent().context("test binary directory")?;
+    let mut fixture = Fixture::in_temp(tempfile::tempdir_in(target)?)?;
     let next = fixture.project.clone();
     let clones = fixture.home.join(".gobby/clones");
     fixture.project = clones.join("missing-mount");
