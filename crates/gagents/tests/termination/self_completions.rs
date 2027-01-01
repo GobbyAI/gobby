@@ -100,7 +100,7 @@ impl<N: NodeCancel + 'static> Daemon<'_, N> {
         grace: Duration,
     ) -> SelfEnd {
         SelfEnd {
-            pool: fixture.armed_pool(CALL),
+            pool: Arc::new(fixture.armed_pool(CALL)),
             terminal: terminal.clone(),
             delivery: tail.clone(),
             claims: tail.clone(),
@@ -467,15 +467,22 @@ fn a_nodes_report_during_an_own_remote_stop_leaves_the_success() {
     fixture.teardown();
 }
 
-/// The run is as `before`, except that it now asks to be completed.
+/// The run is as `before`, except that it now asks to be completed, for the attempt `terminal`
+/// was on.
 #[track_caller]
-fn assert_only_asked(fixture: &Fixture, before: &Value) {
+fn assert_only_asked(fixture: &Fixture, [before, terminal]: &[Value; 2]) {
     let mut run = stored_run(fixture, RUN);
     assert_eq!(run["pending_terminal_action"], "complete");
     assert!(run["termination_requested_at"].is_string(), "{run}");
+    let metadata = &run["resume_metadata_json"];
+    let named = &metadata["terminal_intent_attempt"];
+    assert_eq!(metadata, &json!({"terminal_intent_attempt": named}));
+    assert_eq!(named["terminal_id"], terminal["id"]);
+    assert_eq!(named["attempt_generation"], terminal["attempt_generation"]);
     for column in [
         "pending_terminal_action",
         "termination_requested_at",
+        "resume_metadata_json",
         "updated_at",
     ] {
         run[column] = before[column].clone();
@@ -513,7 +520,7 @@ fn an_own_run_its_node_does_not_stop_stays_active_and_can_ask_again() {
             })
         );
         assert_eq!(node.sent(), sent);
-        assert_only_asked(&fixture, &before[0]);
+        assert_only_asked(&fixture, &before);
         assert_eq!(terminal_row(&fixture), before[1]);
         assert_eq!(steps, []);
         let node = Arc::new(FakeNode::new(&fixture, NodeAnswer::Stopped));
@@ -531,7 +538,7 @@ fn an_own_run_its_node_does_not_stop_stays_active_and_can_ask_again() {
 #[test]
 fn a_replaced_remote_terminal_gets_no_second_signal() {
     let (fixture, run) = own_run("running", true);
-    let before = stored_run(&fixture, RUN);
+    let before = [stored_run(&fixture, RUN), terminal_row(&fixture)];
     let respawn = "UPDATE terminals SET attempt_generation = attempt_generation + 1";
     let node = FakeNode::new(&fixture, NodeAnswer::StillRunning)
         .then(NodeAnswer::Stopped)

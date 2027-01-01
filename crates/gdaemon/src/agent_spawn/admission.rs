@@ -17,7 +17,7 @@ use crate::node_commands::Sandbox;
 
 use super::SpawnHost;
 use super::preflight::Selection;
-use super::request::{SpawnArgs, refusal, routed_refusal};
+use super::request::{SpawnArgs, refusal, refusal_on, routed_refusal};
 
 pub(super) struct Attempt {
     pub identity: LaunchIdentity,
@@ -165,13 +165,16 @@ pub(super) async fn prepare(
     let counts = active_spawn_counts(tx, project, parent).await?;
     let cap = slot_cap(tx).await?;
     if counts.total >= i64::from(cap) {
-        return Ok(Err(routed_refusal(
+        let mut answer = refusal_on(
+            selection.machine != local,
             "project_cap_reached",
             format!(
                 "max_active_agents cap reached ({}/{}); {} of these were spawned by this session",
                 counts.total, cap, counts.spawned_by_parent
             ),
-        )));
+        );
+        answer["cap_reached"] = json!(true);
+        return Ok(Err(answer));
     }
     if selection.machine != local {
         let terminal_count: i64 = tx
@@ -189,6 +192,12 @@ pub(super) async fn prepare(
             )));
         }
     }
+    let task_refusal = |task_id: Value, error: String| {
+        let mut answer = refusal_on(selection.machine != local, "task_refused", error);
+        answer["skipped"] = json!(true);
+        answer["task_id"] = task_id;
+        answer
+    };
     let task = match args.task_id.as_deref() {
         Some(reference) => match locked_task {
             Some(task) => {
@@ -196,11 +205,17 @@ pub(super) async fn prepare(
                     let display = task
                         .seq
                         .map_or_else(|| reference.to_owned(), |seq| format!("#{seq}"));
-                    return Ok(Err(refusal(format!(
-                        "Task {display} is not actionable; refusing to spawn agent"
-                    ))));
+                    return Ok(Err(task_refusal(
+                        json!(task.id),
+                        format!("Task {display} is not actionable; refusing to spawn agent"),
+                    )));
                 }
-                if args.claim && task.claimant.is_some_and(|claimant| claimant != actor) {
+                // A resumed seat may still hold its own task.
+                if args.claim
+                    && task
+                        .claimant
+                        .is_some_and(|claimant| claimant != actor && claimant != reservation.child)
+                {
                     return Ok(Err(refusal("Task is claimed by another session")));
                 }
                 if args.claim
@@ -217,7 +232,12 @@ pub(super) async fn prepare(
                 }
                 Some(task)
             }
-            None => return Ok(Err(refusal("Task was not found in the launch project"))),
+            None => {
+                return Ok(Err(task_refusal(
+                    json!(reference),
+                    "Task was not found in the launch project".into(),
+                )));
+            }
         },
         None => None,
     };
@@ -322,6 +342,8 @@ pub(super) async fn prepare(
         prewarm_pre_commit_store: false,
         placement: args.placement.as_ref().and_then(Value::as_object),
     });
+    // The next resume of this seat keeps the choice.
+    metadata["claim"] = json!(args.claim);
     metadata["caller_session_id"] = json!(actor);
     metadata["spawn_host_generation"] = json!(generation);
     metadata["execution_mode"] = json!(mode);

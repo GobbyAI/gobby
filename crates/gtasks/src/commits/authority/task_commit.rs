@@ -10,6 +10,7 @@
 //! read the integration branch, as `link_commit` and `unlink_commit_audited` do.
 //! Persistence belongs to the service, which rechecks the claim under the task row lock.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
@@ -18,8 +19,9 @@ use gobby_core::postgres_pool::Transaction;
 use tokio_postgres::Client;
 
 use super::{
-    COMMIT_PATHS, ClaimActor, ClaimManager, GIT_TIMEOUT, REPO_PATH, SESSION_REQUIRED, Verified,
-    caller_claim, claim_holder, held_paths_available, named_task, refused, session_provenance,
+    AuthorizedAutoLink, AuthorizedTask, COMMIT_PATHS, ClaimActor, ClaimManager, GIT_TIMEOUT,
+    NamedTask, REPO_PATH, SESSION_REQUIRED, Verified, caller_claim, claim_holder,
+    held_paths_available, named_task, project_name, project_scan, refused, session_provenance,
     verified,
 };
 use crate::commits::CommitError;
@@ -28,6 +30,74 @@ use crate::git::CHECKOUT_FREE_PROJECT_IDS;
 
 /// `TaskToolErrorCode.SESSION_REQUIRED` text for an unlink without a session.
 pub(crate) const UNLINK_SESSION: &str = "Unlinking a commit requires session context.";
+
+pub(super) async fn named_auto_link(
+    client: &Client,
+    reference: &str,
+    project: &str,
+    task: NamedTask,
+    claim_actor: ClaimActor,
+) -> Result<AuthorizedAutoLink, CommitError> {
+    let mut accepted_refs: BTreeSet<String> = [reference.to_owned(), task.id.clone()].into();
+    if let Some(seq) = task.seq {
+        accepted_refs.insert(format!("#{seq}"));
+        accepted_refs.insert(seq.to_string());
+    }
+    Ok(AuthorizedAutoLink {
+        // Python resolves `#N` in the task's project, and keeps the tags that carry the
+        // caller's project name.
+        project_id: task.project,
+        project_name: project_name(client, project).await?,
+        task: Some(AuthorizedTask {
+            id: task.id,
+            display_ref: task.display_ref,
+            accepted_refs,
+        }),
+        cwd: task.checkout,
+        claim_actor,
+    })
+}
+
+pub(crate) async fn authorize_operator_auto(
+    client: &Client,
+    project: &str,
+    machine: &str,
+    reference: Option<&str>,
+    checkout: Option<&str>,
+) -> Result<AuthorizedAutoLink, CommitError> {
+    let actor = ClaimActor::Operator;
+    let Some(reference) = reference else {
+        return project_scan(client, project, machine, machine, checkout, actor).await;
+    };
+    let task = named_task(
+        client,
+        reference,
+        project,
+        machine,
+        machine,
+        checkout,
+        "Invalid task_id: ",
+    )
+    .await?;
+    named_auto_link(client, reference, project, task, actor).await
+}
+
+pub(crate) async fn authorize_operator_commit(
+    client: &Client,
+    project: &str,
+    machine: &str,
+    reference: &str,
+    checkout: Option<&str>,
+) -> Result<AuthorizedTaskCommit, CommitError> {
+    let task = named_task(client, reference, project, machine, machine, checkout, "").await?;
+    Ok(AuthorizedTaskCommit {
+        task_id: task.id,
+        display_ref: task.display_ref,
+        checkout: task.checkout,
+        claim_actor: ClaimActor::Operator,
+        session: None,
+    })
+}
 
 /// The task commit tool being admitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

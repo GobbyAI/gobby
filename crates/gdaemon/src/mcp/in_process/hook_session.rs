@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use super::hook_compat::{self, HOOK_NO_CALLER, HookProxyCall};
 use super::{
-    BoundDispatch, Lease, Outbound, VerifiedScopeCaller, admits, dispatch, invoke_native,
-    requires_memory_write_scope, retain_declared,
+    BoundDispatch, Lease, Outbound, VerifiedScopeCaller, admits, dispatch, external_call,
+    invoke_native, requires_memory_write_scope, retain_declared,
 };
 use crate::mcp::authority::{AuthorizedScope, EffectAuthority};
 use crate::mcp::dispatch::{CanonicalCall, InstalledScope, PolicyError};
@@ -32,6 +32,8 @@ use crate::mcp::{argument_check, resolve};
 /// A memory write the table serves Native is classified here by `installed`, as the bound
 /// session, on its final arguments and by `deadline`, and its handler gets that classification.
 /// An inline hook pass may also carry the verified owner for the authenticated compatibility leg.
+/// A server the gateway's own external backend serves is called there, once the row's owner is
+/// found live, and never through that leg.
 pub(crate) async fn call_for_hook_session(
     db: &Pool,
     slot: &NativeToolsSlot,
@@ -49,7 +51,9 @@ pub(crate) async fn call_for_hook_session(
     let routed = resolve::routed(tools.table(), server, tool);
     let registered = tools.registry().tool(&routed, tool);
     retain_declared(&tools, (&routed, tool), &mut args);
-    if let Some(proxy) = proxy
+    let external = tools.external_for(&routed);
+    if external.is_none()
+        && let Some(proxy) = proxy.filter(|proxy| proxy.credential_ttl.is_some())
         && matches!(
             tools.table().resolved_dispatch(&routed, tool),
             Dispatch::Proxy
@@ -89,6 +93,25 @@ pub(crate) async fn call_for_hook_session(
         Some(project_id.clone()),
         Some(project_id.clone()),
     );
+    if let Some(external) = external {
+        let owned = session.agent_matches
+            && hook_compat::live_owner(db, session, proxy.and_then(|proxy| proxy.agent))
+                .await
+                .is_some();
+        if !owned {
+            return Err(InProcessDispatchError::Refused {
+                status: 403,
+                code: HOOK_NO_CALLER,
+            });
+        }
+        // The daemon holds no schema that strips the hook's own facts, so only what the rule
+        // wrote is sent.
+        if let Some(rule_arguments) = proxy.and_then(|proxy| proxy.rule_arguments) {
+            args = rule_arguments.clone();
+        }
+        let timeout = proxy.and_then(|proxy| proxy.timeout);
+        return external_call::call(external, scope, (&routed, tool), args, timeout).await;
+    }
     let caller = scope.authority().tool_caller();
     let mut bound = BoundDispatch::mint(&scope, caller, Outbound::NativeOnly);
     let native_write = requires_memory_write_scope(&routed, tool)

@@ -201,13 +201,6 @@ fn no_worker_operator_memory_requires_verified_write_authority() -> Result<()> {
     let before = fixture.memories()?;
     let (anonymous, _) = fixture.call(MEMORY, "create_memory", "", &arguments)?;
     assert_eq!(anonymous, 401);
-    let (browser_status, browser_reply) =
-        fixture.call(MEMORY, "create_memory", &browser, &arguments)?;
-    assert_eq!(browser_status, 200);
-    assert_eq!(
-        browser_reply["success"], false,
-        "temporary slice 1 refusal until native writes support the ordinary Python login cookie"
-    );
     let (agent_status, agent_reply) = fixture.call(MEMORY, "create_memory", &agent, &arguments)?;
     assert_eq!(agent_status, 200, "{agent_reply}");
     assert_eq!(
@@ -215,6 +208,18 @@ fn no_worker_operator_memory_requires_verified_write_authority() -> Result<()> {
         "temporary workerless refusal until Python-permitted agent writes have native parity"
     );
     assert_eq!(fixture.memories()?, before);
+    // As in Python, an ordinary login cookie may write; without a selector the row is personal.
+    let (status, reply) = fixture.call(MEMORY, "create_memory", &browser, &arguments)?;
+    assert_eq!((status, &reply["success"]), (200, &json!(true)), "{reply}");
+    let created = reply["result"]["memory"]["id"]
+        .as_str()
+        .context("created memory id")?;
+    let row = fixture.row(Uuid::parse_str(created)?)?;
+    assert_eq!(row["content"], arguments["content"]);
+    assert_eq!(row["project_id"], json!(PERSONAL_PROJECT_ID));
+    assert_eq!(row["is_global"], false);
+    assert!(row["source_session_id"].is_null());
+    assert_eq!(fixture.memories()?.len(), before.len() + 1);
     Ok(())
 }
 
@@ -282,6 +287,32 @@ fn no_worker_operator_memory_review_learning_requires_a_project() -> Result<()> 
     }
     let after = fixture.memories()?;
     assert_eq!((failures, after), (Vec::new(), before));
+
+    let cookie = Uuid::new_v4().to_string();
+    fixture.db.execute(
+        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at)
+         VALUES ($1, $2, $3, now() + interval '1 hour')",
+        &[&Uuid::new_v4(), &id(USER), &token_hash(&cookie)],
+    )?;
+    let browser = format!("Cookie: gobby_session={cookie}\r\n");
+    let before = fixture.memories()?;
+    let mut failures = Vec::new();
+    for tool in [
+        "recall_review_context",
+        "retire_review_lesson",
+        "record_review_lesson",
+    ] {
+        let arguments = recorded_arguments(tool)?;
+        let (status, reply) = fixture.call(REVIEW, tool, &browser, &arguments)?;
+        if status != 200 || reply != refusal {
+            failures.push(format!("browser {tool}: HTTP {status} {reply}"));
+        }
+    }
+    assert_eq!(
+        (failures, fixture.memories()?),
+        (Vec::new(), before),
+        "unbound browser calls must be refused without changing any memory rows, including Personal"
+    );
     Ok(())
 }
 
@@ -322,6 +353,21 @@ fn no_worker_operator_memory_surface_resolves_the_explicit_session() -> Result<(
         reply["result"]["memories"][0]["id"],
         json!(memory),
         "{reply}"
+    );
+
+    let cookie = Uuid::new_v4().to_string();
+    fixture.db.execute(
+        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at)
+         VALUES ($1, $2, $3, now() + interval '1 hour')",
+        &[&Uuid::new_v4(), &id(USER), &token_hash(&cookie)],
+    )?;
+    let browser = format!("Cookie: gobby_session={cookie}\r\n");
+    let (browser_status, browser_reply) =
+        fixture.call(MEMORY, "surface_memories", &browser, &arguments)?;
+    assert_eq!(
+        (browser_status, &browser_reply["result"]),
+        (status, &reply["result"]),
+        "{browser_reply}"
     );
     Ok(())
 }

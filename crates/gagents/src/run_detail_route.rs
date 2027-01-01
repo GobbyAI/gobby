@@ -192,6 +192,7 @@ pub fn with_sandbox(run: &Value, home: &Path) -> Value {
         run["resume_metadata_json"].get("sandbox"),
         home,
         &mut budget,
+        false,
     )
 }
 
