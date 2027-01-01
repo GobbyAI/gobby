@@ -292,10 +292,9 @@ impl AttachmentDelivery {
             .await
             .map_err(|unsent| match unsent {
                 Unsent::NotRecorded => DeliveryError::NotRecorded,
-                Unsent::Invalid(_)
-                | Unsent::Inactive
-                | Unsent::Unavailable
-                | Unsent::Stopping => DeliveryError::Refused,
+                Unsent::Invalid(_) | Unsent::Inactive | Unsent::Unavailable | Unsent::Stopping => {
+                    DeliveryError::Refused
+                }
                 Unsent::Unknown => DeliveryError::ProviderRefused,
             })?;
         if message.status == "sent" {
