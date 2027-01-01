@@ -287,6 +287,10 @@ impl Hub {
     }
 
     fn toast_blocks_so_far(&mut self) -> i64 {
+        // This connection's own reads, the seed's included, are reported before the count.
+        self.client
+            .execute("SELECT pg_stat_force_next_flush()", &[])
+            .expect("report this connection's counters");
         self.client
             .query_one(
                 "SELECT toast_blks_read + toast_blks_hit FROM pg_statio_user_tables \
