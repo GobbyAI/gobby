@@ -219,7 +219,7 @@ async fn settle(
     if attempt.is_some_and(|attempt| attempt != read) {
         return Ok(EndedRunOutcome::AttemptChanged);
     }
-    if row.get(1) || crate::remote_stop::run_workspace_held_in(tx, request.run_id).await? {
+    if row.get(1) || crate::remote_stop::run_settlement_held_in(tx, request.run_id).await? {
         return Ok(EndedRunOutcome::OwnedByTerminator);
     }
     let (status, error) = match request.action {
