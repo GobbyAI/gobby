@@ -1,6 +1,7 @@
 use super::mock_daemon::MockDaemon;
 use super::sessions_verbs::cli_golden::CliGolden;
 use gobby_client::command::operator_dispatch::{self, OperatorContext};
+use gobby_core::pid_file::{claim_pid_file, PidFileClaim, Role};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -10,7 +11,8 @@ const NODE: &str = "21000000-0000-4000-8000-000000000002";
 const SEEN: &str = "2026-01-01T00:00:00+00:00";
 
 fn context(home: &Path, url: &str) -> OperatorContext {
-    std::fs::write(home.join("bootstrap.yaml"), "api_key: fixture-token\n")
+    let bootstrap = json!({"api_key": "fixture-token", "files_home": home});
+    std::fs::write(home.join("bootstrap.yaml"), bootstrap.to_string())
         .expect("write fake bootstrap");
     OperatorContext {
         cwd: home.to_path_buf(),
@@ -21,6 +23,12 @@ fn context(home: &Path, url: &str) -> OperatorContext {
         session: None,
         daemon_url: Some(url.to_owned()),
     }
+}
+
+fn claim_fake_daemon(home: &Path) -> PidFileClaim {
+    claim_pid_file(&home.join("gobby.pid"), Role::Daemon)
+        .expect("claim fixture daemon PID file")
+        .expect("fixture daemon PID file available")
 }
 
 fn golden(name: &str) -> CliGolden {
@@ -52,6 +60,7 @@ async fn help_and_usage_match_frozen_nodes_cases_without_contacting_daemon() {
 async fn nodes_list_matches_the_frozen_json_and_forwards_the_selector() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_fake_daemon(home.path());
     let context = context(home.path(), daemon.url());
     daemon.enqueue(
         "POST",
@@ -77,6 +86,7 @@ async fn nodes_list_matches_the_frozen_json_and_forwards_the_selector() {
 async fn nodes_list_preserves_text_and_empty_roster() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_fake_daemon(home.path());
     let context = context(home.path(), daemon.url());
     let mut remote = node_row();
     remote["id"] = json!("21000000-0000-4000-8000-000000000003");
@@ -119,6 +129,7 @@ async fn nodes_list_preserves_text_and_empty_roster() {
 async fn nodes_list_preserves_tool_refusal_even_in_json_mode() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_fake_daemon(home.path());
     let context = context(home.path(), daemon.url());
     daemon.enqueue(
         "POST",
