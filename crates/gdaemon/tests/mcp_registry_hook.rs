@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::request::Parts;
-use gobby_core::family::{ConfigEpoch, Extensions};
+use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
 use gobby_core::mcp::{
     ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry, ToolServer,
 };
@@ -356,6 +356,18 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-agents".to_owned(),
         AGENT_TOOLS.iter().copied().map(str::to_owned).collect(),
     ));
+    let checkouts = ToolRegistry::new(gobby_agents::checkout_tools::families(
+        FamilyContext::unconfigured(),
+    ))
+    .expect("checkout tools");
+    for (server, count) in [("gobby-worktrees", 18), ("gobby-clones", 13)] {
+        let tools: Vec<_> = checkouts
+            .tools(server)
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        assert_eq!(tools.len(), count, "{server}");
+        expected.push((server.to_owned(), tools));
+    }
     expected.push((
         "gobby-communications".to_owned(),
         [

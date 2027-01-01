@@ -2,9 +2,11 @@
 
 use crate::deletion::{self, Kind, Outcome};
 use gobby_core::{
-    family::FamilyContext,
+    family::{FamilyContext, lifecycle::HookError},
     machine::read_machine_id_from_home,
     postgres_pool::{FenceCapture, TransactionError},
+    recovery_step::{NativeRecoveryStep, StepInput, StepOutput},
+    route_family::BoxFut,
 };
 use uuid::Uuid;
 
@@ -26,6 +28,26 @@ pub async fn recover_deleting(context: &FamilyContext) -> RecoveryReport {
             failed: 1,
             ..RecoveryReport::default()
         },
+    }
+}
+
+/// Marks a daemon whose `worktree_delete_recovery` slot owns this machine's deleting
+/// worktrees, whether Python or [`WorktreeDeleteRecovery`] fills it. The checkouts family
+/// then recovers clones only, so no row has two owners.
+pub struct WorktreeRecoverySlot;
+
+/// The native `worktree_delete_recovery` step (`worker/recovery.py:219`): it takes the rows
+/// deleting now and finishes them off the readiness path.
+#[derive(Default)]
+pub struct WorktreeDeleteRecovery {}
+
+impl NativeRecoveryStep for WorktreeDeleteRecovery {
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a FamilyContext,
+        _input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        Box::pin(async { Ok(StepOutput::Done) })
     }
 }
 

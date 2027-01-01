@@ -1,8 +1,11 @@
 use gobby_agents::CheckoutsFamily;
+use gobby_agents::recovery::{WorktreeDeleteRecovery, WorktreeRecoverySlot};
 use gobby_core::checkout_admission::{
     Kind as CheckoutKind,
     removal::{Receipt, ReceiptIntent, Reservation, Witness},
 };
+use gobby_core::family::lifecycle::SpawnKind;
+use gobby_core::recovery_step::{NativeRecoveryStep, StepInput, StepOutput};
 use gobby_core::route_family::RouteFamily;
 use postgres::fallible_iterator::FallibleIterator;
 
@@ -153,6 +156,113 @@ async fn startup_recovers_only_captured_checkout_versions() -> Result<()> {
             ("replaced-clone", true, true),
         ]
     );
+    Ok(())
+}
+
+/// The fixture's context in a daemon whose recovery slot owns the worktree rows.
+fn slot_context(fixture: &Fixture) -> FamilyContext {
+    let mut extensions = Extensions::new();
+    let effects: Arc<dyn MachineEffects> = Arc::new(AgentEffects::new(
+        fixture.home.clone(),
+        None,
+        Arc::clone(&fixture.pool),
+    ));
+    extensions.insert(effects);
+    extensions.insert(WorktreeRecoverySlot);
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(&fixture.pool)),
+        config,
+        home: fixture.home.clone(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    })
+}
+
+/// Waits until `id` has left `kind`'s table.
+async fn gone(fixture: &Fixture, kind: Kind, id: Uuid) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while fixture.rows(kind).await?.contains(&id) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    })
+    .await
+    .with_context(|| format!("{} row {id} was not recovered", kind.directory()))?
+}
+
+/// With the slot owning worktree rows, the family's startup pass finishes the clone and leaves
+/// the younger worktree, which it would take first; the slot's step then finishes that
+/// worktree and no row that started deleting after it ran.
+#[tokio::test]
+async fn the_recovery_slot_finishes_the_worktrees_the_family_leaves() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let mut checkouts = Vec::new();
+    for (kind, branch) in [
+        (Kind::Clone, "family-clone"),
+        (Kind::Worktree, "slot-tree"),
+        (Kind::Worktree, "late-tree"),
+        (Kind::Clone, "late-clone"),
+    ] {
+        let path = fixture.checkout(kind, branch)?;
+        let id = fixture.register_expired(kind, branch, &path).await?;
+        checkouts.push((kind, branch, path, id));
+    }
+    for (kind, branch, path, id) in &checkouts[..2] {
+        reserve(&fixture, *kind, *id, path, branch).await?;
+    }
+    let context = slot_context(&fixture);
+    let family = CheckoutsFamily::new();
+    <CheckoutsFamily as RouteFamily<()>>::start(&family, &context)
+        .await
+        .map_err(|error| anyhow::anyhow!("checkout family start: {error:?}"))?;
+    gone(&fixture, Kind::Clone, checkouts[0].3).await?;
+    assert!(
+        fixture
+            .rows(Kind::Worktree)
+            .await?
+            .contains(&checkouts[1].3)
+            && checkouts[1].2.exists(),
+        "the family leaves the worktree to the slot"
+    );
+
+    let step = WorktreeDeleteRecovery::default();
+    let output = step
+        .run(
+            &context,
+            StepInput {
+                spawn: SpawnKind::FirstStart,
+                restart_horizon_ms: 0,
+                drain: None,
+                outcome: None,
+                barrier: None,
+                barrier_complete: None,
+            },
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("recovery step: {error:?}"))?;
+    assert_eq!(output, StepOutput::Done);
+    for (kind, branch, path, id) in &checkouts[2..] {
+        reserve(&fixture, *kind, *id, path, branch).await?;
+    }
+    gone(&fixture, Kind::Worktree, checkouts[1].3).await?;
+    assert!(!checkouts[1].2.exists());
+    assert_eq!(
+        fixture.rows(Kind::Worktree).await?,
+        BTreeSet::from([checkouts[2].3])
+    );
+    assert_eq!(
+        fixture.rows(Kind::Clone).await?,
+        BTreeSet::from([checkouts[3].3])
+    );
+    assert!(checkouts[2].2.exists() && checkouts[3].2.exists());
     Ok(())
 }
 

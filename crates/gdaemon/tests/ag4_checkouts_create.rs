@@ -17,6 +17,7 @@
 //! - `guards`: confined browsers, and which explicit `project_path` a create accepts.
 //! - `marker`, `cargo`, `pin`: the production `CreateEffects` in place of the recording one,
 //!   with a stand-in `gcode`.
+//! - `mount`: both checkout servers in the production gateway registry.
 
 #[path = "ag4_checkouts_create/world.rs"]
 mod world;
@@ -50,6 +51,10 @@ mod guards;
 #[cfg(unix)]
 #[path = "ag4_checkouts_create/native.rs"]
 mod native;
+
+#[cfg(unix)]
+#[path = "ag4_checkouts_create/mount.rs"]
+mod mount;
 
 #[cfg(unix)]
 #[path = "ag4_checkouts_create/marker.rs"]
