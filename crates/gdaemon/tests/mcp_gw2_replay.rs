@@ -137,8 +137,13 @@ for path in paths:
             url, int(ws_port), home, Path(project), int(pid),
             git_histories=startup.get("git_histories", {}),
         )
+        template = case
+        if expectation == "default-root":
+            # Keep the recorded seed and call. The empty window has no message IDs to normalize.
+            empty_window = {"messages": [], "total_count": 0, "returned_count": 0}
+            template = dict(case, normalizers={}, response={"success": True, "result": empty_window})
         actual, tags = observe_template(
-            run, daemon, case, operator=operator, scratch=Path(scratch),
+            run, daemon, template, operator=operator, scratch=Path(scratch),
             after_pass_observation=policy["after_pass_observation"],
             response_secret_fields=policy["RESPONSE_SECRET_FIELDS"],
         )
@@ -150,8 +155,9 @@ for path in paths:
         response = actual["response"]
         if expectation == "default-root":
             window = response.get("result", {})
-            empty = response.get("success") is True and window.get("messages") == []
-            empty = empty and window.get("total_count") == 0 and window.get("returned_count") == 0
+            empty = response.get("success") is True and all(
+                window.get(key) == value for key, value in empty_window.items()
+            )
             result = {"name": name, "outcome": "Passed" if empty else "unexpected default-root response"}
             if not empty:
                 result["actual"] = response
