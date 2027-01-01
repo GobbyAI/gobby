@@ -956,6 +956,82 @@ mod delivery_worker {
         })
     }
 
+    /// Python's `rearm_lapsed`: a deadline that ran out while no worker ran is no timeout the
+    /// waiter could have seen. Only waits of the worker's own machine get a new one.
+    #[test]
+    fn a_start_gives_local_waits_that_lapsed_without_a_worker_a_new_deadline() -> Result<()> {
+        with_db(async |pool| {
+            let waits = CoordinationWaits(pool);
+            let local = waits
+                .register(request(WaitCondition::Key("lapsed-local")))
+                .await?;
+            let foreign = waits
+                .register(WaitRequest {
+                    waiter: OWNER,
+                    owner: WAITER,
+                    ..request(WaitCondition::Key("lapsed-foreign"))
+                })
+                .await?;
+            let client = pool.get().await?;
+            client
+                .execute(
+                    "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+                    &[&FOREIGN, &USER],
+                )
+                .await?;
+            client
+                .execute(
+                    "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+                    &[&FOREIGN, &OWNER],
+                )
+                .await?;
+            client
+                .execute(
+                    "UPDATE coordination_waits
+                     SET expires_at = clock_timestamp() - interval '5 minutes'",
+                    &[],
+                )
+                .await?;
+            let (attempts, mut effects) = mpsc::channel::<CoordinationDelivery>(8);
+            exercise_worker(
+                pool,
+                move |delivery| ready(attempts.try_send(delivery).is_ok()),
+                async {
+                    let barrier = completed(&waits, "after-start").await?;
+                    let first = receive(&mut effects, "the later wait was not delivered").await?;
+                    assert_eq!(first.wait.id, barrier, "a lapsed wait timed out at the start");
+                    for (id, rearmed) in [(&local.id, true), (&foreign.id, false)] {
+                        let row = client
+                            .query_one(
+                                "SELECT outcome,
+                                        expires_at BETWEEN clock_timestamp() + interval '800 seconds'
+                                                       AND clock_timestamp() + interval '900 seconds',
+                                        expires_at < clock_timestamp() - interval '4 minutes'
+                                 FROM coordination_waits WHERE id = $1",
+                                &[id],
+                            )
+                            .await?;
+                        assert_eq!(
+                            (
+                                row.get::<_, &str>(0),
+                                row.get::<_, bool>(1),
+                                row.get::<_, bool>(2)
+                            ),
+                            ("waiting", rearmed, !rearmed)
+                        );
+                    }
+                    waits.cancel(&local.id, WAITER).await?;
+                    let released =
+                        receive(&mut effects, "the re-armed wait was not delivered").await?;
+                    assert_eq!(released.wait.id, local.id);
+                    assert_eq!(released.wait.outcome, WaitOutcome::Cancelled);
+                    Ok(())
+                },
+            )
+            .await
+        })
+    }
+
     #[test]
     fn reconnect_recovers_completion_committed_without_a_listener() -> Result<()> {
         with_run_database(async |pool, url| {

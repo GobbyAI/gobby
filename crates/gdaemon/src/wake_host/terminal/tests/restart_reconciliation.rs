@@ -730,7 +730,7 @@ async fn one_run_s_database_error_does_not_hold_back_the_later_runs() -> Result<
     assert!(
         matches!(
             failed,
-            Err(RunReadError::Transaction(TransactionError::Database(_)))
+            Err(RunReadError::Transaction(TransactionError::Server(_)))
         ),
         "the pass must report the failed run: {failed:?}"
     );
