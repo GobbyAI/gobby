@@ -1,7 +1,5 @@
 //! Git checkpoint before a run is ended for repeated loop prompts.
 
-#![cfg(unix)]
-
 use std::num::NonZeroU64;
 use std::path::Path;
 
