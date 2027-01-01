@@ -606,7 +606,8 @@ def dump_falkordb(
     save_number = _parse_int(before.get("rdb_saves", ""), what="FalkorDB rdb_saves") + 1
     if not run_id or before.get("rdb_bgsave_in_progress") != "0":
         raise click.ClickException("FalkorDB backup requires an idle persistence process")
-    _redis_cli(container, _REDIS_BGSAVE)
+    if _redis_cli(container, _REDIS_BGSAVE).strip() != "Background saving started":
+        raise click.ClickException("FalkorDB BGSAVE did not start")
     _await_falkordb_bgsave(container, save_number)
 
     graphs = sorted(
