@@ -13,12 +13,13 @@ const TOOLS: [(&str, &str); 3] = [
 ];
 const PLAINTEXT: &str = "fixture-read-tool-config-secret";
 /// The settings of the native contract that Python's registry does not have.
-const NATIVE_SETTINGS: [&str; 5] = [
+const NATIVE_SETTINGS: [&str; 6] = [
     "gobby-daemon.node_release_manifest_max_bytes",
     "mcp_discovery.failure_suggestion_timeout_ms",
     "mcp_discovery.vector_page_size",
     "node.enrollment_max_response_bytes",
     "node.service_command_timeout_seconds",
+    "python_worker.place_wait_ms",
 ];
 
 /// A daemon with the three tools Native, or all left to Python.
