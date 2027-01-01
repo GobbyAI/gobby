@@ -8,13 +8,16 @@ use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
-use gobby_daemon::agent_spawn::{LaunchPlan, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth};
+use gobby_daemon::agent_spawn::{
+    LaunchPlan, NoPromptRoute, PromptRoute, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth,
+};
 use gobby_daemon::hub_launch::HubLaunchReply;
 use gobby_daemon::hub_launch::composition::{
     AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt, LaunchRoute,
 };
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
-use gobby_daemon::node_commands::{PromptTransport, Sandbox, SpawnPayload};
+use gobby_daemon::node_commands::{ExitReason, PromptTransport, Sandbox, SpawnPayload};
+use gobby_daemon::nodes::agents::launch::LaunchFailure;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,12 +31,18 @@ use crate::fixture_database::migrated_database;
 #[cfg(unix)]
 #[path = "mcp_spawn_checkout_admission.rs"]
 mod checkout_admission;
+#[path = "mcp_spawn_codex_prompt.rs"]
+mod codex_prompt;
 #[path = "mcp_spawn_endpoints.rs"]
 mod endpoints;
+#[path = "mcp_spawn_launch_errors.rs"]
+mod launch_errors;
 #[path = "mcp_spawn_lifecycle.rs"]
 mod lifecycle;
 #[path = "mcp_spawn_model_refresh.rs"]
 mod model_refresh;
+#[path = "mcp_spawn_recorded_cases.rs"]
+mod recorded_cases;
 #[path = "mcp_spawn_relaunch.rs"]
 mod relaunch;
 #[path = "mcp_spawn_task_state.rs"]
@@ -60,6 +69,8 @@ pub(crate) struct FakeIo {
     hub: AtomicUsize,
     node: AtomicUsize,
     hub_refuses: bool,
+    /// The error of a refused hub launch, in place of the usual one.
+    refusal_text: Option<String>,
     lost_hub_replies: usize,
     node_offline: bool,
     lose_node_reply: bool,
@@ -120,6 +131,9 @@ pub(crate) struct FakeIo {
     prepared_resume: Mutex<Option<(Option<String>, String)>>,
     /// The next node launch's outcome, in place of a plain acceptance.
     node_outcome: Mutex<Option<LaunchOutcome>>,
+    /// The screen and keyboard of every hub terminal. Without it the write route is retired, so
+    /// no prompt is typed and no run fails for that.
+    pane: Option<codex_prompt::Pane>,
 }
 
 #[cfg(unix)]
@@ -161,7 +175,7 @@ impl SpawnIo for FakeIo {
         &'a self,
         payload: &'a SpawnPayload,
         cwd: &'a str,
-    ) -> BoxFut<'a, Option<LaunchPlan>> {
+    ) -> BoxFut<'a, Result<LaunchPlan, LaunchFailure>> {
         Box::pin(async move {
             self.preflight_modes
                 .lock()
@@ -177,9 +191,12 @@ impl SpawnIo for FakeIo {
                 pause.release.notified().await;
             }
             if self.prepare_refuses {
-                return None;
+                return Err(LaunchFailure::new(
+                    ExitReason::PrepareFailed,
+                    launch_errors::PREPARATION_DETAIL,
+                ));
             }
-            Some(LaunchPlan::new(
+            Ok(LaunchPlan::new(
                 Vec::new(),
                 Default::default(),
                 cwd.to_owned(),
@@ -313,7 +330,12 @@ impl SpawnIo for FakeIo {
                         backend: Some("native".into()),
                         error: self
                             .hub_refuses
-                            .then(|| format!("Synthetic refusal: {FIXTURE_PROMPT}")),
+                            .then(|| self.refusal_text.clone())
+                            .map(|text| {
+                                text.unwrap_or_else(|| {
+                                    format!("Synthetic refusal: {FIXTURE_PROMPT}")
+                                })
+                            }),
                         error_detail: None,
                         message: None,
                         codex_session_id: None,
@@ -391,8 +413,20 @@ impl SpawnIo for FakeIo {
         })
     }
 
+    fn prompt_route(&self) -> Result<PromptRoute, NoPromptRoute> {
+        let pane = self.pane.as_ref().ok_or(NoPromptRoute::Retired)?;
+        pane.route().ok_or(NoPromptRoute::Unpublished)
+    }
+
+    fn pane_text(&self, _: Uuid, _: Uuid) -> BoxFut<'_, Option<String>> {
+        Box::pin(async { self.pane.as_ref().map(codex_prompt::Pane::text) })
+    }
+
     fn health(&self, run: Uuid, _: Uuid) -> BoxFut<'_, TerminalHealth> {
         Box::pin(async move {
+            if let Some(pane) = &self.pane {
+                return pane.health();
+            }
             if self.scan_health {
                 return if *self.dead_scan_run.lock().unwrap() == Some(run) {
                     TerminalHealth::Dead { snapshot: None }
@@ -443,7 +477,7 @@ impl SpawnIo for PausedPreparation {
         &'a self,
         payload: &'a gobby_daemon::node_commands::SpawnPayload,
         cwd: &'a str,
-    ) -> BoxFut<'a, Option<gobby_daemon::agent_spawn::LaunchPlan>> {
+    ) -> BoxFut<'a, Result<LaunchPlan, LaunchFailure>> {
         Box::pin(async move {
             *self.effects.prepared_hub_prompt.lock().unwrap() = Some(PreparedHubPrompt {
                 transport: payload.prompt_transport,
@@ -456,7 +490,7 @@ impl SpawnIo for PausedPreparation {
             if self.succeeds {
                 self.effects.prepare_hub(payload, cwd).await
             } else {
-                None
+                Err(LaunchFailure::new(ExitReason::PrepareFailed, ""))
             }
         })
     }

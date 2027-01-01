@@ -205,6 +205,52 @@ pub fn stop_terminal_host(host: &Identity) -> bool {
     true
 }
 
+/// Stops the shared sandbox monitor among a run's remaining processes: SIGTERM, then a wait of up
+/// to the grace period. gdaemon starts it in its own session to outlive the daemon, and it ends
+/// only once it has been idle for 30 seconds. On the signal it ends its log reader before it
+/// exits. `pids` keeps every process that still runs then, a monitor that stayed included.
+pub(super) fn stop_sandbox_monitors(pids: &mut Vec<u32>) {
+    let monitors: Vec<Identity> = pids
+        .iter()
+        .copied()
+        .filter(|&pid| is_sandbox_monitor(pid))
+        .filter_map(Identity::observe)
+        .collect();
+    if monitors.is_empty() {
+        return;
+    }
+    for monitor in &monitors {
+        signal_pid(monitor.pid, true);
+    }
+    let deadline = Instant::now() + WORKER_GRACE;
+    while monitors
+        .iter()
+        .any(|monitor| pid_alive(monitor.pid) && monitor.is_same_process())
+        && Instant::now() < deadline
+    {
+        sleep(POLL);
+    }
+    pids.retain(|&pid| pid_alive(pid));
+}
+
+/// Whether the process was started as a sandbox monitor, by the arguments every one is given.
+#[cfg(unix)]
+fn is_sandbox_monitor(pid: u32) -> bool {
+    Command::new("ps")
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .map(|output| {
+            let line = String::from_utf8_lossy(&output.stdout);
+            line.contains(" --monitor ") && line.trim_end().ends_with("/logs/sandbox-violations")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn is_sandbox_monitor(_pid: u32) -> bool {
+    false
+}
+
 /// The live members of the given process groups, each identified by pid and start time. Taken
 /// while the group leaders still run, so a pid reused after a leader exits is never among them.
 pub(super) fn group_snapshot(groups: &[u32]) -> Vec<Identity> {

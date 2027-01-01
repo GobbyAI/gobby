@@ -394,6 +394,16 @@ async fn remove_with_services(
         return Ok(Outcome::Refused(refusal("merge_target_unresolvable")));
     }
     #[cfg(unix)]
+    let _clone_lock = if matches!(kind, Kind::Clone) && selected.machine == local {
+        let Some(lock) = crate::checkout_locks::clone(home, id).map_err(DomainError::internal)?
+        else {
+            return Ok(Outcome::Refused(refusal("clone_busy")));
+        };
+        Some(lock)
+    } else {
+        None
+    };
+    #[cfg(unix)]
     let witness = if selected.machine == local && !recovery {
         let Some(witness) = local::witness(
             kind,

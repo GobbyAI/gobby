@@ -11,6 +11,7 @@
 //! hold the hub's address or row values.
 
 mod auth_credentials;
+pub mod build_sweep;
 pub mod content_sync;
 pub mod datastores;
 mod files_migrate;
@@ -118,6 +119,9 @@ pub enum Oneshot {
     /// Back up every hub datastore, or restore one backup.
     #[command(hide = true)]
     HubBackup(hub_backup::Options),
+    /// Report or remove eligible Cargo build artifacts.
+    #[command(hide = true)]
+    BuildSweep(build_sweep::Options),
     /// Write an archive of this installation.
     #[command(hide = true)]
     Pack(pack::Options),
@@ -156,6 +160,7 @@ impl Oneshot {
             Self::ProviderHookSettings => provider_hook_settings::run(caller),
             Self::SrtInstall => srt_install::run(caller),
             Self::HubBackup(options) => hub_backup::run(options, caller),
+            Self::BuildSweep(options) => build_sweep::run(options, caller),
             Self::Pack(options) => pack::run(options, caller),
             Self::Unpack(options) => pack::run_unpack(options, caller),
             Self::ContentSync(options) => content_sync::run(options, caller),
