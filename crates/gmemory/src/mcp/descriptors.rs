@@ -86,7 +86,7 @@ pub fn descriptors() -> Vec<MemoryToolDescriptor> {
         descriptor(
             "review_task_memories",
             "Search project/global memories related to a task closed by the calling session or one of its spawned",
-            "Search project/global memories related to a task closed by the calling session or one of its spawned descendants, or reviewed by an operator coordinator. Accepts <project>#N and UUIDs across authorized local projects. Returns candidates for optional cleanup or durable capture; never writes memories. Reviewing a closure acknowledges it for every session awaiting that closure. Reviewing every queued closure releases the post-close stop/compact review gate.",
+            "Search project/global memories related to a task closed by the calling session or one of its spawned descendants. Accepts <project>#N and UUIDs across authorized local projects. Returns candidates for optional cleanup or durable capture; never writes memories. Reviewing a closure acknowledges it for every session awaiting that closure. Reviewing every queued closure releases the post-close stop/compact review gate.",
             json!({
                 "task_id": {"type": "string"},
                 "changes_summary": {"type": "string"},
