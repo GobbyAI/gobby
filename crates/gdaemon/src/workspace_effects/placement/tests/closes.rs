@@ -446,6 +446,23 @@ async fn a_failed_kill_leaves_the_close_done_and_the_live_row_orphaned() -> Resu
 }
 
 #[tokio::test]
+async fn a_failed_kill_leaves_a_pending_row_to_its_spawn_owner() -> Result<()> {
+    let (desk, host) = desk(true, None).await?;
+    sql(
+        &desk,
+        &format!(
+            "UPDATE terminals SET state = 'pending', locator = NULL, locator_key = NULL,
+                 host_epoch = NULL WHERE id = '{SIDE_TERMINAL}';"
+        ),
+    )
+    .await?;
+    desk.done("close_tab", json!({"tab": SIDE_TAB})).await?;
+    assert_eq!(killed(&host), [SIDE_TERMINAL]);
+    assert_eq!(state(&desk, SIDE_TERMINAL).await?, "pending");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_kill_does_not_orphan_a_newer_attempt() -> Result<()> {
     let newer = format!(
         "UPDATE terminals SET attempt_generation = attempt_generation + 1
