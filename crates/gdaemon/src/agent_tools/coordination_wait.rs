@@ -229,12 +229,17 @@ impl DeliveryWorker {
             let mut delivery = pin!(worker::run_until(&pool, machine, wake, async {
                 let _ = stopping.await;
             }));
+            // Wakes an idle worker, which nothing else polls.
+            let mut replaced = pin!(fence.replaced());
             let lost = fence
                 .clone()
                 .scope(poll_fn(|cx| {
                     // Stop on local revocation even when the database has not advanced
                     // its epoch. The captured fence also guards each database commit.
-                    if fence.refused() || fence.with_current_binding(&pool, || ()).is_err() {
+                    if replaced.as_mut().poll(cx).is_ready()
+                        || fence.refused()
+                        || fence.with_current_binding(&pool, || ()).is_err()
+                    {
                         return Poll::Ready(true);
                     }
                     let progress = delivery.as_mut().poll(cx);

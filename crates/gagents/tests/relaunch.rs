@@ -229,9 +229,9 @@ impl World {
     }
 }
 
-/// The statements that give `relaunch`'s successor a credential. Only seeding uses the issuer
-/// role; they run inside a transaction.
-fn issue(relaunch: Relaunch, execution: Uuid) -> String {
+/// The statements that give `relaunch`'s successor a credential issued by `machine`. Only
+/// seeding uses the issuer role; they run inside a transaction.
+fn issue(relaunch: Relaunch, execution: Uuid, machine: Uuid) -> String {
     format!(
         "SET LOCAL ROLE gobby_agent_issuer;
          INSERT INTO gobby_agent_auth.principal_bindings (
@@ -239,7 +239,7 @@ fn issue(relaunch: Relaunch, execution: Uuid) -> String {
             issuing_machine_id, expires_at, credential_generation, revocation_requested_at
          ) VALUES (
             'relaunch-fixture-{execution}', 'agent_run', '{execution}', '{}', '{}', '{PROJECT}',
-            '{MACHINE}', clock_timestamp() + interval '10 minutes', 1, clock_timestamp());",
+            '{machine}', clock_timestamp() + interval '10 minutes', 1, clock_timestamp());",
         relaunch.successor, relaunch.child_session
     )
 }
@@ -752,7 +752,7 @@ fn a_successor_keeps_its_row_until_its_credentials_are_revoked() {
         let (waited, answer) = behind(
             world,
             &format!("hashtextextended('{}', 0)", scene.successor),
-            &issue(scene, execution),
+            &issue(scene, execution, MACHINE),
             rollback_prepared(&world.pool, scene),
         )
         .await;
@@ -775,6 +775,31 @@ fn a_successor_keeps_its_row_until_its_credentials_are_revoked() {
             .await;
         let answer = rollback_prepared(&world.pool, scene).await;
         assert!(matches!(answer, Ok(Rollback::RolledBack)), "{answer:?}");
+    });
+}
+
+/// Deleting the run would leave the other machine's credential valid with no run to revoke it by.
+#[test]
+fn a_successor_keeps_its_row_while_another_machine_s_credential_stands() {
+    fixture(async |world| {
+        let elsewhere = Uuid::from_u128(202);
+        let execution = Uuid::from_u128(777_778);
+        let scene = world.resumed(1, &json!({}), "pending", "prepared").await;
+        world
+            .sql(&format!(
+                "INSERT INTO machines (id, hostname, owner_user_id) VALUES
+                   ('{elsewhere}', 'elsewhere', '50000000-0000-0000-0000-000000000001');
+                 BEGIN; {} COMMIT;",
+                issue(scene, execution, elsewhere)
+            ))
+            .await;
+        let before = world.stored().await;
+        let answer = rollback_prepared(&world.pool, scene).await;
+        assert!(
+            matches!(&answer, Ok(Rollback::CredentialsLeft(left)) if *left == [execution]),
+            "{answer:?}"
+        );
+        assert_eq!(world.stored().await, before);
     });
 }
 

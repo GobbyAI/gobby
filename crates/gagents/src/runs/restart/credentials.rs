@@ -5,7 +5,7 @@ use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError, quote_iden
 use gobby_core::schema::auth_schema_for;
 use uuid::Uuid;
 
-use super::RunReadError;
+use super::{RunReadError, SPEAKS_FOR_RUN};
 
 struct ParkedBinding {
     run: Uuid,
@@ -34,7 +34,7 @@ pub(super) fn parked_source(auth: &str) -> String {
     format!(
         "FROM {auth}.managed_binding_states($1) binding
          JOIN agent_runs run ON run.id = binding.agent_run_id
-         JOIN terminals terminal ON terminal.id = run.terminal_id AND terminal.agent_run_id = run.id
+         JOIN terminals terminal ON terminal.id = run.terminal_id AND {SPEAKS_FOR_RUN}
           AND terminal.machine_id = run.machine_id AND terminal.state IN ('exited', 'orphaned')
          WHERE binding.owner_kind = 'agent_run' AND run.machine_id = $1 AND {PARKED}"
     )
@@ -107,10 +107,21 @@ pub(super) async fn revoke_parked(
                 let Some(terminal) = parked.and_then(|row| row.get::<_, Option<Uuid>>(0)) else {
                     return Ok(false);
                 };
+                // A new reference to the terminal takes a key lock on its row. Only FOR UPDATE
+                // excludes that until the revocation commits, and only a later statement sees
+                // a reference that was committed while this one waited.
+                tx.query_opt(
+                    "SELECT 1 FROM terminals WHERE id = $1 FOR UPDATE",
+                    &[&terminal],
+                )
+                .await?;
                 let proof = tx
                     .query_opt(
-                        "SELECT id FROM terminals WHERE id = $1 AND machine_id = $2
-                         AND agent_run_id = $3 AND state IN ('exited', 'orphaned') FOR SHARE",
+                        &format!(
+                            "SELECT terminal.id FROM terminals terminal, agent_runs run
+                 WHERE terminal.id = $1 AND terminal.machine_id = $2 AND run.id = $3
+                   AND {SPEAKS_FOR_RUN} AND terminal.state IN ('exited', 'orphaned')"
+                        ),
                         &[&terminal, &machine, &binding.run],
                     )
                     .await?;

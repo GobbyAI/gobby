@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::{Pool, TransactionError};
@@ -37,6 +38,7 @@ pub(super) enum Binding {
 #[derive(Debug, Default)]
 pub(super) struct FenceSlot {
     binding: RwLock<Binding>,
+    changed: Notify,
 }
 
 impl FenceSlot {
@@ -49,6 +51,7 @@ impl FenceSlot {
 
     fn set(&self, binding: Binding) {
         *self.binding.write().unwrap_or_else(PoisonError::into_inner) = binding;
+        self.changed.notify_waiters();
     }
 }
 
@@ -117,6 +120,19 @@ impl FenceCapture {
                 Arc::ptr_eq(original, &current) && !original.is_lost()
             }
             _ => false,
+        }
+    }
+
+    /// Wait until the pool is revoked or rebound, for a worker that may sit idle. A lease lost
+    /// without either is seen only by [`Self::is_current`].
+    pub async fn replaced(&self) {
+        loop {
+            // Created before the check, so a change in between still wakes it.
+            let changed = self.slot.changed.notified();
+            if !self.is_current() {
+                return;
+            }
+            changed.await;
         }
     }
 

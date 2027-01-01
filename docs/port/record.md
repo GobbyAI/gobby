@@ -5553,11 +5553,22 @@ captured runs after a settled barrier.
 
 Before activation, exercise task-backed runs with their own, foreign, heartbeat and missing
 dispatch leases. Verify parking removes a run's own lease and records that it held the lease,
-live recovery renews or restores the appropriate lease, and foreign ownership stays fenced.
+live recovery renews or restores the appropriate lease, and a foreign lease writes nothing for a
+run whose terminal is live or that has none, and keeps an existing fence. As in Python, the
+terminal is judged first: other terminal states fence or park the run beside a foreign lease.
 Verify the native terminalization step for closed-task runs also revokes their credentials.
-Prove progress after an individual run's database error and immediate refusal after lease
-loss. Refuse malformed barrier exclusion IDs and keep provisional resumes fenced until native
-relaunch is available.
+Prove immediate refusal after lease loss. An individual run's database error ends the pass, as
+in Python. Refuse malformed barrier exclusion IDs and keep provisional resumes fenced until
+native relaunch is available.
+
+A terminal without an owner is evidence for the run that names it, as in Python. Accepted
+difference (data safety, #27762, coordinator ruling `4a14bcc8`): while another pending or running
+run names the same terminal, it is evidence for neither, recovery keeps the run fenced, and a
+parked run keeps its credential. A queued run counts too, as both readers of #27762 asked,
+because it can become pending at any time (ruling `75d50c3d`). Python does not check for the
+other run. Evidence: the rows for an exited terminal and for the kept credential failed on the
+old code at the queued run, and the row for a live terminal at the pending one. The later runs
+in each row (pending and running, or running) were not shown failing. All pass at `f380b3b8`.
 
 #### Owned rows
 
@@ -12124,7 +12135,7 @@ Native related-memory lookup uses the verified session or agent project for conf
 - **Rollback and credentials, a difference from Python:** a successor with an unrevoked credential keeps its row, and the caller revokes and retries. Python deletes the run and leaves the credential valid.
 - **Rollback and remote stops, a difference from Python:** a successor whose remote stop is still held keeps its row. Python deletes it.
 - **Unreadable metadata, a difference from Python:** resume metadata that is no JSON object is an error and stays as stored, because it may hold a remote stop. Python treats it as empty. Readable metadata is merged key by key.
-- **Activation condition:** before any production caller is bound, the rollback reads `unrevoked_run_bindings` from schema step 521 (#27386) in place of `managed_binding_states`, that step is live, and the credential issuers take the run key. Until then the rollback sees only credentials issued by the successor's own machine.
+- **Activation condition:** before any production caller is bound, schema step 521 (#27386) is live and the credential issuers take the run key. The rollback reads that step's `unrevoked_run_bindings`, so it sees credentials issued by every machine (#27762).
 
 ### #27671 Resume of parked runs in the agent monitor (dormant)
 
