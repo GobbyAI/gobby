@@ -10,6 +10,9 @@ use tokio::task::JoinSet;
 use super::super::TOKEN;
 use super::*;
 
+/// The code of PostgreSQL's `SSLRequest` packet.
+const SSL_REQUEST: u32 = 80_877_103;
+
 fn contains(bytes: &[u8], marker: &[u8]) -> bool {
     bytes.windows(marker.len()).any(|window| window == marker)
 }
@@ -19,15 +22,23 @@ async fn relay(
     mut server: TcpStream,
     lost: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    // The fixture pool uses NoTls. Its startup packet has a length but no type byte.
-    let startup_size = client.read_u32().await?;
-    if !(8..=65536).contains(&startup_size) {
-        return Err(io::Error::other("invalid fixture startup packet length"));
+    // Packets before the startup have a length but no type byte. The pool asks for TLS first;
+    // the relay declines it, because it must read the messages.
+    loop {
+        let size = client.read_u32().await?;
+        if !(8..=65536).contains(&size) {
+            return Err(io::Error::other("invalid fixture startup packet length"));
+        }
+        let mut startup = vec![0; size as usize - 4];
+        client.read_exact(&mut startup).await?;
+        if startup == SSL_REQUEST.to_be_bytes() {
+            client.write_all(b"N").await?;
+            continue;
+        }
+        server.write_u32(size).await?;
+        server.write_all(&startup).await?;
+        break;
     }
-    let mut startup = vec![0; startup_size as usize - 4];
-    client.read_exact(&mut startup).await?;
-    server.write_u32(startup_size).await?;
-    server.write_all(&startup).await?;
 
     let (mut requests, mut replies) = (vec![0; 65536], vec![0; 65536]);
     let mut pending = Vec::new();
@@ -78,17 +89,21 @@ async fn relay(
 }
 
 async fn confirm_commit(server: &mut TcpStream) -> io::Result<()> {
-    let kind = server.read_u8().await?;
-    let length = server.read_u32().await?;
-    if kind != b'C' || length != 11 {
-        return Err(io::Error::other("expected a COMMIT command completion"));
+    loop {
+        let kind = server.read_u8().await?;
+        let length = server.read_u32().await?;
+        if !(4..=65536).contains(&length) {
+            return Err(io::Error::other("invalid fixture reply length"));
+        }
+        let mut payload = vec![0; length as usize - 4];
+        server.read_exact(&mut payload).await?;
+        match kind {
+            // Replies to the closed prepared statements, sent ahead of the COMMIT.
+            b'3' | b'Z' => {}
+            b'C' if payload == b"COMMIT\0" => return Ok(()),
+            _ => return Err(io::Error::other("expected a committed transaction")),
+        }
     }
-    let mut tag = [0; 7];
-    server.read_exact(&mut tag).await?;
-    if &tag != b"COMMIT\0" {
-        return Err(io::Error::other("expected a committed transaction"));
-    }
-    Ok(())
 }
 
 #[test]
