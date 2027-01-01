@@ -113,7 +113,10 @@ async fn desk(fails: bool, during: Option<String>) -> Result<(Desk, Arc<KillHost
         fails,
     });
     let desk = Desk::with_host(fixture, host.clone(), |_| BroadcastBroker::default()).await?;
-    host.lease.set(Arc::downgrade(&desk.lease)).ok().context("one lease")?;
+    host.lease
+        .set(Arc::downgrade(&desk.lease))
+        .ok()
+        .context("one lease")?;
     sql(
         &desk,
         &format!(
@@ -128,7 +131,13 @@ async fn desk(fails: bool, during: Option<String>) -> Result<(Desk, Arc<KillHost
 }
 
 async fn sql(desk: &Desk, statements: &str) -> Result<()> {
-    Ok(desk.fixture.pool.get().await?.batch_execute(statements).await?)
+    Ok(desk
+        .fixture
+        .pool
+        .get()
+        .await?
+        .batch_execute(statements)
+        .await?)
 }
 
 async fn foreign(desk: &Desk, terminal: Uuid) -> Result<()> {
@@ -153,7 +162,10 @@ async fn state(desk: &Desk, terminal: Uuid) -> Result<String> {
         .pool
         .get()
         .await?
-        .query_one("SELECT state::text FROM terminals WHERE id = $1", &[&terminal])
+        .query_one(
+            "SELECT state::text FROM terminals WHERE id = $1",
+            &[&terminal],
+        )
         .await?
         .get(0))
 }
@@ -183,7 +195,13 @@ fn outside(terminal: Uuid) -> Value {
 }
 
 fn killed(host: &KillHost) -> Vec<Uuid> {
-    let mut ids: Vec<Uuid> = host.kills.lock().unwrap().iter().map(|kill| kill.terminal).collect();
+    let mut ids: Vec<Uuid> = host
+        .kills
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|kill| kill.terminal)
+        .collect();
     ids.sort();
     ids
 }
@@ -475,7 +493,13 @@ async fn a_terminal_adopted_again_before_its_kill_is_still_killed() -> Result<()
     let (desk, host) = desk(false, Some(again)).await?;
     desk.done("close_tab", json!({"tab": TAB})).await?;
     assert_eq!(killed(&host), [LEFT_TERMINAL, RIGHT_TERMINAL]);
-    let bound: Vec<bool> = host.kills.lock().unwrap().iter().map(|kill| kill.bound).collect();
+    let bound: Vec<bool> = host
+        .kills
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|kill| kill.bound)
+        .collect();
     assert_eq!(bound, [false, true]);
     Ok(())
 }
