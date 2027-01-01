@@ -325,11 +325,11 @@ fn an_unknown_command_gets_clicks_suggestion() {
 fn a_listed_command_without_a_native_verb_says_so() {
     let gobby = Gobby::new();
     assert_eq!(
-        gobby.run(&["pipelines", "list"]),
+        gobby.run(&["clones", "list"]),
         (
             1,
             String::new(),
-            "Error: gobby pipelines is not ported yet.\n".to_owned()
+            "Error: gobby clones is not ported yet.\n".to_owned()
         )
     );
 }
