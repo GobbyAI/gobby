@@ -234,14 +234,18 @@ fn case_groups(manifest: &Path) -> BTreeMap<String, Vec<(String, PathBuf)>> {
 
 #[cfg(unix)]
 fn replay_mount(native_mount: bool) -> usize {
-    let groups = case_groups(&v3_manifest()).into_iter().map(|(group, cases)| {
-        let options = HarnessOptions {
-            native_mount,
-            configure: Some(Box::new(move |context| seed_startup(context, "gateway", &group))),
-            ..HarnessOptions::default()
-        };
-        (options, cases)
-    });
+    let groups = case_groups(&v3_manifest())
+        .into_iter()
+        .map(|(group, cases)| {
+            let options = HarnessOptions {
+                native_mount,
+                configure: Some(Box::new(move |context| {
+                    seed_startup(context, "gateway", &group)
+                })),
+                ..HarnessOptions::default()
+            };
+            (options, cases)
+        });
     replay_groups("gateway", groups, &[], false)
 }
 
@@ -357,8 +361,10 @@ fn session_replay_route_differences(daemon: &GatewayHarness, native_tools: &[&st
             && event["tool_name"] == "query_readonly"
     });
     if status != 200 || reply["result"]["rows"] != json!([{"one": 1}]) || !control_ran_in_python {
-        differences.push(json!({"python_control": {"status": status, "response": reply,
-            "ran_in_python": control_ran_in_python}}));
+        differences.push(
+            json!({"python_control": {"status": status, "response": reply,
+            "ran_in_python": control_ran_in_python}}),
+        );
     }
     for key in native_tools {
         let (server, tool) = key.split_once(':').expect("a server:tool key");
