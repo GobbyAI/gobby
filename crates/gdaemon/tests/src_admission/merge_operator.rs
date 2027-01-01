@@ -1,4 +1,5 @@
 use super::*;
+use gobby_core::admission::Confinement;
 use serde_json::{Value, json};
 use std::path::Path;
 use uuid::Uuid;
@@ -46,6 +47,16 @@ async fn merge_operator_claims_only_admit_api_keys_and_break_glass() -> Result<(
                 Caller::Browser {
                     user_id: OWNER.into(),
                 },
+                false,
+            ),
+            (
+                Caller::BrowserConfined(Confinement {
+                    user_id: OWNER.into(),
+                    project_id: PROJECT.into(),
+                    session_id: None,
+                    run_id: None,
+                    expires_at: i64::MAX,
+                }),
                 false,
             ),
             (Caller::Agent(agent_claims()), false),

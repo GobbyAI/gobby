@@ -82,12 +82,15 @@ fn is_commits(path: &str) -> bool {
         .is_some_and(|name| !name.is_empty())
 }
 
-/// Every row, and every GET the raw prefix claims, is scoped by the project selector, so
-/// a confined caller keeps reaching Python under the shared selector checks.
+/// The operator merge rows refuse confined callers. The ordinary source-control rows
+/// and every GET the raw branch prefix claims use the shared project selector checks.
 pub(crate) struct SourceControlScope;
 
 impl BrowserScope for SourceControlScope {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        if is_merge_operator(method, path) {
+            return Some(ObjectScope::Refuse);
+        }
         let claimed =
             is_row(method, path) || (method == Method::GET && path.starts_with(BRANCH_PREFIX));
         claimed.then_some(ObjectScope::ProjectSelector)
