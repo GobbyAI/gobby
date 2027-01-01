@@ -10500,6 +10500,7 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 ### HOOK-3
 
 <!-- gport:kept found:HOOK-3 -->
+- #27579 projects the prepared hook fields into native rule conditions, effect conditions and message templates. Three representation differences remain. Python retains a `datetime` (`src/gobby/hooks/events.py:171`, `src/gobby/workflows/engine/templating.py:268–275`), while native `event.timestamp` is display text formatted like Python’s timestamp (`crates/gworkflows/src/engine/pass/context.rs:64,90–100`). Direct template interpolation renders that text. Conditions that read datetime attributes, compare datetime operands or do date arithmetic need the Python type. A typed `event.protocol_cursor` integer outside the native JSON signed or unsigned 64-bit range reaches a native rule as exact decimal text (`context.rs:73–83`). A string comparison works and an integer comparison differs. Python retains the integer (`events.py:190`). In an ordinary native condition, `event.get` reads the projected dictionary (`crates/gworkflows/src/condition/value/container.rs:386–395`). The Python condition evaluator refuses that method on its `HookEvent` object (`src/gobby/workflows/safe_evaluator.py:269–306`). Blocked-tool recovery binds `event` to flat tool data on both engines and supports dictionary `get` there (`crates/gworkflows/src/engine/lifecycle/recovery.rs:92–129`, `src/gobby/workflows/engine/blocked_tool_recovery.py:217–234`). None of these differences affects the 302 enabled rules reviewed for this train.
 - **Native hook corpus replay (#26379).** The tests pin 66 active cases and 123 ordered setups. They report 35 ordinary matches, eight intended ordinary differences, five witnessed fault response matches, and 17 unmeasured faults. The direct case reaches its two setups only. The two D44 retirements are outside the active totals. The ordinary differences preserve the allow or deny outcome. The replay grants no D18 allowance or full effect parity. Native SessionEnd (#27246, `85819ce83b`) reaches the terminal-manager read. The fault fixture records a sequence hit before injecting the read error and comparing the response.
 
 - **Intended ordinary differences (#27348).** The recorded Python output remains the corpus oracle. `matrix/verdicts.rs` names the exact differing fields for each reviewed case, and `matrix/ordinary.rs` checks their native values, caller authority and effects. The full module passed 25 tests on sixth merge `5ecb95d640fae3517bda50f49091812aa946524f` with an isolated hub URL and log digest `4fe0b29171d407df489efcd8e5036a43912dece0b0eb169b12ab640f261d27d0`.
@@ -12182,6 +12183,8 @@ The native refusals for a task claimed by another session and for a spawn alread
 
 ### #27521 Native external MCP servers in serve (dormant)
 
+- **#26038 named difference.** While the native external backend owns calls, a break-glass REST body the native reader cannot represent receives a native 400 even when it names an internal tool. Python returns its own JSON error and can serve out-of-range numbers where tool arguments are stringified.
+
 - Serve builds one `ExternalBackend` before the tool registry, so the gateway and the MCP management tools share it. This needs the Rust runner, the Native gateway mount and `NATIVE_EXTERNAL_MCP` (`crates/gdaemon/src/serve/start.rs`), which is false.
 - The isolated harness enters through `run_form_with_native_external_mcp` with its own `PoolConfig`. The daemon always uses the default one: its own executable hosts the child watchdog, and no setting selects another.
 - **Before `NATIVE_EXTERNAL_MCP` is on:** tests on a served daemon show that a management tool reaches the shared backend, and that a published configuration change reaches a tool call. The two `mcp_gw2_native` rows cover neither.
@@ -12237,7 +12240,7 @@ The native refusals for a task claimed by another session and for a spawn alread
 ### #27689 Rule and nested calls of external MCP servers (dormant)
 
 - With the shared `ExternalBackend`, a rule's call (inline or queued) and a native tool's nested call of an external server run on it (`crates/gdaemon/src/mcp/in_process/external_call.rs`). Without it they take the same paths as before.
-- **Not yet ported, required before the external MCP switch of #26038:** a rule's call sends an external tool only the arguments the rule wrote. As in Python, it must read the tool's own input schema from the backend, send the hook's facts (`session_id`, `project_path`, `query`) that the schema declares, and drop the others.
+- #27704 ports schema filtering for external rule calls. The shared backend reads the tool's input schema from the bound server and sends only declared arguments, including available hook facts (`session_id`, `project_path`, `query`). If it cannot obtain the schema, it returns a failure before calling the tool. The route stays dormant while `NATIVE_EXTERNAL_MCP` is false.
 
 ### #27256 Dispatch lease renewal by the agent monitor
 

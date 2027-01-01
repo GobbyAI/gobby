@@ -215,7 +215,7 @@ impl RuntimeState {
         pool: Option<Arc<Pool>>,
         runner: RunnerMode,
     ) -> Result<Option<(Arc<Self>, BackendSupervisor)>> {
-        Self::prepare_claimed(bootstrap, home, secret, pool, runner, None)
+        Self::prepare_claimed(bootstrap, home, secret, pool, runner, false, None)
     }
 
     /// [`Self::prepare_with_runner`] holding `claim`, an adopted inherited claim, or claiming
@@ -226,6 +226,7 @@ impl RuntimeState {
         secret: &str,
         pool: Option<Arc<Pool>>,
         runner: RunnerMode,
+        native_external_mcp: bool,
         claim: Option<PidFileClaim>,
     ) -> Result<Option<(Arc<Self>, BackendSupervisor)>> {
         if bootstrap.mode == RunMode::Node {
@@ -262,12 +263,16 @@ impl RuntimeState {
             config
                 .environment
                 .insert("GOBBY_TERMINAL_ROUTE".into(), route.into());
+            config.environment.insert(
+                "GOBBY_NATIVE_EXTERNAL_MCP".into(),
+                if native_external_mcp { "1" } else { "0" }.into(),
+            );
             config
         };
         #[cfg(windows)]
         let config = BackendConfig::native(home);
         #[cfg(windows)]
-        let _ = secret;
+        let _ = (secret, native_external_mcp);
         let write_token = config.write_token.clone();
         let mut supervisor = BackendSupervisor::with_runner(lease.clone(), claim, config, runner);
         // The Rust runner fences its predecessors on the held lease; Python's worker runs its
