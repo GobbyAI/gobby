@@ -24,12 +24,13 @@ use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::mcp::serve_proxy;
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
 use gobby_ingress::pending_tool_context::ContextScope;
-use gobby_workflows::event::SessionSource;
+use gobby_workflows::event::{HookEventType, SessionSource};
 use gobby_workflows::evidence::tool_errors::extract_target_key;
 
 use super::*;
 use crate::hook_execution::OWNER;
 use crate::hooks_policy::inline_mcp::{NATIVE_TOOL, SUCCEEDED, SeenLog, recorded_tools};
+use crate::hooks_policy::pending_contexts::{evaluate, provider_event};
 use crate::hooks_policy::run_successor::{self, Break, FOREIGN_RUN, run_claims};
 use crate::hooks_policy::stored_step;
 
@@ -629,6 +630,58 @@ fn native_after_completes_step_once() -> Result<()> {
         "the second identical CLI AfterTool is processed ordinarily"
     );
     assert_eq!(stored_step(&harness.hub)?.as_deref(), Some("ready"));
+    Ok(())
+}
+
+/// The gateway's own after pass keeps the provider's pending call and an earlier completion
+/// mark: both wait for the provider's own after-tool.
+#[test]
+fn a_direct_after_pass_leaves_the_providers_call_and_mark() -> Result<()> {
+    let harness = Harness::new()?;
+    harness.seed_step()?;
+    harness.call(SESSION, "a", false)?;
+    assert_eq!(harness.mark_count()?, 1);
+    let input = json!({
+        "server_name": MCP_SERVER, "tool_name": GATEWAY_TOOL, "arguments": {"label": "a"},
+    });
+    let call = json!({
+        "tool_name": "mcp__gobby__call_tool", "tool_use_id": "one", "tool_input": input,
+    });
+    let driver = &*harness.passes.hook.driver;
+    let event = |event_type, data| provider_event(SessionSource::Claude, event_type, data);
+    evaluate(
+        driver,
+        SESSION,
+        event(HookEventType::BeforeTool, call.clone()),
+    )?;
+
+    let mut direct = event(HookEventType::AfterTool, call);
+    direct
+        .metadata
+        .insert("_mcp_proxy_direct_after_tool".into(), json!(true));
+    let direct = evaluate(driver, SESSION, direct)?;
+    assert_eq!(
+        direct.metadata.get("_mcp_proxy_duplicate_after_tool"),
+        None,
+        "the gateway's own pass is no duplicate"
+    );
+    assert_eq!(harness.mark_count()?, 1);
+
+    let after = evaluate(
+        driver,
+        SESSION,
+        event(
+            HookEventType::AfterTool,
+            json!({"tool_name": "mcp__gobby__call_tool", "tool_use_id": "one"}),
+        ),
+    )?;
+    assert_eq!(after.data.get("tool_input"), Some(&input));
+    assert_eq!(
+        after.metadata.get("_mcp_proxy_duplicate_after_tool"),
+        Some(&json!(true)),
+        "the restored arguments match the mark"
+    );
+    assert_eq!(harness.mark_count()?, 0);
     Ok(())
 }
 

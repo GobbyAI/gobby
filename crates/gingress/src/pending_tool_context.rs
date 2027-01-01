@@ -312,36 +312,37 @@ mod tests {
             },
         ] {
             assert_eq!(cache.lookup(other, &direct), PendingMatch::Absent);
-            assert!(!cache.complete(other, &admitted));
+            cache.clear(other);
         }
-        assert!(cache.complete(scope, &delivery(json!({"toolUseId": "fixture-1"}))));
+        assert_ne!(cache.lookup(scope, &direct), PendingMatch::Absent);
+        cache.clear(scope);
         assert_eq!(cache.lookup(scope, &direct), PendingMatch::Absent);
     }
 
+    /// `data.get("tool_name") or data.get("toolName")`: the first true value is taken, and only
+    /// then its type is checked.
     #[test]
-    fn ambiguous_pending_context_requires_an_identifier_for_completion() {
+    fn a_field_of_another_type_is_not_replaced_by_its_second_spelling() {
         let cache = PendingToolContexts::default();
         let scope = scope();
-        let call = delivery(json!({"tool_name": "Read", "tool_input": {"path": "fixture"}}));
-        for (id, agent) in [("first", Some("fixture-agent")), ("second", None)] {
-            let mut event = call.clone();
-            event.insert("tool_use_id".into(), json!(id));
-            cache.remember(scope, &event, agent);
-        }
-        assert_eq!(cache.lookup(scope, &call), PendingMatch::Ambiguous);
-        assert!(!cache.complete(scope, &call));
-        let mut unknown = call.clone();
-        unknown.insert("tool_use_id".into(), json!("unmatched"));
-        assert!(!cache.complete(scope, &unknown));
-        assert!(cache.complete(scope, &delivery(json!({"tool_use_id": "second"}))));
-        assert_eq!(
-            cache.lookup(scope, &call),
-            PendingMatch::Unique {
-                agent_id: Some("fixture-agent".into()),
-            },
+        let call = delivery(json!({"tool_name": "Read", "tool_input": {"n": 1}}));
+        cache.remember(
+            scope,
+            &delivery(json!({"tool_name": 5, "toolName": "Read", "tool_input": {"n": 1}})),
+            None,
         );
-        cache.clear(scope);
         assert_eq!(cache.lookup(scope, &call), PendingMatch::Absent);
+        cache.remember(
+            scope,
+            &delivery(json!({"tool_name": "Read", "tool_input": "text", "toolInput": {"n": 1}})),
+            None,
+        );
+        assert_eq!(cache.lookup(scope, &call), PendingMatch::Absent);
+        assert_ne!(
+            cache.lookup(scope, &delivery(json!({"tool_name": "Read"}))),
+            PendingMatch::Absent,
+            "an input that is no object counts as empty",
+        );
     }
 
     #[test]

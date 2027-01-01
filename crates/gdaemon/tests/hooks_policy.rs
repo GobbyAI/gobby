@@ -26,6 +26,8 @@ mod inline_mcp;
 mod inline_memory_scope;
 #[path = "hooks_policy/observer_host.rs"]
 mod observer_host;
+#[path = "hooks_policy/pending_contexts.rs"]
+mod pending_contexts;
 #[path = "hooks_policy/proxy_block_audit.rs"]
 mod proxy_block_audit;
 #[path = "hooks_policy/queued_calls.rs"]
