@@ -921,6 +921,26 @@ async fn between_two_leases_no_message_starts_anything() -> Result<()> {
     Ok(())
 }
 
+/// The channels of a lease connect one after another, and the responder is bound after the last.
+#[tokio::test(start_paused = true)]
+async fn a_message_between_the_first_channel_and_the_bind_is_answered() -> Result<()> {
+    let rig = Rig::new(Rig::open())?;
+    rig.bind(1).await;
+    rig.responder.lose_lease().await;
+    rig.responder.open();
+    rig.backend.reply("first", "reply");
+    rig.backend.hold("first");
+    rig.responder.handle_message(message("first")).await;
+    rig.pass().await;
+    assert_eq!(rig.backend.turns(), ["first"]);
+
+    rig.bind(1).await;
+    rig.backend.release();
+    rig.responder.drain().await;
+    assert_eq!(rig.comms.sent(), [sent(CHAT, "reply")]);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_repeated_sweep_leaves_the_current_leases_turn_alone() -> Result<()> {
     let rig = Rig::new(Rig::open())?;

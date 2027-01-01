@@ -68,8 +68,11 @@ impl CommsLease {
                 started: None,
             };
         };
-        // Here and not in the task, so a start that is late cannot open the sender again.
+        // Here and not in the task, so a start that is late cannot open either again.
         activation.sender().open();
+        if let Some(responder) = activation.responder() {
+            responder.open();
+        }
         let owner = Arc::clone(&activation);
         let start = tokio::spawn(lease.clone().scope(async move {
             if let Err(error) = owner.runtime().start().await {

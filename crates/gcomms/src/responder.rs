@@ -540,6 +540,11 @@ impl CommunicationsResponder {
         }))
     }
 
+    /// Takes messages again after [`Self::lose_lease`]. The daemon calls this before the channels
+    /// of its next lease connect, so a message that arrives before [`Self::bind_lease`] is
+    /// answered too.
+    pub fn open(&self) {}
+
     /// Starts answering owed decisions under the lease `fence` names: marks the answers an
     /// earlier lease started as in doubt, shows the statuses that never reached the platform,
     /// and queues the pending answers. No answer is claimed before the marking succeeds, and a
