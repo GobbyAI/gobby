@@ -304,12 +304,17 @@ impl Door {
             .await?;
         rows.iter()
             .map(|row| {
-                let image: Row = serde_json::from_value(row.get(0))?;
-                ensure!(
-                    image.len() == columns.len(),
-                    "the {table} delta omitted a recorded column"
-                );
-                Ok(image)
+                let mut image: Row = serde_json::from_value(row.get(0))?;
+                // Ids are labelled in reading order, so a row keeps the recorded column order.
+                columns
+                    .iter()
+                    .map(|column| {
+                        let value = image.remove(column).with_context(|| {
+                            format!("the {table} delta omitted the recorded column {column}")
+                        })?;
+                        Ok((column.clone(), value))
+                    })
+                    .collect()
             })
             .collect()
     }
