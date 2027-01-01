@@ -26,7 +26,7 @@ const FILE_FLAGS: libc::c_int =
 pub(super) const LINE_CAP: u64 = 4 * 1024;
 const CONFIG_CAP: u64 = 1024 * 1024;
 const LIST_CAP: u64 = 64 * 1024 * 1024;
-const INDEX_CAP: u64 = 256 * 1024 * 1024;
+pub(super) const INDEX_CAP: u64 = 256 * 1024 * 1024;
 pub(super) const REF_COUNT_CAP: usize = 100_000;
 const REF_DEPTH_CAP: usize = 32;
 const GITLINK: u32 = 0o160000;
@@ -735,6 +735,50 @@ fn copy_index(metadata: &OwnedFd, destination: &Path, oid_len: usize) -> io::Res
 /// Whether an index of version 2, 3 or 4 holds an entry with the gitlink mode; `None` when the
 /// entries do not parse.
 fn holds_gitlink(index: &[u8], oid_len: usize) -> Option<bool> {
+    Some(matches!(
+        index_entries(index, oid_len)?,
+        IndexEntries::Gitlink
+    ))
+}
+
+enum IndexEntries {
+    Gitlink,
+    End(usize),
+}
+
+pub(super) fn self_contained_index(index: &[u8], oid_len: usize) -> bool {
+    let Some(body) = index
+        .len()
+        .checked_sub(oid_len)
+        .and_then(|end| index.get(..end))
+    else {
+        return false;
+    };
+    let Some(IndexEntries::End(end)) = index_entries(body, oid_len) else {
+        return false;
+    };
+    let Some(mut extensions) = body.get(end..) else {
+        return false;
+    };
+    while !extensions.is_empty() {
+        let Some(header) = extensions.first_chunk::<8>() else {
+            return false;
+        };
+        // Lowercase extensions require interpretation, including split and sparse indexes.
+        if !header[0].is_ascii_uppercase() {
+            return false;
+        }
+        let [_, _, _, _, a, b, c, d] = *header;
+        let length = u32::from_be_bytes([a, b, c, d]) as usize;
+        let Some(rest) = extensions[8..].get(length..) else {
+            return false;
+        };
+        extensions = rest;
+    }
+    true
+}
+
+fn index_entries(index: &[u8], oid_len: usize) -> Option<IndexEntries> {
     let word = |at: usize| -> Option<u32> {
         Some(u32::from_be_bytes(index.get(at..at + 4)?.try_into().ok()?))
     };
@@ -748,7 +792,7 @@ fn holds_gitlink(index: &[u8], oid_len: usize) -> Option<bool> {
     let mut at = 12;
     for _ in 0..word(8)? {
         if word(at + 24)? & 0o170000 == GITLINK {
-            return Some(true);
+            return Some(IndexEntries::Gitlink);
         }
         let flags_at = at + 40 + oid_len;
         let flags = u16::from_be_bytes(index.get(flags_at..flags_at + 2)?.try_into().ok()?);
@@ -768,7 +812,7 @@ fn holds_gitlink(index: &[u8], oid_len: usize) -> Option<bool> {
             at += (name_at - at + name_len + 8) & !7;
         }
     }
-    Some(false)
+    Some(IndexEntries::End(at))
 }
 
 fn write_snapshot_config(
