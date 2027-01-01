@@ -68,11 +68,26 @@ async fn terminal_branch_cas_refuses_a_stale_tip_despite_expected_packed_fallbac
     let (held, mut view, checkpoint, _) = prepare_checkpoint_objects(&fixture).await?;
     let expected = view.head().await?;
     let imported = view.import_loose_objects(&held, &checkpoint)?;
-    git(
+    let competing = git(
         &fixture.worktree,
-        &["update-ref", TARGET, checkpoint.as_str()],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "competing terminal fixture",
+        ],
     )?;
-    assert_ne!(branch_tip(&fixture)?, expected.as_str());
+    let competing = std::str::from_utf8(competing.trim_ascii_end())?;
+    assert_ne!(competing, checkpoint.as_str());
+    assert_ne!(competing, expected.as_str());
+    git(&fixture.worktree, &["update-ref", TARGET, competing])?;
+    assert_eq!(branch_tip(&fixture)?, competing);
 
     let result = view.advance_terminal_branch(
         &held,
@@ -82,7 +97,7 @@ async fn terminal_branch_cas_refuses_a_stale_tip_despite_expected_packed_fallbac
     );
 
     assert_eq!(result, Err(TerminalBranchError::Conflict));
-    assert_eq!(branch_tip(&fixture)?, checkpoint.as_str());
+    assert_eq!(branch_tip(&fixture)?, competing);
     Ok(())
 }
 

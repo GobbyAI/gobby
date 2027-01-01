@@ -83,10 +83,21 @@ impl HeldCheckoutGit {
         ))
     }
 
+    pub(super) fn open_own_directory(&self) -> io::Result<(&Path, File)> {
+        self.confirm()?;
+        Ok((
+            self.metadata
+                .linked
+                .as_deref()
+                .unwrap_or(&self.metadata.common_path),
+            File::from(self.metadata.own.try_clone()?),
+        ))
+    }
+
     pub(super) fn visit_packed_refs(
         &self,
         oid_len: usize,
-        visitor: impl FnMut(&[u8]),
+        visitor: impl FnMut(&[u8], &[u8]),
     ) -> io::Result<()> {
         self.confirm()?;
         if let Some(bytes) = optional(&self.metadata.common, c"packed-refs", LIST_CAP)? {
@@ -136,7 +147,7 @@ impl HeldCheckoutGit {
         Ok(true)
     }
 
-    fn confirm(&self) -> io::Result<()> {
+    pub(super) fn confirm(&self) -> io::Result<()> {
         let root_path = self.identity.root_path();
         let marker = stat_at(self.root.as_raw_fd(), c".git")?;
         if !crate::held_directory::still_names(root_path, &self.root)
@@ -239,7 +250,7 @@ pub(super) fn take(
     let refs = open_at(metadata.common.as_raw_fd(), c"refs", DIRECTORY_FLAGS, 0)?;
     mirror_refs(&refs, &directory.join("refs"), hex, 0, &mut 0)?;
     if let Some(packed) = optional(&metadata.common, c"packed-refs", LIST_CAP)? {
-        check_packed_refs(&packed, hex, |_| {})?;
+        check_packed_refs(&packed, hex, |_, _| {})?;
         fs::write(directory.join("packed-refs"), packed)?;
     }
     if let Some(shallow) = optional(&metadata.common, c"shallow", LIST_CAP)? {
@@ -586,7 +597,7 @@ fn optional(directory: &OwnedFd, name: &CStr, cap: u64) -> io::Result<Option<Vec
 }
 
 /// The single line of a one-line metadata file, without its newline.
-fn line(bytes: &[u8]) -> io::Result<&[u8]> {
+pub(super) fn line(bytes: &[u8]) -> io::Result<&[u8]> {
     let text = bytes.strip_suffix(b"\n").ok_or_else(refused)?;
     if text.is_empty() || text.iter().any(|&byte| byte < b' ' || byte == 0x7f) {
         return Err(refused());
@@ -594,7 +605,7 @@ fn line(bytes: &[u8]) -> io::Result<&[u8]> {
     Ok(text)
 }
 
-fn is_hex(text: &[u8], len: usize) -> bool {
+pub(super) fn is_hex(text: &[u8], len: usize) -> bool {
     text.len() == len
         && text
             .iter()
@@ -679,7 +690,11 @@ pub(super) fn valid_loose_ref(bytes: &[u8], hex: usize) -> bool {
         .is_ok_and(|text| is_hex(text, hex) || text.strip_prefix(b"ref: ").is_some_and(is_ref_name))
 }
 
-fn check_packed_refs(bytes: &[u8], hex: usize, mut visitor: impl FnMut(&[u8])) -> io::Result<()> {
+fn check_packed_refs(
+    bytes: &[u8],
+    hex: usize,
+    mut visitor: impl FnMut(&[u8], &[u8]),
+) -> io::Result<()> {
     let header = |line: &[u8]| line.starts_with(b"# pack-refs with:");
     let mut first = true;
     check_lines(bytes, |line| {
@@ -687,7 +702,7 @@ fn check_packed_refs(bytes: &[u8], hex: usize, mut visitor: impl FnMut(&[u8])) -
             && line.get(hex) == Some(&b' ')
             && is_ref_name(&line[hex + 1..]);
         if entry {
-            visitor(&line[hex + 1..]);
+            visitor(&line[hex + 1..], &line[..hex]);
         }
         let valid = entry
             || (first && header(line))
