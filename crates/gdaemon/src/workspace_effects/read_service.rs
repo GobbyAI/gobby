@@ -167,23 +167,21 @@ impl<O: SpawnOwners + Send + Sync + 'static> ReadService<O> {
         request: WorkspaceOperation,
     ) -> Result<(WorkspaceReply, Vec<Terminal>), WorkspaceOpError> {
         let entry = self.store.entry(&request).await?;
-        let closes = matches!(
-            request.name,
-            "workspace.close" | "tab.close" | "pane.close"
-        );
+        let closes = matches!(request.name, "workspace.close" | "tab.close" | "pane.close");
         let closing_pane = match request.name {
             "pane.close" => Some(self.store.closing_pane(&request).await?.to_string()),
             _ => None,
         };
-        let moves_panes = closes || matches!(
-            request.name,
-            "tab.move"
-                | "tab.reorder"
-                | "tab.rebalance"
-                | "pane.move"
-                | "pane.swap"
-                | "pane.resize"
-        );
+        let moves_panes = closes
+            || matches!(
+                request.name,
+                "tab.move"
+                    | "tab.reorder"
+                    | "tab.rebalance"
+                    | "pane.move"
+                    | "pane.swap"
+                    | "pane.resize"
+            );
         let (sweep, _edit) = self.withdraw_pane_map(moves_panes).await;
         if moves_panes && !sweep {
             return Err(WorkspaceOpError {

@@ -394,8 +394,15 @@ impl<O: SpawnOwners> WorkspaceReadSweeper<O> {
         let node = text(fields, "node");
         let (home, id, expected) = match name {
             "workspace.close" => {
-                let id = store.workspace(pane_text(fields, "workspace")?, node).await?.id;
-                (id, id, occupancy::read_panes(&self.pool, Scope::Workspace(id)).await?)
+                let id = store
+                    .workspace(pane_text(fields, "workspace")?, node)
+                    .await?
+                    .id;
+                (
+                    id,
+                    id,
+                    occupancy::read_panes(&self.pool, Scope::Workspace(id)).await?,
+                )
             }
             "tab.close" => {
                 let tab = store.tab(pane_text(fields, "tab")?, node).await?;
@@ -407,7 +414,11 @@ impl<O: SpawnOwners> WorkspaceReadSweeper<O> {
                 let target = store.target(reference, node).await?;
                 let home = target.workspace.id;
                 let id = target.into_pane(reference)?.id;
-                (home, id, occupancy::read_panes(&self.pool, Scope::Panes(&[id])).await?)
+                (
+                    home,
+                    id,
+                    occupancy::read_panes(&self.pool, Scope::Panes(&[id])).await?,
+                )
             }
             _ => return Err(WorkspaceOpError::unavailable()),
         };

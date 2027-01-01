@@ -13,16 +13,8 @@ pub(crate) struct Actor {
 
 /// Load the calling session; a missing or autonomous caller cannot act on terminals. A refusal
 /// is its code and reason.
-pub(crate) async fn actor(
-    pool: &Pool,
-    reference: &str,
-) -> Result<Actor, (&'static str, String)> {
-    let not_found = || {
-        (
-            "forbidden",
-            format!("Caller session {reference} not found"),
-        )
-    };
+pub(crate) async fn actor(pool: &Pool, reference: &str) -> Result<Actor, (&'static str, String)> {
+    let not_found = || ("forbidden", format!("Caller session {reference} not found"));
     let Ok(id) = Uuid::parse_str(reference) else {
         return Err(not_found());
     };
