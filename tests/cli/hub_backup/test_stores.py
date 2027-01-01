@@ -695,6 +695,7 @@ class _FalkorRunner:
         dbsize: str = "4",
         graph_counts: dict[str, dict[str, int]] | None = None,
         writes_during_capture: int = 0,
+        bgsave_reply: str = "Background saving started",
     ) -> None:
         self.commands: list[list[str]] = []
         self._persistence = list(persistence)
@@ -702,6 +703,7 @@ class _FalkorRunner:
         self._dbsize = dbsize
         self._saves = 10
         self._writes_during_capture = writes_during_capture
+        self._bgsave_reply = bgsave_reply
         self._graph_counts = graph_counts or {
             "memory": {"nodes": 5, "edges": 3},
             "social": {"nodes": 9, "edges": 0},
@@ -733,7 +735,7 @@ class _FalkorRunner:
             )
         if request.endswith("BGSAVE"):
             self._saves += 1
-            return _completed(args, stdout=b"Background saving started\n")
+            return _completed(args, stdout=f"{self._bgsave_reply}\n".encode())
         if request.endswith("GRAPH.LIST"):
             return _completed(args, stdout=self._graphs.encode())
         if "GRAPH.QUERY" in request or "GRAPH.RO_QUERY" in request:
@@ -806,6 +808,20 @@ def test_dump_falkordb_rejects_writes_during_capture(
 
     with pytest.raises(click.ClickException, match="changed during backup"):
         stores.dump_falkordb(tmp_path)
+
+
+def test_dump_falkordb_refuses_another_clients_save(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runner = _FalkorRunner(
+        persistence=[_BGSAVE_DONE], bgsave_reply="ERR Background save already in progress"
+    )
+    monkeypatch.setattr(subprocess, "run", runner)
+
+    with pytest.raises(click.ClickException, match="BGSAVE did not start"):
+        stores.dump_falkordb(tmp_path)
+
+    assert not (tmp_path / "falkordb" / "dump.rdb").exists()
 
 
 def test_dump_falkordb_authenticates_with_in_container_password_env(
