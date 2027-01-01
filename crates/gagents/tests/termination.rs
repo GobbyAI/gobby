@@ -2132,6 +2132,7 @@ struct FakeTerminal {
     presence_fails: bool,
     output: Result<Option<CapturedOutput>, EffectFailure>,
     gone_after_capture: bool,
+    quiesce_failure: Mutex<Option<EffectFailure>>,
     stop: StopReply,
     /// The effect during which another connection runs a statement on the database.
     meanwhile: Option<(&'static str, String, String)>,
@@ -2172,6 +2173,7 @@ impl FakeTerminal {
             presence_fails: false,
             output: Ok(Some(captured_output("synthetic output"))),
             gone_after_capture: false,
+            quiesce_failure: Mutex::new(None),
             stop: StopReply::Kills,
             meanwhile: None,
             effects: Mutex::new(Vec::new()),
@@ -2266,6 +2268,20 @@ impl FakeTerminal {
 }
 
 impl RunTerminal for FakeTerminal {
+    fn quiesce<'a>(
+        &'a self,
+        _bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<(), EffectFailure>> {
+        Box::pin(async move {
+            self.rival("quiesce");
+            self.quiesce_failure
+                .lock()
+                .expect("quiesce reply")
+                .take()
+                .map_or(Ok(()), Err)
+        })
+    }
+
     fn present<'a>(
         &'a self,
         bound: Option<&'a TerminalIncarnation>,
