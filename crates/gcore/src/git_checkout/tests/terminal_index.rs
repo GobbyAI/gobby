@@ -1,4 +1,4 @@
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
 use super::{BTreeSet, File, Fixture, fs, git};
 use crate::git_checkout::{
@@ -109,6 +109,97 @@ async fn terminal_index_reconcile_preserves_an_intervening_update_on_restore() -
         "{result:?}"
     );
     assert_eq!(fs::read(path)?, intervening);
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_index_custody_rejects_a_different_head_at_the_same_tip() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let staged = stage_terminal_index(&fixture).await?;
+    let published = staged.imported.checkpoint().as_str();
+    git(
+        &fixture.worktree,
+        &["update-ref", "refs/heads/another", published],
+    )?;
+    git(
+        &fixture.worktree,
+        &["symbolic-ref", "HEAD", "refs/heads/another"],
+    )?;
+    assert_index_install_refused(&fixture, staged, TerminalIndexError::Conflict).await
+}
+
+#[tokio::test]
+async fn terminal_index_custody_rejects_a_moved_published_branch() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let staged = stage_terminal_index(&fixture).await?;
+    git(
+        &fixture.worktree,
+        &["update-ref", "refs/heads/feature", "HEAD^"],
+    )?;
+    assert_index_install_refused(&fixture, staged, TerminalIndexError::Conflict).await
+}
+
+#[tokio::test]
+async fn terminal_index_custody_refuses_when_head_is_locked() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let staged = stage_terminal_index(&fixture).await?;
+    let lock = fixture.worktree_metadata().join("HEAD.lock");
+    fs::write(&lock, b"git checkout in progress\n")?;
+    assert_index_install_refused(&fixture, staged, TerminalIndexError::Unavailable).await?;
+    assert_eq!(fs::read(lock)?, b"git checkout in progress\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_index_custody_preserves_existing_index_permissions() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let path = fixture.worktree_metadata().join("index");
+    let mode = 0o640;
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+    let mut staged = stage_terminal_index(&fixture).await?;
+    let protected = |path: &std::path::Path| fixture.protected_metadata_fixture(path);
+
+    let receipt = staged
+        .view
+        .install_terminal_index(&staged.held, staged.original, &staged.imported, &protected)
+        .await?;
+    let installed_mode = fs::metadata(&path)?.mode() & 0o777;
+    staged
+        .view
+        .restore_terminal_index(&staged.held, &receipt, &protected)?;
+
+    assert_eq!(installed_mode, mode, "installed index mode");
+    assert_eq!(
+        fs::metadata(&path)?.mode() & 0o777,
+        mode,
+        "restored index mode"
+    );
+    Ok(())
+}
+
+async fn assert_index_install_refused(
+    fixture: &Fixture,
+    mut staged: StagedIndex,
+    expected: TerminalIndexError,
+) -> anyhow::Result<()> {
+    let path = fixture.worktree_metadata().join("index");
+    let original = fs::read(&path)?;
+    let inode = fs::metadata(&path)?.ino();
+    let result = staged
+        .view
+        .install_terminal_index(&staged.held, staged.original, &staged.imported, &|path| {
+            fixture.protected_metadata_fixture(path)
+        })
+        .await;
+    let Err(error) = result else {
+        anyhow::bail!("installed an index instead of refusing with {expected:?}");
+    };
+    assert_eq!(
+        std::mem::discriminant(&error),
+        std::mem::discriminant(&expected)
+    );
+    assert_eq!(fs::read(&path)?, original);
+    assert_eq!(fs::metadata(&path)?.ino(), inode);
     Ok(())
 }
 
