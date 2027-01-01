@@ -57,14 +57,14 @@ fn router(services: Option<SessionServices>) -> Router {
     router.with_state(Host(services))
 }
 
-fn services(pool: Pool, frames: Arc<Frames>) -> Option<SessionServices> {
+fn services(pool: Arc<Pool>, frames: Arc<Frames>) -> Option<SessionServices> {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let context = FamilyContext::new(ContextParts {
         publisher: frames,
         backend: None,
         lease: None,
         budget: None,
-        serve_pool: Some(Arc::new(pool)),
+        serve_pool: Some(pool),
         config,
         home: PathBuf::new(),
         degraded: Default::default(),
@@ -141,8 +141,9 @@ async fn delete_denies_unverified_callers_before_lookup() -> Result<()> {
 #[test]
 fn delete_preserves_project_resolution_and_retained_references() -> Result<()> {
     with_session("completed", async |pool| {
+        let pool = Arc::new(pool);
         let frames = Arc::new(Frames::default());
-        let router = router(services(pool.clone(), Arc::clone(&frames)));
+        let router = router(services(Arc::clone(&pool), Arc::clone(&frames)));
         let db = pool.get().await?;
         db.execute(
             "INSERT INTO projects (id, name) VALUES ($1, 'other-project')",
