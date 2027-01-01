@@ -34,9 +34,27 @@ fn dream_statuses(daemon: &GatewayHarness) -> Vec<String> {
         .collect()
 }
 
+/// The shared seed turns the dream off; the product default is on.
+fn seed_enabled_dream(context: &SeedContext<'_>) -> Result<(), String> {
+    seed_applied_config(context)?;
+    let changed = postgres::Client::connect(context.database_url, postgres::NoTls)
+        .and_then(|mut database| {
+            database.execute(
+                "UPDATE config_store SET value = 'true' WHERE key = 'memory.dream.enabled'",
+                &[],
+            )
+        })
+        .map_err(|error| error.to_string())?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(format!("the seed holds {changed} dream switches"))
+    }
+}
+
 #[test]
 fn the_python_dream_job_completes_while_rust_serves_memory() {
-    let daemon = start_memory_serve(true, &[], seed_applied_config);
+    let daemon = start_memory_serve(true, &[], seed_enabled_dream);
     wait_for_memory_admission(&daemon);
     let definition = install_writer(&daemon);
     let agent = writer(&daemon, &definition);
