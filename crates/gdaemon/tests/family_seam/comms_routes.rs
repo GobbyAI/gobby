@@ -56,7 +56,12 @@ fn key() -> String {
     format!("Bearer {}", gobby_core::api_key_format::encode(&[0x2c; 32]))
 }
 
-fn request(method: &str, path: &str, headers: &[(&str, &str)], body: &'static [u8]) -> Request<Body> {
+fn request(
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &'static [u8],
+) -> Request<Body> {
     let mut request = Request::builder().method(method).uri(path);
     for (name, value) in headers {
         request = request.header(*name, *value);
@@ -80,10 +85,18 @@ async fn without_native_routes_attachments_and_webhooks_reach_python_unchanged()
             ),
         ] {
             let label = format!("webhook, {case}, {backend:?}");
-            let response = send(&door, request("POST", &target, &headers, PAYLOAD), loopback_peer());
+            let response = send(
+                &door,
+                request("POST", &target, &headers, PAYLOAD),
+                loopback_peer(),
+            );
             assert_eq!(body_text(response.await).await, "backend", "{label}");
             let got = only_forwarded(&mut seen, &label);
-            assert_eq!((got.method, got.uri), (Method::POST, target.clone()), "{label}");
+            assert_eq!(
+                (got.method, got.uri),
+                (Method::POST, target.clone()),
+                "{label}"
+            );
             assert_eq!(got.body, PAYLOAD, "{label}");
             for (name, value) in headers {
                 assert_eq!(header_text(&got.headers, name), Some(value), "{label}");
@@ -92,10 +105,18 @@ async fn without_native_routes_attachments_and_webhooks_reach_python_unchanged()
 
         let label = format!("attachment, {backend:?}");
         let headers = [("authorization", key.as_str())];
-        let response = send(&door, request("POST", ATTACHMENT, &headers, PAYLOAD), loopback_peer());
+        let response = send(
+            &door,
+            request("POST", ATTACHMENT, &headers, PAYLOAD),
+            loopback_peer(),
+        );
         assert_eq!(body_text(response.await).await, "backend", "{label}");
         let got = only_forwarded(&mut seen, &label);
-        assert_eq!((got.method, got.uri.as_str()), (Method::POST, ATTACHMENT), "{label}");
+        assert_eq!(
+            (got.method, got.uri.as_str()),
+            (Method::POST, ATTACHMENT),
+            "{label}"
+        );
         assert_eq!(got.body, PAYLOAD, "{label}");
     }
 }
@@ -144,20 +165,45 @@ async fn bound_native_routes_answer_every_communications_request() {
     ] {
         let label = format!("{method} {path}");
         let before = runs.load(Ordering::SeqCst);
-        let response = send(&door, request(method, path, &keyed, b"body"), loopback_peer()).await;
+        let response = send(
+            &door,
+            request(method, path, &keyed, b"body"),
+            loopback_peer(),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK, "{label}");
-        assert_eq!(body_text(response).await, format!("native {label} body"), "{label}");
+        assert_eq!(
+            body_text(response).await,
+            format!("native {label} body"),
+            "{label}"
+        );
         assert_eq!(runs.load(Ordering::SeqCst), before + 1, "{label}");
 
         let response = send(&door, request(method, path, &[], b"body"), loopback_peer()).await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{label}: no credential");
-        assert_eq!(runs.load(Ordering::SeqCst), before + 1, "{label}: no credential");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{label}: no credential"
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            before + 1,
+            "{label}: no credential"
+        );
     }
 
     for (method, path, status) in [
-        ("PATCH", "/api/comms/channels", StatusCode::METHOD_NOT_ALLOWED),
+        (
+            "PATCH",
+            "/api/comms/channels",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
         ("GET", "/api/comms/send", StatusCode::METHOD_NOT_ALLOWED),
-        ("GET", "/api/comms/channels/one/two/three", StatusCode::NOT_FOUND),
+        (
+            "GET",
+            "/api/comms/channels/one/two/three",
+            StatusCode::NOT_FOUND,
+        ),
         ("POST", "/api/comms/webhooks", StatusCode::NOT_FOUND),
         ("POST", "/api/comms/webhooks/one/two", StatusCode::NOT_FOUND),
     ] {
@@ -190,17 +236,35 @@ async fn a_bound_webhook_is_answered_whatever_credential_it_carries() {
 
     for (case, headers) in [
         ("none", vec![]),
-        ("a platform bearer", vec![("authorization", "Bearer platform.issued.token")]),
+        (
+            "a platform bearer",
+            vec![("authorization", "Bearer platform.issued.token")],
+        ),
         ("a Gobby key", vec![("authorization", key.as_str())]),
-        ("an agent bearer", vec![("authorization", "Bearer gobby-agent-v1.e30.c2ln")]),
-        ("an ordinary cookie", vec![("cookie", "gobby_session=unknown")]),
+        (
+            "an agent bearer",
+            vec![("authorization", "Bearer gobby-agent-v1.e30.c2ln")],
+        ),
+        (
+            "an ordinary cookie",
+            vec![("cookie", "gobby_session=unknown")],
+        ),
         ("a session selector", vec![("x-gobby-session-id", "one")]),
     ] {
         let before = runs.load(Ordering::SeqCst);
-        let response = send(&door, request("POST", WEBHOOK, &headers, PAYLOAD), loopback_peer());
+        let response = send(
+            &door,
+            request("POST", WEBHOOK, &headers, PAYLOAD),
+            loopback_peer(),
+        );
         let response = response.await;
         assert_eq!(response.status(), StatusCode::OK, "{case}");
-        let body = response.into_body().collect().await.expect("body").to_bytes();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
         assert_eq!(body, expected, "{case}");
         assert_eq!(runs.load(Ordering::SeqCst), before + 1, "{case}");
     }
@@ -228,7 +292,11 @@ async fn bound_routes_own_their_preflight() {
         let label = format!("{method} {path}");
         let door = comms_door(upstream, unbound(), Some(RouteBackend::Native));
         send(&door, preflight(path, method), loopback_peer()).await;
-        assert_eq!(only_forwarded(&mut seen, &label).method, Method::OPTIONS, "{label}");
+        assert_eq!(
+            only_forwarded(&mut seen, &label).method,
+            Method::OPTIONS,
+            "{label}"
+        );
 
         let door = comms_door(upstream, bound().0, Some(RouteBackend::Native));
         send(&door, preflight(path, method), loopback_peer()).await;
@@ -247,7 +315,11 @@ async fn bound_routes_stay_silent_under_proxy_and_compare() {
         let door = comms_door(upstream, family, backend);
         for path in ["/api/comms/send", ATTACHMENT, WEBHOOK] {
             let label = format!("{path}, {backend:?}");
-            let response = send(&door, request("POST", path, &keyed, PAYLOAD), loopback_peer());
+            let response = send(
+                &door,
+                request("POST", path, &keyed, PAYLOAD),
+                loopback_peer(),
+            );
             assert_eq!(body_text(response.await).await, "backend", "{label}");
             assert_eq!(only_forwarded(&mut seen, &label).body, PAYLOAD, "{label}");
         }
