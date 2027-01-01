@@ -1844,12 +1844,10 @@ fn worker_owned_tools_are_called_with_native_external_enabled() {
             probe["caller_bound"], true,
             "the worker saw the bound caller: {reply}"
         );
-        let hits = events(&harness, &before, "internal_call");
+        let hits = events(&harness, &before, "ownership_probe");
         assert_eq!(
-            hits.iter()
-                .filter(|hit| hit["server_name"] == owner && hit["tool_name"] == tool)
-                .count(),
-            1,
+            hits,
+            [json!({"event": "ownership_probe", "server_name": owner, "tool_name": tool})],
             "expected one worker dispatch for {server}:{tool}: {hits:?}"
         );
     }

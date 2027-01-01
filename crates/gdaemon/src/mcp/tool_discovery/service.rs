@@ -31,6 +31,9 @@ const QDRANT_URL: &str = "databases.qdrant.url";
 const QDRANT_KEY: &str = "databases.qdrant.api_key";
 const VECTOR_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg(all(test, unix))]
+mod inventory_tests;
+
 pub(super) async fn read_for_caller(
     context: &FamilyContext,
     head: &Parts,
