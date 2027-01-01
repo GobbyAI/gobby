@@ -7,16 +7,31 @@
 
 use std::sync::Arc;
 
-use gobby_agents::recovery::WorktreeDeleteRecovery;
-use gobby_core::family::FamilyContext;
+use gobby_agents::recovery::{WorktreeDeleteRecovery, WorktreeRecoverySlot};
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::recovery_step::{RecoveryRefused, RecoveryRegistry, RecoverySlot, StepTiming};
+
+use crate::mcp::intercept::NativeTools;
+use crate::mcp::routing::Backend;
 
 pub(crate) const FAMILY: &str = "checkouts";
 
 /// Whether this serve selected the native `delete_worktree` tool. The owner row adds the
 /// native route backend.
-pub(crate) fn cut_active(_ctx: &FamilyContext) -> bool {
-    false
+pub(crate) fn cut_active(ctx: &FamilyContext) -> bool {
+    ctx.extension::<NativeTools>().is_some_and(|tools| {
+        tools.table().backend("gobby-worktrees", "delete_worktree") == Backend::Native
+    })
+}
+
+/// Fills the slot and tells the checkouts family that the slot owns the deleting worktrees.
+pub(crate) fn install(
+    extensions: &mut Extensions,
+    registry: &RecoveryRegistry,
+) -> Result<(), RecoveryRefused> {
+    register(registry)?;
+    extensions.insert(WorktreeRecoverySlot);
+    Ok(())
 }
 
 /// Registers the slot's native step. It runs only while the owner row's cut is active.

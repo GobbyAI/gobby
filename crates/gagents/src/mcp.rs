@@ -41,7 +41,7 @@ pub async fn call_with_session(
 ) -> Result<Value, DomainError> {
     dispatch(
         context,
-        project,
+        Some(project),
         &Principal::Route(caller.clone()),
         Some(session.id()),
         server,
@@ -61,13 +61,24 @@ pub async fn call(
     arguments: &Value,
 ) -> Result<Value, DomainError> {
     let caller = Principal::Route(caller.clone());
-    dispatch(context, project, &caller, None, server, tool, arguments).await
+    dispatch(
+        context,
+        Some(project),
+        &caller,
+        None,
+        server,
+        tool,
+        arguments,
+    )
+    .await
 }
 
-/// Call a checkout tool for an admitted principal and the current session, if any.
+/// Call a checkout tool for an admitted principal and the current session, if any. Without a
+/// project the caller is never confined to one, a tool addresses its row by id, and a tool
+/// that needs the project itself has been refused (`checkout_tools::serve`).
 pub(crate) async fn dispatch(
     context: &FamilyContext,
-    project: Uuid,
+    project: Option<Uuid>,
     caller: &Principal,
     session: Option<Uuid>,
     server: &str,
@@ -75,16 +86,16 @@ pub(crate) async fn dispatch(
     arguments: &Value,
 ) -> Result<Value, DomainError> {
     if (server, tool) == ("gobby-worktrees", "create_worktree") {
-        return crate::checkout_create::mcp(context, Some(project), caller, session, arguments)
-            .await;
+        return crate::checkout_create::mcp(context, project, caller, session, arguments).await;
     }
     #[cfg(unix)]
     if (server, tool) == ("gobby-clones", "create_clone") {
-        return crate::checkout_clone::mcp(context, Some(project), caller, session, arguments)
-            .await;
+        return crate::checkout_clone::mcp(context, project, caller, session, arguments).await;
     }
+    // The nil id names no project: a query bound to it matches no row, as Python's NULL does.
+    let scope = project.unwrap_or(Uuid::nil());
     if let Some(result) =
-        crate::checkout_cleanup::mcp(context, project, caller, server, tool, arguments).await
+        crate::checkout_cleanup::mcp(context, scope, caller, server, tool, arguments).await
     {
         return result;
     }
@@ -99,17 +110,16 @@ pub(crate) async fn dispatch(
         return result;
     }
     if let Some(result) =
-        checkout_status::mcp(context, project, caller, session, server, tool, arguments).await
+        checkout_status::mcp(context, scope, caller, session, server, tool, arguments).await
+    {
+        return result;
+    }
+    if let Some(result) = checkout_sync::mcp(context, scope, caller, server, tool, arguments).await
     {
         return result;
     }
     if let Some(result) =
-        checkout_sync::mcp(context, project, caller, server, tool, arguments).await
-    {
-        return result;
-    }
-    if let Some(result) =
-        crate::checkout_merge::mcp(context, project, caller, server, tool, arguments).await
+        crate::checkout_merge::mcp(context, scope, caller, server, tool, arguments).await
     {
         return result;
     }
@@ -186,7 +196,7 @@ pub(crate) async fn dispatch(
         context,
         kind,
         id,
-        Some(project),
+        project,
         Some(caller),
         options,
         LocalRemovalSurface::Mcp,
