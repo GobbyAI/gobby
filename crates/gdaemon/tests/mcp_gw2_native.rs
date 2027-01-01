@@ -1831,14 +1831,17 @@ fn worker_owned_tools_are_called_with_native_external_enabled() {
         assert_eq!(status, 200, "{server}:{tool} answered {reply}");
         assert_eq!(reply["success"], true, "{server}:{tool} answered {reply}");
         let result = &reply["result"];
-        let probe = result.get("structuredContent").cloned().or_else(|| {
-            result["content"][0]["text"]
-                .as_str()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        });
+        let probe = result
+            .get("structuredContent")
+            .cloned()
+            .or_else(|| {
+                result["content"][0]["text"]
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            })
+            .unwrap_or_else(|| result.clone());
         assert_eq!(
-            probe.as_ref().map(|value| &value["caller_bound"]),
-            Some(&json!(true)),
+            probe["caller_bound"], true,
             "the worker saw the bound caller: {reply}"
         );
         let hits = events(&harness, &before, "internal_call");
