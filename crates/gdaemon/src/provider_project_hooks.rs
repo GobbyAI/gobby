@@ -11,10 +11,13 @@ use serde_json::{Map, Value, json};
 
 use crate::nodes::agents::repair::{DROID_HOOK_NAMES, DROID_TEMPLATE};
 
+mod assets;
 pub(crate) mod files;
 mod support;
 
+use assets::{EmbeddedAssets, read_explicit_router};
 use files::ProjectFiles;
+use support::Content;
 
 const CLAUDE_TEMPLATE: &str = include_str!("../../../src/gobby/install/claude/hooks-template.json");
 const CODEX_TEMPLATE: &str = include_str!("../../../src/gobby/install/codex/hooks-template.json");
@@ -56,6 +59,12 @@ impl fmt::Display for InstallError {
 
 impl std::error::Error for InstallError {}
 
+impl From<anyhow::Error> for InstallError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Failed(format!("{error:#}"))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Provider {
     Claude,
@@ -64,6 +73,15 @@ enum Provider {
 }
 
 impl Provider {
+    fn parse(provider: &str) -> Result<Self, InstallError> {
+        match provider {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "droid" => Ok(Self::Droid),
+            _ => Err(InstallError::UnsupportedProvider(provider.to_owned())),
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Claude => "claude",
@@ -96,19 +114,54 @@ pub fn install_project_hooks(
     provider: &str,
     paths: &InstallPaths<'_>,
 ) -> Result<Vec<PathBuf>, InstallError> {
-    let provider = match provider {
-        "claude" => Provider::Claude,
-        "codex" => Provider::Codex,
-        "droid" => Provider::Droid,
-        _ => return Err(InstallError::UnsupportedProvider(provider.to_owned())),
+    let provider = Provider::parse(provider)?;
+    let content = if provider == Provider::Codex {
+        Content::None
+    } else {
+        Content::Explicit {
+            root: paths.assets_root,
+            router: read_explicit_router(paths)?,
+        }
     };
-    install(project_path, provider, paths)
-        .map_err(|error| InstallError::Failed(format!("{error:#}")))
+    Ok(install(project_path, provider, paths.bin_dir, &content)?)
 }
 
-fn install(project: &Path, provider: Provider, paths: &InstallPaths<'_>) -> Result<Vec<PathBuf>> {
+/// Install project hooks using assets shipped in this daemon binary.
+/// Run this blocking operation on the worktree setup adapter's blocking executor.
+pub fn install_installed_project_hooks(
+    project_path: &Path,
+    provider: &str,
+    bin_dir: &Path,
+) -> Result<Vec<PathBuf>, InstallError> {
+    let entries = gobby_assets::BUNDLED
+        .under("")
+        .chain(gobby_assets::PROVIDER_CONTENT.under(""));
+    install_project_hooks_from_embedded(project_path, provider, bin_dir, entries)
+}
+
+fn install_project_hooks_from_embedded(
+    project_path: &Path,
+    provider: &str,
+    bin_dir: &Path,
+    assets: impl Iterator<Item = (&'static str, &'static [u8])>,
+) -> Result<Vec<PathBuf>, InstallError> {
+    let provider = Provider::parse(provider)?;
+    let content = if provider == Provider::Codex {
+        Content::None
+    } else {
+        Content::Embedded(EmbeddedAssets::prepare(provider, assets)?)
+    };
+    Ok(install(project_path, provider, bin_dir, &content)?)
+}
+
+fn install(
+    project: &Path,
+    provider: Provider,
+    bin_dir: &Path,
+    content: &Content<'_>,
+) -> Result<Vec<PathBuf>> {
     let mut files = ProjectFiles::new(project)?;
-    let ghook = shell_quote(path_text(&binary_path(paths.bin_dir, "ghook"))?);
+    let ghook = shell_quote(path_text(&binary_path(bin_dir, "ghook"))?);
     let template = managed_hooks(provider, &ghook)?;
     let hook_file = provider.hook_file();
     let original = files
@@ -119,7 +172,7 @@ fn install(project: &Path, provider: Provider, paths: &InstallPaths<'_>) -> Resu
 
     match provider {
         Provider::Claude => {
-            install_claude(&mut files, paths, settings, original.as_deref(), &ghook)?
+            install_claude(&mut files, content, settings, original.as_deref(), &ghook)?
         }
         Provider::Codex => files.write(hook_file, &json_bytes(&settings)?)?,
         Provider::Droid => {
@@ -130,8 +183,8 @@ fn install(project: &Path, provider: Provider, paths: &InstallPaths<'_>) -> Resu
                 files.backup(hook_file, original)?;
             }
             files.write(hook_file, &bytes)?;
-            support::install_content(&mut files, provider, paths)?;
-            if let Err(error) = support::install_droid_mcp(&mut files, paths) {
+            support::install_content(&mut files, provider, content)?;
+            if let Err(error) = support::install_droid_mcp(&mut files, bin_dir) {
                 tracing::warn!(target: "gobby.provider_hooks", %error, "could not configure Droid project MCP");
             }
         }
@@ -240,12 +293,12 @@ fn merge_hooks(settings: &mut Object, mut template: Object, provider: Provider) 
 
 fn install_claude(
     files: &mut ProjectFiles<'_>,
-    paths: &InstallPaths<'_>,
+    content: &Content<'_>,
     mut settings: Object,
     original: Option<&[u8]>,
     ghook: &str,
 ) -> Result<()> {
-    support::install_content(files, Provider::Claude, paths)?;
+    support::install_content(files, Provider::Claude, content)?;
     let introduce_memory = !settings.contains_key("autoMemoryEnabled");
     if introduce_memory {
         settings.insert("autoMemoryEnabled".into(), Value::Bool(false));
