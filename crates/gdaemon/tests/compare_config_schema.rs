@@ -1,5 +1,5 @@
-//! The config schema lists one key that only the native registry has; compare waives that key
-//! on that route and nothing else.
+//! The config schema lists keys that only the native registry has; compare waives exactly those
+//! keys on that route and nothing else.
 
 use super::attention::{attention_state, send_attention};
 use super::{
@@ -10,13 +10,27 @@ use axum::Router;
 use axum::http::Uri;
 use axum::routing::get;
 use gobby_daemon::front_door::waivers::WaiverManifest;
+use serde_json::Value;
 
 const SCHEMA: &str = "/api/config/schema";
 const VALUES: &str = "/api/config/values";
-const WAIVER: &str = "runtime.config-schema.node-release-manifest-max-bytes";
+const WAIVER: &str = "runtime.config-schema.native-only-keys";
+const REGISTRY: &str = include_str!("../../gcore/assets/config/runtime_config_registry.json");
 
 pub(super) const PROXIED_SCHEMA: &str =
     r#"{"properties":{"a.key":{"default":1},"z.key":{"default":2}},"type":"object"}"#;
+
+/// Every public key the registry marks as having no Python answer.
+fn native_only_keys() -> Vec<String> {
+    let registry: Value = serde_json::from_str(REGISTRY).expect("config registry");
+    registry["entries"]
+        .as_array()
+        .expect("registry entries")
+        .iter()
+        .filter(|entry| entry["rustOnly"] == true && entry["visibility"] == "public")
+        .map(|entry| entry["key"].as_str().expect("registry key").to_owned())
+        .collect()
+}
 
 struct ConfigFixture;
 
@@ -31,18 +45,18 @@ impl RouteFamily<FrontDoorState> for ConfigFixture {
 
     fn router(&self) -> Router<FrontDoorState> {
         let answer = get(|uri: Uri| async move {
-            let mut schema: serde_json::Value =
-                serde_json::from_str(PROXIED_SCHEMA).expect("schema");
-            let native_only = json!({"default": 1_048_576});
+            let mut schema: Value = serde_json::from_str(PROXIED_SCHEMA).expect("schema");
             let properties = &mut schema["properties"];
-            match uri.query() {
-                Some("same") => {}
-                Some("other-key") => properties["gobby-daemon.other"] = native_only,
-                Some("changed-too") => {
-                    properties["gobby-daemon.node_release_manifest_max_bytes"] = native_only;
-                    properties["z.key"]["default"] = json!(3);
+            let variant = uri.query();
+            if variant != Some("same") {
+                for key in native_only_keys() {
+                    properties[key] = json!({"default": 5});
                 }
-                _ => properties["gobby-daemon.node_release_manifest_max_bytes"] = native_only,
+            }
+            match variant {
+                Some("unlisted-key") => properties["y.key"] = json!({"default": 5}),
+                Some("changed-key") => properties["z.key"]["default"] = json!(3),
+                _ => {}
             }
             (
                 [(axum::http::header::CONTENT_TYPE, JSON)],
@@ -56,7 +70,7 @@ impl RouteFamily<FrontDoorState> for ConfigFixture {
 }
 
 #[tokio::test]
-async fn config_schema_waives_only_its_native_only_key() {
+async fn config_schema_waives_only_its_native_only_keys() {
     let (backend, _) = python().await;
     let home = tempfile::tempdir().expect("home");
     let (state, table) =
@@ -65,8 +79,8 @@ async fn config_schema_waives_only_its_native_only_key() {
     for target in [
         "/api/config/schema",
         "/api/config/schema?same",
-        "/api/config/schema?other-key",
-        "/api/config/schema?changed-too",
+        "/api/config/schema?unlisted-key",
+        "/api/config/schema?changed-key",
         "/api/config/values",
     ] {
         let (status, body) = send_attention(&table, &state, Method::GET, target, b"").await;
@@ -74,7 +88,8 @@ async fn config_schema_waives_only_its_native_only_key() {
         assert_eq!(body.as_ref(), PROXIED_SCHEMA.as_bytes(), "{target}");
     }
 
-    let key = "/properties/gobby-daemon.node_release_manifest_max_bytes";
+    let first = native_only_keys().into_iter().min().expect("a native key");
+    let first = format!("/properties/{first}");
     let rows: Vec<_> = records(home.path())
         .iter()
         .map(|row| json!([row["path"], row["outcome"], row["detail"], row["waiver"]["id"]]))
@@ -82,11 +97,11 @@ async fn config_schema_waives_only_its_native_only_key() {
     assert_eq!(
         rows,
         [
-            json!([SCHEMA, "waived", key, WAIVER]),
+            json!([SCHEMA, "waived", first, WAIVER]),
             json!([SCHEMA, "match", null, null]),
-            json!([SCHEMA, "diff", "/properties/gobby-daemon.other", null]),
-            json!([SCHEMA, "diff", key, null]),
-            json!([VALUES, "diff", key, null]),
+            json!([SCHEMA, "diff", first, null]),
+            json!([SCHEMA, "diff", first, null]),
+            json!([VALUES, "diff", first, null]),
         ]
     );
 

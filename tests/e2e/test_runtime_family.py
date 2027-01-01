@@ -425,7 +425,7 @@ def test_compare_mode_records_zero_mismatches(
 ) -> None:
     """6.3.1: every read matches; handshake, challenge and every write verify.
 
-    The config schema is waived: one of its keys exists only in the native registry.
+    The config schema is waived: some of its keys exist only in the native registry.
     """
     home = daemon_instance.gobby_home
     _route_runtime(daemon_instance, "compare")
