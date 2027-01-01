@@ -1,12 +1,36 @@
 //! Checked effects for quiescing one shared Codex seat.
 
-#[cfg(test)]
+use std::collections::HashSet;
+
+const MAX_PARENT_DEPTH: usize = 32;
+
 async fn prove_descendant(
-    _root: &str,
-    _target: &str,
-    _read_parent: impl AsyncFnMut(&str) -> Option<String>,
-    _prove_unclaimed: impl AsyncFnMut(&str) -> bool,
+    root: &str,
+    target: &str,
+    mut read_parent: impl AsyncFnMut(&str) -> Option<String>,
+    mut prove_unclaimed: impl AsyncFnMut(&str) -> bool,
 ) -> bool {
+    if root.is_empty() || target.is_empty() || root == target {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    let mut thread = target.to_owned();
+    for _ in 0..MAX_PARENT_DEPTH {
+        if seen.contains(&thread) || !prove_unclaimed(&thread).await {
+            return false;
+        }
+        let Some(parent) = read_parent(&thread)
+            .await
+            .filter(|parent| !parent.is_empty())
+        else {
+            return false;
+        };
+        if parent == root {
+            return true;
+        }
+        seen.insert(thread);
+        thread = parent;
+    }
     false
 }
 
