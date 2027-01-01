@@ -35,20 +35,23 @@ use super::{
     RouteBackend, activation_plan, install_mcp_runtime, parts,
 };
 use crate::completion_delivery::{DeliveryStop, hub_ports, serve_completion};
+use crate::front_door::auth::AuthState;
 use crate::front_door::hook_runtime::gateway_slot::GatewaySlot;
+use crate::front_door::internal_call::InternalCaller;
 use crate::hook_handlers::test_support::with_hook_database_on_prepared;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::caller_sessions::HubCallerSessions;
 use crate::mcp::intercept::NativeTools;
+use crate::mcp::preflight::WorkerHandle;
 use crate::mcp::registry_hook::pipeline_executions::{NativeKeys, StartupDefinitions};
 use crate::mcp::registry_hook::{ServeDeps, production_registry};
 use crate::mcp::routing::Backend;
 use crate::pipeline_host::recovery::cut_active;
 use crate::serve::admin_ports::{Dirs, build};
-use crate::serve::backend_table;
 use crate::serve::mcp_runtime::{GatewayMount, McpBindHost};
+use crate::serve::{backend_table, hook_door};
 use crate::startup::StartForm;
 use crate::websocket::broker::{Batch, BroadcastBroker, ConnectionId};
 use crate::websocket::subscriptions::EntryMode;
@@ -171,7 +174,24 @@ impl Fixture {
         })?;
         let keys = parts.extensions.get::<NativeKeys>();
         let selected = keys.as_deref().map_or(&[][..], |keys| keys.0.as_slice());
-        let table = backend_table(&registry, selected, None)?;
+        let routes = BTreeMap::from([(FAMILY.to_owned(), backend)]);
+        let auth = AuthState::new(
+            "pipeline-mount-fixture".to_owned(),
+            None,
+            home.join("bootstrap.yaml"),
+        )?;
+        let caller = InternalCaller::for_backend(
+            ([127, 0, 0, 1], 1).into(),
+            Arc::new(auth),
+            StartForm::NoWorker,
+        );
+        let worker: WorkerHandle = WorkerHandle::new(watch::channel(None).1);
+        let policy = hook_door::gateway(
+            &routes,
+            crate::mcp::serve_policy(worker.with_policy_http(caller)),
+            &mut parts.extensions,
+        );
+        let table = backend_table(&registry, selected, policy)?;
         let tools = NativeTools::new(
             registry,
             table,
@@ -200,7 +220,7 @@ impl Fixture {
             RecoveryProgress::default(),
         );
         extend(&mut parts.extensions);
-        let activation = activation_plan(FAMILIES, &BTreeMap::from([(FAMILY.to_owned(), backend)]));
+        let activation = activation_plan(FAMILIES, &routes);
         let startup = install_mcp_runtime(parts, &activation).await;
         match startup {
             Ok(parts) => Ok((FamilyContext::new(parts), stop)),

@@ -75,8 +75,7 @@ pub const SCHEMA_PATH: &str = "/api/mcp/tools/schema";
 pub const SERVER_TOOLS_TEMPLATE: &str = "/api/mcp/{}/tools";
 /// `POST /api/mcp/{server_name}/tools/{tool_name}`.
 pub const PER_TOOL_TEMPLATE: &str = "/api/mcp/{}/tools/{}";
-const EXPOSED_PIPELINE_PATH: &str = "/api/mcp/gobby-workflows/tools/";
-const EXPOSED_PIPELINE_PREFIX: &str = "/api/mcp/gobby-workflows/tools/pipeline:";
+const EXPOSED_PIPELINE_PARENT: &str = "/api/mcp/gobby-workflows/tools";
 
 /// The header a wrapper marks its calls with, carrying its protocol version.
 pub(super) const WRAPPER_HEADER: &str = "x-gobby-mcp-wrapper-protocol-version";
@@ -123,7 +122,7 @@ const fn row(method: Option<Method>, path: PathMatch, kind: Kind) -> RouteClaim 
     }
 }
 
-/// The five REST rows, each path's upgrade-only row first.
+/// The REST rows, each path's upgrade-only row first.
 pub static REST_CLAIMS: &[RouteClaim] = &[
     row(None, PathMatch::Exact(TOOLS_PATH), Kind::UpgradeOnly),
     row(Some(Method::GET), PathMatch::Exact(TOOLS_PATH), Kind::Any),
@@ -151,12 +150,35 @@ pub static REST_CLAIMS: &[RouteClaim] = &[
         PathMatch::Template(PER_TOOL_TEMPLATE),
         Kind::Any,
     ),
-    row(
-        Some(Method::POST),
-        PathMatch::RawPrefix(EXPOSED_PIPELINE_PREFIX),
-        Kind::Any,
-    ),
 ];
+
+/// Identifies an exact mounted Native exposed name without decoding its slash
+/// into a route separator.
+pub(crate) fn native_escaped_pipeline_path(state: &FrontDoorState, uri: &axum::http::Uri) -> bool {
+    let Some((parent, tool)) = uri.path().rsplit_once('/') else {
+        return false;
+    };
+    let parent = request_path::DecodedPath::decode(parent);
+    if !parent.round_trips() || parent.as_str() != EXPOSED_PIPELINE_PARENT {
+        return false;
+    }
+    let tool = request_path::DecodedPath::decode(tool);
+    if !tool.only_escaped_slash() || !tool.as_str().starts_with("pipeline:") {
+        return false;
+    }
+    let Some(runtime) = state.context.extension::<NativeRuntime>() else {
+        return false;
+    };
+    let Some(ready) = Ready::of(&runtime) else {
+        return false;
+    };
+    let table = ready.tools.table();
+    table.backend("gobby-workflows", tool.as_str()) == Backend::Native
+}
+
+pub(crate) fn escaped_pipeline_not_found() -> Response<Body> {
+    rest_shapes::answer(StatusCode::NOT_FOUND, &json!({"detail": "Not Found"}))
+}
 
 /// Whether a request that is not an upgrade is one a REST row claims.
 pub(super) fn claims(request: &Request<Body>) -> bool {
@@ -228,17 +250,6 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
     let path = request_path::of(&request).into_owned();
     if request.method() == Method::GET {
         return list(state, &ready, request, &path).await;
-    }
-    // A per-tool URL accepts a single decoded segment. Slash-bearing names can
-    // still be called with the tool name in the request body.
-    if path.starts_with(EXPOSED_PIPELINE_PREFIX)
-        && let Some(tool) = path.strip_prefix(EXPOSED_PIPELINE_PATH)
-        && tool.contains('/')
-    {
-        if ready.tools.table().backend("gobby-workflows", tool) == Backend::Native {
-            return rest_shapes::answer(StatusCode::NOT_FOUND, &json!({"detail": "Not Found"}));
-        }
-        return proxy::forward(state, request).await;
     }
     let (parts, body) = request.into_parts();
     let (bytes, trailers) = match read_capped_to(body, REQUEST_MAX_BYTES).await {
