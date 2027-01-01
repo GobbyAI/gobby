@@ -178,6 +178,14 @@ pub fn dispatch(
     if workspace.project_navigation.active.is_some() {
         return false;
     }
+    // Lost workspace events come back with a fresh attach. Startup and reconnect
+    // send their own, so this one waits for a ready daemon and an installed model.
+    if workspace.daemon_ready
+        && workspace.workspace_model().is_some()
+        && workspace.event_hold.start_repair()
+    {
+        workspace.project_navigation.restore = Some((generation, tokio::time::Instant::now()));
+    }
     let request = if workspace
         .project_navigation
         .restore
@@ -532,7 +540,7 @@ pub fn apply(
                     if let Some(snapshot) = prepared.snapshot {
                         if let Some(model) = workspace.workspace_model() {
                             if model.workspace.id == snapshot.workspace.id {
-                                workspace.apply_workspace_snapshot(snapshot);
+                                workspace.install_attached_workspace(snapshot);
                                 sync_live_chrome(workspace, chrome);
                             } else {
                                 workspace.project_navigation.restore = Some((
@@ -600,7 +608,7 @@ pub fn apply(
             if let Some(snapshot) = prepared.snapshot {
                 workspace.project_navigation.restore = None;
                 let id = snapshot.workspace.id.clone();
-                workspace.apply_workspace_snapshot(snapshot);
+                workspace.install_attached_workspace(snapshot);
                 let mut target = workspace.attach_target().clone();
                 target.workspace = Some(id);
                 target.project_id = None;

@@ -3,7 +3,7 @@
 //! the daemon's events name, and open their terminals on demand.
 
 use super::*;
-use crate::daemon::{WorkspaceEvent, WorkspaceEventKind};
+use crate::daemon::{WorkspaceEvent, WorkspaceEventKind, WorkspaceSnapshot};
 
 impl Workspace<LiveDaemon> {
     /// Attach the window's workspace (`attach_target`; absent fields leave
@@ -25,8 +25,24 @@ impl Workspace<LiveDaemon> {
                 project_id,
             )
             .await?;
-        self.apply_workspace_snapshot(snapshot);
+        self.event_hold.attached_inline();
+        self.install_workspace_snapshot(snapshot);
         Ok(())
+    }
+
+    /// Install the answer of an attach that ran beside the loop.
+    pub(super) fn install_attached_workspace(&mut self, snapshot: WorkspaceSnapshot) {
+        self.event_hold.attached();
+        self.install_workspace_snapshot(snapshot);
+    }
+
+    /// Install a snapshot, then the events of its workspace that arrived before it.
+    pub(super) fn install_workspace_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
+        let workspace_id = snapshot.workspace.id.clone();
+        self.apply_workspace_snapshot(snapshot);
+        for event in self.event_hold.take_for(&workspace_id) {
+            self.apply_live_workspace_event(&event);
+        }
     }
 
     /// Point the next attach at `target`; startup sets it from the flags.
