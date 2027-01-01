@@ -48,7 +48,7 @@ struct CronReceipt {
     exit: i32,
     stdout: String,
     stderr: String,
-    requests: Vec<(String, String, Option<String>, Option<Value>)>,
+    requests: Vec<CronRequest>,
 }
 
 async fn replay_operator_cron(
@@ -56,6 +56,26 @@ async fn replay_operator_cron(
     exchanges: &[CronExchange],
 ) -> (CronReceipt, CronReceipt) {
     let golden = CliGolden::load(&format!("cli_v5a_cron_{case}")).expect("recorded cron case");
+    let received = run_operator_cron(&golden.invocation.argv[1..], exchanges).await;
+    let (first_uuid, second_uuid) = if case == "run" {
+        (MANUAL_RUN, MUTATION_JOB)
+    } else {
+        (MUTATION_JOB, MANUAL_RUN)
+    };
+    let expand = |text: &str| {
+        text.replace("@uuid:1@", first_uuid)
+            .replace("@uuid:2@", second_uuid)
+    };
+    let expected = CronReceipt {
+        exit: golden.response.exit,
+        stdout: expand(&golden.response.stdout),
+        stderr: expand(&golden.response.stderr),
+        requests: expected_requests(exchanges),
+    };
+    (received, expected)
+}
+
+async fn run_operator_cron(arguments: &[String], exchanges: &[CronExchange]) -> CronReceipt {
     let daemon = MockDaemon::start("operator").await;
     for exchange in exchanges {
         daemon.enqueue(
@@ -67,17 +87,8 @@ async fn replay_operator_cron(
     }
     let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
     let cwd = tempfile::tempdir().expect("isolated cwd");
-    let output = run(&golden.invocation.argv[1..], cwd.path(), &client).await;
-    let (first_uuid, second_uuid) = if case == "run" {
-        (MANUAL_RUN, MUTATION_JOB)
-    } else {
-        (MUTATION_JOB, MANUAL_RUN)
-    };
-    let expand = |text: &str| {
-        text.replace("@uuid:1@", first_uuid)
-            .replace("@uuid:2@", second_uuid)
-    };
-    let received = CronReceipt {
+    let output = run(arguments, cwd.path(), &client).await;
+    CronReceipt {
         exit: output.exit,
         stdout: output.stdout,
         stderr: output.stderr,
@@ -86,24 +97,23 @@ async fn replay_operator_cron(
             .into_iter()
             .map(|r| (r.method, r.target, r.authorization, r.body))
             .collect(),
-    };
-    let expected = CronReceipt {
-        exit: golden.response.exit,
-        stdout: expand(&golden.response.stdout),
-        stderr: expand(&golden.response.stderr),
-        requests: exchanges
-            .iter()
-            .map(|r| {
-                (
-                    r.method.to_owned(),
-                    r.target.clone(),
-                    Some("Bearer operator".into()),
-                    r.body.clone(),
-                )
-            })
-            .collect(),
-    };
-    (received, expected)
+    }
+}
+
+type CronRequest = (String, String, Option<String>, Option<Value>);
+
+fn expected_requests(exchanges: &[CronExchange]) -> Vec<CronRequest> {
+    exchanges
+        .iter()
+        .map(|r| {
+            (
+                r.method.to_owned(),
+                r.target.clone(),
+                Some("Bearer operator".into()),
+                r.body.clone(),
+            )
+        })
+        .collect()
 }
 
 fn find_job(name: &str, system: bool) -> CronExchange {
@@ -334,4 +344,53 @@ async fn job_verbs_replay_python_unknown_name_before_action() {
         .await;
         assert_eq!(received, expected, "{case}");
     }
+}
+
+#[tokio::test]
+async fn run_help_matches_python_without_request() {
+    let arguments = ["run".into(), "--help".into()];
+    let output = run_operator_cron(&arguments, &[]).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(output.stdout, "Usage: gobby cron run [OPTIONS] JOB_ID\n\n  Trigger immediate execution of a cron job.\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n");
+    assert!(output.stderr.is_empty());
+    assert!(output.requests.is_empty());
+}
+
+#[tokio::test]
+async fn runs_invalid_limit_matches_python_without_request() {
+    let arguments = ["runs", "fixture", "--limit", "nope"].map(str::to_owned);
+    let output = run_operator_cron(&arguments, &[]).await;
+    assert_eq!(output.exit, 2);
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, "Usage: gobby cron runs [OPTIONS] JOB_ID\nTry 'gobby cron runs --help' for help.\n\nError: Invalid value for '--limit' / '-n': 'nope' is not a valid integer.\n");
+    assert!(output.requests.is_empty());
+}
+
+#[tokio::test]
+async fn add_invalid_action_type_matches_python_without_request() {
+    let arguments = [
+        "add", "-n", "fixture", "-s", "24h", "-c", "{}", "-t", "bogus",
+    ]
+    .map(str::to_owned);
+    let output = run_operator_cron(&arguments, &[]).await;
+    assert_eq!(output.exit, 2);
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, "Usage: gobby cron add [OPTIONS]\nTry 'gobby cron add --help' for help.\n\nError: Invalid value for '--action-type' / '-t': 'bogus' is not one of 'shell', 'agent_spawn', 'pipeline', 'handler'.\n");
+    assert!(output.requests.is_empty());
+}
+
+#[tokio::test]
+async fn runs_json_sends_zero_limit_and_a_direct_uuid() {
+    let arguments = ["runs", MUTATION_JOB, "--json", "--limit=0"].map(str::to_owned);
+    let exchanges = [CronExchange::new(
+        "GET",
+        format!("/api/cron/operator/jobs/{MUTATION_JOB}/runs?limit=0"),
+        200,
+        json!({"status": "success", "job": job(MUTATION_JOB, "cli-v5a-system"), "runs": []}),
+    )];
+    let output = run_operator_cron(&arguments, &exchanges).await;
+    assert_eq!(output.exit, 0);
+    assert_eq!(output.stdout, "[]\n");
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.requests, expected_requests(&exchanges));
 }
