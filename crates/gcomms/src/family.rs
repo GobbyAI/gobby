@@ -105,9 +105,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CommsFamily {
     fn router(&self) -> Router<S> {
         let router = http::router(self.clone());
         match self.routes() {
-            Some(CommsRoutes(routes)) => router
-                .merge(routes.clone().with_state(()))
-                .route("/api/comms/{*rest}", any(|| async { StatusCode::NOT_FOUND })),
+            Some(CommsRoutes(routes)) => router.merge(routes.clone().with_state(())).route(
+                "/api/comms/{*rest}",
+                any(|| async { StatusCode::NOT_FOUND }),
+            ),
             None => router,
         }
     }
@@ -116,8 +117,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CommsFamily {
     /// other prefixes are claimed as before: a refused caller is answered here.
     fn claims(&self, parts: &Parts) -> bool {
         let path = parts.uri.path();
-        self.routes().is_some()
-            || !(under(path, "/api/comms/attachment") || under(path, WEBHOOKS))
+        self.routes().is_some() || !(under(path, "/api/comms/attachment") || under(path, WEBHOOKS))
     }
 
     fn preflight_owned(&self, _method: &Method, _path: &str) -> bool {
