@@ -173,12 +173,9 @@ fn stage_and_promote(
         return result
             .with_context(|| format!("kept managed SRT staging at {}", staging.path.display()));
     }
-    // A directory that took the staging name is not ours to delete.
-    let cleanup = match staging.is_at(held, &staging.path) {
-        Ok(true) => remove_tree(held, &staging.path),
-        other => other.map(drop),
-    }
-    .context("clean managed SRT staging directory");
+    let cleanup = staging
+        .remove(held)
+        .context("clean managed SRT staging directory");
     result.and(cleanup)?;
     Ok(require_held(held, root)?)
 }
@@ -213,6 +210,17 @@ impl Staging {
             Err(Errno::NOENT) => Ok(false),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Delete this directory, but never one that took its name: only the held directory is emptied,
+    /// and a name that leads to anything with content by then stays.
+    fn remove(&self, held: &File) -> io::Result<()> {
+        if !self.is_at(held, &self.path)? {
+            return Ok(());
+        }
+        empty_directory(&self.directory)?;
+        let name = self.path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(unlinkat(held, name, AtFlags::REMOVEDIR)?)
     }
 
     fn require_at(&self, held: &File, path: &Path) -> Result<()> {
@@ -395,16 +403,22 @@ fn remove_entry(parent: impl AsFd, name: &OsStr) -> io::Result<()> {
         }
         opened => opened?,
     };
-    fchmod(&directory, Mode::RWXU)?;
+    empty_directory(&directory)?;
+    Ok(unlinkat(parent, name, AtFlags::REMOVEDIR)?)
+}
+
+fn empty_directory(directory: impl AsFd) -> io::Result<()> {
+    let directory = directory.as_fd();
+    fchmod(directory, Mode::RWXU)?;
     // Read every name first: removing entries while reading can skip some.
-    let entries = Dir::read_from(&directory)?.collect::<Result<Vec<_>, _>>()?;
+    let entries = Dir::read_from(directory)?.collect::<Result<Vec<_>, _>>()?;
     for entry in entries {
         let child = OsStr::from_bytes(entry.file_name().to_bytes());
         if child != "." && child != ".." {
-            remove_entry(&directory, child)?;
+            remove_entry(directory, child)?;
         }
     }
-    Ok(unlinkat(parent, name, AtFlags::REMOVEDIR)?)
+    Ok(())
 }
 
 async fn acquire_package(staging: &Staging, node: &Path, npm: &Path) -> Result<()> {

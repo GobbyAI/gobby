@@ -12500,3 +12500,11 @@ Owed before the sweep is active on Windows: its Windows tests, and either proof 
   - The callers of the reap use 24 hours and 100 runs.
   - The daemon drains `SelfEndJobs` before it retires its write fence. The deadline covers the grace between SIGTERM and SIGKILL and the node command: a stop by process stores no intent, so work cut off after its signal can leave the run active.
   - The HTTP cancel route always passes a `Reach` with the request's own user, never none.
+
+### #27718 Held folders for the managed SRT install
+
+The native installer holds its install folder and its staging folder open and checks that their names still lead to them. Python checks neither.
+
+- **Install folder:** the installer refuses a folder or path that an account other than the operator or root owns or can write.
+- **Staging folder:** the identity is checked after acquisition, right before the rename and after publication. A foreign folder is never kept as the installation: the previous one returns. Cleanup empties only the held folder.
+- **Limit:** the patch, the manifest and the verification use paths between two of these checks. A swap out and back in that time goes unnoticed. Only root or a process under the operator's own account can do that, for example an unsandboxed agent CLI. Both can also change the installed tree afterwards.
