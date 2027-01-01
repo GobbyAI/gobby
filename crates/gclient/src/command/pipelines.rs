@@ -22,6 +22,7 @@ const GROUP: Click<'_> = Click {
 };
 const DEFINITIONS: &[&str] = &["api", "pipelines", "definitions"];
 const RUN_DEADLINE: Duration = Duration::from_secs(300);
+const CATALOG_DEADLINE: Duration = Duration::from_secs(5);
 
 pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
     let (verb, arguments) = match GROUP.subcommand(arguments,
@@ -88,20 +89,21 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
     if matches!(verb, "approve" | "reject") && !valid_token(argument) {
         return failure("Invalid pipeline approval token.");
     }
-    let client = match context.client() {
-        Ok(client) => client,
-        Err(_) => return unavailable(),
-    };
     let as_json = parsed.has("--json");
     if matches!(verb, "approve" | "reject") {
+        let Ok(client) = context.client() else { return unavailable() };
         return decide(&client, verb, argument, as_json).await;
     }
     let project = find_project_root(&context.cwd).and_then(|root| read_project_id(&root).ok());
     let project = project.as_deref();
-    let mut query = Vec::new();
     if verb == "list" {
-        query.push(("enabled", "true"));
+        return match catalog(context, project).await {
+            Ok(rows) => render_catalog(definitions(&rows, project, true).into_values(), parsed.value("--tag"), as_json),
+            Err(output) => output,
+        };
     }
+    let Ok(client) = context.client() else { return unavailable() };
+    let mut query = Vec::new();
     if let Some(project) = project {
         query.push(("project_id", project));
     }
@@ -120,29 +122,10 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
         },
         Err(_) => return unavailable(),
     };
-    let Some(rows) = rows["definitions"]
-        .as_array()
-        .filter(|rows| rows.iter().all(Value::is_object))
-    else {
-        return failure("Pipeline catalog request failed in daemon: invalid response: expected a definitions array of objects.");
+    let Some(rows) = definition_rows(rows) else {
+        return invalid_daemon_catalog();
     };
-    let mut definitions: BTreeMap<&str, Definition<'_>> = BTreeMap::new();
-    for row in rows
-        .iter()
-        .filter_map(|row| Definition::parse(row, project))
-    {
-        if (verb != "list" || row.enabled)
-            && (row.is_project
-                || !definitions
-                    .get(row.name)
-                    .is_some_and(|prior| prior.is_project))
-        {
-            definitions.insert(row.name, row);
-        }
-    }
-    if verb == "list" {
-        return render_catalog(definitions.into_values(), parsed.value("--tag"), as_json);
-    }
+    let definitions = definitions(&rows, project, false);
     let Some(definition) = definitions.get(argument) else {
         return failure(&format!("Pipeline '{argument}' not found."));
     };
@@ -162,6 +145,71 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
     let body =
         json!({"name": argument, "inputs": inputs, "project_id": project.unwrap_or_default()});
     submit_run(&client, &body, RUN_DEADLINE, as_json).await
+}
+
+async fn catalog(context: &OperatorContext, project: Option<&str>) -> Result<Vec<Value>, OperatorOutput> {
+    let Ok(client) = context.client() else { return offline_catalog(context, project).await };
+    let mut query = vec![("enabled", "true")];
+    if let Some(project) = project {
+        query.push(("project_id", project));
+    }
+    let response = match client.send(Method::GET, DEFINITIONS, &query, None, None, CATALOG_DEADLINE).await {
+        Ok(response) => response,
+        Err(error) if error.code == 3 => return offline_catalog(context, project).await,
+        Err(error) => return Err(failure(&error.message)),
+    };
+    let status = response.status();
+    let reply = OperatorClient::read_reply(response).await;
+    if status != StatusCode::OK {
+        let reason = reply.ok().and_then(|reply| reply.into_json().err()).map_or_else(
+            || format!("HTTP {}", status.as_u16()), |error| error.message,
+        );
+        return Err(failure(&format!("Pipeline catalog request failed in daemon: {reason}")));
+    }
+    let Ok(reply) = reply else { return offline_catalog(context, project).await };
+    let body = reply.into_json().map_err(|error| failure(&format!(
+        "Pipeline catalog request failed in daemon: invalid response: {}", error.message,
+    )))?;
+    definition_rows(body).ok_or_else(invalid_daemon_catalog)
+}
+
+async fn offline_catalog(context: &OperatorContext, project: Option<&str>) -> Result<Vec<Value>, OperatorOutput> {
+    let daemon = context.gdaemon().map_err(OperatorOutput::from_error)?;
+    let mut arguments = vec!["pipeline-catalog"];
+    if let Some(project) = project {
+        arguments.extend(["--project-id", project]);
+    }
+    let home = context.gobby_home.to_string_lossy();
+    let reply = daemon.read(arguments, &[("GOBBY_HOME", &home)]).await.map_err(OperatorOutput::from_error)?;
+    if reply.exit != 0 {
+        return Err(failure("Could not read the installed pipeline catalog."));
+    }
+    let body = serde_json::from_slice(&reply.stdout)
+        .map_err(|_| failure("The installed pipeline catalog returned an invalid response."))?;
+    definition_rows(body).ok_or_else(|| failure("The installed pipeline catalog returned an invalid response."))
+}
+
+fn definition_rows(mut body: Value) -> Option<Vec<Value>> {
+    match body.get_mut("definitions")?.take() {
+        Value::Array(rows) if rows.iter().all(Value::is_object) => Some(rows),
+        _ => None,
+    }
+}
+
+fn invalid_daemon_catalog() -> OperatorOutput {
+    failure("Pipeline catalog request failed in daemon: invalid response: expected a definitions array of objects.")
+}
+
+fn definitions<'a>(rows: &'a [Value], project: Option<&str>, enabled_only: bool) -> BTreeMap<&'a str, Definition<'a>> {
+    let mut definitions: BTreeMap<&str, Definition<'_>> = BTreeMap::new();
+    for row in rows.iter().filter_map(|row| Definition::parse(row, project)) {
+        if (!enabled_only || row.enabled)
+            && (row.is_project || !definitions.get(row.name).is_some_and(|prior| prior.is_project))
+        {
+            definitions.insert(row.name, row);
+        }
+    }
+    definitions
 }
 
 struct Definition<'a> {

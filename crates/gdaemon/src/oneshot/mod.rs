@@ -19,6 +19,7 @@ pub mod handoff_guard;
 pub mod hub_backup;
 pub mod managed_services;
 pub mod pack;
+pub mod pipeline_catalog;
 pub mod postgres_admin;
 pub mod postgres_backup;
 pub mod project_init;
@@ -83,6 +84,9 @@ pub enum Oneshot {
     /// Print the hub's status rows.
     #[command(hide = true)]
     StatusRead(status_read::Options),
+    /// Print the installed pipeline catalog visible to a local checkout.
+    #[command(hide = true)]
+    PipelineCatalog(pipeline_catalog::Options),
     /// Print retained token event ledger statistics.
     #[command(hide = true)]
     TokenLedgerStats(token_ledger::StatsOptions),
@@ -148,6 +152,7 @@ impl Oneshot {
             Self::StopSignal(options) => stop_signal::run(options, caller),
             Self::StartProof(options) => start_proof::run(options, caller),
             Self::StatusRead(options) => status_read::run(options, caller),
+            Self::PipelineCatalog(options) => pipeline_catalog::run(options),
             Self::TokenLedgerStats(options) => token_ledger::stats(options),
             Self::TokenLedgerAudit(options) => token_ledger::audit(options),
             Self::PostgresAdmin(options) => postgres_admin::run(options, caller),

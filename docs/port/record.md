@@ -12596,6 +12596,7 @@ For distinct tasks, native `gobby tasks dep add --type` rejects unknown types wi
 
 ### Native pipeline operator commands (#27691, dormant)
 
+- `gobby pipelines list` tries the daemon catalog first and uses the installed catalog through a read-only `gdaemon` one-shot when the HTTP transport is unavailable. Both paths share the CLI's project preference, tag filter and output rendering. An HTTP refusal or malformed response exits with an error.
 - Q52 allows `gobby pipelines run`, `gobby pipelines approve` and `gobby pipelines reject` to require a running daemon. The native commands direct the operator to `gobby start` when the daemon is unavailable. Python can fall back to a local executor or token decision.
 - A run whose HTTP wait expires can still be running. A decision whose reply is lost has an unknown outcome. Both point to `gobby pipelines runs list` and submit once.
 - Native decisions validate a single URL-safe token path segment. HTTP refusal diagnostics report the status code and suppress the response body, which may echo the token.
