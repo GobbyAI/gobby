@@ -95,12 +95,22 @@ pub(crate) struct VolumeRestore<'a> {
     pub held: &'a Held,
 }
 
+/// The volume of one restore.
+struct Target<'a> {
+    volume: &'a str,
+    id: String,
+    /// The label of a volume that this restore itself must have created.
+    label: Option<String>,
+}
+
 impl VolumeRestore<'_> {
     /// Replaces the content of `volume` with the staged archive `file`. Its containers stay
     /// held unless the volume is known to be complete, with its old or its new content.
+    /// With `new`, a volume that this restore did not create is left alone.
     pub(crate) async fn volume(
         &self,
         volume: &str,
+        new: bool,
         file: &str,
         services: &VolumeServices<'_>,
     ) -> io::Result<()> {
@@ -110,7 +120,9 @@ impl VolumeRestore<'_> {
         }
         self.held.hold(services.containers);
         let id = uuid::Uuid::new_v4().to_string();
-        let failure = match self.exchange(volume, file, &id, services).await {
+        let label = new.then(|| format!("{RUN_LABEL}={id}"));
+        let target = Target { volume, id, label };
+        let failure = match self.exchange(&target, file, services).await {
             Ok(0) => {
                 self.held.release(services.containers);
                 return Ok(());
@@ -132,14 +144,22 @@ impl VolumeRestore<'_> {
             Ok(INCOMPLETE) => return Err(incomplete(volume, None)),
             Ok(code) => io::Error::other(format!("the data could not be exchanged (exit {code})")),
             Err(Failure::MayRun(error)) => return Err(incomplete(volume, Some(&error))),
+            Err(Failure::NotOurs) => {
+                self.held.release(services.containers);
+                return Err(not_ours(volume));
+            }
             Err(Failure::Ended(error)) => error,
         };
         // The scripts tell a complete volume from an unfinished exchange, whatever cut them off.
         let fresh = CancelSignal::new();
-        match self.script(volume, DISCARD, &id, None, &fresh).await {
+        match self.script(&target, DISCARD, None, &fresh).await {
             Ok(output) if output.code == 0 => {
                 self.held.release(services.containers);
                 Err(failure)
+            }
+            Err(Failure::NotOurs) => {
+                self.held.release(services.containers);
+                Err(not_ours(volume))
             }
             _ => Err(incomplete(volume, Some(&failure))),
         }
@@ -147,13 +167,17 @@ impl VolumeRestore<'_> {
 
     async fn exchange(
         &self,
-        volume: &str,
+        target: &Target<'_>,
         file: &str,
-        id: &str,
         services: &VolumeServices<'_>,
     ) -> Result<i32, Failure> {
         let capture = self.capture();
-        let create = ["volume", "create", volume].map(OsString::from).to_vec();
+        let mut create = vec!["volume", "create"];
+        if let Some(label) = &target.label {
+            create.extend(["--label", label]);
+        }
+        create.push(target.volume);
+        let create = create.into_iter().map(OsString::from).collect();
         let created = capture
             .run(create, CONTROL_LIMIT, self.cancel)
             .await
@@ -162,7 +186,7 @@ impl VolumeRestore<'_> {
             return Err(io::Error::other("the Docker volume could not be created").into());
         }
         let extracted = self
-            .script(volume, EXTRACT, id, Some(file), self.cancel)
+            .script(target, EXTRACT, Some(file), self.cancel)
             .await?;
         match extracted.code {
             0 => {}
@@ -176,29 +200,57 @@ impl VolumeRestore<'_> {
             home: services.home,
             limits: services.limits,
         };
-        control.unmounted(volume, self.cancel).await?;
+        control.unmounted(target.volume, self.cancel).await?;
         if self.cancel.is_cancelled() {
             return Err(interrupted().into());
         }
         // An interrupt from here on would only leave the exchange half done.
         let swapped = self
-            .script(volume, SWAP, id, None, &CancelSignal::new())
+            .script(target, SWAP, None, &CancelSignal::new())
             .await?;
         Ok(swapped.code)
+    }
+
+    /// `volume create` succeeds for an existing volume too, which keeps the labels that it has.
+    async fn confirm(&self, target: &Target<'_>, cancel: &CancelSignal) -> Result<(), Failure> {
+        let Some(label) = &target.label else {
+            return Ok(());
+        };
+        let filter = format!("label={label}");
+        let list = ["volume", "ls", "--quiet", "--filter", &filter]
+            .map(OsString::from)
+            .to_vec();
+        let listed = self
+            .capture()
+            .run(list, CONTROL_LIMIT, cancel)
+            .await
+            .map_err(docker_error)?;
+        if listed.code != 0 || listed.stdout_cut {
+            return Err(io::Error::other("the Docker volumes could not be listed").into());
+        }
+        let names = String::from_utf8_lossy(&listed.stdout);
+        if names.lines().any(|name| name.trim() == target.volume) {
+            Ok(())
+        } else {
+            Err(Failure::NotOurs)
+        }
     }
 
     /// Runs one script in a container of its own, and returns only when that container is gone.
     async fn script(
         &self,
-        volume: &str,
+        target: &Target<'_>,
         script: &str,
-        id: &str,
         archive: Option<&str>,
         cancel: &CancelSignal,
     ) -> Result<Output, Failure> {
+        self.confirm(target, cancel).await?;
         let name = format!("gobby-volume-restore-{}", uuid::Uuid::new_v4());
         let label = format!("{RUN_LABEL}={name}");
-        let target = format!("type=volume,src={volume},dst=/target,volume-nocopy");
+        let mount = format!(
+            "type=volume,src={},dst=/target,volume-nocopy",
+            target.volume
+        );
         let mut args = vec![
             "run",
             "--rm",
@@ -225,7 +277,7 @@ impl VolumeRestore<'_> {
             "no-new-privileges",
             "--read-only",
             "--mount",
-            &target,
+            &mount,
         ];
         let paths = archive
             .map(|file| {
@@ -243,7 +295,7 @@ impl VolumeRestore<'_> {
             args.extend(["--mount", source]);
         }
         args.extend(["--entrypoint", "/bin/sh", self.image, "-c", script]);
-        args.extend(["volume-restore", "/target", id]);
+        args.extend(["volume-restore", "/target", &target.id]);
         if let Some((_, path)) = &paths {
             args.push(path);
         }
@@ -277,6 +329,8 @@ impl VolumeRestore<'_> {
 enum Failure {
     /// The container of the step may still run, so nobody can judge the volume yet.
     MayRun(io::Error),
+    /// The volume of that name is not the one that this restore created.
+    NotOurs,
     Ended(io::Error),
 }
 
@@ -284,6 +338,13 @@ impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
         Self::Ended(error)
     }
+}
+
+fn not_ours(volume: &str) -> io::Error {
+    io::Error::other(format!(
+        "another program created, replaced or removed the Docker volume {volume} during the \
+         restore, so it was left alone"
+    ))
 }
 
 fn incomplete(volume: &str, cause: Option<&io::Error>) -> io::Error {

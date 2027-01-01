@@ -366,8 +366,9 @@ impl<'a> DockerVolumes<'a> {
                 cancel: self.cancel,
                 held: &held,
             };
+            let new = self.names.foreign.contains(&role);
             restore
-                .volume(self.names.get(role), &role.file_name(), &services)
+                .volume(self.names.get(role), new, &role.file_name(), &services)
                 .await
         };
         self.while_stopped(roles, "Docker volume import", limits, &held, import)
