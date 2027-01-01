@@ -41,15 +41,17 @@ pub(super) async fn run(context: &OperatorContext, source: &str, output: Option<
         Err(error) => return failure(&format!("Failed to import: {error}")),
     };
     let path = context.cwd.join(&destination);
-    if let Some(parent) = path.parent()
-        && let Err(error) = tokio::fs::create_dir_all(parent).await
-    {
-        return failure(&format!("Failed to import: {error}"));
-    }
-    if let Err(error) = tokio::fs::write(&path, yaml).await {
+    if let Err(error) = write_yaml(&path, yaml).await {
         return failure(&format!("Failed to import: {error}"));
     }
     success(format!("✓ Imported '{}'\n  Saved to: {}\n", escape_terminal_text(name), escape_terminal_text(&destination.to_string_lossy())))
+}
+
+async fn write_yaml(path: &Path, yaml: String) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(path, yaml).await
 }
 
 fn convert(document: &Value) -> Result<Value, String> {
