@@ -452,7 +452,9 @@ async fn prompt_failure_preserves_non_object_metadata_hold_with_terminal() -> Re
     let Some(fixture) = Fixture::new().await? else {
         return Ok(());
     };
-    assert!(invalid_prompt_metadata_leaves_workspace_held(&fixture, json!(["unknown"]), true).await?);
+    assert!(
+        invalid_prompt_metadata_leaves_workspace_held(&fixture, json!(["unknown"]), true).await?
+    );
     Ok(())
 }
 
