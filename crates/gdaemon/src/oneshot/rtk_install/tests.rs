@@ -254,3 +254,66 @@ fn agent_callers_are_rejected_before_install_operations() {
         assert_eq!(run(operation, Caller::with_agent_token(true)), 1);
     }
 }
+
+fn existing_executable(home: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+    let target = gobby_ingress::integrations::rtk::managed_rtk_path(home);
+    std::fs::create_dir_all(target.parent().expect("managed target has a parent"))?;
+    std::fs::write(&target, b"fixture executable")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(target)
+}
+
+#[test]
+fn provisioner_refuses_an_interrupted_fresh_publication_through_managed_aliases() -> anyhow::Result<()> {
+    use std::{collections::HashMap, ffi::OsStr};
+
+    let directory = tempfile::tempdir()?;
+    let home = directory.path().canonicalize()?;
+    let target = existing_executable(&home)?;
+    let bin = super::managed_bin(&home, true)?;
+    let stage_name = format!("{}{}", super::STAGE_PREFIX, uuid::Uuid::new_v4());
+    let stage = bin.create_edit_stage(OsStr::new(&stage_name))?;
+    stage
+        .create(OsStr::new(super::MANAGED_SIDECAR))?
+        .write_all(b"staged ownership record")?;
+    let alias = target
+        .parent()
+        .expect("managed target has a parent")
+        .join("..")
+        .join("bin")
+        .join(target.file_name().expect("managed executable has a name"));
+    let runner = StagedProbe {
+        calls: Default::default(),
+    };
+    for env in [
+        HashMap::new(),
+        HashMap::from([("GOBBY_RTK_BIN".into(), alias.into_os_string())]),
+    ] {
+        let error = super::find_existing_rtk(&home, &env, &runner, true).unwrap_err();
+        assert!(error.to_string().contains(&stage_name));
+    }
+    assert!(runner.calls.borrow().is_empty());
+    assert_eq!(std::fs::read(&target)?, b"fixture executable");
+    assert!(!target.with_file_name(super::MANAGED_SIDECAR).exists());
+    Ok(())
+}
+
+#[test]
+fn runtime_probe_accepts_a_bare_legacy_executable_without_creating_files() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let home = directory.path().canonicalize()?;
+    let target = existing_executable(&home)?;
+    let runner = StagedProbe {
+        calls: Default::default(),
+    };
+    let probe = super::find_existing_rtk(&home, &Default::default(), &runner, false)?
+        .expect("the unmanaged legacy executable is compatible");
+    assert_eq!(probe.version.as_deref(), Some("0.45.0"));
+    assert!(!target.with_file_name(super::MANAGED_LOCK).exists());
+    assert!(!target.with_file_name(super::MANAGED_SIDECAR).exists());
+    Ok(())
+}

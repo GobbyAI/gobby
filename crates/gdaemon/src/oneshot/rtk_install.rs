@@ -126,7 +126,7 @@ async fn probe_or_provision(
 ) -> Result<Option<RtkProbe>> {
     let lookup_home = home.clone();
     let lookup_env = env.clone();
-    let probe = tokio::task::spawn_blocking(move || {
+    let probe = tokio::task::spawn_blocking(move || -> Result<_> {
         let cwd = lookup_home.clone();
         let probe_runner = ChildProbeRunner::new(
             cwd.clone(),
@@ -137,23 +137,15 @@ async fn probe_or_provision(
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<HashMap<_, _>>();
-        if let Some(found) = rtk_candidates(&candidates, &lookup_home)
-            .into_iter()
-            .find_map(|candidate| {
-                let candidate = candidate
-                    .strip_prefix("~")
-                    .map_or(candidate.clone(), |tail| lookup_home.join(tail));
-                admitted_probe(&probe_runner, &candidate, &cwd)
-            })
-        {
-            return Some(found);
+        if let Some(found) = find_existing_rtk(&lookup_home, &candidates, &probe_runner, provision)? {
+            return Ok(Some(found));
         }
         if provision {
-            return brew_install(&cwd, lookup_env);
+            return Ok(brew_install(&cwd, lookup_env));
         }
-        None
+        Ok(None)
     })
-    .await?;
+    .await??;
     if probe.is_some() || !provision {
         return Ok(probe);
     }
@@ -175,6 +167,21 @@ async fn probe_or_provision(
     })
     .await??;
     Ok(Some(installed))
+}
+
+fn find_existing_rtk(
+    home: &Path,
+    env: &HashMap<OsString, OsString>,
+    runner: &impl ProbeRunner,
+    _provision: bool,
+) -> Result<Option<RtkProbe>> {
+    Ok(rtk_candidates(env, home).into_iter().find_map(|candidate| {
+        let candidate = match candidate.strip_prefix("~") {
+            Ok(tail) => home.join(tail),
+            Err(_) => candidate,
+        };
+        admitted_probe(runner, &candidate, home)
+    }))
 }
 
 fn admitted_probe(runner: &impl ProbeRunner, candidate: &Path, cwd: &Path) -> Option<RtkProbe> {
