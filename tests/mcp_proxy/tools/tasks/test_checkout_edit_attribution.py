@@ -205,11 +205,14 @@ def test_python_reads_the_shared_checkout_map_that_rust_stores(
     """The Rust writer's own test checks the same fixture (task_bindings/tests.rs)."""
     fixture = "crates/gworkflows/tests/fixtures/shared_checkout_maps.json"
     stored = json.loads((Path(__file__).parents[4] / fixture).read_text())
+    # The store refuses a selection history from a caller, so the readers get it directly.
+    history = stored.pop("task_selection_history")
     session_id = canonical_task_session.id
     variables = SessionVariableManager(temp_db)
     variables.merge_variables(session_id, stored)
     saved = variables.get_variables(session_id)
     assert {name: saved[name] for name in stored} == stored
+    saved["task_selection_history"] = history
 
     binding = TaskToolBindings(variables, session_id)
     event = replace(edit_event(canonical_task_session, "project", tmp_path), request_id="call")

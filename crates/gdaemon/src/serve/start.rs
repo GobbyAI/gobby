@@ -58,7 +58,7 @@ use std::{
 // The native owner can be enabled once every bundled kind, including skills, is ready.
 const NATIVE_BUNDLED_CONTENT: bool = false;
 const NATIVE_LANDED_IMPORT: bool = false;
-const NATIVE_EXTERNAL_MCP: bool = false;
+const NATIVE_EXTERNAL_MCP: bool = true;
 
 #[derive(Clone, Copy)]
 pub(super) struct TemplateFixture {
