@@ -465,7 +465,8 @@ pub fn resolve_probe_env_at(
 fn resolve_probe_env(args: &CliArgs) -> Result<ProbeEnv, StartupError> {
     let default_daemon_url = match (&args.daemon_url, &args.bootstrap_path) {
         (Some(url), _) => Ok(url.clone()),
-        (None, Some(path)) => gobby_core::daemon_url::daemon_url_for_bootstrap(path, true),
+        (None, Some(path)) => gobby_core::daemon_url::daemon_url_for_bootstrap(path, true)
+            .map_err(|err| anyhow::anyhow!("{}: {err}", path.display())),
         (None, None) => gobby_core::daemon_url::daemon_url(),
     }
     .map_err(|err| StartupError::Configuration {

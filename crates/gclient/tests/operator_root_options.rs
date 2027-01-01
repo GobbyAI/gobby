@@ -241,6 +241,7 @@ fn a_config_without_a_command_opens_the_workspace_with_that_file() {
         assert!(stderr.contains(nested), "{arguments:?}: {stderr}");
     }
 
+    gobby.write_bootstrap("broken.yaml", "api_key: [private-words\n");
     // A selected file without a key never falls back to the default file's key.
     for (arguments, reason, file) in [
         (
@@ -260,14 +261,20 @@ fn a_config_without_a_command_opens_the_workspace_with_that_file() {
         ),
         (
             &["--config", "folder"],
-            "invalid Gobby configuration",
             "cannot read selected bootstrap",
+            "folder",
+        ),
+        (
+            &["--config", "broken.yaml"],
+            "selected bootstrap is not valid YAML",
+            "broken.yaml",
         ),
     ] {
         let (exit, stdout, stderr) = gobby.run(arguments);
         assert_eq!((exit, stdout.as_str()), (1, ""), "{arguments:?}: {stderr}");
         assert!(stderr.contains(reason), "{arguments:?}: {stderr}");
         assert!(stderr.contains(file), "{arguments:?}: {stderr}");
+        assert!(!stderr.contains("private-words"), "{arguments:?}: {stderr}");
     }
 }
 
