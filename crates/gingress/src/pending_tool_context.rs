@@ -364,7 +364,6 @@ fn needs_rehydration(data: &Map<String, Value>) -> bool {
                 .any(|key| !data.get(key).is_some_and(is_true)))
 }
 
-// fingerprint:
 fn fingerprint(data: &Map<String, Value>) -> Option<ToolFingerprint> {
     let name = first_true(data, ["tool_name", "toolName"])?.as_str()?;
     let mut input = first_true(data, ["tool_input", "toolInput"])
