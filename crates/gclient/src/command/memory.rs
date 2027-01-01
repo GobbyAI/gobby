@@ -15,6 +15,7 @@ mod backup;
 mod dream;
 mod graph_counts;
 mod local_backup;
+mod maintenance;
 mod records;
 mod restore;
 
@@ -119,6 +120,13 @@ async fn execute(
             Ok(dream::run(tail, client).await)
         }
         Some("graph-counts") => graph_counts::run(args, cwd, client).await,
+        Some(
+            command @ ("clear-graph" | "invalidate" | "rebuild-graph" | "rebuild-crossrefs"
+            | "reconcile" | "reindex-embeddings"),
+        ) => {
+            let tail = &arguments[arguments.len() - args.len()..];
+            Ok(maintenance::run(command, tail, cwd, client).await)
+        }
         Some(command @ ("list" | "show")) => {
             let tail = &arguments[arguments.len() - args.len()..];
             Ok(records::run(command, tail, cwd, client).await)
