@@ -117,6 +117,9 @@ mod v1b_ui_verbs;
 #[path = "sessions_verbs.rs"]
 mod sessions_verbs;
 
+#[path = "cron_confirmation.rs"]
+mod cron_confirmation;
+
 #[path = "agents_verbs.rs"]
 mod agents_verbs;
 
