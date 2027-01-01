@@ -268,7 +268,8 @@ fn existing_executable(home: &std::path::Path) -> anyhow::Result<std::path::Path
 }
 
 #[test]
-fn provisioner_refuses_an_interrupted_fresh_publication_through_managed_aliases() -> anyhow::Result<()> {
+fn provisioner_refuses_an_interrupted_fresh_publication_through_managed_aliases()
+-> anyhow::Result<()> {
     use std::{collections::HashMap, ffi::OsStr};
 
     let directory = tempfile::tempdir()?;

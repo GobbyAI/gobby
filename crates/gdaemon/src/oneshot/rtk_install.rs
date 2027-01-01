@@ -137,7 +137,8 @@ async fn probe_or_provision(
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<HashMap<_, _>>();
-        if let Some(found) = find_existing_rtk(&lookup_home, &candidates, &probe_runner, provision)? {
+        if let Some(found) = find_existing_rtk(&lookup_home, &candidates, &probe_runner, provision)?
+        {
             return Ok(Some(found));
         }
         if provision {
