@@ -118,7 +118,7 @@ async fn read_node_upload(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn node_restore_uploads_file_bytes_to_the_pinned_hub() {
+async fn node_restore_uploads_file_bytes_to_the_selected_pinned_hub() {
     use tokio::io::AsyncWriteExt;
 
     let program = OperatorProgram::new();
@@ -127,6 +127,10 @@ async fn node_restore_uploads_file_bytes_to_the_pinned_hub() {
         .expect("bind fake hub");
     let origin = format!("https://{}", listener.local_addr().unwrap());
     let key = node_restore_fixture(&program, &origin);
+    let default = program.home().join("bootstrap.yaml");
+    fs::rename(&default, program.home().join("selected bootstrap.yaml"))
+        .expect("move the node bootstrap to the selected path");
+    fs::write(&default, "datastore_mode: local\n").expect("write a local default bootstrap");
     let tls = pinned_test_hub(&program);
     let hub = tokio::spawn(async move {
         let mut stream = read_node_upload(&listener, tls, &key).await;
@@ -135,7 +139,23 @@ async fn node_restore_uploads_file_bytes_to_the_pinned_hub() {
             .await
             .expect("send restore count");
     });
-    let output = run_node_restore(&program).await;
+    let mut command = program.command(
+        OFFLINE,
+        None,
+        &[
+            "--config",
+            "selected bootstrap.yaml",
+            "memory",
+            "restore",
+            "--input",
+            "node.jsonl",
+        ],
+    );
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .expect("selected node restore completes within the test budget")
+        .expect("run selected node restore");
     assert!(output.status.success(), "{}", text(&output.stderr));
     hub.await.expect("hub received the expected request");
     assert!(text(&output.stdout).starts_with("Restored 2 memories from "));

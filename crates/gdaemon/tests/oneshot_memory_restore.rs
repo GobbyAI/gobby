@@ -151,6 +151,46 @@ async fn finish(child: Child) -> Result<Output> {
 }
 
 #[tokio::test]
+async fn local_restore_reads_the_literal_selected_bootstrap() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let input = home.path().join("empty.jsonl");
+    let selected = home.path().join("selected bootstrap.yaml");
+    std::fs::write(&input, "")?;
+    std::fs::write(home.path().join("bootstrap.yaml"), "mode: standalone\n")?;
+    std::fs::write(&selected, "not: [valid YAML\n")?;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gdaemon"));
+    command
+        .env_clear()
+        .env("HOME", home.path())
+        .env("GOBBY_HOME", home.path())
+        .env("GOBBY_TEST_PROTECT", "1")
+        .current_dir(home.path())
+        .args(["memory-restore", "--input"])
+        .arg(&input)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let default = finish(command.spawn()?).await?;
+    assert_eq!(default.status.code(), Some(1));
+    let stderr = std::str::from_utf8(&default.stderr)?;
+    assert!(
+        stderr.contains("bootstrap.yaml has no database_url"),
+        "{stderr}"
+    );
+
+    command.env(gobby_core::bootstrap::BOOTSTRAP_PATH_ENV, &selected);
+    let selected = finish(command.spawn()?).await?;
+    assert_eq!(selected.status.code(), Some(1));
+    let stderr = std::str::from_utf8(&selected.stderr)?;
+    assert!(
+        stderr.contains("the local hub bootstrap could not be read"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn restores_with_the_daemon_stopped_and_releases_the_lease() -> Result<()> {
     let fixture = RestoreFixture::new().await?;
     let mut next_daemon = fixture.lease()?;

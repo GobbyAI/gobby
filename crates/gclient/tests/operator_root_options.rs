@@ -458,6 +458,8 @@ async fn root_config_routes_operator_reads() {
         &["sessions", "list"],
         &["skills", "search", "sample"],
         &["mcp-proxy", "status"],
+        &["hooks", "test", "PreToolUse"],
+        &["agents", "status", "#1"],
     ] {
         let counts = (default.http_request_count(), selected.http_request_count());
         let default_output = gobby.run(arguments);
@@ -470,6 +472,35 @@ async fn root_config_routes_operator_reads() {
         assert_eq!(default.http_request_count(), counts.0 + 1, "{arguments:?}");
         assert_eq!(selected.http_request_count(), counts.1 + 1, "{arguments:?}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn root_config_controls_the_workspace_node_guard() {
+    use crate::mock_daemon::MockDaemon;
+
+    let gobby = Gobby::new();
+    let daemon = MockDaemon::start("").await;
+    gobby.write_bootstrap(
+        "state/bootstrap.yaml",
+        &format!("datastore_mode: local\ndaemon_url: {}\n", daemon.url()),
+    );
+    gobby.write_bootstrap(
+        "selection.yaml",
+        &format!("datastore_mode: remote\ndaemon_url: {}\n", daemon.url()),
+    );
+    let _claim = gobby.claim_mock_listener();
+
+    gobby.run(&["workspaces", "list"]);
+    assert_eq!(daemon.http_request_count(), 1);
+
+    let (exit, _, stderr) = gobby.run(&["--config", "selection.yaml", "workspaces", "list"]);
+    assert_eq!(exit, 1, "{stderr}");
+    assert!(
+        stderr.contains("workspace and pane verbs do not run on a node"),
+        "{stderr}"
+    );
+    assert_eq!(daemon.http_request_count(), 1);
 }
 
 #[cfg(unix)]
