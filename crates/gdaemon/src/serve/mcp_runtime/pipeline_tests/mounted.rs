@@ -2,8 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode};
 use gobby_agents::messaging::{Message as MailMessage, WakeDispatcher, WakeOutcome};
 use gobby_core::bootstrap::{DatastoreMode, FilesHomeView};
+use gobby_core::break_glass;
 use gobby_core::domain_error::DomainError;
 use gobby_core::family::lifecycle::SpawnKind;
 use gobby_core::hub_identity::{
@@ -36,8 +39,12 @@ use super::{
 };
 use crate::completion_delivery::{DeliveryStop, hub_ports, serve_completion};
 use crate::front_door::auth::AuthState;
+use crate::front_door::health::BackendState;
 use crate::front_door::hook_runtime::gateway_slot::GatewaySlot;
 use crate::front_door::internal_call::InternalCaller;
+use crate::front_door::proxy::client_for;
+use crate::front_door::routes::RouteTable;
+use crate::front_door::{FrontDoor, FrontDoorState};
 use crate::hook_handlers::test_support::with_hook_database_on_prepared;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -360,13 +367,52 @@ fn mounted_pipeline_publishes_to_the_serving_broker() -> Result<()> {
                     );
                 }
                 assert!(context.extension::<PipelineExecutions>().is_some());
-                receive_pipeline_events(&fixture, &context).await
+                receive_pipeline_events(&fixture, &context).await?;
+                mounted_execution_post_refuses_missing_project(&fixture, context).await
             }
             .await;
             stop.stop().await;
             result
         },
     )
+}
+
+async fn mounted_execution_post_refuses_missing_project(
+    fixture: &Fixture,
+    context: FamilyContext,
+) -> Result<()> {
+    let home = fixture.home.path();
+    break_glass::ensure_credential(home)?;
+    let credential =
+        break_glass::credential(&break_glass::path(home)).context("fixture credential")?;
+    let auth = AuthState::new(
+        "pipeline-mount-fixture".to_owned(),
+        None,
+        home.join("bootstrap.yaml"),
+    )?;
+    let mut state = FrontDoorState::new(
+        ([127, 0, 0, 1], 1).into(),
+        BackendState::Down,
+        Arc::new(auth),
+    );
+    state.client = client_for(StartForm::NoWorker);
+    state.context = Arc::new(context);
+    state.credential_home = Some(Arc::from(home));
+    let routes = BTreeMap::from([(FAMILY.to_owned(), RouteBackend::Native)]);
+    let table = RouteTable::new(FAMILIES, &routes, &state);
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/pipelines/run")
+        .header("content-type", "application/json")
+        .header(break_glass::HEADER, credential)
+        .body(Body::from(r#"{"name":"synthetic-pipeline"}"#))?;
+    let response = FrontDoor::new(state, table)
+        .handle(request, ([127, 0, 0, 1], 42000).into(), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(body["detail"], "project_id required for pipeline execution");
+    Ok(())
 }
 
 async fn receive_pipeline_events(fixture: &Fixture, context: &FamilyContext) -> Result<()> {
