@@ -16,9 +16,12 @@ use crate::command::start;
 
 const ROOT: &str = "GOBBY_TEST_ARCHIVE_CLIENT_ROOT";
 const ARGUMENTS: &str = "GOBBY_TEST_ARCHIVE_CLIENT_ARGV";
-/// The service label is fixed, so a machine whose own Gobby service is loaded reports it here.
+/// The service label is fixed, so on a machine whose own Gobby service is loaded the stop sees
+/// that service. It has another Gobby home than this row's private one, so the stop cannot confirm
+/// it and says this. Only this exact text passes, and only once the original daemon is gone:
+/// every other failed stop must fail the row.
 const LOADED_SERVICE: &str = "incomplete stop: the admitted daemon exited. Service shutdown is \
-     unconfirmed: a loaded Gobby service has no installed unit file";
+     unconfirmed: the Gobby service belongs to another Gobby home";
 
 /// The folder that `name` gives, when it lies below the row's private folder.
 fn private_folder(name: &str, root: &Path) -> Result<PathBuf> {

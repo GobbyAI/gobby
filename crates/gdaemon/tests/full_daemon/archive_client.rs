@@ -21,16 +21,43 @@ use super::{GDAEMON, SEED_PATH, admission_open, start_daemon, test_hub, wait_for
 const CLIENT: &str = "GOBBY_TEST_CLIENT_BINARY";
 const CLIENT_ROW: &str = "command::pack::tests::client_fixture::archive_client_fixture";
 
+/// What the harness gives its own daemon and the client's start does not pass on. The wrapper
+/// gets each value under a `FIXTURE_` name and sets the real name for `serve` only.
+const SERVE_ENVIRONMENT: [&str; 9] = [
+    "GOBBY_BACKEND_COMMAND",
+    "PATH",
+    "PYTHONPATH",
+    "DATABASE_URL",
+    "GOBBY_E2E_OWNER_PID",
+    "GOBBY_E2E_OWNER_CREATE_TIME",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+];
+
 /// Every call is recorded. A call that the row does not expect fails and leaves `unexpected`.
 /// `ps` prints `Z` for the original until the harness, its parent, reaps it.
+/// `serve` uses `export`, because `env NAME=value` would show the values as process arguments.
 const WRAPPER: &str = r#"#!/bin/sh
 bin=${0%/*}
 printf '%s\n' "$1" >> "$bin/commands"
 case "$1" in
     start-proof) exit 0 ;;
     managed-services) [ "$2" = start ] && exit 0 ;;
-    handoff-guard|status-read|serve)
+    handoff-guard|status-read)
         exec /usr/bin/env GOBBY_NATIVE_BIN_DIR="$FIXTURE_NATIVE_BIN" "$FIXTURE_NATIVE_BIN/gdaemon" "$@" ;;
+    serve)
+        export GOBBY_NATIVE_BIN_DIR="$FIXTURE_NATIVE_BIN"
+        export GOBBY_BACKEND_COMMAND="${FIXTURE_GOBBY_BACKEND_COMMAND?}"
+        export PATH="${FIXTURE_PATH?}"
+        export PYTHONPATH="${FIXTURE_PYTHONPATH?}"
+        export DATABASE_URL="${FIXTURE_DATABASE_URL?}"
+        export GOBBY_E2E_OWNER_PID="${FIXTURE_GOBBY_E2E_OWNER_PID?}"
+        export GOBBY_E2E_OWNER_CREATE_TIME="${FIXTURE_GOBBY_E2E_OWNER_CREATE_TIME?}"
+        export ANTHROPIC_API_KEY="${FIXTURE_ANTHROPIC_API_KEY?}"
+        export OPENAI_API_KEY="${FIXTURE_OPENAI_API_KEY?}"
+        export GEMINI_API_KEY="${FIXTURE_GEMINI_API_KEY?}"
+        exec "$FIXTURE_NATIVE_BIN/gdaemon" "$@" ;;
     unpack)
         case " $* " in
             *' --dry-run '*) ;;
@@ -150,6 +177,12 @@ fn unpack_replaces_a_running_daemon() -> anyhow::Result<()> {
         .env("FIXTURE_NATIVE_BIN", native)
         .env("FIXTURE_SUITE", std::env::current_exe()?)
         .env("FIXTURE_ORIGINAL_PID", original.pid.to_string());
+    for name in SERVE_ENVIRONMENT {
+        let value = daemon
+            .launch_variable(name)
+            .with_context(|| format!("the harness launch has no {name}"))?;
+        command.env(format!("FIXTURE_{name}"), value);
+    }
     if let Some(folder) = std::env::var_os("TMPDIR") {
         command.env("TMPDIR", folder);
     }
