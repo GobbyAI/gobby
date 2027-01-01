@@ -11,6 +11,9 @@ use super::{
 };
 
 mod object_import;
+mod refs;
+
+pub use refs::{CheckpointRef, CheckpointRefError};
 
 const STATUS_CAP: u64 = 16 * 1024 * 1024;
 const OBJECT_ID_CAP: u64 = 4 * 1024;
@@ -40,6 +43,7 @@ pub struct ImportedCheckpointObjects {
     verified_existing: usize,
     checkout: CheckoutIdentity,
     object_directory: fs::File,
+    objects: Vec<object_import::ObjectWitness>,
 }
 
 impl ImportedCheckpointObjects {
@@ -61,6 +65,11 @@ impl ImportedCheckpointObjects {
             && held.open_object_directory().is_ok_and(|current| {
                 object_import::same_directory(&current, &self.object_directory)
             })
+    }
+
+    #[cfg(test)]
+    pub(super) fn resample_fixture_witnesses(&mut self) -> std::io::Result<()> {
+        object_import::resample_fixture_witnesses(self)
     }
 }
 

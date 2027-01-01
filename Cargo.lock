@@ -3380,6 +3380,7 @@ dependencies = [
  "flate2",
  "form_urlencoded",
  "futures-util",
+ "gix-lock",
  "gobby-test-support",
  "hmac 0.13.0",
  "httpdate",

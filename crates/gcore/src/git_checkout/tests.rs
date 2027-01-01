@@ -1,14 +1,205 @@
 use super::{
-    AheadBehind, Checkout, CheckpointCommit, CheckpointView, HeldCheckoutGit, ObjectImportFailure,
-    Unavailable,
+    AheadBehind, Checkout, CheckpointCommit, CheckpointRef, CheckpointRefError, CheckpointView,
+    HeldCheckoutGit, ObjectImportFailure, Unavailable,
 };
 use std::collections::BTreeSet;
 use std::fs::{self, File, FileTimes};
 use std::io::{ErrorKind, Read as _};
+use std::num::NonZeroU64;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
+use uuid::Uuid;
+
+#[tokio::test]
+async fn checkpoint_refs_find_authoritative_maximum_and_create_only() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let (held, mut view, checkpoint, _) = prepare_checkpoint_objects(&fixture).await?;
+    let imported = view.import_loose_objects(&held, &checkpoint)?;
+    let task = Uuid::new_v4();
+    let other_task = Uuid::new_v4();
+    let prefix = format!("refs/gobby/ckpt/{task}");
+    let original_head = git(root, &["rev-parse", "HEAD"])?;
+    let original_index = fs::read(fixture.worktree_metadata().join("index"))?;
+    let protected = |path: &Path| fixture.protected_metadata_fixture(path);
+    git(root, &["update-ref", &format!("{prefix}/9"), "HEAD"])?;
+    git(root, &["pack-refs", "--all"])?;
+    for name in [
+        format!("{prefix}/2"),
+        format!("{prefix}/not-a-number"),
+        format!("{prefix}/700/nested"),
+        format!("refs/gobby/ckpt/{other_task}/800"),
+    ] {
+        git(root, &["update-ref", &name, "HEAD"])?;
+    }
+    let sequence = NonZeroU64::new(10).expect("positive fixture sequence");
+    let reference = CheckpointRef::new(task, sequence);
+    assert_eq!(reference.as_str(), format!("{prefix}/10"));
+    assert!(git(root, &["show-ref", "--verify", reference.as_str()]).is_err());
+
+    let highest = view
+        .highest_checkpoint_sequence(&held, task, &protected)
+        .map_err(|_| anyhow::anyhow!("read the highest authoritative checkpoint suffix"))?;
+    assert_eq!(highest, 9);
+    view.create_checkpoint_ref(&held, &imported, &reference, &protected)?;
+    assert_eq!(
+        git(root, &["rev-parse", reference.as_str()])?.trim_ascii_end(),
+        checkpoint.as_str().as_bytes()
+    );
+    assert_eq!(
+        view.highest_checkpoint_sequence(&held, task, &protected)?,
+        10
+    );
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, original_head);
+    assert_eq!(
+        fs::read(fixture.worktree_metadata().join("index"))?,
+        original_index
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_refs_refuse_a_competing_packed_ref() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let (held, mut view, checkpoint, _) = prepare_checkpoint_objects(&fixture).await?;
+    let imported = view.import_loose_objects(&held, &checkpoint)?;
+    let reference = CheckpointRef::new(Uuid::new_v4(), NonZeroU64::MIN);
+    assert!(git(root, &["show-ref", "--verify", reference.as_str()]).is_err());
+    git(root, &["update-ref", reference.as_str(), "HEAD"])?;
+    git(root, &["pack-refs", "--all"])?;
+    let packed = fixture.source.join(".git/packed-refs");
+    let original = fs::read(&packed)?;
+    let competing = git(root, &["rev-parse", reference.as_str()])?;
+    let protected = |path: &Path| fixture.protected_metadata_fixture(path);
+
+    assert_eq!(
+        view.create_checkpoint_ref(&held, &imported, &reference, &protected),
+        Err(CheckpointRefError::Conflict)
+    );
+    assert_eq!(git(root, &["rev-parse", reference.as_str()])?, competing);
+    assert_eq!(fs::read(packed)?, original);
+    assert!(
+        !fixture
+            .source
+            .join(".git")
+            .join(reference.as_str())
+            .exists()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_refs_refuse_an_existing_ref_to_the_same_object() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let (held, mut view, checkpoint, _) = prepare_checkpoint_objects(&fixture).await?;
+    let imported = view.import_loose_objects(&held, &checkpoint)?;
+    let task = Uuid::new_v4();
+    let reference = CheckpointRef::new(task, NonZeroU64::MIN);
+    let protected = |path: &Path| fixture.protected_metadata_fixture(path);
+    assert_eq!(
+        view.highest_checkpoint_sequence(&held, task, &protected)?,
+        0
+    );
+    git(
+        root,
+        &["update-ref", reference.as_str(), checkpoint.as_str()],
+    )?;
+    let actual = fixture.source.join(".git").join(reference.as_str());
+    let identity = fs::metadata(&actual)?.ino();
+
+    assert_eq!(
+        view.create_checkpoint_ref(&held, &imported, &reference, &protected),
+        Err(CheckpointRefError::Conflict)
+    );
+    assert_eq!(fs::metadata(actual)?.ino(), identity);
+    assert_eq!(
+        git(root, &["rev-parse", reference.as_str()])?.trim_ascii_end(),
+        checkpoint.as_str().as_bytes()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_refs_refuse_a_symbolic_destination_without_dereferencing() -> anyhow::Result<()>
+{
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let (held, mut view, checkpoint, _) = prepare_checkpoint_objects(&fixture).await?;
+    let imported = view.import_loose_objects(&held, &checkpoint)?;
+    let reference = CheckpointRef::new(Uuid::new_v4(), NonZeroU64::MIN);
+    let target = "refs/heads/unborn-checkpoint-fixture";
+    git(root, &["symbolic-ref", reference.as_str(), target])?;
+    let protected = |path: &Path| fixture.protected_metadata_fixture(path);
+
+    assert_eq!(
+        view.create_checkpoint_ref(&held, &imported, &reference, &protected),
+        Err(CheckpointRefError::Conflict)
+    );
+    assert_eq!(
+        git(root, &["symbolic-ref", reference.as_str()])?.trim_ascii_end(),
+        target.as_bytes()
+    );
+    assert!(git(root, &["show-ref", "--verify", target]).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_refs_refuse_a_redirected_or_unprotected_namespace() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let (held, mut view, checkpoint, _) = prepare_checkpoint_objects(&fixture).await?;
+    let imported = view.import_loose_objects(&held, &checkpoint)?;
+    let reference = CheckpointRef::new(Uuid::new_v4(), NonZeroU64::MIN);
+
+    assert_eq!(
+        view.create_checkpoint_ref(&held, &imported, &reference, &|_| false),
+        Err(CheckpointRefError::Unavailable)
+    );
+    assert!(git(root, &["show-ref", "--verify", reference.as_str()]).is_err());
+    let redirected = fixture.home.join("other-refs");
+    fs::create_dir(&redirected)?;
+    std::os::unix::fs::symlink(&redirected, fixture.source.join(".git/refs/gobby"))?;
+    let protected = |path: &Path| fixture.protected_metadata_fixture(path);
+    assert_eq!(
+        view.create_checkpoint_ref(&held, &imported, &reference, &protected),
+        Err(CheckpointRefError::Unavailable)
+    );
+    assert_eq!(fs::read_dir(redirected)?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_refs_refuse_changed_imported_objects() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
+    let mut imported = view.import_loose_objects(&held, &checkpoint)?;
+    let reference = CheckpointRef::new(Uuid::new_v4(), NonZeroU64::MIN);
+    let changed = fixture.source.join(".git/objects").join(&paths[0]);
+    fs::set_permissions(&changed, fs::Permissions::from_mode(0o600))?;
+    fs::write(changed, b"fixture bytes changed after import")?;
+    assert!(imported.still_names_store(&held));
+    let protected = |path: &Path| fixture.protected_metadata_fixture(path);
+
+    assert_eq!(
+        view.create_checkpoint_ref(&held, &imported, &reference, &protected),
+        Err(CheckpointRefError::Unavailable)
+    );
+    assert!(git(root, &["show-ref", "--verify", reference.as_str()]).is_err());
+
+    // Give the fixture current metadata so the next refusal depends on byte verification.
+    imported.resample_fixture_witnesses()?;
+    assert_eq!(
+        view.create_checkpoint_ref(&held, &imported, &reference, &protected),
+        Err(CheckpointRefError::Unavailable)
+    );
+    assert!(git(root, &["show-ref", "--verify", reference.as_str()]).is_err());
+    Ok(())
+}
 
 #[tokio::test]
 async fn checkpoint_object_import_inserts_private_objects_without_changing_refs_or_index()
@@ -464,6 +655,10 @@ impl Fixture {
     /// The linked worktree's metadata directory in the source's common directory.
     fn worktree_metadata(&self) -> PathBuf {
         self.source.join(".git/worktrees/worktree")
+    }
+
+    fn protected_metadata_fixture(&self, path: &Path) -> bool {
+        self.home.starts_with(path) || path.starts_with(&self.home)
     }
 }
 
