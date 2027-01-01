@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -303,7 +303,10 @@ def test_cargo_target_accepts_only_verified_auxiliary_output(
         assert payload.read_bytes() == b"test output", result.output
 
 
-def _capture_workspace_lsof(target: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+def _capture_workspace_lsof(
+    target: Path, monkeypatch: pytest.MonkeyPatch, probe_stdout: Callable[[], bytes] | None
+) -> tuple[list[subprocess.CompletedProcess[bytes]], list[str]]:
+    results: list[subprocess.CompletedProcess[bytes]] = []
     diagnostics: list[str] = []
     probe = ["lsof", "-nP", "-F0pf", "+D", str(target)]
 
@@ -315,6 +318,9 @@ def _capture_workspace_lsof(target: Path, monkeypatch: pytest.MonkeyPatch) -> li
         check: bool,
         env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
+        if command == probe and probe_stdout is not None:
+            stdout = probe_stdout()
+            return subprocess.CompletedProcess(command, 0 if stdout else 1, stdout, b"")
         try:
             result = subprocess.run(
                 command, capture_output=capture_output, timeout=timeout, check=check, env=env
@@ -324,6 +330,7 @@ def _capture_workspace_lsof(target: Path, monkeypatch: pytest.MonkeyPatch) -> li
                 diagnostics.append(f"fixture lsof raised {type(exc).__name__}")
             raise
         if command == probe:
+            results.append(result)
             # The requested stdout fields contain only PIDs and descriptor IDs.
             # Warnings can include unrelated mount paths, so omit those paths.
             stderr = re.sub(rb"/[^\r\n]*", b"<path omitted>", result.stderr[:512])
@@ -336,15 +343,62 @@ def _capture_workspace_lsof(target: Path, monkeypatch: pytest.MonkeyPatch) -> li
     monkeypatch.setattr(
         sweep, "subprocess", SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
     )
-    return diagnostics
+    return results, diagnostics
 
 
-@pytest.mark.skipif(
-    shutil.which("cargo") is None or shutil.which("lsof") is None,
-    reason="requires a local Cargo build and open-file probe",
+_LSOF_MOUNT_WARNING = re.compile(
+    rb"^lsof: WARNING: can't stat\(\) (?:overlay|nsfs) file system (/[^\r\n]+)\n"
+    rb"      Output information may be incomplete\.\n",
+    re.MULTILINE,
 )
+
+
+def _fixture_lsof_is_incomplete(
+    target: Path, probes: list[subprocess.CompletedProcess[bytes]], detail: str
+) -> bool:
+    assert len(probes) == 1, detail
+    probe = probes[0]
+    assert probe.returncode in (0, 1), detail
+    if not probe.stderr:
+        return False
+    assert probe.returncode == 1 and not _LSOF_MOUNT_WARNING.sub(b"", probe.stderr), detail
+    mounts = (Path(os.fsdecode(match[1])) for match in _LSOF_MOUNT_WARNING.finditer(probe.stderr))
+    assert all(
+        not target.is_relative_to(mount) and not mount.is_relative_to(target) for mount in mounts
+    ), detail
+    return True
+
+
+def _target_snapshot(target: Path) -> dict[Path, tuple[int, ...]]:
+    snapshot: dict[Path, tuple[int, ...]] = {}
+    for path in (target, *target.rglob("*")):
+        info = path.lstat()
+        snapshot[path] = (
+            info.st_ino,
+            info.st_mode,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+    return snapshot
+
+
+@pytest.fixture(
+    params=[
+        pytest.param(
+            True, marks=pytest.mark.skipif(shutil.which("lsof") is None, reason="requires lsof")
+        ),
+        False,
+    ],
+    ids=["real-probe", "controlled-probe"],
+)
+def real_probe(request: pytest.FixtureRequest) -> bool:
+    return cast(bool, request.param)
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="requires a local Cargo build")
 def test_apply_removes_real_cargo_profile_without_following_links(
-    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_probe: bool
 ) -> None:
     project = tmp_path / "workspaces" / "project"
     target = project / "seat" / "session-7" / "target"
@@ -392,7 +446,10 @@ def test_apply_removes_real_cargo_profile_without_following_links(
     (generated.parent / "linked-file").symlink_to(outside_file)
     (generated.parent / "linked-directory").symlink_to(outside_dir, target_is_directory=True)
     _use_workspace(monkeypatch, project, {7: True})
-    diagnostics = _capture_workspace_lsof(target, monkeypatch)
+    probes, diagnostics = _capture_workspace_lsof(
+        target, monkeypatch, None if real_probe else bytes
+    )
+    before = _target_snapshot(target) if real_probe else {}
 
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
 
@@ -401,7 +458,11 @@ def test_apply_removes_real_cargo_profile_without_following_links(
     assert outside_file.read_bytes() == b"external file\x00"
     assert list(outside_dir.iterdir()) == [outside_child]
     assert outside_child.read_bytes() == b"external directory payload\xff"
-    assert not target.exists(), detail
+    if real_probe and _fixture_lsof_is_incomplete(target, probes, detail):
+        assert "folder is in use or open files could not be checked" in result.output, detail
+        assert _target_snapshot(target) == before, detail
+    else:
+        assert not target.exists(), detail
 
 
 def test_cargo_tag_requires_rustc_metadata(
@@ -525,15 +586,13 @@ def test_unavailable_process_probe_keeps_the_target(
     assert target.is_dir()
 
 
-@pytest.mark.skipif(shutil.which("lsof") is None, reason="requires the local open-file probe")
 def test_a_process_with_an_open_artifact_keeps_the_target(
-    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_probe: bool
 ) -> None:
     project = tmp_path / "workspaces" / "project"
     target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
     _use_workspace(monkeypatch, project, {7: True})
     artifact = target / "debug" / "deps" / "example-0123456789abcdef.d"
-    diagnostics = _capture_workspace_lsof(target, monkeypatch)
     script = (
         "import sys\nwith open(sys.argv[1], 'rb'):\n print('open', flush=True)\n sys.stdin.read()"
     )
@@ -543,18 +602,36 @@ def test_a_process_with_an_open_artifact_keeps_the_target(
         stdout=subprocess.PIPE,
     ) as process:
         assert process.stdout is not None and process.stdout.readline() == b"open\n"
+
+        def probe_stdout() -> bytes:
+            if process.poll() is None:
+                return f"p{process.pid}\0\nf3\0\n".encode()
+            return b""
+
+        probes, diagnostics = _capture_workspace_lsof(
+            target, monkeypatch, None if real_probe else probe_stdout
+        )
+        before = _target_snapshot(target)
         busy = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
         detail = "\n".join([busy.output, *diagnostics])
         assert busy.exit_code == 0, detail
         assert "folder is in use" in busy.output, detail
-        assert artifact.is_file(), detail
+        assert _target_snapshot(target) == before, detail
+        if real_probe:
+            _fixture_lsof_is_incomplete(target, probes, detail)
+            assert f"p{process.pid}\0".encode() in probes[0].stdout.splitlines(), detail
         process.communicate(timeout=5)
 
+    probes.clear()
     idle = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
     detail = "\n".join([idle.output, *diagnostics])
     assert idle.exit_code == 0, detail
-    assert "removed" in idle.output, detail
-    assert not target.exists(), detail
+    if real_probe and _fixture_lsof_is_incomplete(target, probes, detail):
+        assert "folder is in use or open files could not be checked" in idle.output, detail
+        assert _target_snapshot(target) == before, detail
+    else:
+        assert "removed" in idle.output, detail
+        assert not target.exists(), detail
 
 
 @pytest.mark.skipif(shutil.which("lsof") is None, reason="requires the local open-file probe")
