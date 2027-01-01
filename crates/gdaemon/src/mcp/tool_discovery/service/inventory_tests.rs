@@ -34,7 +34,7 @@ fn visible_servers_refuses_an_absent_or_superseded_worker_generation() -> anyhow
         let search = read(&context, project, Operation::Search, "probe", &json!({})).await;
         let _first = catalog.attach(
             1,
-            BTreeMap::from([("fixture-prior".into(), BTreeMap::new())]),
+            BTreeMap::from([("fixture-prior".into(), Default::default())]),
         )?;
         let stale = visible_servers(&context, project);
         tokio::pin!(stale);
@@ -45,7 +45,7 @@ fn visible_servers_refuses_an_absent_or_superseded_worker_generation() -> anyhow
         }
         let _next = catalog.attach(
             2,
-            BTreeMap::from([("fixture-current".into(), BTreeMap::new())]),
+            BTreeMap::from([("fixture-current".into(), Default::default())]),
         )?;
         let stale = stale.await;
         let current = visible_servers(&context, project).await;

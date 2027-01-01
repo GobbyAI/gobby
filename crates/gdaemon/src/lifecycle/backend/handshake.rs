@@ -243,14 +243,20 @@ impl BackendSupervisor {
                     .map_err(|error| {
                         WorkerStartError::from_exchange(OP, error, WorkerStartError::Initialize)
                     })?;
-                session.mcp_inventory =
-                    Some(serde_json::from_value(inventory).map_err(|error| {
+                let entries: std::collections::BTreeMap<String, Vec<(String, serde_json::Value)>> =
+                    serde_json::from_value(inventory).map_err(|error| {
                         WorkerStartError::PhaseFailed {
                             phase: OP,
                             message: error.to_string(),
                             error_type: "InvalidMcpInventory".into(),
                         }
-                    })?);
+                    })?;
+                session.mcp_inventory = Some(
+                    entries
+                        .into_iter()
+                        .map(|(server, tools)| (server, tools.into_iter().collect()))
+                        .collect(),
+                );
             }
             self.refresh_worker_config().await;
             if let Some(focus) = &self.terminal_focus {
