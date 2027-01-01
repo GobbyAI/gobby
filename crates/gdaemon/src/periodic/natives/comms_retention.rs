@@ -5,15 +5,18 @@
 //! `comms-message-attachment-files` through its per-attempt pass, and a native attempt has
 //! no shared slot. So the `comms-messages` step runs both: it deletes the rows, then
 //! unlinks their files and sweeps aged unreferenced attachments. The attachment-files step
-//! binds in the same cohort, so both bind or the worker keeps both. The row's AG-3 and COMMS-2
-//! steps stay with the worker.
+//! binds in the same cohort, so both bind or the worker keeps both. The row's AG-3 step is
+//! registered by its own family.
+//!
+//! The COMMS-2 step `comms-old-attachments` runs the same sweep on its own, so it depends on
+//! neither COMMS-1 step. It stays with the worker until its cut is switched on.
 //!
 //! Named difference (coordinator ruling on order 4868): Python's `AttachmentManager()`
 //! creates the storage directory; this step never creates it. Python's two info lines and
 //! its path warnings are kept (Josh, 1:51 PM Central Dec 18).
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -28,6 +31,7 @@ use gobby_core::periodic::{
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use uuid::Uuid;
 
+use super::NativeEntry;
 use crate::periodic::run_lease::RunLease;
 
 pub(super) const GROUP: &str = "comms-message-cleanup";
@@ -40,6 +44,16 @@ pub(super) const CUT: &str = "CP-WAVE3-CUT";
 /// Both COMMS-1 steps bind together, or the worker keeps both.
 pub(super) const COHORT: &[(&str, &str)] = &[(GROUP, MESSAGES), (GROUP, ATTACHMENT_FILES)];
 
+/// Python's `comms_old_attachments`. Dormant: the predicate refuses its cut until the switch.
+pub(super) const OLD_ATTACHMENTS: NativeEntry = NativeEntry::existing(
+    GROUP,
+    "comms-old-attachments",
+    Some(FAMILY),
+    true,
+    old_attachments,
+)
+.cut("CP-WAVE5-CUT", |_, _| false);
+
 /// Python's attachment directory under the daemon home (`AttachmentManager.__init__`).
 const STORAGE_DIR: &str = "comms_attachments";
 const RETENTION_DAYS_KEY: &str = "communications.retention_days";
@@ -51,6 +65,14 @@ pub(super) fn cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
 }
 
 pub(super) fn messages(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    retention_step(context, Work::Messages)
+}
+
+fn old_attachments(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    retention_step(context, Work::OldAttachments)
+}
+
+fn retention_step(context: &NativeContext<'_>, work: Work) -> io::Result<Arc<dyn NativeStep>> {
     let fence = context
         .fence
         .ok_or_else(|| io::Error::other("Comms message retention requires a lease fence"))?;
@@ -63,7 +85,8 @@ pub(super) fn messages(context: &NativeContext<'_>) -> io::Result<Arc<dyn Native
     let lease = RunLease::new(pool, fence).ok_or_else(|| {
         io::Error::other("Comms message retention requires the matching serve pool fence")
     })?;
-    Ok(Arc::new(Messages {
+    Ok(Arc::new(Retention {
+        work,
         lease,
         family: family.clone(),
         home: context.home.to_owned(),
@@ -75,14 +98,24 @@ pub(super) fn attachment_files(_context: &NativeContext<'_>) -> io::Result<Arc<d
     Ok(Arc::new(AttachmentFiles))
 }
 
-struct Messages {
+/// What one retention step removes.
+#[derive(Clone, Copy)]
+enum Work {
+    /// Aged messages with their files, then aged unreferenced files.
+    Messages,
+    /// Aged unreferenced files only.
+    OldAttachments,
+}
+
+struct Retention {
+    work: Work,
     lease: RunLease,
     family: FamilyContext,
     home: PathBuf,
     clock: fn() -> SystemTime,
 }
 
-impl NativeStep for Messages {
+impl NativeStep for Retention {
     fn run(&self, stop: NativeStop) -> NativeFuture {
         self.run_attempt(stop, None)
     }
@@ -94,13 +127,14 @@ impl NativeStep for Messages {
         );
         let lease = self.lease.clone();
         let home = self.home.clone();
+        let work = self.work;
         Box::pin(self.lease.clone().run(async move {
             if *stop.0.borrow() {
                 return outcome(Ok(None));
             }
-            // Python's `comms_messages` reports no count.
+            // Python's `comms_messages` and `comms_old_attachments` report no count.
             outcome(
-                sweep(lease.pool(), home, anchor, &epoch)
+                sweep(work, lease.pool(), &home, anchor, &epoch)
                     .await
                     .map(|()| None),
             )
@@ -108,21 +142,34 @@ impl NativeStep for Messages {
     }
 }
 
-/// The worker's `comms_messages` then `comms_message_attachment_files`, under one cutoff. The
-/// files of a committed batch are unlinked even if the lease is lost after the commit, so
-/// freshly written files tied to that batch do not have to age before cleanup.
+/// One pass of `work`, under one cutoff.
 async fn sweep(
+    work: Work,
     pool: &Pool,
-    home: PathBuf,
+    home: &Path,
     anchor: SystemTime,
     epoch: &ConfigEpoch,
 ) -> Result<(), String> {
-    let machine_id = read_machine_id_from_home(&home).map_err(|error| error.to_string())?;
-    let machine_id = Uuid::parse_str(&machine_id).map_err(|error| error.to_string())?;
     let days = retention_setting(epoch, RETENTION_DAYS_KEY, RETENTION_DAYS, 3650)?;
     let limit = retention_setting(epoch, BATCH_LIMIT_KEY, BATCH_LIMIT, BATCH_LIMIT)?;
-    let file_limit = usize::try_from(limit).map_err(|error| error.to_string())?;
     let cutoff = DateTime::<Utc>::from(anchor) - TimeDelta::days(days);
+    if matches!(work, Work::Messages) {
+        sweep_messages(pool, home, cutoff, limit).await?;
+    }
+    sweep_old_attachments(pool, home.join(STORAGE_DIR), cutoff, limit).await
+}
+
+/// The worker's `comms_messages` then `comms_message_attachment_files`. The files of a
+/// committed batch are unlinked even if the lease is lost after the commit, so freshly written
+/// files tied to that batch do not have to age before cleanup.
+async fn sweep_messages(
+    pool: &Pool,
+    home: &Path,
+    cutoff: DateTime<Utc>,
+    limit: i64,
+) -> Result<(), String> {
+    let machine_id = read_machine_id_from_home(home).map_err(|error| error.to_string())?;
+    let machine_id = Uuid::parse_str(&machine_id).map_err(|error| error.to_string())?;
     let (messages, paths) = retention::delete_messages_before(pool, cutoff, limit, machine_id)
         .await
         .map_err(|error| store_error(&error))?;
@@ -130,13 +177,23 @@ async fn sweep(
         tracing::info!(target: "gobby.communications", "Comms message cleanup: removed {messages} old messages");
     }
     let storage = home.join(STORAGE_DIR);
-    let row_storage = storage.clone();
-    let files = tokio::task::spawn_blocking(move || retention::delete_paths(&row_storage, &paths))
+    let files = tokio::task::spawn_blocking(move || retention::delete_paths(&storage, &paths))
         .await
         .map_err(|error| error.to_string())?;
     if files > 0 {
         tracing::info!(target: "gobby.communications", "Comms attachment cleanup: removed {files} files for retained messages");
     }
+    Ok(())
+}
+
+/// The worker's `comms_old_attachments`, except that a file a message row names stays.
+async fn sweep_old_attachments(
+    pool: &Pool,
+    storage: PathBuf,
+    cutoff: DateTime<Utc>,
+    limit: i64,
+) -> Result<(), String> {
+    let file_limit = usize::try_from(limit).map_err(|error| error.to_string())?;
     let references = retention::referenced_attachment_paths(pool)
         .await
         .map_err(|error| store_error(&error))?;
