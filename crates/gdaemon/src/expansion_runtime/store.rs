@@ -1,11 +1,27 @@
-use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
 use gobby_plans::expansion_runs::{self, ExpansionRun};
 use serde_json::{Value, json};
+use tokio_postgres::Row;
 use uuid::Uuid;
 
 use crate::expansion_compile::{AdmittedPlan, PLAN_CHECKOUT_OPTION, REPOSITORY_CHECKOUT_OPTION};
 
 use super::StartExpansion;
+
+/// A run with the version of the row it was read from. Equal versions prove the same write.
+pub(super) struct VersionedRun {
+    pub(super) run: ExpansionRun,
+    pub(super) version: String,
+}
+
+impl FromRow for VersionedRun {
+    fn from_row(row: &Row) -> Result<Self, RowError> {
+        Ok(Self {
+            run: ExpansionRun::from_row(row)?,
+            version: row.try_get("row_version")?,
+        })
+    }
+}
 
 pub(super) async fn task_project(
     tx: &Transaction<'_>,
@@ -132,6 +148,20 @@ pub(super) async fn subscribe(
 pub(super) async fn read(pool: &Pool, id: Uuid) -> Result<Option<ExpansionRun>, TransactionError> {
     pool.transaction(None, async |tx| expansion_runs::get(tx, id).await)
         .await
+}
+
+pub(super) async fn read_versioned(
+    pool: &Pool,
+    id: Uuid,
+) -> Result<Option<VersionedRun>, TransactionError> {
+    pool.transaction(None, async |tx| {
+        tx.query_opt_as(
+            "SELECT *, xmin::text AS row_version FROM expansion_runs WHERE id = $1",
+            &[&id],
+        )
+        .await
+    })
+    .await
 }
 
 pub(super) fn has_prepare(run: &ExpansionRun) -> bool {

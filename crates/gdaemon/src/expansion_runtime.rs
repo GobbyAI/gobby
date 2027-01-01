@@ -428,32 +428,31 @@ impl ExpansionRuntime {
                     return Ok((run, false));
                 }
                 let notify = run.completion().is_none();
-                let cancelled: ExpansionRun = tx
+                let cancelled: store::VersionedRun = tx
                     .query_opt_as(
                         "UPDATE expansion_runs SET status = 'cancelled',
                                 error = 'Expansion run cancelled by user',
                                 completed_at = NOW(), updated_at = NOW()
-                         WHERE id = $1 RETURNING *",
+                         WHERE id = $1 RETURNING *, xmin::text AS row_version",
                         &[&id],
                     )
                     .await?
                     .ok_or(ExpansionRuntimeError::RunNotFound)?;
-                written = Some((cancelled.completed_at, notify));
-                Ok::<_, ExpansionRuntimeError>((cancelled, notify))
+                written = Some((cancelled.version, notify));
+                Ok::<_, ExpansionRuntimeError>((cancelled.run, notify))
             })
             .await;
         let (run, notify) = match result {
             Err(ExpansionRuntimeError::OutcomeUnknown) => {
-                let run = store::read(&self.pool, id)
+                let store::VersionedRun { run, version } = store::read_versioned(&self.pool, id)
                     .await?
                     .ok_or(ExpansionRuntimeError::RunNotFound)?;
                 if !run.status.is_terminal() {
                     return Err(ExpansionRuntimeError::OutcomeUnknown);
                 }
-                // The same end time proves that this call's cancellation committed, so its
-                // delivery is still owed. Any other ending belongs to the writer that stored it.
-                let notify = run.status == ExpansionStatus::Cancelled
-                    && written.is_some_and(|(at, notify)| notify && at == run.completed_at);
+                // The same row version proves that this call's cancellation committed, so its
+                // delivery is still owed. Any other version belongs to the writer that stored it.
+                let notify = written.is_some_and(|(written, notify)| notify && written == version);
                 (run, notify)
             }
             other => other?,
