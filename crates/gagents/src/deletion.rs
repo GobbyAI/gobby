@@ -160,11 +160,12 @@ pub(crate) fn authorized(principal: &Principal, project: Uuid, owner: Option<Uui
     }
 }
 
+/// Delete by id. As in Python, the caller's project does not restrict the row: its machine's
+/// owner decides, and the transaction uses the project stored on the row.
 pub(crate) async fn delete(
     ctx: &FamilyContext,
     kind: Kind,
     id: Uuid,
-    project: Option<Uuid>,
     caller: Option<&Principal>,
     options: Options,
     surface: LocalRemovalSurface,
@@ -172,7 +173,7 @@ pub(crate) async fn delete(
     remove(
         ctx,
         (kind, id),
-        project,
+        None,
         caller,
         options,
         Removal::Direct(surface),

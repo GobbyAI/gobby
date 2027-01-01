@@ -554,7 +554,6 @@ async fn serve(ctx: Option<&FamilyContext>, request: Request<Body>) -> Response<
         ctx,
         kind,
         id,
-        None,
         Some(&Principal::Route(caller.clone())),
         options,
         LocalRemovalSurface::Http,

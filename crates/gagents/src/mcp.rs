@@ -196,7 +196,6 @@ pub(crate) async fn dispatch(
         context,
         kind,
         id,
-        project,
         Some(caller),
         options,
         LocalRemovalSurface::Mcp,
