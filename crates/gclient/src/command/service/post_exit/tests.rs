@@ -195,6 +195,10 @@ fn a_loaded_unit_without_its_file_refuses_without_mutation() -> anyhow::Result<(
         .unwrap_err();
         assert_eq!(attempts, 1);
         assert_ne!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            "the Gobby service belongs to another Gobby home"
+        );
     }
     Ok(())
 }
