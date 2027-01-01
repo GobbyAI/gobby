@@ -171,7 +171,7 @@ fn serial_db_checkpoint_agent_work_stores_the_git_ref_and_skips_missing_inputs()
     let before = fs::read(&index)?;
     let held = HeldCheckoutGit::open(cwd, File::open(cwd)?)?;
     let git_dir = cwd.join(".git");
-    let protected = |path: &Path| path.starts_with(&git_dir);
+    let protected = |path: &Path| path.starts_with(&git_dir) || git_dir.starts_with(path);
 
     let result = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
