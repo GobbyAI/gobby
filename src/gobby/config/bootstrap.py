@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import ipaddress
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -139,6 +141,19 @@ class BootstrapConfig:
         return data
 
 
+_worker_bootstrap: ContextVar[Path | None] = ContextVar("worker_bootstrap", default=None)
+
+
+@contextmanager
+def worker_bootstrap_selection(path: Path | None) -> Iterator[None]:
+    """Bind the literal bootstrap for this supervised worker and its startup tasks."""
+    token = _worker_bootstrap.set(path)
+    try:
+        yield
+    finally:
+        _worker_bootstrap.reset(token)
+
+
 def resolve_bootstrap_path(config_path: str | None) -> Path:
     """Return the bootstrap file a daemon launched with ``config_path`` reads.
 
@@ -148,6 +163,8 @@ def resolve_bootstrap_path(config_path: str | None) -> Path:
     if config_path is None:
         return default_bootstrap_path()
     path = Path(config_path).expanduser()
+    if path == _worker_bootstrap.get():
+        return path
     if path.name != "bootstrap.yaml":
         candidate = path.parent / "bootstrap.yaml"
         if candidate.exists():
@@ -170,6 +187,9 @@ def load_bootstrap(
         BootstrapConfig with values from file or defaults.
     """
     bootstrap_path = resolve_bootstrap_path(path)
+    if bootstrap_path == _worker_bootstrap.get():
+        data = read_present_bootstrap_mapping(bootstrap_path, private=True)
+        return bootstrap_from_mapping(data, resolve_database_url=resolve_database_url)
     if not bootstrap_path.exists():
         if resolve_database_url:
             raise BootstrapConfigError(HUB_BACKEND_DATABASE_URL_REQUIRED)
@@ -626,10 +646,10 @@ def _validate_bootstrap_file_permissions(path: Path) -> None:
     _validate_bootstrap_file_mode(mode)
 
 
-def _validate_bootstrap_file_mode(mode: int) -> None:
+def _validate_bootstrap_file_mode(mode: int, *, mask: int = 0o777) -> None:
     if os.name == "nt":
         return
-    bits = mode & 0o777
+    bits = mode & mask
     if bits != 0o600:
         raise BootstrapConfigError(
             f"bootstrap.yaml permissions must be 0600 (owner read/write only): file has {bits:#04o}"

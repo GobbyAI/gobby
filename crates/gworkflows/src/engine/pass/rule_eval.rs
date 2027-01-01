@@ -93,7 +93,13 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
         if !source.contains("{{") && !source.contains("{%") {
             return Ok(source.to_owned());
         }
-        let context = context_map(self.input, self.facts, &self.variables, self.source);
+        let context = context_map(
+            self.input,
+            self.facts,
+            &self.variables,
+            self.source,
+            &self.event,
+        );
         let templates = self.rules.shared_templates();
         match templates
             .render_rule_with_scope(

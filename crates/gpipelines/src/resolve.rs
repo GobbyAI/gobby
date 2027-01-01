@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::model::{invalid, normalize};
 use crate::store::PipelineDefinitionRow;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DiscoveredPipeline {
     pub id: Uuid,
     pub name: String,

@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from gobby.utils import spawn
+
 if TYPE_CHECKING:
     from gobby.config.terminal_host import TerminalHostConfig
 
@@ -397,8 +399,8 @@ def bootout_exited_job(label: str, *, runner: Runner, uid: int) -> bool:
 
 
 def system_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    # Explicit argv, no shell; on timeout subprocess.run kills and reaps the child.
-    return subprocess.run(  # nosec B603
+    # Explicit argv, no shell; on timeout the child is killed and reaped.
+    return spawn.run(
         list(argv),
         capture_output=True,
         text=True,

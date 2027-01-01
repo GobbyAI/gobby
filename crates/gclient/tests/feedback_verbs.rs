@@ -211,3 +211,123 @@ async fn status_reads_the_backlog_run_and_schedule() {
     .await;
     assert_eq!(requested, "/api/feedback/status");
 }
+
+#[tokio::test]
+async fn review_options_are_handled_without_a_request() {
+    assert_eq!(
+        replay_request_count("cli_v4_feedback_review_unknown_option").await,
+        0
+    );
+    let daemon = MockDaemon::start(TOKEN).await;
+    let output = OperatorProgram::new()
+        .run(daemon.url(), Some(TOKEN), &["feedback", "review", "--help"])
+        .await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(stdout.starts_with("Usage: gobby feedback review [OPTIONS]\n"));
+    assert!(stdout.contains("--dry-run"));
+    assert!(output.stderr.is_empty());
+    assert!(daemon.requests().is_empty());
+}
+
+#[tokio::test]
+async fn review_without_pending_rows_matches_the_recording() {
+    let daemon = MockDaemon::start(TOKEN).await;
+    daemon.enqueue(
+        "POST",
+        "/api/feedback/review",
+        200,
+        json!({"status": "no_rows"}),
+    );
+
+    replay(&daemon, "cli_v4_feedback_review_no_pending").await;
+
+    let requests = daemon.requests();
+    let [request] = requests.as_slice() else {
+        panic!("expected one review request: {requests:?}");
+    };
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.target, "/api/feedback/review");
+    assert_eq!(request.body, Some(json!({"dry_run": false})));
+}
+
+#[tokio::test]
+async fn review_reports_service_refusal_without_printing_gateway_details() {
+    let daemon = MockDaemon::start(TOKEN).await;
+    daemon.enqueue(
+        "POST",
+        "/api/feedback/review",
+        503,
+        json!({"detail": "feedback review service is unavailable"}),
+    );
+    daemon.enqueue(
+        "POST",
+        "/api/feedback/review",
+        503,
+        json!({"detail": "synthetic private gateway detail"}),
+    );
+    let program = OperatorProgram::new();
+    for diagnostic in [
+        "Error: feedback review service is unavailable\n",
+        "Error: daemon backend unavailable (HTTP 503)\n",
+    ] {
+        let output = program
+            .run(daemon.url(), Some(TOKEN), &["feedback", "review"])
+            .await;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(text(&output.stderr), diagnostic);
+    }
+    assert_eq!(daemon.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn review_dry_run_reads_and_prints_the_completed_digest() {
+    let daemon = MockDaemon::start(TOKEN).await;
+    let digest_route = format!("/api/feedback/review/{RUN}");
+    daemon.enqueue(
+        "POST",
+        "/api/feedback/review",
+        200,
+        json!({
+            "status": "completed",
+            "run_id": RUN,
+            "rows_considered": 1,
+            "tasks_filed": 0,
+            "deduplicated": 0,
+        }),
+    );
+    daemon.enqueue(
+        "GET",
+        &digest_route,
+        200,
+        json!({"success": true, "run": seeded_run()}),
+    );
+    let output = OperatorProgram::new()
+        .run(
+            daemon.url(),
+            Some(TOKEN),
+            &["feedback", "review", "--dry-run"],
+        )
+        .await;
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        text(&output.stdout),
+        format!(
+            "Review run: {RUN}\nDry run — no tasks filed, no rows marked reviewed.\n\
+             Rows considered: 1\nTasks filed: 0\nDeduplicated: 0\n\n# Synthetic orchard feedback\n"
+        )
+    );
+    let requests = daemon.requests();
+    let [post, get] = requests.as_slice() else {
+        panic!("expected a review and digest request: {requests:?}");
+    };
+    assert_eq!(post.method, "POST");
+    assert_eq!(post.target, "/api/feedback/review");
+    assert_eq!(post.body, Some(json!({"dry_run": true})));
+    assert_eq!(get.method, "GET");
+    assert_eq!(get.target, digest_route);
+    assert!(get.body.is_none());
+}

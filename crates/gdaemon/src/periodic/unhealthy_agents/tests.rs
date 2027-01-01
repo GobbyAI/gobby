@@ -92,6 +92,8 @@ pub(crate) fn run_cleanup(
         Arc::new(attention),
         delivery,
         home.to_owned(),
+        // Ahead, so a runner the test starts counts as an earlier daemon's.
+        std::time::SystemTime::now() + std::time::Duration::from_secs(60 * 60),
     )
 }
 

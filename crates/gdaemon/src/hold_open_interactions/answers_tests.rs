@@ -121,6 +121,7 @@ async fn started(db: &Fixture) -> Result<(StartSlot, Arc<PendingInteractionStore
         Connections::new(false),
         Some(Bindings::new()),
         db.turns.clone(),
+        None,
     );
     start.run().await?;
     let store = Arc::clone(&start.bound().context("the start is bound")?.store);

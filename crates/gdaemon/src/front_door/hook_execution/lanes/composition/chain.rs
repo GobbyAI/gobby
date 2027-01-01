@@ -20,6 +20,7 @@ use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::status_sink_from;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
+use gobby_terminals::composer_ledger::ComposerLedger;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
     PassProject, RuleDriver,
@@ -244,6 +245,8 @@ struct HeldEffects<'a> {
     classes: ToolClassPolicy,
     /// The activation a start's session is reconciled with ahead of its rules.
     activation: &'a dyn SessionActivation,
+    /// The ledger the pass's composer states are read from.
+    composer: Option<&'a tokio::sync::Mutex<ComposerLedger>>,
     scope: EpochScope,
     live: Mutex<LivePass>,
 }
@@ -338,8 +341,15 @@ impl RuleDriver for HeldEffects<'_> {
             // The pass's session and task helpers read the hub's rows within the resolved
             // project.
             let definitions = hook_definition_reads(Arc::clone(self.pool));
+            let local_project_context = input.checkout_origin == EpochScope::Local
+                && input
+                    .session_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.machine_id == self.hub);
             let mut helpers = HookRuleHelperQueries::new(
                 HookRuleSessionQueries::new(self.pool, ProjectScope::Confined(self.project))
+                    .with_local_project_context(local_project_context)
+                    .with_composer(self.composer)
                     .with_host(self.host.clone()),
                 definitions(),
             );
@@ -587,6 +597,7 @@ impl Lanes {
             live_event: &live_event,
             classes: pass.tools.tool_classes(),
             activation: &*pass.activation,
+            composer: pass.composer.as_deref(),
             scope,
             live: Mutex::default(),
         };

@@ -375,31 +375,13 @@ fn native_graph_search_uses_embedding_and_substring_fallback() -> Result<()> {
 #[test]
 fn native_graph_search_without_project_returns_only_global_entities() -> Result<()> {
     const GLOBAL_KEY: &str = "g:10:__global__|n:15:archive commons";
+    const WRITER_DEFINITION: &str = "fixture-graph-memory-writer";
     let runtime = tokio::runtime::Runtime::new()?;
     let project = Uuid::parse_str(SEED_PROJECT_ID)?;
     let mut graph = ReadGraph::seed(project, Uuid::new_v4())?;
-    graph.client.query(
-        "CREATE (e:_Entity:Concept {entity_key: $key, name: 'Archive Commons',
-            project_id: $project, is_global: true, entity_type: 'concept',
-            created_at: timestamp(), updated_at: timestamp()})",
-        Some(
-            [
-                ("key".to_owned(), json!(GLOBAL_KEY).to_string()),
-                ("project".to_owned(), json!(GLOBAL_PROJECT_ID).to_string()),
-            ]
-            .into_iter()
-            .collect(),
-        ),
-    )?;
-    let global = graph.client.query(
-        "MATCH (e:_Entity:Concept) WHERE e.is_global = true
-         RETURN e.entity_key AS entity_key, e.project_id AS project_id",
-        None,
-    )?;
-    assert_eq!(global.len(), 1);
-    assert_eq!(global[0]["entity_key"], GLOBAL_KEY);
-    assert_eq!(global[0]["project_id"], GLOBAL_PROJECT_ID);
-    let daemon = memory_serve_seeded(true, &NATIVE_KEYS, {
+    let mut native_keys = NATIVE_KEYS.to_vec();
+    native_keys.push("gobby-memory:create_memory");
+    let daemon = memory_serve_seeded(true, &native_keys, {
         let config = graph.config.clone();
         let name = graph.name.clone();
         move |context| {
@@ -407,15 +389,88 @@ fn native_graph_search_without_project_returns_only_global_entities() -> Result<
                 .map_err(|error| error.to_string())
         }
     });
+    let owner = daemon.agent_session(SEED_PROJECT_ID);
+    // The write uses a managed caller, whose run and session share the installed definition.
+    let definition_id = Uuid::new_v4().to_string();
+    let definition = json!({
+        "name": WRITER_DEFINITION,
+        "prompts": {"agent": "Seed the global graph fixture."},
+        "workflows": {"rules": [], "rule_selectors": {}, "variables": {}}
+    })
+    .to_string();
+    daemon.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled, source)
+         VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::jsonb, true, 'installed')",
+        &[
+            &definition_id,
+            &owner.project_id,
+            &WRITER_DEFINITION,
+            &definition,
+        ],
+    );
+    assert_eq!(
+        daemon.execute(
+            "UPDATE agent_runs SET agent_name = $3
+             WHERE id = $1::text::uuid AND child_session_id = $2::text::uuid",
+            &[&owner.run_id, &owner.session_id, &WRITER_DEFINITION],
+        ),
+        1
+    );
+    daemon.execute(
+        "INSERT INTO session_agent_definition_bindings (session_id, session_project_id, definition_id)
+         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid)",
+        &[&owner.session_id, &owner.project_id, &definition_id],
+    );
+    let (status, created) = native_read(
+        &daemon,
+        &owner.headers(),
+        "create_memory",
+        json!({
+            "content": "Archive Commons documents a shared public collection.",
+            "rationale": "Back the shared archive entity with a live global memory.",
+            "memory_type": "fact",
+            "is_global": true,
+        }),
+    );
+    assert_eq!(
+        (status, &created["success"]),
+        (200, &json!(true)),
+        "{created}"
+    );
+    let memory = &created["result"]["memory"];
+    assert_eq!(memory["is_global"], true, "{created}");
+    let memory_id = memory["id"].as_str().context("created global memory ID")?;
+    let memory_project = memory["project_id"]
+        .as_str()
+        .context("created memory project")?;
+    // ReadGraph already seeds a project-local Archive Ledger. Both global entities match the
+    // same query, but only Commons has a graph link to a live global memory.
+    graph.client.query(
+        "CREATE (e:_Entity:Concept {entity_key: $key, name: 'Archive Commons',
+            project_id: $global, is_global: true, entity_type: 'concept'})
+         CREATE (e)-[:MENTIONED_IN]->(:Memory {memory_id: $memory,
+            project_id: $owner, is_global: true})
+         CREATE (:_Entity:Concept {entity_key: 'g:10:__global__|n:14:archive orphan',
+            name: 'Archive Orphan', project_id: $global, is_global: true, entity_type: 'concept'})",
+        Some(
+            [
+                ("key".to_owned(), json!(GLOBAL_KEY).to_string()),
+                ("global".to_owned(), json!(GLOBAL_PROJECT_ID).to_string()),
+                ("memory".to_owned(), json!(memory_id).to_string()),
+                ("owner".to_owned(), json!(memory_project).to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        ),
+    )?;
+
     let headers = [("authorization", format!("Bearer {}", daemon.operator_key()))];
     let reply = native_read(&daemon, &headers, GRAPH, json!({"query": "Archive"}));
     assert_graph_keys(&reply, &[GLOBAL_KEY])?;
     assert_eq!(reply.1["success"], true, "{reply:?}");
-    assert_eq!(reply.1["result"]["results"][0]["name"], "Archive Commons");
-    assert_eq!(
-        reply.1["result"]["results"][0]["project_id"],
-        GLOBAL_PROJECT_ID
-    );
+    let entity = &reply.1["result"]["results"][0];
+    assert_eq!(entity["name"], "Archive Commons");
+    assert_eq!(entity["project_id"], GLOBAL_PROJECT_ID);
     daemon.teardown();
     Ok(())
 }

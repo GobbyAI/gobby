@@ -23,6 +23,7 @@ async fn invoke(
     std::fs::write(home.path().join("bootstrap.yaml"), "api_key: operator\n")
         .expect("write mock daemon credential");
     let context = OperatorContext {
+        config_path: None,
         cwd: home.path().to_path_buf(),
         gobby_home: home.path().to_path_buf(),
         bin_dir: home.path().join("bin"),

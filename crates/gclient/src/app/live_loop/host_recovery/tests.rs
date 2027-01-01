@@ -179,15 +179,21 @@ async fn host_reconnect_capacity_defers_without_proxy_fallback() {
     use tokio::net::UnixListener;
 
     let home = tempfile::tempdir_in("/tmp").expect("short socket directory");
-    std::fs::write(home.path().join("bootstrap.yaml"), "api_key: local-token\n")
+    std::fs::write(home.path().join("bootstrap.yaml"), "api_key: home-token\n")
         .expect("fixture API key");
+    let selected = home.path().join("selected.yaml");
+    std::fs::write(&selected, "api_key: selected-token\n").expect("selected API key");
     let socket = home.path().join("host.sock");
     let listener = UnixListener::bind(&socket).expect("fixture host socket");
     let host = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.expect("host connection");
-        let _: ClientMessage = read_message_async(&mut stream, MAX_FRAME_SIZE)
+        let hello: ClientMessage = read_message_async(&mut stream, MAX_FRAME_SIZE)
             .await
             .expect("hello");
+        assert!(
+            matches!(&hello, ClientMessage::Hello { local_token, .. } if local_token == "selected-token"),
+            "the selected bootstrap file supplies the key"
+        );
         write_message_async(
             &mut stream,
             &ServerMessage::Welcome {
@@ -222,6 +228,7 @@ async fn host_reconnect_capacity_defers_without_proxy_fallback() {
     let mut workspace = Workspace::live(daemon);
     workspace.daemon_ready = true;
     workspace.gobby_home = Some(home.path().to_owned());
+    workspace.select_bootstrap(Some(selected));
     let pane_id = PaneId(1);
     let mut pane = Pane::new(pane_id, "terminal-1", Backend::Native, "epoch-1");
     let (source, _previous_host) = restored_source_with_host("epoch-1", "").await;

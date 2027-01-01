@@ -176,7 +176,7 @@ impl std::fmt::Debug for PipelineExecution {
 }
 
 impl PipelineExecution {
-    fn from_row(row: &Row) -> Result<Self, DomainError> {
+    pub(crate) fn from_row(row: &Row) -> Result<Self, DomainError> {
         let status: &str = column(row, "status")?;
         let status = ExecutionStatus::from_stored(status).ok_or_else(|| {
             DomainError::new(
@@ -260,9 +260,6 @@ const FILTER: &str = "($1::uuid IS NULL OR project_id = $1)
     AND ($4::uuid IS NULL OR session_id = $4)
     AND ($5::uuid IS NULL OR parent_execution_id = $5)";
 
-const STALL_TRANSITION: &str = "Stalled executions can only remain running or transition to failed";
-const STALL_MARKER: &str = "A stalled execution can only fail with a nonempty failure_error";
-
 /// Distinct session IDs with a pending, running, or approval-gated execution.
 ///
 /// The caller supplies the session IDs already selected for its scope.
@@ -330,8 +327,8 @@ pub async fn pipeline_execution_definition_json(
 
 /// Execution storage scoped to one project, or to every project when unscoped.
 pub struct ExecutionStore {
-    pool: Arc<Pool>,
-    project_id: Option<Uuid>,
+    pub(crate) pool: Arc<Pool>,
+    pub(crate) project_id: Option<Uuid>,
     machine_id: Option<Uuid>,
 }
 
@@ -522,72 +519,6 @@ impl ExecutionStore {
                 ],
             )
             .await?;
-        row.as_ref().map(PipelineExecution::from_row).transpose()
-    }
-
-    pub async fn update_stalled_execution_status(
-        &self,
-        execution_id: Uuid,
-        status: ExecutionStatus,
-        observed_status: ExecutionStatus,
-        observed_updated_at: DateTime<Utc>,
-        outputs_json: Option<&str>,
-        failure_error: Option<&str>,
-    ) -> Result<Option<PipelineExecution>, DomainError> {
-        let valid_transition = (observed_status == ExecutionStatus::Running
-            && matches!(status, ExecutionStatus::Running | ExecutionStatus::Failed))
-            || (observed_status == ExecutionStatus::Pending && status == ExecutionStatus::Failed);
-        if !valid_transition {
-            return Err(validation(STALL_TRANSITION));
-        }
-        if status == ExecutionStatus::Failed && failure_error.is_none_or(str::is_empty) {
-            return Err(validation(STALL_MARKER));
-        }
-        let status_text = status.as_str();
-        let observed_text = observed_status.as_str();
-        let completes = status == ExecutionStatus::Failed;
-        let clears_mutex = observed_status == ExecutionStatus::Pending;
-        let row = self
-            .pool
-            .transaction(None, async |txn| {
-                let row = txn
-                    .query_opt(
-                        "UPDATE pipeline_executions
-                         SET status = $1,
-                             outputs_json = COALESCE($2::text::jsonb, outputs_json),
-                             failure_error = CASE WHEN $3::boolean THEN $8::text
-                                                  ELSE failure_error END,
-                             completed_at = CASE WHEN $3::boolean THEN statement_timestamp()
-                                                 ELSE completed_at END,
-                             updated_at = statement_timestamp()
-                         WHERE id = $4
-                           AND ($5::uuid IS NULL OR project_id = $5)
-                           AND status = $6
-                           AND updated_at = $7
-                         RETURNING *",
-                        &[
-                            &status_text,
-                            &outputs_json,
-                            &completes,
-                            &execution_id,
-                            &self.project_id,
-                            &observed_text,
-                            &observed_updated_at,
-                            &failure_error,
-                        ],
-                    )
-                    .await?;
-                if row.is_some() && clears_mutex {
-                    txn.execute(
-                        "DELETE FROM task_dispatch_mutex WHERE run_id = $1",
-                        &[&execution_id],
-                    )
-                    .await?;
-                }
-                Ok::<_, TxnError>(row)
-            })
-            .await
-            .map_err(|error: TxnError| error.0)?;
         row.as_ref().map(PipelineExecution::from_row).transpose()
     }
 
@@ -935,7 +866,7 @@ fn check_ambient_lease(pool: &Pool) -> Result<(), DomainError> {
     Ok(())
 }
 
-struct TxnError(DomainError);
+pub(crate) struct TxnError(pub(crate) DomainError);
 
 impl From<TransactionError> for TxnError {
     fn from(error: TransactionError) -> Self {
@@ -963,7 +894,7 @@ fn status_counts(rows: &[Row]) -> Result<BTreeMap<String, i64>, DomainError> {
         .collect()
 }
 
-fn validation(message: impl Into<String>) -> DomainError {
+pub(crate) fn validation(message: impl Into<String>) -> DomainError {
     DomainError::new(DomainErrorClass::Validation, message)
 }
 

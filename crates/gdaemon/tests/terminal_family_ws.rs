@@ -180,13 +180,10 @@ async fn terminal_bridge_with(
             )
             .expect("fixture auth"),
         );
-        let mut state = configure(FrontDoorState::new(
-            backend_address,
-            BackendState::Down,
-            auth,
-        ));
+        let mut state = FrontDoorState::new(backend_address, BackendState::Down, auth);
         state.native_ws = native;
         state.context = context;
+        let state = configure(state);
         let table = RouteTable::new(
             FAMILIES,
             &BTreeMap::from([(TERMINAL_FAMILY.to_owned(), RouteBackend::Native)]),
@@ -200,6 +197,78 @@ async fn terminal_bridge_with(
     })
     .await;
     (bridge, format!("Bearer {key}"))
+}
+
+pub(super) async fn terminal_leg_free(context: Arc<FamilyContext>) -> (SeamBridge, String) {
+    terminal_bridge_with(context, |mut state| {
+        state.native_ws = state.native_ws.with_leg_free(Some(
+            serde_json::from_value(json!({
+                "max_message_size": 64 * 1024,
+                "ping_interval": 30,
+                "ping_timeout": 10,
+            }))
+            .expect("WebSocket settings"),
+        ));
+        state
+    })
+    .await
+}
+
+#[tokio::test]
+async fn leg_free_terminal_control_and_sizing_refuse_unknown_attachments() {
+    let (mut door, authorization) =
+        terminal_leg_free(Arc::new(FamilyContext::unconfigured())).await;
+    let mut socket = door
+        .open_leg_free(&[("authorization", &authorization)])
+        .await;
+    let welcome: Value = serde_json::from_str(&socket.text("terminal welcome").await).unwrap();
+    assert_eq!(welcome["type"], "connection_established");
+    let attachment = "unissued-attachment";
+    let terminal = uuid::Uuid::from_u128(3).to_string();
+    for kind in [
+        "terminal_take_control",
+        "terminal_release_control",
+        "terminal_resize",
+        "terminal_set_viewport",
+        "terminal_set_scroll_offset",
+        "terminal_set_theme",
+        "terminal_paste",
+    ] {
+        socket
+            .send(Message::text(
+                json!({
+                    "type":kind,"terminal_id":terminal,"attachment_id":attachment,
+                    "rows":24,"cols":80,"rows_from_live_edge":4,"text":"fixture paste",
+                })
+                .to_string(),
+            ))
+            .await;
+        let reply: Value = serde_json::from_str(&socket.text(kind).await).unwrap();
+        match kind {
+            "terminal_take_control" | "terminal_release_control" => assert_eq!(
+                reply,
+                json!({"type":"terminal_control_result","attachment_id":attachment,"granted":false,"reason":"stale_attachment"}),
+                "{kind}"
+            ),
+            "terminal_paste" => {
+                assert_eq!(reply["type"], "terminal_write_outcome", "{reply}");
+                assert_eq!(reply["attachment_id"], attachment, "{reply}");
+                assert_eq!(reply["outcome"], "refused", "{reply}");
+                assert_eq!(reply["reason"], "stale_attachment", "{reply}");
+            }
+            "terminal_set_theme" => assert_eq!(
+                reply,
+                json!({"type":"terminal_error","code":"stale_attachment","terminal_id":terminal})
+            ),
+            _ => assert_eq!(
+                reply,
+                json!({"type":"terminal_error","code":"stale_attachment","attachment_id":attachment}),
+                "{kind}"
+            ),
+        }
+    }
+    door.assert_no_leg("terminal control and sizing");
+    door.shutdown(1).await;
 }
 
 #[tokio::test]

@@ -19,7 +19,7 @@
 //! parameter is one the SDK refuses, and when it names no caller session or one that does
 //! not resolve.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -60,14 +60,27 @@ pub(super) async fn list_tools(
     let server = text_param(parameters, "server_name")??;
     let target = resolve::resolve(call.tools.table(), &server).server;
     let native = native_tools(call, &target);
-    if native.is_empty() {
+    let inventory = call
+        .is_native_transport()
+        .then(|| call.tools.worker_inventory())
+        .flatten();
+    let worker = inventory
+        .as_ref()
+        .and_then(|inventory| inventory.get(&target));
+    if native.is_empty() && worker.is_none() {
         return None;
     }
     let context = caller(call, parameters).await?;
     let ticket = call.ticket().await?;
     let _request = (!call.is_native_transport()).then(|| call.table.request(call.session));
     let (tools, alone) = if call.is_native_transport() {
-        (native.into_iter().map(entry).collect(), true)
+        let mut tools: BTreeMap<&str, Value> = worker
+            .into_iter()
+            .flatten()
+            .map(|(name, tool)| (name.as_str(), json!({"name": name, "brief": tool["brief"]})))
+            .collect();
+        tools.extend(native.into_iter().map(|tool| (tool.name(), entry(tool))));
+        (tools.into_values().collect::<Vec<_>>(), true)
     } else {
         overlay(&fetch(call, parameters).await?, &target, &native)?
     };
@@ -96,14 +109,26 @@ pub(super) async fn get_tool_schema(
     let tool = text_param(parameters, "tool_name")??;
     // Python looks the alias's target up and records the lease under the caller's name.
     let target = resolve::routed(call.tools.table(), &server, &tool);
-    let Dispatch::Native(_) = call.tools.table().resolved_dispatch(&target, &tool) else {
+    let described = if matches!(
+        call.tools.table().resolved_dispatch(&target, &tool),
+        Dispatch::Native(_)
+    ) {
+        schema(call.tools.registry().tool(&target, &tool)?)
+    } else if call.is_native_transport() {
+        let inventory = call.tools.worker_inventory()?;
+        let mut described = inventory
+            .get(call.tools.internal_alias(&target))?
+            .get(&tool)?
+            .clone();
+        described.as_object_mut()?.remove("brief");
+        described
+    } else {
         return None;
     };
-    let registered = call.tools.registry().tool(&target, &tool)?;
     let leases = call.tools.leases()?;
     let context = caller(call, parameters).await?;
     let ticket = call.ticket().await?;
-    let payload = json!({"success": true, "tool": schema(registered)});
+    let payload = json!({"success": true, "tool": described});
     match call.table.fence(&ticket).await {
         Ok(_effect) => leases.record(&context.session_id, &server, &tool).await,
         Err(_) => leases.skip(&server, &tool),

@@ -1,5 +1,7 @@
 mod support;
 
+#[path = "write_relations/http_claim_edits.rs"]
+mod http_claim_edits;
 #[path = "write_relations/http_delete.rs"]
 mod http_delete;
 #[path = "write_relations/http_lifecycle.rs"]

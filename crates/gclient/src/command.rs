@@ -1,6 +1,8 @@
 //! One-shot workspace commands. Parsing is kept separate from the TUI startup parser.
 
+mod agents;
 mod auth;
+mod build_sweep;
 pub(crate) mod click;
 pub mod comms;
 pub mod config;
@@ -10,6 +12,7 @@ pub mod daemon_probe;
 pub mod datastores;
 mod embeddings;
 mod feedback;
+mod files;
 pub mod gdaemon_exec;
 pub mod health;
 mod help;
@@ -21,6 +24,8 @@ pub mod install_assets;
 pub mod lease;
 pub mod mcp_proxy;
 pub mod memory;
+mod merge;
+mod nodes;
 mod observations;
 #[cfg(unix)]
 mod offline_operation;
@@ -28,6 +33,8 @@ pub mod operator;
 pub mod operator_dispatch;
 mod option_suggestion;
 pub mod pack;
+mod panes;
+mod pipelines;
 mod plans;
 pub mod postgres;
 pub mod postgres_admin;
@@ -38,6 +45,7 @@ pub mod qdrant;
 mod refs;
 pub mod restart;
 pub mod rollback;
+mod root_options;
 pub mod rules;
 pub mod schema;
 mod secrets;
@@ -53,6 +61,8 @@ mod ui;
 mod variables;
 mod verbs;
 pub(crate) mod wakes;
+mod webhooks;
+mod workspaces;
 mod worktrees;
 
 use gobby_core::bootstrap::{read_files_home_view, DatastoreMode};

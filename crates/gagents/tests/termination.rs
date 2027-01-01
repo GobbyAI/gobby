@@ -19,7 +19,7 @@ use gobby_agents::runs::{
         compose_exit,
     },
 };
-use gobby_agents::structured_end::{ClaimRelease, StructuredEnd, end_structured_run};
+use gobby_agents::structured_end::ClaimRelease;
 use gobby_agents::termination::{
     CaptureState, EndedRunAction, EndedRunOutcome, EndedSessionRun, IntentOutcome,
     SandboxViolations, TerminalCapture, TerminationIntent, record_termination_intent,
@@ -2132,6 +2132,7 @@ struct FakeTerminal {
     presence_fails: bool,
     output: Result<Option<CapturedOutput>, EffectFailure>,
     gone_after_capture: bool,
+    quiesce_failure: Mutex<Option<EffectFailure>>,
     stop: StopReply,
     /// The effect during which another connection runs a statement on the database.
     meanwhile: Option<(&'static str, String, String)>,
@@ -2172,6 +2173,7 @@ impl FakeTerminal {
             presence_fails: false,
             output: Ok(Some(captured_output("synthetic output"))),
             gone_after_capture: false,
+            quiesce_failure: Mutex::new(None),
             stop: StopReply::Kills,
             meanwhile: None,
             effects: Mutex::new(Vec::new()),
@@ -2266,6 +2268,20 @@ impl FakeTerminal {
 }
 
 impl RunTerminal for FakeTerminal {
+    fn quiesce<'a>(
+        &'a self,
+        _bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<(), EffectFailure>> {
+        Box::pin(async move {
+            self.rival("quiesce");
+            self.quiesce_failure
+                .lock()
+                .expect("quiesce reply")
+                .take()
+                .map_or(Ok(()), Err)
+        })
+    }
+
     fn present<'a>(
         &'a self,
         bound: Option<&'a TerminalIncarnation>,
@@ -2430,6 +2446,7 @@ fn refuse_updates(fixture: &Fixture, name: &str, table: &str, condition: &str) {
 fn competing_capture_preserves_winner_and_stops_nothing() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
     let terminal = FakeTerminal::live().meanwhile(
         &fixture,
         "capture",
@@ -2474,6 +2491,7 @@ fn persist_failure_prevents_stop() {
     .map(|(condition, effects, pending)| {
         let fixture = Fixture::new();
         fixture.seed_run(RUN, "running", None);
+        fixture.seed_terminal(RUN, "live");
         refuse_updates(&fixture, "refuse_run_write", "agent_runs", condition);
         let terminal = FakeTerminal::live();
         let pool = fixture.armed_pool("gobby-gdaemon-stop-candidate");
@@ -2503,6 +2521,7 @@ fn persist_failure_prevents_stop() {
 fn lost_fence_authority_prevents_stop() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
     let unarmed_terminal = FakeTerminal::live();
     let unarmed = fixture.pool("gobby-gdaemon-stop-unarmed");
     let refused = stop_with(
@@ -2552,6 +2571,7 @@ fn the_capture_is_stored_before_the_stop_unless_a_completion_has_a_result() {
     let third = Uuid::from_u128(RUN.as_u128() + 2);
     for run_id in [RUN, second, third] {
         fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, "live");
     }
     fixture.change_binding(&format!(
         "UPDATE agent_runs SET result = ' ' WHERE id = '{third}'"
@@ -2617,6 +2637,7 @@ fn a_failed_capture_is_noted_and_the_terminal_still_stops() {
     ]
     .map(|(run_id, output, note)| {
         fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, "live");
         let terminal = FakeTerminal {
             output,
             ..FakeTerminal::live()
@@ -2649,6 +2670,7 @@ fn a_failed_capture_is_noted_and_the_terminal_still_stops() {
 fn a_failed_capture_of_a_gone_terminal_keeps_the_stored_one() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
     let stored = format!(
         "{STORED_RESULT}\n\n{}",
         slot("TERMINAL", CAPTURE_ID, PLAIN_META, "first output")
@@ -2691,6 +2713,7 @@ fn the_stop_is_judged_by_whether_the_terminal_is_gone() {
     let mut actual = Vec::new();
     for (run_id, (present, stop)) in (RUN.as_u128()..).map(Uuid::from_u128).zip(cases) {
         fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, "live");
         let terminal = FakeTerminal {
             present: std::sync::atomic::AtomicBool::new(present),
             stop,
@@ -2919,32 +2942,39 @@ fn the_ending_keeps_a_held_terminal_and_stores_the_violation_count() {
     );
 }
 
-/// `src/gobby/agents/capture.py:563-571`. The first ending wins.
+/// `src/gobby/agents/capture.py:563-571`. The first ending wins. The host stop holds the run
+/// row, so the other ending lands just before it.
 #[test]
 fn a_run_ended_during_the_stop_keeps_that_ending() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
     let terminal = FakeTerminal::live().meanwhile(
         &fixture,
-        "stop",
+        "present",
         format!(
-            "UPDATE agent_runs SET status = 'success', error = NULL,
-                 pending_terminal_action = NULL, completed_at = to_timestamp(42)
+            "UPDATE agent_runs SET status = 'cancelled', error = NULL,
+                 pending_terminal_action = NULL, pending_terminal_reason = NULL,
+                 termination_requested_at = NULL, pid = NULL, completed_at = to_timestamp(42)
              WHERE id = '{RUN}'"
         ),
     );
-    let outcome = terminate(&fixture, &terminal, &termination(RUN, TerminalAction::Fail));
+    let outcome = terminate(
+        &fixture,
+        &terminal,
+        &termination(RUN, TerminalAction::Complete),
+    );
     let run = stored_run(&fixture, RUN);
     fixture.teardown();
     assert_done(
         &outcome,
         &EndedRun {
-            status: RunStatus::Success,
+            status: RunStatus::Cancelled,
             ended_here: false,
             effect: StopEffect::Killed,
         },
     );
-    assert_eq!(run["status"], json!("success"));
+    assert_eq!(run["status"], json!("cancelled"));
     assert_eq!(run["error"], Value::Null);
     assert_eq!(run["completed_at"], json!("1970-01-01T00:00:42+00:00"));
 }
@@ -3072,6 +3102,7 @@ fn a_daemon_stop_parks_the_runs_sessions() {
         ));
         sessions.push((session_for(run_id), before, after));
     }
+    fixture.seed_terminal(RUN, "live");
     let mut request = termination(RUN, TerminalAction::Cancel);
     request.intent.reason = Some("daemon_stop");
     let outcome = terminate(&fixture, &FakeTerminal::live(), &request);
@@ -3156,6 +3187,149 @@ fn retry(
             retry_termination(&pool, terminal, &recorder, ignore_transitions(), &request).await;
         (outcome, recorder.finish())
     })
+}
+
+/// Starts a new pending attempt on the run's terminal, as `bump_attempt_generation` in
+/// `src/gobby/storage/terminal_settlement.py` does for a same-row retry.
+fn retried_attempt() -> String {
+    format!(
+        "UPDATE terminals SET state = 'pending', attempt_generation = attempt_generation + 1,
+             locator = NULL, locator_key = NULL, host_epoch = NULL
+         WHERE id = '{}'",
+        terminal_for(RUN)
+    )
+}
+
+/// Lands [`retried_attempt`] once a stored intent has named its attempt, after the terminal was
+/// read under the lock.
+fn retry_the_attempt_after_the_intent(fixture: &Fixture) {
+    connect_readwrite_without_grant(fixture.database.url())
+        .expect("retry connection")
+        .batch_execute(&format!(
+            "CREATE FUNCTION retry_attempt() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN {}; RETURN NULL; END $$;
+             CREATE TRIGGER retry_attempt AFTER UPDATE ON agent_runs FOR EACH ROW
+               WHEN (OLD.resume_metadata_json -> 'terminal_intent_attempt' IS NULL
+                     AND NEW.resume_metadata_json -> 'terminal_intent_attempt' IS NOT NULL)
+               EXECUTE FUNCTION retry_attempt();",
+            retried_attempt()
+        ))
+        .expect("retry the attempt after the intent");
+}
+
+/// The intent a retry stores itself, for a run whose session ended, is for the attempt that
+/// retry admitted.
+#[test]
+fn a_retry_of_a_cut_short_retry_leaves_a_replacement() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
+    fixture.change_binding(&format!(
+        "UPDATE sessions SET status = 'expired' WHERE id = '{}'",
+        session_for(RUN)
+    ));
+    let selected = candidates(&fixture, 10);
+    assert_eq!(selected[0].action, None);
+    let stuck = FakeTerminal {
+        stop: StopReply::Fails,
+        ..FakeTerminal::live()
+    };
+    let (outcome, _) = retry(&fixture, &stuck, &selected[0], [0, 0], false);
+    assert!(matches!(outcome, Err(StopFailure::Stop(_))), "{outcome:?}");
+    assert_a_retry_leaves_a_replacement(&fixture, TerminalAction::Fail);
+    fixture.teardown();
+}
+
+/// An intent names its attempt beside whatever metadata an older release stored, read as
+/// `normalize_resume_metadata` in `src/gobby/agents/resume_metadata.py` reads it.
+#[test]
+fn an_intent_beside_old_metadata_leaves_a_replacement() {
+    let fixture = Fixture::new();
+    let kept = json!({"provider_cli_mode": "synthetic"});
+    let cases = [
+        (json!(kept.to_string()), kept.clone()),
+        (kept.clone(), kept),
+        (json!("synthetic"), json!({})),
+        (json!(["synthetic"]), json!({})),
+        (json!(7), json!({})),
+        (json!(null), json!({})),
+    ];
+    let stuck = FakeTerminal {
+        stop: StopReply::Fails,
+        ..FakeTerminal::live()
+    };
+    let (mut named, mut wanted) = (Vec::new(), Vec::new());
+    for (id, (metadata, expected)) in (751..).zip(cases) {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, "live");
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET resume_metadata_json = '{metadata}' WHERE id = '{run_id}'"
+        ));
+        let outcome = terminate(
+            &fixture,
+            &stuck,
+            &termination(run_id, TerminalAction::Cancel),
+        );
+        assert!(matches!(outcome, Err(StopFailure::Stop(_))), "{outcome:?}");
+        let mut stored = stored_run(&fixture, run_id)["resume_metadata_json"].take();
+        let marker = stored
+            .as_object_mut()
+            .and_then(|stored| stored.remove("terminal_intent_attempt"));
+        named.push((metadata.clone(), marker.is_some(), stored));
+        wanted.push((metadata, true, expected));
+        fixture.change_binding(&format!(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
+            terminal_for(run_id)
+        ));
+    }
+    let mut retried = Vec::new();
+    for candidate in candidates(&fixture, 10) {
+        let terminal = FakeTerminal::live();
+        let (outcome, _) = retry(&fixture, &terminal, &candidate, [0, 0], false);
+        let run = stored_run(&fixture, candidate.run_id);
+        retried.push((
+            matches!(outcome, Ok(None)),
+            terminal.calls().is_empty(),
+            run["status"].clone(),
+            run["pending_terminal_action"].clone(),
+        ));
+    }
+    fixture.teardown();
+    assert_eq!(named, wanted);
+    assert_eq!(
+        retried,
+        vec![(true, true, json!("running"), Value::Null); named.len()]
+    );
+}
+
+/// Replaces the terminal attempt [`RUN`] was on when its intent was stored, then retries.
+#[track_caller]
+fn assert_a_retry_leaves_a_replacement(fixture: &Fixture, stored: TerminalAction) {
+    fixture.change_binding(&format!(
+        "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
+        terminal_for(RUN)
+    ));
+    assert_a_retry_withdraws(fixture, stored);
+}
+
+/// Retries [`RUN`], whose attempt was replaced since its intent was stored. The intent must be
+/// withdrawn, and the replacement neither asked nor ended.
+#[track_caller]
+fn assert_a_retry_withdraws(fixture: &Fixture, stored: TerminalAction) {
+    let selected = candidates(fixture, 10);
+    assert_eq!(
+        selected.iter().map(|run| run.action).collect::<Vec<_>>(),
+        [Some(stored)]
+    );
+    let terminal = FakeTerminal::live();
+    let (outcome, deliveries) = retry(fixture, &terminal, &selected[0], [0, 0], false);
+    let run = stored_run(fixture, RUN);
+    assert_done(&outcome, &None);
+    assert!(terminal.calls().is_empty(), "{:?}", terminal.calls());
+    assert!(deliveries.is_empty(), "{deliveries:?}");
+    assert_eq!(run["status"], json!("running"));
+    assert_eq!(run["pending_terminal_action"], Value::Null);
 }
 
 fn existing_delivery(run_id: Uuid, status: &str, verb: &str) -> Delivery {
@@ -3650,50 +3824,6 @@ impl Fixture {
     }
 }
 
-fn structured(run_id: Uuid, exit: ExitFacts<'_>) -> StructuredEnd<'_> {
-    StructuredEnd {
-        run_id,
-        exit,
-        close_details: None,
-        counters: [7, 3],
-        sandbox_violations: None,
-        held_terminals: &[],
-    }
-}
-
-type StructuredOutcome = (Result<EndedRun, StopFailure>, Vec<TailStep>);
-
-/// Ends the run on an armed pool. `refused` is whether the release fails and whether delivery
-/// admission is closed.
-fn end_structured(
-    fixture: &Fixture,
-    terminal: Option<&FakeTerminal>,
-    request: &StructuredEnd<'_>,
-    refused: [bool; 2],
-) -> StructuredOutcome {
-    runtime().block_on(async {
-        let pool = fixture.armed_pool("gobby-gdaemon-structured-end-candidate");
-        let [release_fails, admission_closed] = refused;
-        let tail = Tail {
-            observer: fixture.pool("gobby-gdaemon-structured-end-observer"),
-            run_id: request.run_id,
-            steps: Mutex::new(Vec::new()),
-            release_fails,
-            admission_closed,
-        };
-        let outcome = end_structured_run(
-            &pool,
-            terminal.map(|terminal| terminal as &dyn RunTerminal),
-            &tail,
-            &tail,
-            ignore_transitions(),
-            request,
-        )
-        .await;
-        (outcome, tail.steps.into_inner().expect("tail recorder"))
-    })
-}
-
 fn released(run_id: Uuid, task_id: Uuid) -> TailStep {
     TailStep::Release {
         task_id,
@@ -3816,441 +3946,6 @@ fn exit_facts_compose_the_waiters_result() {
     }
 }
 
-/// `_complete_self_terminated_run` in `src/gobby/mcp_proxy/tools/agents_termination.py:84-233`.
-/// The two runs carry every field between them.
-#[test]
-fn structured_end_delivers_full_result() {
-    let fixture = Fixture::new();
-    let dirty = paths(&["src/left.py"]);
-    let second = Uuid::from_u128(402);
-    let signoff = Some("approved with notes");
-    let early = ExitFacts {
-        early_exit_step: Some("review"),
-        dirty_paths: Some(&dirty),
-        signoff,
-        ..ExitFacts::default()
-    };
-    let unfinished = ExitFacts {
-        early_exit_step: None,
-        ..early
-    };
-    let mut actual = Vec::new();
-    for (run_id, facts) in [(RUN, early), (second, unfinished)] {
-        fixture.seed_run(run_id, "running", None);
-        fixture.seed_terminal(run_id, "live");
-        let terminal = FakeTerminal::live();
-        let ended = end_structured(
-            &fixture,
-            Some(&terminal),
-            &structured(run_id, facts),
-            [false, false],
-        );
-        let states = [
-            fixture.stored(TERMINAL_ROW, terminal_for(run_id))["state"].take(),
-            fixture.stored(SESSION_ROW, session_for(run_id))["status"].take(),
-        ];
-        actual.push((ended, stored_run(&fixture, run_id), states));
-    }
-    fixture.teardown();
-    let results = [
-        (
-            ComposedResult {
-                dirty_paths: Some(dirty.clone()),
-                terminal_reason: Some("early_exit".to_owned()),
-                incomplete_step: Some("review".to_owned()),
-                signoff_message: signoff.map(str::to_owned),
-                ..composed(RUN, "incomplete")
-            },
-            format!("Agent {RUN} completed; dirty_paths=[\"src/left.py\"]"),
-        ),
-        (
-            ComposedResult {
-                dirty_paths: Some(dirty.clone()),
-                remediation: Some(REMEDIATION.to_owned()),
-                signoff_message: signoff.map(str::to_owned),
-                ..composed(second, "incomplete")
-            },
-            format!(
-                "Agent {second} left attributed dirty paths; {REMEDIATION} \
-                 dirty_paths=[\"src/left.py\"]"
-            ),
-        ),
-    ];
-    for (((outcome, steps), run, states), (result, message)) in actual.into_iter().zip(results) {
-        assert_done(&outcome, &ENDED_HERE);
-        assert_eq!(steps, [handed_off(result, message, "success")]);
-        assert_eq!(run["status"], json!("success"));
-        assert_eq!(run["error"], Value::Null);
-        assert_eq!(run["result"], json!(STORED_RESULT));
-        assert_eq!(
-            [&run["tool_calls_count"], &run["turns_used"]],
-            [&json!(7), &json!(3)]
-        );
-        assert_eq!(states, [json!("exited"), json!("expired")]);
-    }
-}
-
-/// `src/gobby/mcp_proxy/tools/agents_termination.py:123-133` stores the composed reason.
-#[test]
-fn a_structured_end_stores_the_composed_reason() {
-    let fixture = Fixture::new();
-    let dirty = paths(&["src/left.py"]);
-    let exits = [
-        (
-            ExitFacts {
-                blocker_handed_off: true,
-                ..ExitFacts::default()
-            },
-            json!("task_blocker"),
-        ),
-        (
-            ExitFacts {
-                early_exit_step: Some("review"),
-                ..ExitFacts::default()
-            },
-            json!("early_exit"),
-        ),
-        (
-            ExitFacts {
-                dirty_paths: Some(&dirty),
-                ..ExitFacts::default()
-            },
-            Value::Null,
-        ),
-        (clean_exit(RUN).0, Value::Null),
-    ];
-    let mut actual = Vec::new();
-    for (run_id, (facts, reason)) in (RUN.as_u128()..).map(Uuid::from_u128).zip(exits) {
-        fixture.seed_run(run_id, "running", None);
-        fixture.change_binding(&format!(
-            "UPDATE agent_runs SET terminal_reason = 'early_exit' WHERE id = '{run_id}'"
-        ));
-        let (outcome, _) = end_structured(
-            &fixture,
-            Some(&FakeTerminal::live()),
-            &structured(run_id, facts),
-            [false, false],
-        );
-        actual.push((reason, outcome, stored_run(&fixture, run_id)));
-    }
-    fixture.teardown();
-    for (reason, outcome, run) in actual {
-        assert_done(&outcome, &ENDED_HERE);
-        assert_eq!(run["terminal_reason"], reason);
-    }
-}
-
-/// `src/gobby/agents/run_completion.py:391-417`: the commit, then the claim release, then the
-/// hand-off. Refusing the hand-off undoes nothing.
-#[test]
-fn completion_follows_commit_even_when_parent_fails() {
-    let fixture = Fixture::new();
-    fixture.seed_run(RUN, "running", None);
-    fixture.seed_task(RUN, TASK);
-    let (facts, result) = clean_exit(RUN);
-    let (outcome, steps) = end_structured(
-        &fixture,
-        Some(&FakeTerminal::live()),
-        &structured(RUN, facts),
-        [false, true],
-    );
-    let run = stored_run(&fixture, RUN);
-    fixture.teardown();
-    assert_done(&outcome, &ENDED_HERE);
-    assert_eq!(
-        steps,
-        [
-            released(RUN, TASK),
-            handed_off(result, clean_message(RUN), "success"),
-        ]
-    );
-    assert_eq!(run["status"], json!("success"));
-}
-
-/// Python delivers nothing when the release raises (`src/gobby/agents/run_completion.py:391-408`).
-/// Here the waiters still hear of the ended run.
-#[test]
-fn a_failed_claim_release_still_hands_off() {
-    let fixture = Fixture::new();
-    fixture.seed_run(RUN, "running", None);
-    fixture.seed_task(RUN, TASK);
-    let (facts, result) = clean_exit(RUN);
-    let (outcome, steps) = end_structured(
-        &fixture,
-        Some(&FakeTerminal::live()),
-        &structured(RUN, facts),
-        [true, false],
-    );
-    let run = stored_run(&fixture, RUN);
-    fixture.teardown();
-    assert_done(&outcome, &ENDED_HERE);
-    assert_eq!(
-        steps,
-        [
-            released(RUN, TASK),
-            handed_off(result, clean_message(RUN), "success"),
-        ]
-    );
-    assert_eq!(run["status"], json!("success"));
-}
-
-/// `src/gobby/agents/run_completion.py:391-398`.
-#[test]
-fn only_a_clean_success_with_a_task_and_a_session_releases_the_claim() {
-    let fixture = Fixture::new();
-    let dirty = paths(&["src/left.py"]);
-    let clean = clean_exit(RUN).0;
-    let unbind = "child_session_id = NULL";
-    let cases = [
-        ("clean", clean, None, true),
-        (
-            "blocked",
-            ExitFacts {
-                blocker_handed_off: true,
-                ..clean
-            },
-            None,
-            false,
-        ),
-        (
-            "early exit",
-            ExitFacts {
-                early_exit_step: Some("review"),
-                ..clean
-            },
-            None,
-            false,
-        ),
-        (
-            "dirty paths",
-            ExitFacts {
-                dirty_paths: Some(&dirty),
-                ..clean
-            },
-            None,
-            false,
-        ),
-        ("no task", clean, Some("task_id = NULL"), false),
-        ("no child session", clean, Some(unbind), false),
-    ];
-    let mut actual = Vec::new();
-    for (offset, (name, facts, change, releases)) in (0_u128..).zip(cases) {
-        let run_id = Uuid::from_u128(RUN.as_u128() + offset);
-        let task_id = Uuid::from_u128(TASK.as_u128() + offset);
-        fixture.seed_run(run_id, "running", None);
-        fixture.seed_task(run_id, task_id);
-        if let Some(change) = change {
-            fixture.change_binding(&format!(
-                "UPDATE agent_runs SET {change} WHERE id = '{run_id}'"
-            ));
-        }
-        let (outcome, steps) = end_structured(
-            &fixture,
-            Some(&FakeTerminal::live()),
-            &structured(run_id, facts),
-            [false, false],
-        );
-        let expected = releases.then(|| released(run_id, task_id));
-        actual.push((name, outcome, steps, expected));
-    }
-    fixture.teardown();
-    for (name, outcome, mut steps, release) in actual {
-        assert_done(&outcome, &ENDED_HERE);
-        assert!(matches!(steps.pop(), Some(TailStep::HandOff(_))), "{name}");
-        assert_eq!(steps, Vec::from_iter(release), "{name}");
-    }
-}
-
-/// `src/gobby/agents/run_completion.py:378-398`: the stored ending decides the status, the error
-/// and the claim, and every composed field stays.
-#[test]
-fn an_ending_stored_during_the_stop_is_still_handed_off() {
-    let fixture = Fixture::new();
-    let [second, third] = [402, 403].map(Uuid::from_u128);
-    let rivals = [
-        (RUN, RunStatus::Success, "success", "NULL, error = NULL"),
-        (
-            second,
-            RunStatus::Success,
-            "success",
-            "'task_completed', error = NULL",
-        ),
-        (
-            third,
-            RunStatus::Timeout,
-            "timeout",
-            "NULL, error = 'rival synthetic error'",
-        ),
-    ];
-    let mut actual = Vec::new();
-    for (offset, (run_id, status, text, reason)) in (0_u128..).zip(rivals) {
-        let task_id = Uuid::from_u128(TASK.as_u128() + offset);
-        fixture.seed_run(run_id, "running", None);
-        fixture.seed_task(run_id, task_id);
-        let terminal = FakeTerminal::live().meanwhile(
-            &fixture,
-            "stop",
-            format!(
-                "UPDATE agent_runs SET status = '{text}', terminal_reason = {reason},
-                     pending_terminal_action = NULL, completed_at = to_timestamp(42)
-                 WHERE id = '{run_id}'"
-            ),
-        );
-        let facts = ExitFacts {
-            signoff: Some("approved"),
-            ..clean_exit(run_id).0
-        };
-        let ended = end_structured(
-            &fixture,
-            Some(&terminal),
-            &structured(run_id, facts),
-            [false, false],
-        );
-        actual.push((status, ended, stored_run(&fixture, run_id)));
-    }
-    fixture.teardown();
-    let signed = |run_id| ComposedResult {
-        signoff_message: Some("approved".to_owned()),
-        ..clean_exit(run_id).1
-    };
-    let failed = ComposedResult {
-        status: "timeout".to_owned(),
-        error: Some("rival synthetic error".to_owned()),
-        ..signed(third)
-    };
-    let expected = [
-        vec![
-            released(RUN, TASK),
-            handed_off(signed(RUN), clean_message(RUN), "success"),
-        ],
-        vec![handed_off(signed(second), clean_message(second), "success")],
-        vec![handed_off(failed, clean_message(third), "timeout")],
-    ];
-    for ((status, (outcome, steps), run), expected) in actual.into_iter().zip(expected) {
-        assert_done(
-            &outcome,
-            &EndedRun {
-                status,
-                ended_here: false,
-                effect: StopEffect::Killed,
-            },
-        );
-        assert_eq!(steps, expected);
-        assert_eq!(run["completed_at"], json!("1970-01-01T00:00:42+00:00"));
-    }
-}
-
-/// `src/gobby/agents/capture.py:269-282` refuses the intent of a run that has ended.
-#[test]
-fn a_run_that_has_ended_is_not_ended_again_through_its_terminal() {
-    let fixture = Fixture::new();
-    fixture.seed_run(RUN, "error", None);
-    fixture.seed_task(RUN, TASK);
-    let before = stored_run(&fixture, RUN);
-    let terminal = FakeTerminal::live();
-    let (outcome, steps) = end_structured(
-        &fixture,
-        Some(&terminal),
-        &structured(RUN, clean_exit(RUN).0),
-        [false, false],
-    );
-    let after = stored_run(&fixture, RUN);
-    fixture.teardown();
-    assert!(
-        matches!(
-            outcome,
-            Err(StopFailure::NotActive {
-                status: RunStatus::Error
-            })
-        ),
-        "{outcome:?}"
-    );
-    assert_eq!(steps, []);
-    assert!(terminal.effects().is_empty());
-    assert_eq!(after, before);
-}
-
-/// `src/gobby/mcp_proxy/tools/agents_termination.py:198-212`: the same ending, release and
-/// hand-off, with no intent and no capture. A run that has ended is handed off as stored.
-#[test]
-fn a_run_without_a_terminal_ends_and_is_handed_off() {
-    let fixture = Fixture::new();
-    let second = Uuid::from_u128(402);
-    let mut actual = Vec::new();
-    for (run_id, task_id, status) in [
-        (RUN, TASK, "running"),
-        (second, Uuid::from_u128(902), "error"),
-    ] {
-        fixture.seed_run(run_id, status, None);
-        fixture.seed_task(run_id, task_id);
-        fixture.change_binding(&format!(
-            "UPDATE agent_runs SET result = NULL WHERE id = '{run_id}'"
-        ));
-        let request = StructuredEnd {
-            close_details: Some(CLOSE_DETAILS),
-            ..structured(run_id, clean_exit(run_id).0)
-        };
-        let ended = end_structured(&fixture, None, &request, [false, false]);
-        actual.push((ended, stored_run(&fixture, run_id)));
-    }
-    fixture.teardown();
-    let [
-        ((outcome, steps), run),
-        ((late_outcome, late_steps), late_run),
-    ] = <[_; 2]>::try_from(actual).expect("two runs");
-    assert_done(
-        &outcome,
-        &EndedRun {
-            effect: StopEffect::AlreadyAbsent,
-            ..ENDED_HERE
-        },
-    );
-    assert_eq!(
-        steps,
-        [
-            released(RUN, TASK),
-            handed_off(clean_exit(RUN).1, clean_message(RUN), "success"),
-        ]
-    );
-    assert_eq!(run["status"], json!("success"));
-    assert_eq!(run["result"], json!(CLOSE_DETAILS));
-    assert_eq!(run["capture_id"], Value::Null);
-    assert_done(
-        &late_outcome,
-        &EndedRun {
-            status: RunStatus::Error,
-            ended_here: false,
-            effect: StopEffect::AlreadyAbsent,
-        },
-    );
-    let stored = ComposedResult {
-        status: "error".to_owned(),
-        error: Some("prior synthetic error".to_owned()),
-        ..clean_exit(second).1
-    };
-    assert_eq!(
-        late_steps,
-        [handed_off(stored, clean_message(second), "error")]
-    );
-    assert_eq!(late_run["result"], Value::Null);
-}
-
-/// A missing run has nothing to hand off, with or without a terminal.
-#[test]
-fn a_missing_run_is_not_handed_off() {
-    let fixture = Fixture::new();
-    let request = structured(RUN, clean_exit(RUN).0);
-    let terminal = FakeTerminal::live();
-    let actual = [Some(&terminal), None]
-        .map(|terminal| end_structured(&fixture, terminal, &request, [false, false]));
-    fixture.teardown();
-    for (outcome, steps) in actual {
-        assert!(matches!(outcome, Err(StopFailure::NotFound)), "{outcome:?}");
-        assert_eq!(steps, []);
-    }
-    assert!(terminal.effects().is_empty());
-}
-
 /// `closed_task_run_completion_result` in `src/gobby/agents/run_completion.py:221-264`.
 #[test]
 fn close_details_end_a_completed_runs_result_once() {
@@ -4266,6 +3961,7 @@ fn close_details_end_a_completed_runs_result_once() {
     let mut actual = Vec::new();
     for (run_id, (stored, expected)) in (RUN.as_u128()..).map(Uuid::from_u128).zip(cases) {
         fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, "live");
         fixture.change_binding(&format!(
             "UPDATE agent_runs SET result = '{stored}' WHERE id = '{run_id}'"
         ));
@@ -4289,6 +3985,7 @@ fn close_details_end_a_completed_runs_result_once() {
 fn close_details_follow_the_output_captured_at_the_stop() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
     fixture.change_binding(&format!(
         "UPDATE agent_runs SET result = NULL WHERE id = '{RUN}'"
     ));
@@ -4325,6 +4022,7 @@ fn only_a_completed_run_gets_close_details() {
     let mut actual = Vec::new();
     for (run_id, (action, status)) in (RUN.as_u128()..).map(Uuid::from_u128).zip(actions) {
         fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, "live");
         let request = RunTermination {
             close_details: Some(CLOSE_DETAILS),
             ..termination(run_id, action)
@@ -4378,48 +4076,20 @@ fn a_retried_completion_gets_close_details() {
     );
 }
 
-/// Python ends only a pending or running run (`src/gobby/agents/runner_queries.py:127`) and
-/// hands off only an ended one (`src/gobby/agents/run_completion.py:379`).
-#[test]
-fn a_queued_run_is_neither_ended_nor_handed_off() {
-    let fixture = Fixture::new();
-    fixture.seed_run(RUN, "queued", None);
-    fixture.seed_task(RUN, TASK);
-    let before = stored_run(&fixture, RUN);
-    let request = structured(RUN, clean_exit(RUN).0);
-    let terminal = FakeTerminal::live();
-    let actual = [Some(&terminal), None]
-        .map(|terminal| end_structured(&fixture, terminal, &request, [false, false]));
-    let after = stored_run(&fixture, RUN);
-    fixture.teardown();
-    for (outcome, steps) in actual {
-        assert!(
-            matches!(
-                outcome,
-                Err(StopFailure::NotActive {
-                    status: RunStatus::Queued
-                })
-            ),
-            "{outcome:?}"
-        );
-        assert_eq!(steps, []);
-    }
-    assert!(terminal.effects().is_empty());
-    assert_eq!(after, before);
-}
-
 /// The rival does not wait for a lock, so a row still locked during an effect fails its write.
+/// The host stop holds the run row and no session.
 #[test]
 fn serial_worker_entered_after_agent_and_session_locks_release() {
-    for effect in ["capture", "stop"] {
+    for (effect, run_lock) in [("capture", "FOR UPDATE NOWAIT"), ("stop", "")] {
         let fixture = Fixture::new();
         fixture.seed_run(RUN, "running", None);
+        fixture.seed_terminal(RUN, "live");
         let terminal = FakeTerminal::live().meanwhile(
             &fixture,
             effect,
             format!(
                 "WITH run AS (
-                     SELECT child_session_id FROM agent_runs WHERE id = '{RUN}' FOR UPDATE NOWAIT
+                     SELECT child_session_id FROM agent_runs WHERE id = '{RUN}' {run_lock}
                  ), child AS (
                      SELECT id FROM sessions WHERE id = (SELECT child_session_id FROM run)
                      FOR UPDATE NOWAIT
@@ -4456,182 +4126,6 @@ fn run_outcomes(fixture: &Fixture, run_ids: &[Uuid]) -> Vec<DurableCompletion> {
         }
         outcomes
     })
-}
-
-/// Python's waiters get `notify_result` (`src/gobby/agents/run_completion.py:184-199`). The row
-/// keeps it, because the dirty paths are stored nowhere else.
-#[test]
-fn a_structured_ending_stores_its_waiters_result() {
-    let fixture = Fixture::new();
-    let dirty = paths(&["src/left.py"]);
-    let [second, third, fourth] = [402, 403, 404].map(Uuid::from_u128);
-    let cases = [
-        (
-            RUN,
-            ExitFacts {
-                dirty_paths: Some(&dirty),
-                signoff: Some("approved with notes"),
-                ..ExitFacts::default()
-            },
-            "NULL",
-            json!({"completion": {
-                "status": "incomplete",
-                "run_id": RUN.to_string(),
-                "dirty_paths": ["src/left.py"],
-                "remediation": REMEDIATION,
-                "signoff_message": "approved with notes",
-            }}),
-        ),
-        (
-            second,
-            ExitFacts {
-                early_exit_step: Some("review"),
-                dirty_paths: Some(&dirty),
-                ..ExitFacts::default()
-            },
-            "'null'",
-            json!({"completion": {
-                "status": "incomplete",
-                "run_id": second.to_string(),
-                "dirty_paths": ["src/left.py"],
-                "terminal_reason": "early_exit",
-                "incomplete_step": "review",
-            }}),
-        ),
-        (
-            third,
-            ExitFacts {
-                blocker_handed_off: true,
-                ..ExitFacts::default()
-            },
-            r#"'{"synthetic": true}'"#,
-            json!({"synthetic": true, "completion": {
-                "status": "blocked",
-                "run_id": third.to_string(),
-                "dirty_paths": null,
-                "terminal_reason": "task_blocker",
-            }}),
-        ),
-        (
-            fourth,
-            clean_exit(fourth).0,
-            r#"'{"sandbox": {}}'"#,
-            json!({
-                "sandbox": {"violation_count": 0, "violation_count_truncated": false},
-                "completion": {
-                    "status": "success",
-                    "run_id": fourth.to_string(),
-                    "dirty_paths": [],
-                },
-            }),
-        ),
-    ];
-    let mut actual = Vec::new();
-    for (run_id, facts, metadata, expected) in cases {
-        fixture.seed_run(run_id, "running", None);
-        fixture.change_binding(&format!(
-            "UPDATE agent_runs SET resume_metadata_json = {metadata} WHERE id = '{run_id}'"
-        ));
-        let (outcome, _) =
-            end_structured(&fixture, None, &structured(run_id, facts), [false, false]);
-        actual.push((outcome, stored_run(&fixture, run_id), expected));
-    }
-    fixture.teardown();
-    for (outcome, run, expected) in actual {
-        assert_done(
-            &outcome,
-            &EndedRun {
-                effect: StopEffect::AlreadyAbsent,
-                ..ENDED_HERE
-            },
-        );
-        assert_eq!(run["resume_metadata_json"], expected);
-    }
-}
-
-/// A wait that reads the row must not take unfinished work for a success.
-#[test]
-fn a_wait_gets_the_result_its_runs_ending_stored() {
-    let fixture = Fixture::new();
-    let dirty = paths(&["src/left.py"]);
-    fixture.seed_run(RUN, "running", None);
-    let facts = ExitFacts {
-        dirty_paths: Some(&dirty),
-        ..ExitFacts::default()
-    };
-    let (outcome, _) = end_structured(&fixture, None, &structured(RUN, facts), [false, false]);
-    let wait = || {
-        runtime().block_on(async {
-            let pool = fixture.pool("gobby-gdaemon-run-outcome-wait");
-            CompletionWaiter::default()
-                .wait(RUN, Some(Duration::from_secs(4)), &RunOutcomes(&pool))
-                .await
-        })
-    };
-    let ended = wait();
-    fixture.change_binding(&format!(
-        "UPDATE agent_runs SET status = 'timeout', error = 'later synthetic error'
-         WHERE id = '{RUN}'"
-    ));
-    let replaced = wait();
-    fixture.teardown();
-    assert_done(
-        &outcome,
-        &EndedRun {
-            effect: StopEffect::AlreadyAbsent,
-            ..ENDED_HERE
-        },
-    );
-    let mut expected = json!({
-        "status": "incomplete",
-        "run_id": RUN.to_string(),
-        "dirty_paths": ["src/left.py"],
-        "remediation": REMEDIATION,
-    });
-    assert_eq!(ended, Ok(expected.clone()));
-    expected["status"] = json!("timeout");
-    expected["error"] = json!("later synthetic error");
-    assert_eq!(replaced, Ok(expected));
-}
-
-/// Python merges its own keys into the same column after a run ends
-/// (`src/gobby/storage/agents/_runtime.py:98-106`).
-#[test]
-fn a_later_metadata_merge_keeps_the_stored_result() {
-    let fixture = Fixture::new();
-    fixture.seed_run(RUN, "running", None);
-    let (outcome, _) = end_structured(
-        &fixture,
-        None,
-        &structured(RUN, clean_exit(RUN).0),
-        [false, false],
-    );
-    fixture.change_binding(&format!(
-        "UPDATE agent_runs
-         SET resume_metadata_json =
-                 COALESCE(resume_metadata_json, '{{}}'::jsonb) || '{{\"synthetic\": 1}}'::jsonb
-         WHERE id = '{RUN}'"
-    ));
-    let run = stored_run(&fixture, RUN);
-    let outcomes = run_outcomes(&fixture, &[RUN]);
-    fixture.teardown();
-    assert_done(
-        &outcome,
-        &EndedRun {
-            effect: StopEffect::AlreadyAbsent,
-            ..ENDED_HERE
-        },
-    );
-    let result = json!({
-        "status": "success",
-        "run_id": RUN.to_string(),
-        "dirty_paths": [],
-    });
-    assert_eq!(
-        run["resume_metadata_json"],
-        json!({"synthetic": 1, "completion": result})
-    );
-    assert_eq!(outcomes, [DurableCompletion::Settled(result)]);
 }
 
 /// A run that ended another way has no stored result, so its row answers: Python maps the reason
@@ -4684,50 +4178,5 @@ fn a_run_without_a_stored_result_answers_from_its_row() {
             DurableCompletion::Settled(result)
         });
         assert_eq!(outcome, expected, "{status} {reason} {metadata}");
-    }
-}
-
-#[test]
-fn a_structured_ending_replaces_metadata_python_cannot_read() {
-    let result = json!({
-        "status": "success",
-        "run_id": RUN.to_string(),
-        "dirty_paths": [],
-    });
-    for (stored, kept) in [
-        ("'[1]'", json!({})),
-        ("'7'", json!({})),
-        ("to_jsonb('{\"kept\": 1}'::text)", json!({"kept": 1})),
-        ("to_jsonb('{\"lost\": \"\\u0000\"}'::text)", json!({})),
-    ] {
-        let fixture = Fixture::new();
-        fixture.seed_run(RUN, "running", None);
-        fixture.change_binding(&format!(
-            "UPDATE agent_runs SET resume_metadata_json = {stored}::jsonb WHERE id = '{RUN}'"
-        ));
-        let (outcome, _) = end_structured(
-            &fixture,
-            None,
-            &structured(RUN, clean_exit(RUN).0),
-            [false, false],
-        );
-        let run = stored_run(&fixture, RUN);
-        let outcomes = run_outcomes(&fixture, &[RUN]);
-        fixture.teardown();
-        assert_done(
-            &outcome,
-            &EndedRun {
-                effect: StopEffect::AlreadyAbsent,
-                ..ENDED_HERE
-            },
-        );
-        let mut expected = kept;
-        expected["completion"] = result.clone();
-        assert_eq!(run["resume_metadata_json"], expected, "{stored}");
-        assert_eq!(
-            outcomes,
-            [DurableCompletion::Settled(result.clone())],
-            "{stored}"
-        );
     }
 }

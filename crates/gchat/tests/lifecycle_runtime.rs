@@ -652,25 +652,21 @@ fn decisions(provider: &str) -> Fixture {
     Fixture { runtime, ..fixture }
 }
 
-/// C6 (FAIL at RED). A resolved plan evaluates its resolution notification, except on AGY,
-/// whose native hook ingress owns it. Python: plan_approval.py:88. Rust: resolve_decision
-/// ws_decisions.rs ~190, after `PlanResolved`.
+/// A resolved web chat plan evaluates one resolution notification on both providers.
 #[tokio::test]
-async fn a_resolved_plan_evaluates_its_resolution_notification_except_for_agy() {
+async fn a_resolved_plan_evaluates_one_resolution_notification_for_claude_and_agy() {
     let plan = json!({
         "type": "plan_approval_response", "conversation_id": SHARED,
         "tool_call_id": "exit-plan", "decision": "approve",
     });
-    for (provider, expected) in [
-        (
-            "claude",
-            vec![(LifecycleEvent::PlanResolutionNotification, id(SESSION))],
-        ),
-        ("agy", Vec::new()),
-    ] {
+    for provider in ["claude", "agy"] {
         let fixture = decisions(provider);
         dispatch(&fixture.runtime, &fixture.connection, plan.clone()).await;
-        assert_eq!(lifecycle(&fixture.log), expected, "{provider}");
+        assert_eq!(
+            lifecycle(&fixture.log),
+            [(LifecycleEvent::PlanResolutionNotification, id(SESSION))],
+            "{provider}"
+        );
     }
 }
 

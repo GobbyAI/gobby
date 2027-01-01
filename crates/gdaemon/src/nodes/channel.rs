@@ -3,6 +3,7 @@ use super::{
     HubNodes,
     registry::{PersistOutcome, Registry},
 };
+use crate::node_commands::skills::MAX_FRAME_BYTES;
 use axum::{
     body::Body,
     extract::{
@@ -172,6 +173,7 @@ pub async fn handle(nodes: Arc<HubNodes>, request: Request<Body>) -> Response<Bo
     let (mut parts, _) = request.into_parts();
     match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         Ok(upgrade) => upgrade
+            .max_message_size(MAX_FRAME_BYTES)
             .on_upgrade(move |socket| hub_channel(socket, nodes, machine, key))
             .into_response(),
         Err(rejection) => rejection.into_response(),
@@ -446,9 +448,12 @@ async fn connect_client(
             .parse()
             .map_err(|_| ConnectFailure::Credentials)?,
     );
-    let (mut socket, _) = tokio_tungstenite::client_async_with_config(request, stream, None)
-        .await
-        .map_err(|_| ConnectFailure::Protocol)?;
+    let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME_BYTES));
+    let (mut socket, _) =
+        tokio_tungstenite::client_async_with_config(request, stream, Some(config))
+            .await
+            .map_err(|_| ConnectFailure::Protocol)?;
     let mut hello = serde_json::json!({
         "type": "hello", "node_version": env!("CARGO_PKG_VERSION"),
         "platform": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),

@@ -1,11 +1,14 @@
 //! The names a rule condition or template reads, split from the pass.
 
+use chrono::{DateTime, FixedOffset};
+use gobby_core::json::Json as PythonJson;
 use serde_json::{Map, Value as Json, json};
 
 use super::super::eval_context::{TASK_VARIABLE_DEFAULTS, is_fact_name};
 use super::super::lifecycle::state::{BLOCK_SCOPES, agent_context_key};
 use super::PassInput;
 use crate::condition::HelperError;
+use crate::event::{HookEvent, HookLifecycle};
 
 /// The names the pass binds itself (evaluation.py:565-583). No variable answers for them.
 const BOUND: [&str; 6] = [
@@ -24,6 +27,7 @@ pub(super) fn context_map(
     facts: &Map<String, Json>,
     variables: &Map<String, Json>,
     source: Option<&str>,
+    event: &Json,
 ) -> Map<String, Json> {
     let mut context = variables.clone();
     context.retain(|name, _| !is_fact_name(name));
@@ -36,10 +40,63 @@ pub(super) fn context_map(
     for name in BOUND {
         context.insert(
             name.to_owned(),
-            named(input, facts, variables, source, name).unwrap_or(Json::Null),
+            named(input, facts, variables, source, event, name).unwrap_or(Json::Null),
         );
     }
     context
+}
+
+/// Project and normalization come from the admitted pass. The prepared hook carries the
+/// adapter's other fields, including the daemon's compact and active-task enrichment.
+pub(super) fn event_value(
+    input: &PassInput<'_>,
+    hook: Option<&HookEvent>,
+    source: Option<&str>,
+) -> Json {
+    let mut event = json!({
+        "event_type": input.event_type,
+        "data": input.data,
+        "metadata": input.metadata,
+        "source": source,
+        "project_id": input.project_id,
+        "session_id": hook.map(|hook| hook.session_id.as_str()),
+        "timestamp": hook.and_then(|hook| timestamp_text(hook.timestamp)),
+        "machine_id": hook.and_then(|hook| hook.machine_id.as_deref()),
+        "cwd": hook.and_then(|hook| hook.cwd.as_deref()),
+        "user_id": hook.and_then(|hook| hook.user_id.as_deref()),
+        "task_id": hook.and_then(|hook| hook.task_id.as_deref()),
+        "workflow_id": hook.and_then(|hook| hook.workflow_id.as_deref()),
+    });
+    let default_lifecycle = HookLifecycle::default();
+    let lifecycle = hook.map_or(&default_lifecycle, |hook| &hook.lifecycle);
+    if let Some(event) = event.as_object_mut() {
+        event.extend(lifecycle.wire_fields().into_iter().map(|(name, value)| {
+            let value = match value {
+                PythonJson::Str(text) => Json::String(text),
+                PythonJson::Bool(flag) => Json::Bool(flag),
+                PythonJson::Int(digits) => digits
+                    .parse::<i64>()
+                    .map(Json::from)
+                    .or_else(|_| digits.parse::<u64>().map(Json::from))
+                    .unwrap_or(Json::String(digits)),
+                _ => Json::Null,
+            };
+            (name, value)
+        }));
+    }
+    event
+}
+
+fn timestamp_text(timestamp: time::OffsetDateTime) -> Option<String> {
+    let micros = timestamp.microsecond();
+    let offset = FixedOffset::east_opt(timestamp.offset().whole_seconds())?;
+    let instant = DateTime::from_timestamp(timestamp.unix_timestamp(), micros * 1_000)?;
+    let format = if micros == 0 {
+        "%Y-%m-%d %H:%M:%S%:z"
+    } else {
+        "%Y-%m-%d %H:%M:%S%.6f%:z"
+    };
+    Some(instant.with_timezone(&offset).format(format).to_string())
 }
 
 fn task_variables(facts: &Map<String, Json>) -> impl Iterator<Item = (String, Json)> + '_ {
@@ -87,6 +144,7 @@ pub(super) fn named(
     facts: &Map<String, Json>,
     variables: &Map<String, Json>,
     source: Option<&str>,
+    event: &Json,
     name: &str,
 ) -> Option<Json> {
     if let Some((_, default)) = TASK_VARIABLE_DEFAULTS.iter().find(|(key, _)| *key == name) {
@@ -101,12 +159,7 @@ pub(super) fn named(
                 .chain(task_variables(facts))
                 .collect(),
         ),
-        "event" => json!({
-            "event_type": input.event_type,
-            "data": input.data,
-            "metadata": input.metadata,
-            "source": source,
-        }),
+        "event" => event.clone(),
         // Unavailable, it names nothing: a read fails as Python's `UnavailableToolInput` does.
         "tool_input" => Json::Object(super::super::selection::rule_tool_input(input.data)?),
         "source" => source,

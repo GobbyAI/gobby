@@ -22,6 +22,7 @@ fn operator(cwd: &Path, home: &Path, daemon: &MockDaemon, script: &str) -> Opera
     std::fs::write(&path, format!("#!/bin/sh\n{captured}\n{script}\n")).expect("fake gdaemon");
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("executable");
     OperatorContext {
+        config_path: None,
         cwd: cwd.to_owned(),
         gobby_home: home.to_owned(),
         bin_dir,

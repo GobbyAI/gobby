@@ -2,6 +2,8 @@
 
 mod task_tools;
 
+#[cfg(unix)]
+use super::fd_limit::{NOFILE_TARGET, raise_nofile_limit};
 use super::{
     ListenerShared, ServeExit, ServingConsumer, ServingRegistration, TARGET, admin_ports, ai,
     backend_table, bind, browser_testing_for,
@@ -12,6 +14,7 @@ use super::{
     owned::{Doors, Owner, serve_owned},
     publish_start_outcome,
     routed::{RoutedActivation, routed_backend_command},
+    with_memory_tools,
 };
 use crate::front_door::{
     FrontDoor,
@@ -19,6 +22,7 @@ use crate::front_door::{
     auth::{AuthState, KeyResolver, PostgresKeyResolver},
     compare::CompareLog,
     internal_call::InternalCaller,
+    registry::{activation_plan, selected_backend},
     routes::terminal_route_latch,
     tls,
 };
@@ -28,8 +32,8 @@ use crate::lifecycle::{
     worker_handshake::RunnerMode,
 };
 use crate::mcp::{
-    self, caller_sessions::HubCallerSessions, intercept::NativeTools, preflight::WorkerHandle,
-    routing::ToolKey, surface::GatewayMount,
+    self, caller_sessions::HubCallerSessions, in_process::cron::CronTools, intercept::NativeTools,
+    preflight::WorkerHandle, routing::ToolKey, surface::GatewayMount,
 };
 use crate::nodes::NativeRoutes;
 use crate::startup::{
@@ -41,7 +45,7 @@ use crate::startup::{
 use crate::websocket::{broker::BroadcastBrokerPublisher, transport::NativeWs};
 use anyhow::{Context, Result};
 use gobby_core::{
-    bootstrap::{RouteBackend, RunMode, backend_ports, bootstrap_path},
+    bootstrap::{RouteBackend, RunMode, backend_ports, runtime_bootstrap_path},
     recovery_step::{RecoveryProgress, RecoveryRegistry},
 };
 use gobby_runtime::{active_credentials::ActiveCredentials, secrets::SecretStore};
@@ -54,7 +58,7 @@ use std::{
 // The native owner can be enabled once every bundled kind, including skills, is ready.
 const NATIVE_BUNDLED_CONTENT: bool = false;
 const NATIVE_LANDED_IMPORT: bool = false;
-const NATIVE_EXTERNAL_MCP: bool = false;
+const NATIVE_EXTERNAL_MCP: bool = true;
 
 #[derive(Clone, Copy)]
 pub(super) struct TemplateFixture {
@@ -65,44 +69,14 @@ pub(super) struct TemplateFixture {
 /// How often the configuration poller reads the active configuration.
 const CONFIG_POLL: Duration = Duration::from_secs(5);
 
-/// Soft `RLIMIT_NOFILE` target, matching the Python runner's `_raise_fd_limit`.
-#[cfg(unix)]
-pub(super) const NOFILE_TARGET: libc::rlim_t = 10240;
-
-/// Raise the soft `RLIMIT_NOFILE` toward `target`, capped by the hard limit.
-/// launchd starts the front door at 256 and every proxied connection holds two
-/// descriptors. Returns the soft limit before and after.
-#[cfg(unix)]
-pub(super) fn raise_nofile_limit(
-    target: libc::rlim_t,
-) -> std::io::Result<(libc::rlim_t, libc::rlim_t)> {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `limit` is a valid, writable rlimit for getrlimit to fill.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let before = limit.rlim_cur;
-    // RLIM_INFINITY is the largest rlim_t, so `min` also covers an unlimited hard limit.
-    let raised = target.min(limit.rlim_max);
-    if before >= raised {
-        return Ok((before, before));
-    }
-    limit.rlim_cur = raised;
-    // SAFETY: `limit` is an initialized rlimit whose soft value does not exceed its hard value.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok((before, raised))
-}
-
 pub(super) enum ServeFixture {
     #[cfg(unix)]
     PublishTemplates(TemplateFixture),
-    /// The harness's pool policy: it serves from a binary without a child watchdog.
-    NativeExternalMcp(crate::mcp_client::PoolConfig),
+    /// Pool policy for the isolated harness and optional leg-free socket coverage.
+    NativeExternalMcp {
+        config: crate::mcp_client::PoolConfig,
+        leg_free_ws: bool,
+    },
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
     MemoryRecords,
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
@@ -155,11 +129,12 @@ where
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use rand::RngCore;
     crate::startup::progress::shared();
-    let path = bootstrap_path().context("cannot resolve the Gobby home directory")?;
-    // A relative home becomes absolute once, here, so the signing key, admission and the sandbox
-    // policy name one directory. Symlinks and `..` stay: the key's creator refuses a `..`.
-    let path = std::path::absolute(path).context("cannot make the Gobby home absolute")?;
-    let home = path.parent().context("bootstrap has no parent directory")?;
+    let home = gobby_core::gobby_home().context("cannot resolve the Gobby home directory")?;
+    // The signing key, admission and sandbox policy use the same absolute state directory.
+    let home = std::path::absolute(home).context("cannot make the Gobby home absolute")?;
+    let home = home.as_path();
+    let path = std::path::absolute(runtime_bootstrap_path(home))
+        .context("cannot make the bootstrap path absolute")?;
     let pid_file = home.join("gobby.pid");
     let adopted = adopt_inherited_claim(&pid_file, inherited)?;
     let bootstrap = load_enabled_bootstrap(&path)?;
@@ -218,7 +193,6 @@ where
         .context("failed to start the tokio runtime")?;
     let mut stop_control = None;
     let result = runtime.block_on(async {
-        let home = path.parent().context("bootstrap has no parent directory")?;
         let Some((secret, auth, (backend_http, _), pool, terminals, machine_id, task_tools)) =
             native
         else {
@@ -304,12 +278,16 @@ where
             drop(claim);
             return result.map(|()| ServeExit::Exit);
         };
+        let native_external_mcp = runner == RunnerMode::Rust
+            && mount == GatewayMount::Native
+            && (NATIVE_EXTERNAL_MCP || matches!(&fixture, Some(ServeFixture::NativeExternalMcp { .. })));
         let Some((state, mut supervisor)) = crate::state::RuntimeState::prepare_claimed(
             &bootstrap,
             home,
             &secret,
             pool.clone(),
             runner,
+            native_external_mcp,
             adopted,
         )?
         else {
@@ -370,6 +348,9 @@ where
         }
         extensions.insert(crate::periodic::owners::PeriodicHealth::default());
         extensions.insert(gobby_sessions::activity_pulse::ActivityPulse::default());
+        if let NativeRoutes::Hub(nodes) = &native_routes {
+            extensions.insert_shared(Arc::clone(nodes));
+        }
         extensions.insert(Arc::new(crate::agent_effects::AgentEffects::new(
             home.to_owned(),
             match &native_routes {
@@ -429,18 +410,13 @@ where
             supervisor.worker_ops(),
             broker.clone(),
         );
-        let memory_http_native =
-            bootstrap.front_door.routes.get("memory") == Some(&RouteBackend::Native);
-        let memory_mcp_native = native_tools
-            .iter()
-            .any(|key| matches!(key.server.as_str(), "gobby-memory" | "gobby-review-learning"));
-        let bind_memory = memory_http_native || memory_mcp_native;
+        // One selection decides the Memory routes, its tools and its recovery.
+        let bind_memory = selected_backend(&gobby_memory::MEMORY, &bootstrap.front_door.routes)
+            == RouteBackend::Native;
         #[cfg(all(unix, feature = "memory-recovery-fixture"))]
         let bind_memory = bind_memory && !matches!(fixture, Some(ServeFixture::MemoryRecords));
         if bind_memory {
-            let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(
-                memory_http_native,
-            )));
+            let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(true)));
             extensions.insert(mcp::registry_hook::ServeMemory(memory));
         }
         let target = SocketAddr::from(([127, 0, 0, 1], backend_http));
@@ -452,24 +428,19 @@ where
             mcp::serve_policy(policy_worker()),
             &mut extensions,
         );
+        let worker_ops = supervisor.worker_ops();
         // Before the registry, whose management tools take the gateway's backend as they are built.
-        if runner == RunnerMode::Rust
-            && mount == GatewayMount::Native
-            && (NATIVE_EXTERNAL_MCP || matches!(&fixture, Some(ServeFixture::NativeExternalMcp(_))))
-        {
+        if native_external_mcp {
             let policy = policy.as_ref().context("native external MCP requires a gateway policy")?;
             let config = match &fixture {
-                Some(ServeFixture::NativeExternalMcp(config)) => config.clone(),
+                Some(ServeFixture::NativeExternalMcp { config, .. }) => config.clone(),
                 _ => crate::mcp_client::PoolConfig::default(),
             };
-            extensions.insert(mcp::external::ExternalBackend::new(
-                Arc::clone(&pool),
-                home,
-                config,
-                Arc::clone(policy),
-            ));
+            extensions.insert(
+                mcp::external::ExternalBackend::new(Arc::clone(&pool), home, config, Arc::clone(policy))
+                    .with_worker_inventory(worker_ops.clone()),
+            );
         }
-        let worker_ops = supervisor.worker_ops();
         extensions.insert(worker_ops.clone());
         let publisher: Arc<dyn gobby_core::family::FramePublisher> =
             Arc::new(BroadcastBrokerPublisher::new(broker.clone()));
@@ -480,6 +451,18 @@ where
             &publisher,
             &worker_ops,
         )?;
+        use mcp::registry_hook::pipeline_executions::{NativeKeys, StartupDefinitions};
+        if bootstrap.front_door.routes.get(crate::pipeline_host::recovery::FAMILY)
+            == Some(&RouteBackend::Native)
+        {
+            extensions.insert(StartupDefinitions::load(&pool).await?);
+        }
+        if activation_plan(&[&gobby_cron::family::CRON], &bootstrap.front_door.routes)
+            .iter()
+            .any(|entry| entry.backend == RouteBackend::Native)
+        {
+            extensions.insert(CronTools);
+        }
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
@@ -498,7 +481,16 @@ where
                 extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
             )
             .with_queue_capacity(supervisor.queue_capacity());
-        let table = backend_table(&registry, native_tools, policy)?;
+        let mut selected = with_memory_tools(native_tools, bind_memory);
+        if let Some(keys) = extensions.get::<NativeKeys>() {
+            selected.extend(keys.0.iter().cloned());
+        }
+        selected.extend(
+            registry
+                .tools(CronTools::SERVER)
+                .map(|tool| ToolKey::new(CronTools::SERVER, tool.name())),
+        );
+        let table = backend_table(&registry, &selected, policy)?;
         let tools = NativeTools::new(
             registry,
             table,
@@ -515,9 +507,15 @@ where
             policy_worker(),
             mcp::serve_compat_client(target, Arc::clone(&auth), form),
         ));
-        extensions.insert(mcp::runtime::attach_external(tools, &extensions));
-        extensions.insert(crate::front_door::sessions::status_worker(
-            supervisor.exchange_watch(),
+        let tools = mcp::runtime::attach_external(tools, &mut extensions);
+        extensions.insert(tools);
+        // The native communications owner must publish its status listener before this point.
+        let status_listener = extensions
+            .get::<gobby_sessions::mutate::StatusSink>()
+            .map(|sink| Arc::clone(&*sink));
+        extensions.insert(crate::front_door::sessions::with_status_listener(
+            crate::front_door::sessions::status_worker(supervisor.exchange_watch()),
+            status_listener,
         ));
         extensions.insert(gobby_sessions::transcript_service::TranscriptHost::new(
             Arc::clone(&pool),
@@ -556,6 +554,10 @@ where
             &pool,
         );
         supervisor = wired;
+        let leg_free_ws = matches!(
+            &fixture,
+            Some(ServeFixture::NativeExternalMcp { leg_free_ws: true, .. })
+        );
         let template_fixture = match fixture {
             #[cfg(unix)]
             Some(ServeFixture::PublishTemplates(template_fixture)) => Some(template_fixture),
@@ -694,6 +696,12 @@ where
                         })
                     }
                 })?;
+                // Native cron uses this binding only when Memory HTTP is also native.
+                if let Some(memory) = extensions.get::<mcp::registry_hook::ServeMemory>()
+                    && memory.0.serves_native_http()
+                {
+                    crate::cron_runtime::memory_dream::register(&mut handlers, memory.0)?;
+                }
                 extensions.insert(handlers);
             }
             let activation = crate::front_door::registry::activation_plan(
@@ -714,10 +722,6 @@ where
             &bootstrap.front_door.routes,
             home,
         )?;
-        let mut lifecycle_routes = bootstrap.front_door.routes.clone();
-        if bind_memory {
-            lifecycle_routes.insert("memory".to_owned(), RouteBackend::Native);
-        }
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -728,7 +732,7 @@ where
                 prepare: crate::family_start::PrepareInputs {
                     serve_pool: Some(Arc::clone(&pool)),
                     home: home.to_owned(),
-                    routes: lifecycle_routes,
+                    routes: bootstrap.front_door.routes.clone(),
                     publisher,
                     backend: Some(state.backend.clone()),
                     lease: state.lease_state.clone(),
@@ -779,6 +783,14 @@ where
             false,
         )
         .await?;
+        let worker_address = if native_external_mcp {
+            super::doors::native_external_worker_addr(
+                listeners.iter().filter_map(|door| door.listener.local_addr().ok()),
+            )
+        } else {
+            None
+        };
+        supervisor.set_native_external_mcp_address(worker_address);
         listeners.extend(
             bind(
                 &bootstrap.bind_host,
@@ -817,6 +829,14 @@ where
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
         )
         .with_admission(admission.clone());
+        let native_ws = match started.as_ref() {
+            Ok(started) if leg_free_ws && mcp::runtime::external_owner(&started.ctx) => {
+                native_ws.with_leg_free(crate::websocket::transport::Settings::from_epoch(
+                    &started.ctx.config_epoch(),
+                )?)
+            }
+            _ => native_ws,
+        };
         let retire = tokio::spawn({
             let native_ws = native_ws.clone();
             let backend = state.backend.clone();

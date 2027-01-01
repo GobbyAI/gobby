@@ -506,3 +506,161 @@ async fn a_hook_tools_nested_write_is_refused_and_the_outer_call_finishes() {
     let calls = seen(&fixture.seen);
     assert!(calls.is_empty(), "the inner write never ran: {calls:?}");
 }
+
+#[tokio::test]
+async fn external_hook_sends_schema_declared_facts() {
+    let (received, session_id) = external_hook_arguments(
+        json!({
+            "payload": {"type": "string"},
+            "session_id": {"type": "string"},
+            "project_path": {"type": "string"},
+            "query": {"type": "string"},
+        }),
+        arguments(json!({"payload": "written by the rule"})),
+    )
+    .await;
+    assert_eq!(
+        received,
+        json!({
+            "payload": "written by the rule",
+            "session_id": session_id,
+            "project_path": "/fixture/project",
+            "query": "fixture prompt",
+        }),
+        "the external tool must receive the hook facts its schema declares"
+    );
+}
+
+#[tokio::test]
+async fn external_hook_strips_undeclared_facts() {
+    let (received, _) = external_hook_arguments(
+        json!({"payload": {"type": "string"}}),
+        arguments(json!({
+            "payload": "written by the rule",
+            "session_id": "rule session",
+            "project_path": "/rule/project",
+            "query": "rule query",
+        })),
+    )
+    .await;
+    assert_eq!(
+        received,
+        json!({"payload": "written by the rule"}),
+        "undeclared hook facts must be stripped even when the rule supplies them"
+    );
+}
+
+async fn external_hook_arguments(
+    properties: Value,
+    rule_arguments: Map<String, Value>,
+) -> (Value, String) {
+    const SERVER: &str = "hook-facts-fixture";
+    const DEPLOYMENT: &str = "hook-facts-fixture";
+    let hub = Hub::open().await.expect("isolated hub");
+    let rows = rows(&hub).await;
+    let home = tempfile::tempdir().expect("backend home");
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("fixture listener");
+    let url = format!(
+        "http://{}/",
+        listener.local_addr().expect("fixture address")
+    );
+    let router = axum::Router::new()
+        .route("/", axum::routing::post(external_hook_tool))
+        .with_state(properties);
+    let tool_server = tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("tool fixture");
+    });
+    hub.client
+        .execute(
+            "INSERT INTO mcp_servers (id, project_id, name, transport, url, enabled)
+             VALUES ($1, $2, $3, 'http', $4, true)",
+            &[&Uuid::new_v4(), &hub.project, &SERVER, &url],
+        )
+        .await
+        .expect("register external fixture");
+    hub.client
+        .execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ($1, 1, 'synthetic')",
+            &[&DEPLOYMENT],
+        )
+        .await
+        .expect("register external fixture lease");
+
+    let pool = Arc::new(hub_pool(hub.url()));
+    pool.rebind_fence(gobby_core::write_fence::WriteFence::new(DEPLOYMENT, 1));
+    let external = Arc::new(ExternalBackend::new(
+        pool,
+        home.path(),
+        crate::mcp_client::PoolConfig::default(),
+        Arc::new(Counting::default()),
+    ));
+    let (address, inbox) = worker(Some(REMOTE_REPLY)).await;
+    let fixture = Fixture::build(address, inbox, auth(), Some(Arc::clone(&external))).await;
+    let scope = unasked(hub.url());
+    let session_id = rows.owned.session_id.to_string();
+    let mut filled = rule_arguments.clone();
+    for (name, value) in [
+        ("session_id", session_id.as_str()),
+        ("project_path", "/fixture/project"),
+        ("query", "fixture prompt"),
+    ] {
+        filled.entry(name).or_insert_with(|| value.into());
+    }
+    let reply = call_for_hook_session(
+        &hub_pool(hub.url()),
+        &slot(&fixture),
+        &rows.owned,
+        (SERVER, "echo"),
+        filled,
+        (
+            &scope,
+            by_deadline(&scope).1,
+            Some(Some(rows.run)),
+            Some(HookProxyCall {
+                rule_arguments: Some(&rule_arguments),
+                ..HookProxyCall::default()
+            }),
+        ),
+    )
+    .await;
+    external.shutdown().await;
+    tool_server.abort();
+    assert!(
+        received(&fixture.inbox).is_empty(),
+        "the worker was bypassed"
+    );
+    let reply = reply.expect("native external reply");
+    let Some(received) = reply.get("structuredContent") else {
+        panic!("echo tool must return its received arguments: {reply}");
+    };
+    (received.clone(), session_id)
+}
+
+async fn external_hook_tool(
+    axum::extract::State(properties): axum::extract::State<Value>,
+    axum::Json(request): axum::Json<Value>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let result = match request["method"].as_str() {
+        Some("initialize") => json!({
+            "protocolVersion": request["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "hook facts fixture", "version": "1"},
+        }),
+        Some("notifications/initialized") => return StatusCode::ACCEPTED.into_response(),
+        Some("tools/list") => json!({"tools": [{
+            "name": "echo", "inputSchema": {"type": "object", "properties": properties},
+        }]}),
+        Some("tools/call") => json!({
+            "content": [],
+            "structuredContent": request["params"]["arguments"],
+        }),
+        _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    };
+    axum::Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result})).into_response()
+}

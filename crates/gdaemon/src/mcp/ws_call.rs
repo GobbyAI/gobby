@@ -1,9 +1,12 @@
 //! The WebSocket message `tool_call`: one tool call of an admitted operator through the
 //! shared call entry. Nothing registers this port while Python serves the message.
 
+use std::sync::Arc;
+
 use axum::http::Request;
+use gobby_core::family::FamilyContext;
 use gobby_core::family::websocket::{
-    WsClaim, WsClaimPort, WsConnection, WsFrame, WsHandlerError, WsSchedule,
+    WsClaim, WsClaimPort, WsConnection, WsFamilyPorts, WsFrame, WsHandlerError, WsSchedule,
 };
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
@@ -14,7 +17,9 @@ use super::call_tool::{python_str, truthy};
 use super::cancel::{CallEntry, RestEntryCall};
 use super::dispatch::{CallContext, CanonicalCall};
 use super::preflight::Served;
+use super::rest::NoUpstream;
 use super::routing::Backend;
+use super::runtime::NativeRuntime;
 use crate::websocket::BROWSER_REFUSED;
 
 /// Python's answer to a frame without its three string fields.
@@ -29,6 +34,28 @@ pub struct ToolCallWs {
 }
 
 impl ToolCallWs {
+    pub(super) fn ports(ctx: &FamilyContext) -> WsFamilyPorts {
+        WsFamilyPorts {
+            claims: Self::from_context(ctx).map(|port| Arc::new(port) as Arc<dyn WsClaimPort>),
+            ..Default::default()
+        }
+    }
+
+    fn from_context(ctx: &FamilyContext) -> Option<Self> {
+        let runtime = ctx.extension::<NativeRuntime>()?;
+        let tools = runtime.tools()?;
+        tools.external()?;
+        let mut entry = CallEntry::new(
+            Arc::clone(tools),
+            Arc::clone(runtime.cancel()?),
+            Arc::new(NoUpstream),
+        );
+        if let Some(pool) = &runtime.metrics_pool {
+            entry = entry.with_metrics_pool(Arc::clone(pool));
+        }
+        Some(Self::new(entry))
+    }
+
     /// Serves frames through `entry`.
     pub fn new(entry: CallEntry) -> Self {
         Self { entry }

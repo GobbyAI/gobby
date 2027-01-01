@@ -67,8 +67,12 @@ impl<'a> LiveHost<'a> {
         let bootstrap = self.configuration()?;
         let url =
             gobby_core::daemon_url::local_daemon_url(&bootstrap.bind_host, bootstrap.daemon_port);
-        OperatorClient::for_local_listener(&url, &self.context.gobby_home)
-            .map_err(|error| error.message)
+        OperatorClient::for_local_listener(
+            &url,
+            &self.context.gobby_home,
+            &self.context.bootstrap_path(),
+        )
+        .map_err(|error| error.message)
     }
 
     async fn prove_original(&self) -> Result<(), String> {
@@ -214,7 +218,8 @@ impl Host for LiveHost<'_> {
                 environment.insert(name.to_owned(), value.to_owned());
             }
         }
-        let inherited = std::env::vars_os()
+        let inherited = start::inherited_environment()
+            .into_iter()
             .filter(|(name, _)| name != DATABASE_ENV)
             .collect();
         let child = ChildSpec::new(daemon.path().as_os_str(), &self.context.cwd)
@@ -247,8 +252,7 @@ impl Host for LiveHost<'_> {
             }
             gobby_core::child::run_cooperative(spec, self.interrupt.token().clone()).await
         };
-        let bootstrap =
-            bootstrap::private::read(&self.context.gobby_home.join("bootstrap.yaml")).ok();
+        let bootstrap = bootstrap::private::read(&self.context.bootstrap_path()).ok();
         let (code, capture, cleanup) = match result {
             RunOutcome::Exited {
                 code,

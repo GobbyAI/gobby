@@ -3,6 +3,7 @@
 
 mod members;
 mod unpack;
+mod volumes;
 mod write;
 
 use std::{io, path::Path};
@@ -12,7 +13,8 @@ use gobby_core::files_home::FilesHomeError;
 use crate::files_archive::{FilesArchiveError, HomeClaim, OperatorPath, SpecialKind};
 
 pub use unpack::UnpackPlan;
-pub use write::PackArchive;
+pub use volumes::{DockerVolumes, VolumeNames, VolumeReport, VolumeRole};
+pub use write::{PackArchive, PackBootstrap};
 
 /// Roots used by the operator's portable archive.
 pub struct Locations<'a> {

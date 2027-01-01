@@ -33,7 +33,9 @@ pub use expansion::ExpansionCleanup;
 pub use prompts::PipelinePromptRunner;
 pub use reads::CompletionReads;
 pub use recovery::recover_approval_continuations;
-pub use runs::{NativePipelineRunHost, PipelineRunServices, TerminalSpawnHold};
+pub use runs::{
+    NativePipelineRunHost, PipelineRunServices, PipelineRunTerminal, TerminalSpawnHold,
+};
 pub use runtime::{NativeRuntimePorts, PipelineRuntime, RuntimePorts, WebhookSettings};
 pub use sessions::NativePipelineSessions;
 pub use tools::{LauncherUnread, PipelineToolHost, RunLaunchers};

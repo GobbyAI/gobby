@@ -2,16 +2,20 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use gobby_comms::adapter::{OutboundMessage, TranscriptSendError};
-use gobby_comms::attachments::{ConversationBindings, TranscriptBinding, TranscriptBindingGuard};
-use gobby_comms::model::{CommsMessage, Direction};
+use gobby_comms::attachments::{
+    AttachmentStart, ConversationBindings, TranscriptBinding, TranscriptBindingGuard,
+    stored_target_names,
+};
+use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::outbound::{rate_limits, transcript as ledger};
 use gobby_comms::rate_limiter::TokenBucketRateLimiter;
+use gobby_comms::retention::RETENTION_DAYS;
 use gobby_comms::runtime::ChannelRuntime;
 use gobby_comms::store;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
-use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
+use gobby_sessions::transcript_mirror::{Effect, MirrorError, MirrorStart, TranscriptMirror};
 use serde_json::{Map, Value, json};
 use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
@@ -99,7 +103,12 @@ impl NativeTranscriptMirror {
         if let Some(row) = &existing {
             if row.session_id != Some(session) || row.metadata_json["transcript_message_id"] != key
             {
-                return Err(unavailable());
+                // Holding is the last way to hand a block over, so its answer is final.
+                return Err(if hold {
+                    MirrorError::Refused
+                } else {
+                    unavailable()
+                });
             }
             if hold {
                 return Ok(());
@@ -112,7 +121,13 @@ impl NativeTranscriptMirror {
             }
         }
         let Some(binding) = self.resolve_binding(&gate, session).await? else {
-            return Ok(());
+            // Without any chat the reply is done. For one that is not restored yet it waits, and
+            // the later replies wait behind it.
+            return if self.pending_channels(session).await?.is_empty() {
+                Ok(())
+            } else {
+                Err(MirrorError::SeamUnavailable)
+            };
         };
         let row = match existing {
             Some(row) => row,
@@ -201,6 +216,35 @@ impl NativeTranscriptMirror {
         session: Uuid,
     ) -> Result<Option<TranscriptBinding>, MirrorError> {
         gate.resolve(session).await.map_err(storage)
+    }
+
+    /// The enabled channels whose stored target names the session while no chat of it is in
+    /// memory: its target is not restored yet.
+    async fn pending_channels(&self, session: Uuid) -> Result<Vec<ChannelConfig>, MirrorError> {
+        let mut holders = self.bindings.raw_bindings().into_iter();
+        if holders.any(|holder| holder.session_id == session) {
+            return Ok(Vec::new());
+        }
+        let mut channels = store::list_channels(&self.pool, true)
+            .await
+            .map_err(storage)?;
+        channels.retain(|channel| stored_target_names(channel, session));
+        Ok(channels)
+    }
+
+    /// The start of a chat that is not restored yet, from its stored target, so that a channel
+    /// that never comes up holds up no transcript pass. The first look spares every other
+    /// session the gate; only what is read under the gate counts.
+    async fn stored_start(&self, session: Uuid) -> Result<Option<AttachmentStart>, MirrorError> {
+        if self.pending_channels(session).await?.is_empty() {
+            return Ok(None);
+        }
+        let gate = self.bindings.transcript_gate().await;
+        if let Some(start) = self.bindings.attachment_start(session) {
+            return Ok(Some(start));
+        }
+        let channels = self.pending_channels(session).await?;
+        gate.stored_start(&channels, session).await.map_err(storage)
     }
 
     async fn retire_other_routes(
@@ -428,12 +472,26 @@ impl TranscriptMirror for NativeTranscriptMirror {
         }))
     }
 
-    fn transcript_mirror_start_offset<'a>(&'a self, session_id: &'a str) -> Effect<'a, u64> {
-        Box::pin(async move {
-            Ok(self
-                .bindings
-                .attachment_mirror_offset(session_id.parse().map_err(|_| unavailable())?))
-        })
+    fn transcript_mirror_start_offset<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> Effect<'a, Option<MirrorStart>> {
+        Box::pin(self.fence().scope(async move {
+            let session = session_id.parse().map_err(|_| unavailable())?;
+            let start = match self.bindings.attachment_start(session) {
+                Some(start) => Some(start),
+                None => self.stored_start(session).await?,
+            };
+            Ok(start.map(|start| MirrorStart {
+                offset: start.offset,
+                expired: start.expired,
+                kept_for: TimeDelta::days(RETENTION_DAYS),
+            }))
+        }))
+    }
+
+    fn kept_for(&self) -> Option<TimeDelta> {
+        Some(TimeDelta::days(RETENTION_DAYS))
     }
 
     fn hold_transcript_message<'a>(

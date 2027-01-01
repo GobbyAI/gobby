@@ -53,6 +53,7 @@ impl Fixture {
         Ok(Self {
             _root: temporary_home,
             context: OperatorContext {
+                config_path: None,
                 cwd: root.clone(),
                 gobby_home,
                 bin_dir,

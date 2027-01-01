@@ -1,0 +1,20 @@
+{
+  "claimed_tasks": {"leaf": {}, "owned": {}},
+  "task_selection_history": [{"epoch": "1969-12-31T23:59:59+00:00", "task_id": "leaf"}],
+  "task_tool_bindings": {
+    "codex:call": {
+      "started_at": 0.0,
+      "task_id": "leaf",
+      "tool_name": "Bash",
+      "pending": true,
+      "fences_switch": true,
+      "checkout_tasks": "0afb7410265c3d67e0c417ab2b189f388e1696812f3df4695daf39efd54b2c54"
+    }
+  },
+  "task_tool_checkout_maps": {
+    "0afb7410265c3d67e0c417ab2b189f388e1696812f3df4695daf39efd54b2c54": {
+      "/owned": "owned",
+      "/unowned": null
+    }
+  }
+}

@@ -98,9 +98,16 @@ fn sql_error(what: &str) -> impl Fn(tokio_postgres::Error) -> String + '_ {
 /// its runtime config answers (`a1_runtime_config_ok`).
 fn active_values() -> Value {
     json!({
+        "agent_sandbox.startup_reap_artifact_bytes": 16_777_216,
+        "agent_sandbox.startup_reap_entry_limit": 25_000,
         "ai.embeddings.dim": 1024,
         "ai.embeddings.model": "qwen3-embedding:0.6b-q8_0",
         "ai.embeddings.routing": "daemon",
+        "code_index.grep_statement_timeout_ms": 10_000,
+        "hooks.quarantine_interval_seconds": 3_600,
+        "hooks.quarantine_retention_seconds": 86_400,
+        "hooks.quarantine_scan_limit": 100_000,
+        "hooks.quarantine_sidecar_bytes": 65_536,
         "indexing.respect_gitignore": true,
         "databases.falkordb.host": "127.0.0.1",
         "databases.falkordb.password": null,

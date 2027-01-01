@@ -30,6 +30,8 @@ impl BrowserScope for RulesScope {
             | Route::Toggle
             | Route::BulkToggle
             | Route::Delete
+            | Route::Audit
+            | Route::Import
             | Route::VariableCreate
             | Route::VariableWrite(_) => Some(ObjectScope::Refuse),
             Route::Groups | Route::Tags | Route::List | Route::Get => {
@@ -63,6 +65,7 @@ where
             .route("/api/rules", handler.clone())
             .route("/api/rules/groups", handler.clone())
             .route("/api/rules/tags", handler.clone())
+            .route("/api/rules/audit/entries", handler.clone())
             .route("/api/rules/{name}/detail", handler.clone())
             .route("/api/rules/{name}/toggle", handler.clone())
             .route("/api/rules/{name}", handler.clone())

@@ -295,3 +295,174 @@ async fn write_rule(
     };
     Ok(changed != 0)
 }
+
+#[derive(Default)]
+pub struct OperatorRuleImport {
+    pub synced: usize,
+    pub updated: usize,
+    pub errors: Vec<String>,
+}
+
+/// Import the uploaded grouped document. Landed-file reconciliation keeps its own
+/// atomic write and ownership semantics.
+pub async fn import_operator_rules(
+    pool: &Pool,
+    project: Option<&str>,
+    canonical: bool,
+    body: &Value,
+    extract: RegexExtractor,
+    admit: RuleAdmission,
+) -> Result<OperatorRuleImport, DomainError> {
+    let mut report = OperatorRuleImport::default();
+    let Some(entry) = body.as_object() else {
+        if canonical {
+            return Err(ImportError::validation("Rule file must be a mapping").0);
+        }
+        return Ok(report);
+    };
+    let Some(entries) = entry
+        .get("rules")
+        .and_then(Value::as_object)
+        .filter(|_| !canonical || !entry.contains_key("name"))
+    else {
+        if canonical {
+            return Err(ImportError::validation(
+                "Project rule file requires a grouped rules mapping",
+            )
+            .0);
+        }
+        return Ok(report);
+    };
+    let mut entries: Vec<_> = entries.iter().collect();
+    entries.sort_unstable_by_key(|(name, _)| *name);
+    if canonical {
+        pool.transaction::<_, ImportError, _>(None, async |txn| {
+            lock_landed_definition_names(txn, entries.iter().map(|(name, _)| name.as_str()))
+                .await?;
+            for (name, value) in &entries {
+                let override_requested =
+                    explicit_override(value.get("override").or_else(|| entry.get("override")));
+                check_global_bundle(txn, Kind::Rule, name, override_requested).await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| error.0)?;
+    }
+    for (name, value) in entries {
+        let prepared = document(value).and_then(|rule| {
+            if rule
+                .get("sources")
+                .or_else(|| entry.get("sources"))
+                .is_some_and(|sources| !sources.is_null() && !strings(sources))
+            {
+                return Err(ImportError::validation(
+                    "Rule sources must be a list of strings",
+                ));
+            }
+            prepare_rule(name, rule, entry, true)
+        });
+        let rule = match prepared {
+            Ok(rule) if admit(rule.name, &rule.definition.body).await => rule,
+            Ok(_) => {
+                report
+                    .errors
+                    .push(format!("Invalid rule definition '{name}'"));
+                continue;
+            }
+            Err(error) => {
+                report
+                    .errors
+                    .push(format!("Rule '{name}': {}", error.0.message()));
+                continue;
+            }
+        };
+        match pool
+            .transaction::<_, ImportError, _>(None, async |txn| {
+                write_operator_rule(txn, project, canonical, rule, extract).await
+            })
+            .await
+        {
+            Ok(Some(true)) => report.synced += 1,
+            Ok(Some(false)) => report.updated += 1,
+            Ok(None) => {}
+            Err(error) => report
+                .errors
+                .push(format!("Rule '{name}': {}", error.0.message())),
+        }
+    }
+    Ok(report)
+}
+
+async fn write_operator_rule(
+    txn: &Transaction<'_>,
+    project: Option<&str>,
+    canonical: bool,
+    mut rule: Rule<'_>,
+    extract: RegexExtractor,
+) -> Result<Option<bool>, ImportError> {
+    lock_landed_definition_names(txn, [rule.name]).await?;
+    let global = lock_existing(txn, Kind::Rule, None, rule.name, false).await?;
+    let global_bundle = global
+        .as_ref()
+        .map(|row| Ok::<_, ImportError>(bundled(&row.source, &row.tags()?)))
+        .transpose()?
+        .unwrap_or(false);
+    if global_bundle && !rule.override_requested {
+        if canonical {
+            check_global_bundle(txn, Kind::Rule, rule.name, false).await?;
+        }
+        return Ok(None);
+    }
+    validate_regex_cap(txn, rule.name, &rule.definition.body, extract).await?;
+    let mut existing = lock_existing(txn, Kind::Rule, project, rule.name, true).await?;
+    let mut adopted = false;
+    if let Some(project) = project.filter(|_| existing.is_none())
+        && let Some(row) = global.filter(|row| row.source == "installed" && !global_bundle)
+        && has_tag(&row.tags()?, USER_TAG)
+    {
+        txn.execute(
+            "UPDATE rule_definitions SET project_id = $2::text::uuid WHERE id = $1::text::uuid",
+            &[&row.id, &project],
+        )
+        .await?;
+        existing = Some(row);
+        adopted = true;
+    }
+    let mut marked = false;
+    if let Some(row) = &existing {
+        let tags = row.tags()?;
+        let is_bundle = bundled(&row.source, &tags);
+        if !is_bundle
+            && (row.source != "installed"
+                || !has_tag(&tags, USER_TAG) && !has_tag(&tags, PROJECT_IMPORT_TAG))
+        {
+            return Ok(None);
+        }
+        if is_bundle && !rule.override_requested {
+            return Ok(None);
+        }
+        if has_tag(&tags, BUNDLED_TAG) {
+            push_tag(&mut rule.definition.tags, BUNDLED_TAG);
+        }
+        if canonical && !is_bundle && !has_tag(&tags, PROJECT_IMPORT_TAG) {
+            txn.execute(
+                "UPDATE rule_definitions SET tags = COALESCE(tags, '[]'::jsonb) || jsonb_build_array($2::text) WHERE id = $1::text::uuid",
+                &[&row.id, &PROJECT_IMPORT_TAG],
+            ).await?;
+            marked = true;
+        }
+        if marked || has_tag(&tags, PROJECT_IMPORT_TAG) {
+            push_tag(&mut rule.definition.tags, PROJECT_IMPORT_TAG);
+        }
+    }
+    if canonical && existing.is_none() {
+        push_tag(&mut rule.definition.tags, PROJECT_IMPORT_TAG);
+    }
+    let new = existing.is_none();
+    let changed = write_rule(txn, project, rule, existing, true, true).await?;
+    if changed || adopted || marked {
+        touch_revision_in_pool(txn, Kind::Rule.revision()).await?;
+    }
+    Ok((changed || adopted).then_some(new))
+}

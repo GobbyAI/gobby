@@ -239,6 +239,7 @@ fn a_node_without_a_loaded_model_fails_the_run_with_its_reason() -> Result<()> {
         assert_eq!(answer["error_code"], "spawn_not_dispatched");
         assert_eq!(answer["error"], REASON);
         let run = io.last_launch().context("a launch")?.run_id;
+        assert_eq!(answer["run_id"], json!(run));
         let (model, status, error) = stored(pool, run).await?;
         assert_eq!(model.as_deref(), Some("auto"));
         assert_eq!((status.as_str(), error.as_deref()), ("error", Some(REASON)));
@@ -302,6 +303,35 @@ fn a_refused_endpoint_starts_nothing() -> Result<()> {
         assert_eq!(answer["error"], "The endpoint is refused");
         assert_eq!(launch_rows(pool).await?, before);
         assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+}
+
+/// Only the way to another machine names the code and the stage, as recorded.
+#[test]
+fn a_refused_endpoint_names_its_code_on_the_way_to_a_node() -> Result<()> {
+    const ERROR: &str = "Unknown generation endpoint: synthetic-missing";
+    let refused = FakeIo {
+        endpoint: Mutex::new(Some(Err(ERROR))),
+        ..FakeIo::default()
+    };
+    fixture(refused, async |pool, registry, io| {
+        let before = launch_rows(pool).await?;
+        let mut args = arguments(SELECTOR);
+        let local = call(registry, PARENT, args.clone()).await?;
+        assert_eq!(local, json!({"success": false, "error": ERROR}));
+        args["machine"] = json!(NODE);
+        assert_eq!(
+            call(registry, PARENT, args).await?,
+            json!({
+                "success": false,
+                "error_code": "invalid_model",
+                "error": ERROR,
+                "stage": "none",
+            })
+        );
+        assert_eq!(launch_rows(pool).await?, before);
+        assert_eq!(io.dispatches(), 0);
         Ok(())
     })
 }

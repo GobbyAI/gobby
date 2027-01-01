@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import secrets
-import shlex
 import shutil
 import subprocess  # nosec B404 # fixed docker argv, no shell
 import tarfile
@@ -43,7 +42,11 @@ from gobby.cli.hub_backup._integrity import (
     require_regular_file,
 )
 from gobby.cli.hub_backup._manifest import VerificationState
-from gobby.cli.hub_backup._stores import MANAGED_PRINCIPAL_RE
+from gobby.cli.hub_backup._stores import (
+    MANAGED_PRINCIPAL_RE,
+    _graph_count_request,
+    _parse_graph_count,
+)
 from gobby.cli.installers.docker_guard import ensure_docker_allowed
 from gobby.cli.postgres_backup import _process_output, _raise_for_subprocess_error
 
@@ -644,34 +647,25 @@ def _list_graphs(container: str) -> list[str]:
 
 
 def _graph_counts(container: str, graph: str) -> dict[str, int]:
-    graph_arg = shlex.quote(graph)
-    node_query = shlex.quote("MATCH (n) RETURN count(n)")
-    edge_query = shlex.quote("MATCH ()-[r]->() RETURN count(r)")
-    nodes = _graph_count_query(container, graph_arg, node_query, graph=graph, metric="nodes")
-    edges = _graph_count_query(container, graph_arg, edge_query, graph=graph, metric="edges")
+    nodes = _graph_count_query(container, graph, "MATCH (n) RETURN count(n)", metric="nodes")
+    edges = _graph_count_query(container, graph, "MATCH ()-[r]->() RETURN count(r)", metric="edges")
     return {"nodes": nodes, "edges": edges}
 
 
 def _graph_count_query(
     container: str,
-    graph_arg: str,
-    query_arg: str,
-    *,
     graph: str,
+    query: str,
+    *,
     metric: str,
 ) -> int:
     result = _redis_cli(
         container,
-        f"GRAPH.QUERY {graph_arg} {query_arg} --compact",
+        _graph_count_request(graph, query),
         timeout=_DOCKER_TIMEOUT_SECONDS,
     )
-    _raise_for_subprocess_error(result, f"Scratch GRAPH.QUERY {graph} {metric}")
-    for line in _process_output(result.stdout).splitlines():
-        try:
-            return int(line.strip())
-        except ValueError:
-            continue
-    raise click.ClickException(f"Scratch GRAPH.QUERY returned no {metric} count for {graph}")
+    _raise_for_subprocess_error(result, f"Scratch GRAPH.RO_QUERY {graph} {metric}")
+    return _parse_graph_count(_process_output(result.stdout), graph=graph, metric=metric)
 
 
 def _redis_cli(

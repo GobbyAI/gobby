@@ -75,9 +75,10 @@ fn build(ctx: &FamilyContext, extensions: &Extensions) -> io::Result<BuiltChat> 
     let ports = extensions
         .get::<crate::mcp::StatusPorts>()
         .map_or((0, 0), |ports| (ports.http, ports.websocket));
-    let files_home = read_files_home_view_at(&ctx.home().join("bootstrap.yaml"))
-        .ok()
-        .and_then(|view| view.files_home);
+    let files_home =
+        read_files_home_view_at(&gobby_core::bootstrap::runtime_bootstrap_path(ctx.home()))
+            .ok()
+            .and_then(|view| view.files_home);
     let namespace = extensions
         .get::<AttachmentNamespace>()
         .map_or_else(AttachmentNamespace::default, |namespace| *namespace);

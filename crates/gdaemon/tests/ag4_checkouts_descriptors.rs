@@ -24,6 +24,7 @@ const UNHANDLED: &[&str] = &[
     "push_branch",
     #[cfg(not(unix))]
     "create_clone",
+    #[cfg(not(unix))]
     "merge_clone",
 ];
 
@@ -68,6 +69,23 @@ async fn merge_and_push_dispatch_to_native_caller_admission() {
             .expect("the native handler answers an unowned caller");
         assert_eq!(answer["error_code"], "machine_not_owned", "{tool}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn merge_clone_dispatches_to_native_caller_admission() {
+    let registry =
+        ToolRegistry::new(families(FamilyContext::unconfigured())).expect("descriptors register");
+    let answer = registry
+        .call(
+            "gobby-clones",
+            "merge_clone",
+            ToolContext::default(),
+            json!({"clone_id": ID}),
+        )
+        .await
+        .expect("the native handler answers an unowned caller");
+    assert_eq!(answer["error_code"], "machine_not_owned");
 }
 
 #[tokio::test]

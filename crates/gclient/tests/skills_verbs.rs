@@ -10,6 +10,53 @@ const VALUES: &str = "/api/config/values";
 const HUBS: &str = "/api/skills/hubs";
 const SEARCH: &str = "/api/skills/hubs/search";
 
+#[tokio::test]
+async fn skill_lifecycle_verbs_forward_the_python_tool_arguments() {
+    for (args, tool, arguments, response, stdout) in [
+        (
+            &["skills", "install", "./orchard", "--project"][..],
+            "install_skill",
+            json!({"source": "./orchard", "project_scoped": true}),
+            json!({"skill_name": "orchard", "source_type": "local"}),
+            "Installed skill: orchard (local)\n",
+        ),
+        (
+            &["skills", "remove", "orchard"][..],
+            "remove_skill",
+            json!({"name": "orchard"}),
+            json!({}),
+            "Removed skill: orchard\n",
+        ),
+        (
+            &["skills", "update", "orchard"][..],
+            "update_skill",
+            json!({"name": "orchard"}),
+            json!({"updated": false, "skip_reason": "Local skill"}),
+            "Skipped: Local skill\n",
+        ),
+    ] {
+        let daemon = MockDaemon::start(TOKEN).await;
+        let endpoint = format!("/api/mcp/gobby-skills/tools/{tool}");
+        daemon.enqueue("GET", "/api/health", 200, json!({}));
+        daemon.enqueue(
+            "POST",
+            &endpoint,
+            200,
+            json!({"success": true, "result": response}),
+        );
+
+        let output = OperatorProgram::new()
+            .run(daemon.url(), Some(TOKEN), args)
+            .await;
+
+        assert_exit(&output, 0);
+        assert_eq!(text(&output.stdout), stdout);
+        assert_eq!(text(&output.stderr), "");
+        assert_requests(&daemon, &[("GET", "/api/health"), ("POST", &endpoint)]);
+        assert_eq!(daemon.requests()[1].body.as_ref(), Some(&arguments));
+    }
+}
+
 async fn replay(program: &OperatorProgram, daemon: &MockDaemon, case: &str, token: Option<&str>) {
     let golden =
         CliGolden::load(&format!("cli_v4_skills_{case}")).expect("recorded skill CLI case");
@@ -128,7 +175,14 @@ async fn hub_list_reads_the_catalog_and_keeps_display_order() {
         ]}),
     );
     replay(&program, &daemon, "hub_list_configured", Some(TOKEN)).await;
-    assert_requests(&daemon, &[("GET", HUBS)]);
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, HUBS);
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some("Bearer skills-fixture-operator")
+    );
 }
 
 #[tokio::test]

@@ -158,9 +158,8 @@ pub(super) fn host_bootstrap(context: &OperatorContext) -> Result<HubDatabaseBoo
     if let Some(reason) = gobby_core::dependencies::unsupported_platform_error() {
         return Err(reason.into());
     }
-    let bootstrap =
-        gobby_core::bootstrap::private::read(&context.gobby_home.join("bootstrap.yaml"))
-            .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
+    let bootstrap = gobby_core::bootstrap::private::read(&context.bootstrap_path())
+        .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
     if bootstrap.mode == RunMode::Node {
         return Err(NODE_REFUSAL.into());
     }
@@ -251,6 +250,16 @@ fn dependencies(context: &OperatorContext) -> Vec<String> {
 }
 
 #[cfg(unix)]
+pub(super) fn service_is_test_protected() -> bool {
+    std::env::var_os("GOBBY_TEST_PROTECT").is_some_and(|value| {
+        !matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+#[cfg(unix)]
 async fn launch_on_host(
     daemon: &Path,
     context: &OperatorContext,
@@ -258,13 +267,13 @@ async fn launch_on_host(
     verbose: bool,
     output: &mut OperatorOutput,
 ) -> Result<(), String> {
-    let protected = std::env::var_os("GOBBY_TEST_PROTECT").is_some_and(|value| {
-        !matches!(
-            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "no" | "off"
-        )
-    });
-    if !protected && service::installed_for_start(context).map_err(|error| error.to_string())? {
+    use service::selection::StartRoute;
+    let route = if service_is_test_protected() {
+        StartRoute::Direct
+    } else {
+        service::installed_for_start(context).map_err(|error| error.to_string())?
+    };
+    if matches!(route, StartRoute::Service) {
         let _ = writeln!(output.stdout, "Starting via OS service manager...");
         service::service_start(context)
             .await
@@ -290,6 +299,15 @@ async fn launch_on_host(
             identity.pid
         );
     } else {
+        if matches!(route, StartRoute::DifferentConfig) {
+            let bootstrap = context.bootstrap_path();
+            let path =
+                super::operator::escape_terminal_text(&bootstrap.to_string_lossy()).into_owned();
+            let _ = writeln!(
+                output.stdout,
+                "Starting directly with {path}. The installed service keeps its own configuration."
+            );
+        }
         let _ = writeln!(output.stdout, "Starting Gobby daemon...");
         let pid = direct::launch(
             daemon,
@@ -401,7 +419,7 @@ async fn has_readiness_listener(pid: u32, port: u16) -> Result<bool, ReadinessEr
 
 #[cfg(unix)]
 pub(super) fn launch_environment(context: &OperatorContext) -> ProviderEnvironment {
-    [
+    let mut environment: ProviderEnvironment = [
         (
             "GOBBY_HOME".into(),
             context.gobby_home.as_os_str().to_owned(),
@@ -411,7 +429,21 @@ pub(super) fn launch_environment(context: &OperatorContext) -> ProviderEnvironme
             context.bin_dir.as_os_str().to_owned(),
         ),
     ]
-    .into()
+    .into();
+    if let Some(path) = &context.config_path {
+        environment.insert(
+            gobby_core::bootstrap::BOOTSTRAP_PATH_ENV.into(),
+            path.as_os_str().to_owned(),
+        );
+    }
+    environment
+}
+
+#[cfg(unix)]
+pub(super) fn inherited_environment() -> ProviderEnvironment {
+    std::env::vars_os()
+        .filter(|(key, _)| key != gobby_core::bootstrap::BOOTSTRAP_PATH_ENV)
+        .collect()
 }
 
 #[cfg(unix)]
@@ -428,7 +460,7 @@ pub(super) async fn oneshot(
     let child = ChildSpec::new(daemon.as_os_str(), &context.cwd)
         .args(args)
         .env(
-            std::env::vars_os().collect(),
+            inherited_environment(),
             EnvPolicy::Inherit {
                 remove: &["GOBBY_BACKEND_COMMAND"],
                 overlay: launch_environment(context),
@@ -594,6 +626,12 @@ async fn exposures(
         }
         Err(_) => warn(output, "Daemon exposures could not be reconciled"),
     }
+}
+
+/// The start after the caller's own stop, for a private home without the installed tools.
+#[cfg(all(test, unix))]
+pub(super) async fn start_without_dependency_check(context: &OperatorContext) -> OperatorOutput {
+    start_on_host(&[], context, true, |_| Vec::new()).await
 }
 
 #[cfg(all(test, unix))]

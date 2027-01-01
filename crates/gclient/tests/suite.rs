@@ -29,20 +29,49 @@ mod command_mode;
 #[path = "node_pane_refusal.rs"]
 mod node_pane_refusal;
 
+#[path = "nodes_verbs.rs"]
+mod nodes_verbs;
+
 #[path = "config_verb.rs"]
 mod config_verb;
 
 #[path = "embeddings_verbs.rs"]
 mod embeddings_verbs;
 
+#[path = "hooks_run_operator.rs"]
+mod hooks_run_operator;
+
+#[path = "webhook_verbs.rs"]
+mod webhook_verbs;
+
+#[path = "pipeline_operator_verbs.rs"]
+mod pipeline_operator_verbs;
+#[path = "rules_file_verbs.rs"]
+mod rules_file_verbs;
+
 #[path = "feedback_verbs.rs"]
 mod feedback_verbs;
+
+#[path = "panes_verbs.rs"]
+mod panes_verbs;
 
 #[path = "skills_verbs.rs"]
 mod skills_verbs;
 
+#[path = "memory_dream_verbs.rs"]
+mod memory_dream_verbs;
+
 #[path = "memory_record_verbs.rs"]
 mod memory_record_verbs;
+
+#[path = "memory_gap_verbs.rs"]
+mod memory_gap_verbs;
+
+#[path = "memory_restore_verb.rs"]
+mod memory_restore_verb;
+
+#[path = "merge_verbs.rs"]
+mod merge_verbs;
 
 #[path = "observations_verbs.rs"]
 mod observations_verbs;
@@ -78,6 +107,9 @@ mod v1b_install_srt;
 mod v1b_sync;
 
 #[cfg(unix)]
+mod build_sweep_verb;
+
+#[cfg(unix)]
 #[path = "v1b_provider_hooks.rs"]
 mod v1b_provider_hooks;
 
@@ -86,6 +118,9 @@ mod v1b_ui_verbs;
 
 #[path = "sessions_verbs.rs"]
 mod sessions_verbs;
+
+#[path = "agents_verbs.rs"]
+mod agents_verbs;
 
 #[path = "sessions_dirty_paths.rs"]
 mod sessions_dirty_paths;
@@ -157,8 +192,14 @@ mod menu_bar;
 #[path = "operator_dispatch.rs"]
 mod operator_dispatch;
 
+#[path = "operator_root_options.rs"]
+mod operator_root_options;
+
 #[path = "worktrees_verbs.rs"]
 mod worktrees_verbs;
+
+#[path = "workspaces_verbs.rs"]
+mod workspaces_verbs;
 
 #[path = "outage_direct_input.rs"]
 mod outage_direct_input;
@@ -233,6 +274,9 @@ mod ui_carve_guard;
 
 #[path = "v1a_goldens.rs"]
 mod v1a_goldens;
+
+#[path = "v1b_install_rtk.rs"]
+mod v1b_install_rtk;
 
 #[path = "workspace.rs"]
 mod workspace;

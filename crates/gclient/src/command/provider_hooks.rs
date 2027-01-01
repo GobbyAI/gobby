@@ -217,16 +217,16 @@ pub(super) async fn install(arguments: &[String], context: &OperatorContext) -> 
         if !request.providers.is_empty() || (request.ocr_count != 0 && request.srt_count != 0) {
             return not_ported(operation.name());
         }
-        if let Err(output) = require_installed(&context.gobby_home) {
+        if let Err(output) = require_installed(context) {
             return output;
         }
         return if request.srt_count != 0 {
-            srt::install(&context.gobby_home, request.srt_count).await
+            srt::install(context, request.srt_count).await
         } else {
             ocr::install(context, request.ocr_count).await
         };
     }
-    let settings = match load_settings(&context.gobby_home).await {
+    let settings = match load_settings(context).await {
         Ok(settings) => settings,
         Err(output) => return output,
     };
@@ -304,9 +304,13 @@ fn confirm_removal() -> bool {
     }
 }
 
-fn require_installed(home: &Path) -> Result<(), OperatorOutput> {
-    let installed = home.join("bin").join(native_bin_name("gdaemon")).exists();
-    let bootstrap = home.join("bootstrap.yaml");
+fn require_installed(context: &OperatorContext) -> Result<(), OperatorOutput> {
+    let installed = context
+        .gobby_home
+        .join("bin")
+        .join(native_bin_name("gdaemon"))
+        .exists();
+    let bootstrap = context.bootstrap_path();
     let operation = Operation::Install;
     match File::open(&bootstrap) {
         Ok(_) if installed => Ok(()),
@@ -321,10 +325,12 @@ fn require_installed(home: &Path) -> Result<(), OperatorOutput> {
     }
 }
 
-async fn load_settings(home: &Path) -> Result<ProviderHookSettings, OperatorOutput> {
-    require_installed(home)?;
-    let bin = home.join("bin");
-    let daemon = Gdaemon::find(&bin, None).map_err(OperatorOutput::from_error)?;
+async fn load_settings(context: &OperatorContext) -> Result<ProviderHookSettings, OperatorOutput> {
+    require_installed(context)?;
+    let bin = context.gobby_home.join("bin");
+    let daemon = Gdaemon::find(&bin, None)
+        .map_err(OperatorOutput::from_error)?
+        .with_config_path(context.config_path.clone());
     let reply = daemon
         .read(["provider-hook-settings"], &[])
         .await

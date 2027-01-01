@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value};
-use uuid::Uuid;
 
 use super::click::{Arguments, Click, ValueOption};
 use super::comms::Console;
 use super::operator::{
-    escape_terminal_text, status_error, OperatorClient, OperatorOutput, OperatorReply,
+    escape_terminal_text, project_json_id, status_error, OperatorClient, OperatorOutput,
+    OperatorReply,
 };
 use super::operator_dispatch::OperatorContext;
 use super::CommandError;
@@ -744,7 +744,7 @@ async fn templates(
 /// The working directory's project, as Python's `registered_project_id` finds it: the `id` of
 /// the nearest `.gobby/project.json`, kept only when the daemon has that project.
 async fn cwd_project(cwd: &Path, client: &OperatorClient) -> Result<Option<String>, CommandError> {
-    let Some(id) = marker_id(cwd) else {
+    let Some(id) = project_json_id(cwd) else {
         return Ok(None);
     };
     let reply = client
@@ -755,20 +755,6 @@ async fn cwd_project(cwd: &Path, client: &OperatorClient) -> Result<Option<Strin
     }
     reply_body(reply)?;
     Ok(Some(id))
-}
-
-/// The canonical project ID in the nearest `.gobby/project.json`. Python looks for no other
-/// marker, so a `gcode.json` root does not stop the walk.
-fn marker_id(cwd: &Path) -> Option<String> {
-    let resolved = cwd.canonicalize().ok();
-    let start = resolved.as_deref().unwrap_or(cwd);
-    let marker = start
-        .ancestors()
-        .map(|directory| directory.join(".gobby").join("project.json"))
-        .find(|marker| marker.exists())?;
-    let marker: Value = serde_json::from_slice(&std::fs::read(marker).ok()?).ok()?;
-    let id = Uuid::parse_str(marker.get("id")?.as_str()?).ok()?;
-    Some(id.to_string())
 }
 
 async fn get(

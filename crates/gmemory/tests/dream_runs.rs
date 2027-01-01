@@ -81,25 +81,38 @@ impl FramePublisher for NoPublisher {
     }
 }
 
-/// The two ways a daemon loses its write authority.
+/// The ways a daemon loses its write authority.
 #[derive(Clone, Copy, Debug)]
 enum LeaseLoss {
     Superseded,
     Revoked,
+    /// Revoked, then the same pool takes the next lease, as a daemon that is active again does.
+    Rebound,
+}
+
+const DEPLOYMENT: &str = "dream-runs-fixture";
+
+async fn supersede(url: String) {
+    tokio::task::spawn_blocking(move || {
+        connect_readwrite_without_grant(&url)
+            .expect("open private database")
+            .batch_execute("UPDATE deployment_runtime SET fencing_epoch = 2")
+            .expect("supersede the lease");
+    })
+    .await
+    .expect("join lease change");
 }
 
 impl LeaseLoss {
     async fn strike(self, pool: &Pool, url: String) {
         match self {
             Self::Revoked => pool.revoke_fence(),
-            Self::Superseded => tokio::task::spawn_blocking(move || {
-                connect_readwrite_without_grant(&url)
-                    .expect("open private database")
-                    .batch_execute("UPDATE deployment_runtime SET fencing_epoch = 2")
-                    .expect("supersede the lease");
-            })
-            .await
-            .expect("join lease change"),
+            Self::Superseded => supersede(url).await,
+            Self::Rebound => {
+                pool.revoke_fence();
+                supersede(url).await;
+                pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+            }
         }
     }
 }
@@ -107,10 +120,11 @@ impl LeaseLoss {
 /// A lease loss with the pool and private database it applies to.
 type Strike = (LeaseLoss, Arc<Pool>, String);
 
-/// Proposes `action` for the older memory and keeps the newer one.
+/// Proposes `action` for the older memory and keeps the newer one, unless `both` is set.
 #[derive(Clone)]
 struct Planner {
     action: &'static str,
+    both: Arc<AtomicBool>,
     prompts: Arc<Mutex<Vec<Value>>>,
     /// Takes the lease away while the planner is answering.
     loss: Arc<Mutex<Option<Strike>>>,
@@ -128,11 +142,12 @@ impl DreamPlanner for Planner {
         if let Some((loss, pool, url)) = loss {
             loss.strike(&pool, url).await;
         }
+        let both = self.both.load(Ordering::Relaxed);
         Ok(json!({
             "summary": "fixture narrative",
             "actions": candidates.iter().map(|candidate| json!({
                 "memory_id": candidate["id"],
-                "action": if candidate["id"] == OLDER { self.action } else { "keep" },
+                "action": if both || candidate["id"] == OLDER { self.action } else { "keep" },
                 "confidence": 0.95,
                 "reason": "fixture evidence"
             })).collect::<Vec<_>>()
@@ -160,7 +175,7 @@ impl Requests {
 }
 
 struct Fixture {
-    service: MemoryDreamService<Planner>,
+    service: Arc<MemoryDreamService<Planner>>,
     planner: Planner,
     requests: Arc<Requests>,
     context: FamilyContext,
@@ -320,7 +335,7 @@ impl Fixture {
                 },
             )
             .expect("build private pool")
-            .with_fence(WriteFence::new("dream-runs-fixture", 1)),
+            .with_fence(WriteFence::new(DEPLOYMENT, 1)),
         );
         let requests = Arc::new(Requests::default());
         let (base, server) = vector_server(Arc::clone(&pool), Arc::clone(&requests)).await;
@@ -374,15 +389,11 @@ impl Fixture {
         });
         let planner = Planner {
             action,
+            both: Arc::default(),
             prompts: Arc::default(),
             loss: Arc::default(),
         };
-        let service = MemoryDreamService::new(
-            Arc::clone(&pool),
-            planner.clone(),
-            DreamServiceConfig::from_epoch(&context.config_epoch()),
-        )
-        .with_context(context.clone());
+        let service = dream_service(&pool, &planner, &context);
         let fixture = Self {
             service,
             planner,
@@ -444,6 +455,20 @@ impl Fixture {
             .collect()
     }
 
+    async fn hidden(&self) -> i64 {
+        self.pool
+            .get()
+            .await
+            .expect("open a reader")
+            .query_one(
+                "SELECT count(*) FROM memories WHERE deleted_at IS NOT NULL",
+                &[],
+            )
+            .await
+            .expect("count the hidden memories")
+            .get(0)
+    }
+
     async fn older_is_hidden(&self) -> bool {
         self.pool
             .get()
@@ -457,6 +482,18 @@ impl Fixture {
             .expect("read the older memory")
             .get(0)
     }
+}
+
+fn dream_service(
+    pool: &Arc<Pool>,
+    planner: &Planner,
+    context: &FamilyContext,
+) -> Arc<MemoryDreamService<Planner>> {
+    let config = DreamServiceConfig::from_epoch(&context.config_epoch());
+    Arc::new(
+        MemoryDreamService::new(Arc::clone(pool), planner.clone(), config)
+            .with_context(context.clone()),
+    )
 }
 
 fn project(dry_run: bool) -> DreamRunRequest {
@@ -638,6 +675,143 @@ async fn a_revert_after_its_lease_is_lost_changes_nothing_and_does_not_reconcile
         let stored = fixture.service.status(run.id).await.expect("read the run");
         assert_eq!(stored.expect("stored run").status, "completed", "{loss:?}");
     }
+}
+
+/// The front door and the scheduler run each call under the binding it was admitted with.
+#[tokio::test]
+async fn an_admitted_run_never_continues_under_the_next_lease() {
+    let fixture = Fixture::new("review", json!({})).await;
+    let strike = (
+        LeaseLoss::Rebound,
+        Arc::clone(&fixture.pool),
+        fixture.db.url().to_owned(),
+    );
+    *fixture.planner.loss.lock().expect("lock lease loss") = Some(strike);
+    let admitted = fixture.pool.capture_fence();
+
+    let run = admitted
+        .clone()
+        .scope(fixture.service.run(&project(false)))
+        .await;
+
+    assert!(run.is_err(), "{run:?}");
+    assert!(admitted.refused());
+    assert_eq!(fixture.related().len(), 1, "the planner answered");
+    assert!(!fixture.older_is_hidden().await);
+    assert!(fixture.requests.reconciles().is_empty());
+}
+
+#[tokio::test]
+async fn an_admitted_revert_never_continues_under_the_next_lease() {
+    let settings = json!({"memory.dream.reconcile_after_apply": false});
+    let fixture = Fixture::new("review", settings).await;
+    let run = fixture.service.run(&project(false)).await.expect("run");
+    assert!(fixture.older_is_hidden().await);
+    let admitted = fixture.pool.capture_fence();
+    LeaseLoss::Rebound
+        .strike(&fixture.pool, fixture.db.url().to_owned())
+        .await;
+
+    let reverted = admitted.clone().scope(fixture.service.revert(run.id)).await;
+
+    assert!(reverted.is_err(), "{reverted:?}");
+    assert!(admitted.refused());
+    assert!(fixture.older_is_hidden().await);
+    assert!(fixture.requests.reconciles().is_empty());
+
+    // The next lease is valid: a call admitted under it does the same work.
+    let current = fixture.pool.capture_fence();
+    let result = current
+        .scope(fixture.service.revert(run.id))
+        .await
+        .expect("revert under the next lease");
+    assert_eq!(result["restored"], 2, "{result}");
+    assert!(!fixture.older_is_hidden().await);
+}
+
+#[tokio::test]
+async fn a_revert_on_a_stopped_service_changes_nothing_and_does_not_reconcile() {
+    let settings = json!({"memory.dream.reconcile_after_apply": false});
+    let fixture = Fixture::new("review", settings).await;
+    let run = fixture.service.run(&project(false)).await.expect("run");
+    assert!(fixture.older_is_hidden().await);
+    fixture.service.shutdown().await.expect("stop the service");
+
+    let reverted = fixture.service.revert(run.id).await;
+
+    assert!(reverted.is_err(), "{reverted:?}");
+    assert!(fixture.older_is_hidden().await);
+    assert!(fixture.requests.reconciles().is_empty());
+    let stored = fixture.service.status(run.id).await.expect("read the run");
+    assert_eq!(stored.expect("stored run").status, "completed");
+}
+
+/// A stop ends a revert between two memories. The next revert finishes the rest.
+#[tokio::test]
+async fn a_revert_stopped_halfway_is_finished_by_the_next_one() {
+    let settings = json!({
+        "memory.dream.reconcile_after_apply": false,
+        "memory.dream.reconcile_after_revert": false,
+    });
+    let fixture = Fixture::new("review", settings).await;
+    fixture.planner.both.store(true, Ordering::Relaxed);
+    let run = fixture.service.run(&project(false)).await.expect("run");
+    assert_eq!(fixture.hidden().await, 2);
+
+    // A revert goes from the newest snapshot to the oldest, so this holds its last memory.
+    let mut blocker = fixture.pool.get().await.expect("open the row blocker");
+    let held = blocker.transaction().await.expect("begin the row blocker");
+    let blocker_pid: i32 = held
+        .query_one(
+            "SELECT pg_backend_pid() FROM memories WHERE id = (
+                 SELECT memory_id FROM memory_dream_snapshots
+                 WHERE run_id = $1 AND applied ORDER BY id LIMIT 1) FOR UPDATE",
+            &[&run.id],
+        )
+        .await
+        .expect("hold the last memory")
+        .get(0);
+    let observer = fixture.pool.get().await.expect("open the wait observer");
+    let stop = async {
+        tokio::time::timeout(BUDGET / 2, async {
+            loop {
+                let waiting: bool = observer
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                        &[&blocker_pid],
+                    )
+                    .await
+                    .expect("observe the revert's row wait")
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the revert waited for the held memory");
+        assert_eq!(fixture.hidden().await, 1, "the first memory is restored");
+        tokio::time::timeout(BUDGET / 4, fixture.service.shutdown())
+            .await
+            .expect("the stop does not wait for the held memory")
+            .expect("stop the service");
+        held.rollback().await.expect("release the held memory");
+    };
+    let (reverted, ()) = tokio::join!(fixture.service.revert(run.id), stop);
+
+    assert!(reverted.is_err(), "the stop ended the revert: {reverted:?}");
+    assert_eq!(fixture.hidden().await, 1, "the second memory stays hidden");
+    let stored = fixture.service.status(run.id).await.expect("read the run");
+    assert_eq!(stored.expect("stored run").status, "completed");
+
+    let next = dream_service(&fixture.pool, &fixture.planner, &fixture.context);
+    let finished = next.revert(run.id).await.expect("finish the revert");
+    assert_eq!(finished["success"], true, "{finished}");
+    assert_eq!(fixture.hidden().await, 0);
+    let stored = next.status(run.id).await.expect("read the run");
+    assert_eq!(stored.expect("stored run").status, "reverted");
 }
 
 #[tokio::test]

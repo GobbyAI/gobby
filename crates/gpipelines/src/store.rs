@@ -235,23 +235,52 @@ impl PipelineStore {
         &self,
         filters: ListDefinitions<'_>,
     ) -> Result<Vec<PipelineDefinitionRow>, DomainError> {
+        self.list_scoped(filters, false).await
+    }
+
+    /// Read the enabled catalog visible to a local checkout, or globals outside a project.
+    pub async fn list_local_catalog(
+        &self,
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<PipelineDefinitionRow>, DomainError> {
+        self.list_scoped(
+            ListDefinitions {
+                project_id,
+                enabled: Some(true),
+                ..ListDefinitions::default()
+            },
+            project_id.is_none(),
+        )
+        .await
+    }
+
+    async fn list_scoped(
+        &self,
+        filters: ListDefinitions<'_>,
+        globals_only: bool,
+    ) -> Result<Vec<PipelineDefinitionRow>, DomainError> {
         let tag = filters.tag.map(|tag| json!([tag]));
-        let client = self.pool.get().await.map_err(DomainError::internal)?;
-        let rows = client
-            .query(
-                "SELECT * FROM pipeline_definitions
+        let rows = self
+            .pool
+            .read_snapshot::<_, TransactionError, _>(async |txn| {
+                txn.query(
+                    "SELECT * FROM pipeline_definitions
              WHERE ($1::uuid IS NULL OR project_id = $1 OR project_id IS NULL)
                AND ($2::boolean IS NULL OR enabled = $2)
                AND ($3 OR deleted_at IS NULL)
                AND ($4::jsonb IS NULL OR tags @> $4)
+               AND (NOT $5 OR project_id IS NULL)
              ORDER BY name",
-                &[
-                    &filters.project_id,
-                    &filters.enabled,
-                    &filters.include_deleted,
-                    &tag,
-                ],
-            )
+                    &[
+                        &filters.project_id,
+                        &filters.enabled,
+                        &filters.include_deleted,
+                        &tag,
+                        &globals_only,
+                    ],
+                )
+                .await
+            })
             .await
             .map_err(DomainError::internal)?;
         rows.iter().map(PipelineDefinitionRow::from_row).collect()

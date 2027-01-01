@@ -6,6 +6,7 @@ use super::{
     NativeSend, Outgoing, Path, PathBuf, Pool, Row, RuntimeView, SendError, StoreError,
     TELEGRAM_AGENT_TARGETS, Uuid, Value, open_transcript,
 };
+use gobby_comms::attachments::TranscriptPoint;
 use gobby_comms::inbound::OperatorSessions;
 use gobby_comms::store;
 use gobby_core::postgres_pool::FenceCapture;
@@ -147,6 +148,7 @@ impl BindingComms for OperatorStore {
         id: Uuid,
         conversation: &'a str,
         session: Option<Uuid>,
+        start: Option<TranscriptPoint>,
         retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
@@ -168,6 +170,7 @@ impl BindingComms for OperatorStore {
                     id,
                     &conversation,
                     session,
+                    start,
                     &retire_sessions,
                 )
                 .await?;
@@ -182,20 +185,41 @@ impl BindingComms for OperatorStore {
         })
     }
 
+    /// Needs no active channel, and leaves the active copy alone: every reader of a start takes
+    /// the stored row.
+    fn store_telegram_agent_start<'a>(
+        &'a self,
+        id: Uuid,
+        conversation: &'a str,
+        session: Uuid,
+        start: TranscriptPoint,
+    ) -> BoxFut<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let store = self.clone();
+            let conversation = conversation.to_owned();
+            tokio::spawn(FenceCapture::carry(async move {
+                let _write = store.writes.lock().await;
+                store::store_telegram_agent_start(&store.pool, id, &conversation, session, start)
+                    .await
+            }))
+            .await
+            .map_err(|_| StoreError::Insert)?
+        })
+    }
+
     fn cancel_transcript_messages(&self, session: Uuid) -> BoxFut<'_, Result<(), StoreError>> {
         Box::pin(store::cancel_transcript_messages(&self.pool, session))
     }
 
-    fn transcript_offset<'a>(&'a self, path: &'a str) -> BoxFut<'a, u64> {
+    fn transcript_point<'a>(&'a self, path: &'a str) -> BoxFut<'a, Option<TranscriptPoint>> {
         let (roots, path) = (self.roots.clone(), PathBuf::from(path));
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                open_transcript(&roots, Path::new(&path))
-                    .and_then(|file| file.metadata().ok())
-                    .map_or(0, |metadata| metadata.len())
+                let metadata = open_transcript(&roots, Path::new(&path))?.metadata().ok()?;
+                Some(TranscriptPoint::end_of(&metadata))
             })
             .await
-            .unwrap_or(0)
+            .ok()?
         })
     }
 

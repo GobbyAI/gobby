@@ -1,5 +1,7 @@
 mod actions;
 mod binding;
+#[cfg(unix)]
+pub(crate) mod memory_dream;
 mod production;
 pub use production::NativeCronHandlers;
 pub(crate) use production::{

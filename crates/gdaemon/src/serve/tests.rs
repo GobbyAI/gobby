@@ -324,6 +324,38 @@ fn disabled_front_door_refuses_with_typed_message() {
     );
 }
 
+#[test]
+fn native_memory_refuses_a_start_without_native_hooks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("bootstrap.yaml");
+    for (routes, refused) in [
+        ("{}", false),
+        ("{hooks: proxy}", true),
+        ("{hooks: compare}", true),
+        ("{hooks: proxy, memory: native}", true),
+        ("{hooks: proxy, memory: proxy}", false),
+        ("{hooks: compare, memory: proxy}", false),
+    ] {
+        let bootstrap = format!("front_door:\n  routes: {routes}\n");
+        gobby_core::durable_file::durable_replace(&path, bootstrap.as_bytes(), 0o600)
+            .expect("write bootstrap");
+        for (door, answer) in [
+            ("start", load_enabled_bootstrap(&path).map(drop)),
+            ("proof", check_start_routes(&path)),
+        ] {
+            assert_eq!(answer.is_err(), refused, "{door} with {routes}: {answer:?}");
+            if let Err(error) = answer {
+                let error = error.to_string();
+                assert!(
+                    error.starts_with("memory_requires_native_hooks:")
+                        && error.contains("set front_door.routes.memory to proxy"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn bind_host_family_matches_the_python_backend() -> Result<()> {
     let localhost = bind_addr("localhost", 60887).await?;

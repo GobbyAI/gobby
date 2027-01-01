@@ -930,6 +930,14 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
     - #26362 inventories existing hardcoded cross-project access limits after the port so they
       can move into agent definitions and rules.
 
+51. Operator review of another session's closed task is not ported (Josh, 2026-12-18, 8:01 PM
+    Central, as recorded by the port coordinator gobby#23332). The question was "Is this the right reading of your answer 7: the Rust port drops the cross-project close and review path that checks the coordinate-tasks capability, and any such permission lives in agent definitions?"
+    Josh answered "2. Yes. You know this already. Runbook behavior is not to be hardcoded. It belongs in rules, agent definitions, etc."
+
+    The coordinator's reading, which Josh corrects where it is wrong.
+    - Operator review in `review_task_memories` stays dropped. It is an accepted difference from
+      Python, and nothing is owed for it under #26008.
+
 ## Native hooks during a committed worker stop
 
 On 2026-12-23 at 9:50 AM Central, Josh ruled, “No, we're removing python”. The Native hooks

@@ -15,11 +15,12 @@ use std::time::SystemTime;
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_sessions::mutate::{RunSessionOutcome, StatusSink, transition_run_sessions_in};
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
-use gobby_terminals::repository::{State, exit_run_terminal_in, get_for_update};
+use gobby_terminals::repository::{State, exit_run_terminal_in, get, get_for_update};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::capture::TerminalIncarnation;
+use crate::remote_stop::NORMALIZE_METADATA;
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff, ComposedResult};
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 
@@ -218,7 +219,7 @@ async fn settle(
     if attempt.is_some_and(|attempt| attempt != read) {
         return Ok(EndedRunOutcome::AttemptChanged);
     }
-    if row.get(1) || crate::remote_stop::run_workspace_held_in(tx, request.run_id).await? {
+    if row.get(1) || crate::remote_stop::run_settlement_held_in(tx, request.run_id).await? {
         return Ok(EndedRunOutcome::OwnedByTerminator);
     }
     let (status, error) = match request.action {
@@ -480,12 +481,7 @@ pub(crate) async fn store_intent(
     if !matches!(status, RunStatus::Pending | RunStatus::Running) {
         return Ok(IntentOutcome::NotActive { status });
     }
-    let action = match intent.action {
-        TerminalAction::Complete => "complete",
-        TerminalAction::Fail => "fail",
-        TerminalAction::Timeout => "timeout",
-        TerminalAction::Cancel => "cancel",
-    };
+    let action = stored_action(intent.action);
     let prefix = intent.result_prefix.filter(|prefix| !prefix.is_empty());
     let row = tx
         .query_one(
@@ -508,6 +504,79 @@ pub(crate) async fn store_intent(
         capture_id: row.get(1),
         capture_revision: row.get(2),
     }))
+}
+
+const fn stored_action(action: TerminalAction) -> &'static str {
+    match action {
+        TerminalAction::Complete => "complete",
+        TerminalAction::Fail => "fail",
+        TerminalAction::Timeout => "timeout",
+        TerminalAction::Cancel => "cancel",
+    }
+}
+
+/// The attempt that `run` and its terminal are on now, with the request time of the stored
+/// intent, which tells that intent from a later one.
+const INTENT_ATTEMPT: &str = "jsonb_build_object(
+    'requested_at', EXTRACT(EPOCH FROM run.termination_requested_at),
+    'started_at', EXTRACT(EPOCH FROM run.started_at),
+    'terminal_id', run.terminal_id,
+    'attempt_generation',
+        (SELECT attempt_generation FROM terminals WHERE id = run.terminal_id))";
+
+/// Names the run's current attempt beside its stored intent, and returns the intent's request
+/// time. Whoever finds the intent later asks [`withdraw_replaced_intent`] first, then names
+/// the attempt again, which keeps what the intent could not name before. Old metadata that is
+/// no object, also once read out of its text, is replaced, as Python's writers replace it. The
+/// caller holds the run's and the terminal's locks.
+pub(crate) async fn bind_intent(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<Option<SystemTime>, RunReadError> {
+    let row = tx
+        .query_one(
+            &format!(
+                "UPDATE agent_runs AS run
+                 SET resume_metadata_json =
+                     CASE WHEN jsonb_typeof({NORMALIZE_METADATA}) = 'object'
+                          THEN {NORMALIZE_METADATA} ELSE '{{}}'::jsonb END
+                     || jsonb_build_object('terminal_intent_attempt', {INTENT_ATTEMPT})
+                 WHERE run.id = $1
+                 RETURNING run.termination_requested_at"
+            ),
+            &[&run_id],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+/// Clears the run's stored intent when [`bind_intent`] named another attempt for it than the
+/// one the run is on now, and returns whether it did. An intent that names no attempt stays,
+/// and a start or terminal the run did not have yet when it was named matches any: gaining one
+/// does not replace the attempt. The caller holds the run's and the terminal's locks.
+pub(crate) async fn withdraw_replaced_intent(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<bool, RunReadError> {
+    let withdrawn = tx
+        .execute(
+            &format!(
+                "UPDATE agent_runs AS run
+                 SET pending_terminal_action = NULL,
+                     pending_terminal_reason = NULL,
+                     termination_requested_at = NULL,
+                     updated_at = statement_timestamp()
+                 WHERE run.id = $1
+                   AND run.status IN ('pending', 'running')
+                   AND run.resume_metadata_json -> 'terminal_intent_attempt' -> 'requested_at'
+                       = to_jsonb(EXTRACT(EPOCH FROM run.termination_requested_at))
+                   AND NOT {INTENT_ATTEMPT} @> jsonb_strip_nulls(
+                       run.resume_metadata_json -> 'terminal_intent_attempt')"
+            ),
+            &[&run_id],
+        )
+        .await?;
+    Ok(withdrawn == 1)
 }
 
 /// Terminal text to keep with a run, and what its snapshot had to drop.
@@ -543,6 +612,7 @@ pub(crate) struct Admitted {
     pub child_session: Option<Option<Uuid>>,
     /// `None` leaves the request time unbound; `Some(None)` requires the run to have none.
     pub requested_at: Option<Option<SystemTime>>,
+    pub terminal_attempt: Option<i32>,
 }
 
 impl Admitted {
@@ -566,6 +636,46 @@ pub(crate) async fn superseded(
 ) -> Result<bool, RunReadError> {
     pool.fenced_transaction(None, async |tx| {
         superseded_in(tx, run_id, admitted, false).await
+    })
+    .await
+}
+
+/// Clears the fail `intent` its driver stored at `requested_at`, and returns whether it did.
+/// With `superseded_only` it clears only once the run is another instance than `admitted`;
+/// without it, as when the host holds another attempt of the terminal, the unchanged run's
+/// intent clears too. The action, reason and request time must still match the recorded intent.
+pub(crate) async fn release_intent(
+    pool: &Pool,
+    intent: &TerminationIntent<'_>,
+    admitted: &Admitted,
+    requested_at: Option<SystemTime>,
+    superseded_only: bool,
+) -> Result<bool, RunReadError> {
+    pool.fenced_transaction(None, async |tx| {
+        if superseded_only && !superseded_in(tx, intent.run_id, admitted, true).await? {
+            return Ok(false);
+        }
+        let released = tx
+            .execute(
+                "UPDATE agent_runs
+                 SET pending_terminal_action = NULL,
+                     pending_terminal_reason = NULL,
+                     termination_requested_at = NULL,
+                     updated_at = statement_timestamp()
+                 WHERE id = $1
+                   AND status IN ('pending', 'running')
+                   AND pending_terminal_action = $2
+                   AND pending_terminal_reason IS NOT DISTINCT FROM $3
+                   AND termination_requested_at = $4",
+                &[
+                    &intent.run_id,
+                    &stored_action(intent.action),
+                    &intent.reason,
+                    &requested_at,
+                ],
+            )
+            .await?;
+        Ok::<_, RunReadError>(released == 1)
     })
     .await
 }
@@ -600,7 +710,21 @@ pub(crate) async fn superseded_in(
             ],
         )
         .await?;
-    Ok(row.is_none_or(|row| row.get(0)))
+    if row.is_none_or(|row| row.get(0)) {
+        return Ok(true);
+    }
+    let Some(attempt) = admitted.terminal_attempt else {
+        return Ok(false);
+    };
+    let Some(terminal_id) = admitted.terminal_id else {
+        return Ok(true);
+    };
+    let terminal = if lock {
+        get_for_update(tx, terminal_id).await?
+    } else {
+        get(tx, terminal_id).await?
+    };
+    Ok(terminal.is_none_or(|terminal| terminal.attempt_generation != attempt))
 }
 
 /// [`store_capture`], which with `admitted` also stores nothing once the run is another
@@ -643,6 +767,12 @@ pub(crate) async fn store_capture_as(
         capture.text,
     );
     pool.fenced_transaction(None, async |tx| {
+        if let Some(admitted) = admitted
+            && admitted.terminal_attempt.is_some()
+            && superseded_in(tx, run_id, admitted, true).await?
+        {
+            return Ok(None);
+        }
         let row = tx
             .query_opt(
                 "UPDATE agent_runs
@@ -750,68 +880,90 @@ pub async fn settle_remote_prompt_delivery_failure(
     failure: &RemotePromptFailure<'_>,
 ) -> Result<RemotePromptFailureOutcome, RunReadError> {
     pool.fenced_transaction(None, async |tx| {
-        let Some(row) = tx
-            .query_opt(
-                "SELECT status, terminal_id, child_session_id, id, machine_id FROM agent_runs
-                 WHERE id = $1 AND machine_id = $2 FOR UPDATE",
-                &[&failure.run_id, &failure.machine_id],
-            )
-            .await?
-        else {
-            return Ok(RemotePromptFailureOutcome::NotFound);
-        };
-        let status = status_from_stored(row.get(0))?;
-        let Some(child_id) = row.get::<_, Option<Uuid>>(2) else {
-            return Ok(RemotePromptFailureOutcome::Ineligible);
-        };
-        if !matches!(status, RunStatus::Pending | RunStatus::Running) {
-            return Ok(RemotePromptFailureOutcome::Ineligible);
-        }
+        settle_prompt_failure_in(tx, sessions, failure, true).await
+    })
+    .await
+}
 
-        // Keep the termination owner's run, terminal, session lock order. Hold the
-        // child row so a concurrent provider bind cannot overtake the failure.
-        let terminal_id: Option<Uuid> = row.get(1);
-        let terminal = match terminal_id {
-            Some(id) => get_for_update(tx, id).await?,
-            None => None,
-        };
-        if tx
-            .query_opt(
-                "SELECT id FROM sessions WHERE id = $1 AND external_id = id::text FOR UPDATE",
-                &[&child_id],
-            )
-            .await?
-            .is_none()
-        {
-            return Ok(RemotePromptFailureOutcome::Ineligible);
-        }
-        let terminal = terminal.as_ref().filter(|terminal| {
-            terminal.machine_id == failure.machine_id
-                && terminal.agent_run_id == Some(failure.run_id)
-                && matches!(terminal.state, State::Pending | State::Live)
-        });
-        if terminal_id.is_some() && terminal.is_none() {
-            return Ok(RemotePromptFailureOutcome::Ineligible);
-        }
+/// The same for a run on the caller's own machine. The caller stops the terminal and records
+/// that stop in this transaction.
+pub async fn settle_local_prompt_delivery_failure_in(
+    tx: &Transaction<'_>,
+    sessions: StatusSink,
+    failure: &RemotePromptFailure<'_>,
+) -> Result<RemotePromptFailureOutcome, RunReadError> {
+    settle_prompt_failure_in(tx, sessions, failure, false).await
+}
+
+/// `remote` also records the stop that the run's node owes.
+async fn settle_prompt_failure_in(
+    tx: &Transaction<'_>,
+    sessions: StatusSink,
+    failure: &RemotePromptFailure<'_>,
+    remote: bool,
+) -> Result<RemotePromptFailureOutcome, RunReadError> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT status, terminal_id, child_session_id, id, machine_id FROM agent_runs
+                 WHERE id = $1 AND machine_id = $2 FOR UPDATE",
+            &[&failure.run_id, &failure.machine_id],
+        )
+        .await?
+    else {
+        return Ok(RemotePromptFailureOutcome::NotFound);
+    };
+    let status = status_from_stored(row.get(0))?;
+    let Some(child_id) = row.get::<_, Option<Uuid>>(2) else {
+        return Ok(RemotePromptFailureOutcome::Ineligible);
+    };
+    if !matches!(status, RunStatus::Pending | RunStatus::Running) {
+        return Ok(RemotePromptFailureOutcome::Ineligible);
+    }
+
+    // Keep the termination owner's run, terminal, session lock order. Hold the
+    // child row so a concurrent provider bind cannot overtake the failure.
+    let terminal_id: Option<Uuid> = row.get(1);
+    let terminal = match terminal_id {
+        Some(id) => get_for_update(tx, id).await?,
+        None => None,
+    };
+    if tx
+        .query_opt(
+            "SELECT id FROM sessions WHERE id = $1 AND external_id = id::text FOR UPDATE",
+            &[&child_id],
+        )
+        .await?
+        .is_none()
+    {
+        return Ok(RemotePromptFailureOutcome::Ineligible);
+    }
+    let terminal = terminal.as_ref().filter(|terminal| {
+        terminal.machine_id == failure.machine_id
+            && terminal.agent_run_id == Some(failure.run_id)
+            && matches!(terminal.state, State::Pending | State::Live)
+    });
+    if terminal_id.is_some() && terminal.is_none() {
+        return Ok(RemotePromptFailureOutcome::Ineligible);
+    }
+    if remote {
         if let Some(terminal) = terminal {
             crate::remote_stop::hold_prompt_failure_in(tx, failure.run_id, terminal).await?;
         }
-        let ending = RunEnding {
-            run_id: failure.run_id,
-            terminal_id,
-            status: RunStatus::Error,
-            error: Some(failure.reason),
-            result: None,
-            terminal_reason: None,
-            counters: None,
-            sandbox_violations: None,
-            held_terminals: failure.held_terminals,
-            composed: None,
-        };
-        store_ending(tx, sessions, &ending).await?;
         crate::remote_stop::record_prompt_failure_in(tx, row.get(3), row.get(4)).await?;
-        let terminal = terminal.map(TerminalIncarnation::from);
-        Ok(RemotePromptFailureOutcome::Settled { terminal })
-    })
-    .await
+    }
+    let ending = RunEnding {
+        run_id: failure.run_id,
+        terminal_id,
+        status: RunStatus::Error,
+        error: Some(failure.reason),
+        result: None,
+        terminal_reason: None,
+        counters: None,
+        sandbox_violations: None,
+        held_terminals: failure.held_terminals,
+        composed: None,
+    };
+    store_ending(tx, sessions, &ending).await?;
+    let terminal = terminal.map(TerminalIncarnation::from);
+    Ok(RemotePromptFailureOutcome::Settled { terminal })
 }

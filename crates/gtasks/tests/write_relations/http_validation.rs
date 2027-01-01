@@ -24,7 +24,7 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_tasks::closure::ClosureEvaluatorPort;
 use gobby_tasks::family::TasksFamily;
-use gobby_tasks::{AssignmentNotifier, AssignmentNotifierPort};
+use gobby_tasks::{AssignmentNotifier, AssignmentNotifierPort, CheckoutProbePort};
 use serde_json::{Value, json};
 use tower_service::Service;
 use uuid::Uuid;
@@ -58,7 +58,21 @@ impl AssignmentNotifier for Silent {
 
 /// The Tasks family router with an allowing closure evaluator and a silent notifier bound.
 async fn validation_router(pool: Pool, url: String) -> Result<Router> {
+    started_router(pool, url, Extensions::new()).await
+}
+
+/// The same router with `probe` reading the claimant's checkout.
+pub(super) async fn router_with_probe(
+    pool: Pool,
+    url: String,
+    probe: CheckoutProbePort,
+) -> Result<Router> {
     let mut extensions = Extensions::new();
+    extensions.insert(probe);
+    started_router(pool, url, extensions).await
+}
+
+async fn started_router(pool: Pool, url: String, mut extensions: Extensions) -> Result<Router> {
     extensions.insert(ClosureEvaluatorPort(Arc::new(
         super::http_delete::Synthetic::allowing(),
     )));
@@ -86,7 +100,7 @@ async fn validation_router(pool: Pool, url: String) -> Result<Router> {
 
 /// One admitted API-key request; `None` sends no body. A body that is not JSON is returned as
 /// text.
-async fn send(
+pub(super) async fn send(
     router: &mut Router,
     method: Method,
     uri: &str,

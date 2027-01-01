@@ -4,6 +4,23 @@ use crate::nodes::release_frames::{Refusal, RefusalReason};
 
 use super::*;
 
+#[tokio::test]
+async fn registry_shares_the_release_target_within_one_hub() {
+    let registry = Registry::default();
+    let other_hub = Registry::default();
+    let target = semver::Version::new(1, 2, 3);
+
+    assert_eq!(registry.release_target_cache().current(), None);
+    registry
+        .release_target_cache()
+        .refresh(async || Ok::<_, std::convert::Infallible>(Some(target.clone())))
+        .await
+        .unwrap();
+
+    assert_eq!(registry.release_target_cache().current(), Some(target));
+    assert_eq!(other_hub.release_target_cache().current(), None);
+}
+
 #[test]
 fn refusal_tracks_the_machine_until_its_current_channel_is_live() {
     let registry = Registry::default();

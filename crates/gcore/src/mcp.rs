@@ -445,6 +445,13 @@ impl ToolServer {
             tools,
         }
     }
+
+    /// The server and tool names contributed by this family.
+    pub fn tool_keys(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.tools
+            .iter()
+            .map(|tool| (self.name, tool.name.as_ref()))
+    }
 }
 
 pub trait ToolFamily: Send + Sync {

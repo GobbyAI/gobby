@@ -1,10 +1,8 @@
-use std::path::Path;
+use super::{Gdaemon, OperatorContext, OperatorOutput};
 
-use super::{Gdaemon, OperatorOutput};
-
-pub(super) async fn install(home: &Path, count: usize) -> OperatorOutput {
-    let daemon = match Gdaemon::find(&home.join("bin"), None) {
-        Ok(daemon) => daemon,
+pub(super) async fn install(context: &OperatorContext, count: usize) -> OperatorOutput {
+    let daemon = match Gdaemon::find(&context.gobby_home.join("bin"), None) {
+        Ok(daemon) => daemon.with_config_path(context.config_path.clone()),
         Err(error) => return OperatorOutput::from_error(error),
     };
     for _ in 0..count {

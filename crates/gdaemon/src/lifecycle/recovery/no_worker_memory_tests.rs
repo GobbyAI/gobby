@@ -211,6 +211,69 @@ async fn unavailable_dream_config_degrades_memory_without_blocking_recovery() {
     );
 }
 
+/// A start with a worker degrades memory the same way and becomes ready, as Python's does.
+#[tokio::test]
+async fn unavailable_dream_config_does_not_block_a_start_with_a_worker() {
+    use crate::lifecycle::worker_handshake::RunnerMode;
+    use RecoverySlot::{
+        HookBarrierClassification, HookInboxDrain, MemoryDreamReconcile, MemoryProjectionRepair,
+        RecoveryReady,
+    };
+    const WORKER_ORDER: &[SlotSpec] = &[
+        native_slot(MemoryDreamReconcile, SlotOwner::R3),
+        native_slot(MemoryProjectionRepair, SlotOwner::Reserved("R2")),
+        native_slot(HookInboxDrain, SlotOwner::R3),
+        native_slot(HookBarrierClassification, SlotOwner::R3),
+        SlotSpec {
+            python_op: Some("recovery.restart_recovery_ready"),
+            ..native_slot(RecoveryReady, SlotOwner::R3)
+        },
+    ];
+    let db = database().await;
+    let mut process = Process::prepare_with_recovery(&db, WORKER_ORDER, |registry| {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        for slot in [HookInboxDrain, HookBarrierClassification] {
+            let probe = probe_registration("fixture-barrier", slot, &calls);
+            registry
+                .register(probe.family, probe.slot, probe.timing, probe.step)
+                .expect("register the hook step");
+        }
+    })
+    .await;
+    // Dropping the lifetime would publish the lease as lost.
+    let _lifetime = process.acquire(None).await;
+    process.rebind();
+    // This order runs with no periodic registry, which a Rust-mode readiness slot refuses.
+    process
+        .driver
+        .monitor_readiness
+        .set_runner_mode(RunnerMode::Python);
+    let original = dream_run_rows(&process).await;
+    publish_dream_config(&process, ConfigEpoch::unpublished()).await;
+
+    let round = process.driver.begin_round(&process.row);
+    process.driver.note_spawned();
+    let mut session = WorkerSession::new(round.n).expect("a nonzero fixture generation");
+    let ready = serde_json::json!({
+        "protocol_version": 1,
+        "generation": round.n,
+        "operation_id": format!("{}:1", round.n),
+        "result": true,
+    });
+    let mut channel = ScriptedChannel::replying([Ok(ready.to_string().into_bytes())]);
+    let order = process
+        .driver
+        .run_order(&mut channel, &mut session, round, 0, &process.row)
+        .await
+        .expect("the order runs to readiness");
+
+    assert_eq!(order.failed, [], "the failed Dream step must not block");
+    assert!(!recovery_pending(&process.row), "the start must be ready");
+    assert!(process.context.degraded().contains("memory"));
+    assert!(!process.claims_dreams(), "Dream admission must stay closed");
+    assert_eq!(dream_run_rows(&process).await, original);
+}
+
 #[tokio::test]
 async fn dream_reconcile_retries_after_config_is_published_on_the_same_lease() {
     use RecoverySlot::MemoryDreamReconcile;

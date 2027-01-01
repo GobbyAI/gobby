@@ -106,13 +106,6 @@ impl MachineEffects for InspectionEffects {
     ) -> BoxFut<'_, Result<RemoveOutcome, EffectFailure>> {
         Box::pin(async { Err(unexpected_effect()) })
     }
-    fn checkout_status(
-        &self,
-        _: Uuid,
-        _: CheckoutStatusRequest,
-    ) -> BoxFut<'_, Result<CheckoutStatus, EffectFailure>> {
-        Box::pin(async { Err(unexpected_effect()) })
-    }
     fn checkout_read(
         &self,
         _: Uuid,

@@ -5,7 +5,7 @@
 //! with "Internal server error", never with its message.
 
 use gobby_core::mcp::{ToolCaller, ToolContext};
-use gobby_core::route_family::BoxFut;
+use gobby_core::route_family::{BoxFut, boxed};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -95,7 +95,7 @@ pub(crate) async fn invoke(
     policy: MemoryWritePolicy,
     before_write: Option<&BeforeMemoryWrite<'_>>,
 ) -> Value {
-    let mut scope = match ToolScope::of_write(context) {
+    let mut scope = match ToolScope::of_with_run(context) {
         Ok(scope) => scope,
         Err(refusal) => return refusal,
     };
@@ -115,15 +115,17 @@ pub(crate) async fn invoke(
     }
     let result = match tool {
         WriteTool::Create => match name_write(before_write, None).await {
-            Ok(()) => create(store, &scope, arguments, policy).await,
+            Ok(()) => boxed(|| create(store, &scope, arguments, policy)).await,
             Err(failure) => Err(failure),
         },
-        WriteTool::Update => update(store, &scope, arguments, policy, before_write).await,
-        WriteTool::Delete => delete(store, &scope, arguments, policy, before_write).await,
-        WriteTool::Restore => restore(store, &scope, arguments, before_write).await,
-        WriteTool::Promote => promote(store, &scope, arguments, policy, before_write).await,
-        WriteTool::Demote => demote(store, &scope, arguments, policy, before_write).await,
-        WriteTool::Move => move_project(store, &scope, arguments, before_write).await,
+        WriteTool::Update => boxed(|| update(store, &scope, arguments, policy, before_write)).await,
+        WriteTool::Delete => boxed(|| delete(store, &scope, arguments, policy, before_write)).await,
+        WriteTool::Restore => boxed(|| restore(store, &scope, arguments, before_write)).await,
+        WriteTool::Promote => {
+            boxed(|| promote(store, &scope, arguments, policy, before_write)).await
+        }
+        WriteTool::Demote => boxed(|| demote(store, &scope, arguments, policy, before_write)).await,
+        WriteTool::Move => boxed(|| move_project(store, &scope, arguments, before_write)).await,
     };
     match result {
         Ok(body) => body,

@@ -17,10 +17,12 @@ use uuid::Uuid;
 
 use crate::periodic::natives::recover_closed_pipeline_children;
 
+use super::PipelineRuntime;
+
 pub(crate) const FAMILY: &str = "pipelines";
 
-pub(crate) fn cut_active(_context: &FamilyContext) -> bool {
-    false
+pub(crate) fn cut_active(context: &FamilyContext) -> bool {
+    context.extension::<PipelineRuntime>().is_some()
 }
 
 pub(super) fn register(

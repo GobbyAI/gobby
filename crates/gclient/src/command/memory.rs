@@ -7,11 +7,17 @@ use reqwest::Method;
 use serde::Deserialize;
 
 use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
+use super::operator_dispatch::OperatorContext;
 use super::option_suggestion::no_such_option;
 use super::CommandError;
 
+mod backup;
+mod dream;
 mod graph_counts;
+mod local_backup;
+mod maintenance;
 mod records;
+mod restore;
 
 const GROUP_USAGE: &str = "Usage: gobby memory [OPTIONS] COMMAND [ARGS]...";
 const STATS_USAGE: &str = "Usage: gobby memory stats [OPTIONS]";
@@ -58,6 +64,25 @@ const STATS_HELP: &str = concat!(
 );
 
 /// Run the dormant memory group. Arguments begin after the group name.
+pub(super) async fn run_operator(
+    arguments: &[String],
+    context: &OperatorContext,
+) -> OperatorOutput {
+    if let Some(arguments) = backup::arguments(arguments) {
+        return backup::run(arguments, context).await;
+    }
+    if let Some((_, rest)) = arguments
+        .split_first()
+        .filter(|(command, _)| command.as_str() == "restore")
+    {
+        return restore::run(rest, context).await;
+    }
+    match context.client() {
+        Ok(client) => run(arguments, &context.cwd, &client).await,
+        Err(error) => OperatorOutput::from_error(error),
+    }
+}
+
 pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
     execute(arguments, cwd, client)
         .await
@@ -90,7 +115,18 @@ async fn execute(
     }
 
     match args.next() {
+        Some("dream") => {
+            let tail = &arguments[arguments.len() - args.len()..];
+            Ok(dream::run(tail, client).await)
+        }
         Some("graph-counts") => graph_counts::run(args, cwd, client).await,
+        Some(
+            command @ ("clear-graph" | "invalidate" | "rebuild-graph" | "rebuild-crossrefs"
+            | "reconcile" | "reindex-embeddings"),
+        ) => {
+            let tail = &arguments[arguments.len() - args.len()..];
+            Ok(maintenance::run(command, tail, cwd, client).await)
+        }
         Some(command @ ("list" | "show")) => {
             let tail = &arguments[arguments.len() - args.len()..];
             Ok(records::run(command, tail, cwd, client).await)

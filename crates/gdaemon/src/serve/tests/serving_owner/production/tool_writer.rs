@@ -70,7 +70,7 @@ impl WriterFixture {
             active_values: Arc::new(values.as_object().unwrap().clone()),
         });
         let vectors = Arc::new(VectorFixture::new(
-            Scenario::DefaultProxy,
+            Scenario::Proxy,
             Arc::clone(&pool),
             publisher,
             rows.deleted_tool.to_string(),

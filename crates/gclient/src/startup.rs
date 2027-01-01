@@ -29,6 +29,8 @@ pub struct CliArgs {
     pub workspace: Option<String>,
     pub daemon_url: Option<String>,
     pub token_file: Option<PathBuf>,
+    /// The file that `gobby --config FILE` names, in place of the home's bootstrap file.
+    pub bootstrap_path: Option<PathBuf>,
     pub frame_delivery: FrameDelivery,
     pub no_mouse: bool,
     pub version: bool,
@@ -89,6 +91,8 @@ pub struct Ready {
     pub prefs: ClientPrefs,
     pub keymap: Keymap,
     pub gobby_home: PathBuf,
+    /// From [`CliArgs::bootstrap_path`]: direct terminal connections read their key there.
+    pub bootstrap_path: Option<PathBuf>,
     /// The workspace the window attaches to, from `--node`/`--workspace`.
     pub attach: AttachTarget,
 }
@@ -393,6 +397,7 @@ where
         workspace,
         daemon_url,
         token_file,
+        bootstrap_path: None,
         frame_delivery,
         no_mouse,
         version,
@@ -429,18 +434,20 @@ pub fn resolve_probe_env_at(
             })?,
             path.to_path_buf(),
         ),
-        None => (
-            gobby_core::local_token::read_api_key_for(default_gobby_home).map_err(|err| {
-                StartupError::TokenFile {
-                    path: default_gobby_home
-                        .join("bootstrap.yaml")
-                        .display()
-                        .to_string(),
-                    detail: err.to_string(),
-                }
-            })?,
-            default_gobby_home.join("bootstrap.yaml"),
-        ),
+        None => {
+            let path = args
+                .bootstrap_path
+                .clone()
+                .unwrap_or_else(|| gobby_core::bootstrap::bootstrap_path_in(default_gobby_home));
+            let token =
+                gobby_core::local_token::read_api_key_for_bootstrap(&path).map_err(|err| {
+                    StartupError::TokenFile {
+                        path: path.display().to_string(),
+                        detail: err.to_string(),
+                    }
+                })?;
+            (token, path)
+        }
     };
     let token = token.trim();
     if token.is_empty() {
@@ -456,14 +463,15 @@ pub fn resolve_probe_env_at(
 }
 
 fn resolve_probe_env(args: &CliArgs) -> Result<ProbeEnv, StartupError> {
-    let default_daemon_url = match &args.daemon_url {
-        Some(url) => url.clone(),
-        None => {
-            gobby_core::daemon_url::daemon_url().map_err(|err| StartupError::Configuration {
-                detail: err.to_string(),
-            })?
-        }
-    };
+    let default_daemon_url = match (&args.daemon_url, &args.bootstrap_path) {
+        (Some(url), _) => Ok(url.clone()),
+        (None, Some(path)) => gobby_core::daemon_url::daemon_url_for_bootstrap(path, true)
+            .map_err(|err| anyhow::anyhow!("{}: {err}", path.display())),
+        (None, None) => gobby_core::daemon_url::daemon_url(),
+    }
+    .map_err(|err| StartupError::Configuration {
+        detail: err.to_string(),
+    })?;
     let default_gobby_home = if args.token_file.is_some() {
         PathBuf::new()
     } else {
@@ -534,6 +542,7 @@ pub fn prepare_at(
         prefs,
         keymap,
         gobby_home: gobby_home.to_path_buf(),
+        bootstrap_path: args.bootstrap_path.clone(),
         launch_dir: current_dir.to_path_buf(),
         attach: AttachTarget::from_flags(args.node.as_deref(), args.workspace.as_deref()),
     })
@@ -678,12 +687,23 @@ fn arm_session<B: ModeBackend>(
 
 pub fn run() -> anyhow::Result<()> {
     let mut invocation = std::env::args_os();
+    let operator = invocation
+        .next()
+        .is_some_and(|program| crate::command::operator_dispatch::is_operator_program(&program));
+    // Without arguments both names open the workspace, and so does `gobby --config FILE`.
     if invocation
         .next()
-        .is_some_and(|program| crate::command::operator_dispatch::is_operator_program(&program))
-        || invocation.next().is_some_and(|verb| verb == "wakes")
+        .is_some_and(|word| operator || word == "wakes")
     {
         let arguments: Vec<String> = std::env::args().skip(1).collect();
+        if operator {
+            if let Some(path) = crate::command::operator_dispatch::workspace_bootstrap(&arguments) {
+                return open_workspace(CliArgs {
+                    bootstrap_path: Some(path),
+                    ..parse_args(["gobby"])?
+                });
+            }
+        }
         std::process::exit(crate::command::operator_dispatch::dispatch(&arguments));
     }
     if std::env::args()
@@ -704,6 +724,10 @@ pub fn run() -> anyhow::Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    open_workspace(args)
+}
+
+fn open_workspace(args: CliArgs) -> anyhow::Result<()> {
     if std::env::var_os("GOBBY_PANE_ID").is_some_and(|id| !id.is_empty()) {
         anyhow::bail!("gclient cannot run as a child of another gclient process");
     }

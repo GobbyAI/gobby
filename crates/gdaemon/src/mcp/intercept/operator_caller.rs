@@ -51,6 +51,7 @@ impl Call<'_> {
     pub(super) async fn operator_context(
         &self,
         wrapper: &Map<String, Value>,
+        external_project: Option<&str>,
     ) -> Option<Result<CallContext, String>> {
         let store = self.tools.sessions().operator_store()?;
         if !self.has_operator_admission() {
@@ -71,7 +72,10 @@ impl Call<'_> {
             return Some(Err("project_id must be a string".to_owned()));
         };
         let session = session.as_deref().filter(|value| !value.is_empty());
-        let project = project.as_deref().filter(|value| !value.is_empty());
+        let project = project
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .or(external_project.filter(|value| !value.is_empty()));
         let result = store
             .resolve_mcp_operator(self.parts, session, project)
             .await;

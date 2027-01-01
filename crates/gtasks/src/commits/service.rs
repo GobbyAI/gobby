@@ -12,10 +12,11 @@ use serde_json::Value;
 
 use super::authority::task_commit::{
     AuthorizedTaskCommit, CommitAction, TaskCommitRequest, UNLINK_SESSION, admit_link_commit,
-    admit_unlink_commit, authorize_task_commit, authorize_task_commit_as,
+    admit_unlink_commit, authorize_operator_auto, authorize_operator_commit, authorize_task_commit,
+    authorize_task_commit_as,
 };
 use super::authority::{
-    AuthorizedAutoLink, ClaimManager, SESSION_REQUIRED, auto_link_commit_available,
+    AuthorizedAutoLink, ClaimActor, ClaimManager, SESSION_REQUIRED, auto_link_commit_available,
     require_claim_authority,
 };
 use super::history::{link_by_history, same_commit, task_refs};
@@ -474,6 +475,57 @@ pub(super) async fn unlink_task_commit_with(
     unlink_authorized(pool, &task, machine, sha, request.reason, git).await
 }
 
+pub(crate) async fn operator_auto_link(
+    pool: &Pool,
+    project: &str,
+    machine: &str,
+    task: Option<&str>,
+    since: Option<&str>,
+    checkout: Option<&str>,
+) -> Result<AutoLinkResult, CommitError> {
+    let admitted = {
+        let client = pool.get().await.map_err(TransactionError::from)?;
+        authorize_operator_auto(&client, project, machine, task, checkout).await?
+    };
+    auto_link_authorized(pool, &admitted, since, &DaemonGit::new()).await
+}
+
+pub(crate) async fn operator_link(
+    pool: &Pool,
+    project: &str,
+    machine: &str,
+    reference: &str,
+    sha: &str,
+    checkout: Option<&str>,
+) -> Result<Value, CommitError> {
+    let task = operator_task(pool, project, machine, reference, checkout).await?;
+    link_authorized(pool, &task, machine, sha, false, &DaemonGit::new()).await
+}
+
+pub(crate) async fn operator_unlink(
+    pool: &Pool,
+    project: &str,
+    machine: &str,
+    reference: &str,
+    sha: &str,
+    reason: &str,
+    checkout: Option<&str>,
+) -> Result<Value, CommitError> {
+    let task = operator_task(pool, project, machine, reference, checkout).await?;
+    unlink_authorized(pool, &task, machine, sha, reason, &DaemonGit::new()).await
+}
+
+async fn operator_task(
+    pool: &Pool,
+    project: &str,
+    machine: &str,
+    reference: &str,
+    checkout: Option<&str>,
+) -> Result<AuthorizedTaskCommit, CommitError> {
+    let client = pool.get().await.map_err(TransactionError::from)?;
+    authorize_operator_commit(&client, project, machine, reference, checkout).await
+}
+
 /// Admit the call on a pooled connection, returned before storage takes its own.
 async fn authorize(
     pool: &Pool,
@@ -536,10 +588,11 @@ async fn unlink_authorized(
     reason: &str,
     git: &DaemonGit,
 ) -> Result<Value, CommitError> {
-    // Admission refuses a session-less unlink; the audit actor never defaults.
+    // Only the operator route admits an unlink without a session.
     let actor = task
         .session
         .as_deref()
+        .or_else(|| matches!(task.claim_actor, ClaimActor::Operator).then_some("operator"))
         .ok_or_else(|| CommitError::Refused {
             code: SESSION_REQUIRED,
             message: UNLINK_SESSION.into(),

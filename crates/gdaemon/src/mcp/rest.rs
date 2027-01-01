@@ -55,8 +55,10 @@ use super::surface::{Read, read_capped_to, resend};
 use crate::front_door::request_path::{self, DecodedPath};
 use crate::front_door::{FrontDoorState, proxy};
 
+pub(super) mod break_glass;
 mod call_payload;
 mod caller_context;
+mod inventory;
 use call_payload::{RestCall, read_call, truthy};
 pub use caller_context::ContextBarrier;
 use caller_context::{
@@ -74,6 +76,7 @@ pub const SCHEMA_PATH: &str = "/api/mcp/tools/schema";
 pub const SERVER_TOOLS_TEMPLATE: &str = "/api/mcp/{}/tools";
 /// `POST /api/mcp/{server_name}/tools/{tool_name}`.
 pub const PER_TOOL_TEMPLATE: &str = "/api/mcp/{}/tools/{}";
+const EXPOSED_PIPELINE_PARENT: &str = "/api/mcp/gobby-workflows/tools";
 
 /// The header a wrapper marks its calls with, carrying its protocol version.
 pub(super) const WRAPPER_HEADER: &str = "x-gobby-mcp-wrapper-protocol-version";
@@ -120,7 +123,7 @@ const fn row(method: Option<Method>, path: PathMatch, kind: Kind) -> RouteClaim 
     }
 }
 
-/// The five REST rows, each path's upgrade-only row first.
+/// The REST rows, each path's upgrade-only row first.
 pub static REST_CLAIMS: &[RouteClaim] = &[
     row(None, PathMatch::Exact(TOOLS_PATH), Kind::UpgradeOnly),
     row(Some(Method::GET), PathMatch::Exact(TOOLS_PATH), Kind::Any),
@@ -149,6 +152,34 @@ pub static REST_CLAIMS: &[RouteClaim] = &[
         Kind::Any,
     ),
 ];
+
+/// Identifies an exact mounted Native exposed name without decoding its slash
+/// into a route separator.
+pub(crate) fn native_escaped_pipeline_path(state: &FrontDoorState, uri: &axum::http::Uri) -> bool {
+    let Some((parent, tool)) = uri.path().rsplit_once('/') else {
+        return false;
+    };
+    let parent = request_path::DecodedPath::decode(parent);
+    if !parent.round_trips() || parent.as_str() != EXPOSED_PIPELINE_PARENT {
+        return false;
+    }
+    let tool = request_path::DecodedPath::decode(tool);
+    if !tool.only_escaped_slash() || !tool.as_str().starts_with("pipeline:") {
+        return false;
+    }
+    let Some(runtime) = state.context.extension::<NativeRuntime>() else {
+        return false;
+    };
+    let Some(ready) = Ready::of(&runtime) else {
+        return false;
+    };
+    let table = ready.tools.table();
+    table.backend("gobby-workflows", tool.as_str()) == Backend::Native
+}
+
+pub(crate) fn escaped_pipeline_not_found() -> Response<Body> {
+    rest_shapes::answer(StatusCode::NOT_FOUND, &json!({"detail": "Not Found"}))
+}
 
 /// Whether a request that is not an upgrade is one a REST row claims.
 pub(super) fn claims(request: &Request<Body>) -> bool {
@@ -207,6 +238,13 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
             .into_response();
     }
     let runtime = state.context.extension::<NativeRuntime>();
+    if let Some(backend) = state
+        .context
+        .extension::<super::external::ExternalBackend>()
+        && (request.method() == Method::GET || request_path::of(&request) == SCHEMA_PATH)
+    {
+        return inventory::serve(state, runtime.as_deref(), &backend, request).await;
+    }
     let Some(ready) = runtime.as_deref().and_then(Ready::of) else {
         return proxy::forward(state, request).await;
     };
@@ -487,8 +525,13 @@ async fn call(
     path: &str,
     start: tokio::time::Instant,
 ) -> Outcome {
+    let break_glass = break_glass::owns_call(ready, parts);
+    if break_glass && let Some(response) = caller_context::break_glass_wrapper_refusal(parts) {
+        rest_shapes::count(&state.context, Counter::Total);
+        return Outcome::Answer(response);
+    }
     let (Some(body), Ok(wrapper)) = (object(bytes), wrapper_version(parts)) else {
-        return Outcome::Relay;
+        return break_glass::unreadable(state, break_glass);
     };
     let Admission::Admitted(caller) = admission::of(parts) else {
         return Outcome::Relay;
@@ -526,9 +569,9 @@ async fn call(
         }
     };
     let Some(rest) = read else {
-        return Outcome::Relay;
+        return break_glass::unreadable(state, break_glass);
     };
-    if rest.native_only && !rest.native_wrapper_candidate(ready.tools) {
+    if rest.native_only && !break_glass && !rest.native_wrapper_candidate(ready.tools) {
         return Outcome::Relay;
     }
     if wrapper.is_some()
@@ -547,9 +590,10 @@ async fn call(
     let scope = Scope::of(parts.extensions.get::<Admission>());
     let call_id = parts.headers.get(CALL_ID_HEADER).map(HeaderValue::to_str);
     let Ok(call_id) = call_id.transpose() else {
-        if EffectAuthority::from_verified(parts, ready.pool)
-            .await
-            .is_err()
+        if !break_glass
+            && EffectAuthority::from_verified(parts, ready.pool)
+                .await
+                .is_err()
         {
             return Outcome::Relay;
         }
@@ -632,6 +676,9 @@ async fn dispatch_call(
     ready: &Ready<'_>,
     request: CallRequest<'_>,
 ) -> Outcome {
+    if break_glass::owns_call(ready, request.parts) {
+        return break_glass::dispatch(state, ready, request).await;
+    }
     let CallRequest {
         mut rest,
         parts,
@@ -675,13 +722,12 @@ async fn dispatch_call(
     if tombstoned(ready.cancel, scope, call_id) {
         return cancelled(&rest.server, &rest.tool);
     }
-    // A Native registry server is the gateway's own, which Python's checks never cover. For
-    // any other, the call route asks even for an unmarked Proxy call, for Python's server
-    // checks alone (staging); the name they resolve, maybe a Native entry, is classified anew.
+    // A known internal server needs no external resolution check. For any other Proxy target,
+    // the staged call route asks Python to resolve the server even without wrapper preflight.
     let checked = !rest.native_only
         && !external
         && !per_tool
-        && ready.tools.registry().tools(&rest.server).next().is_none();
+        && !ready.tools.is_internal_server(&rest.server);
     let native_context = native || external || can_resolve_id;
     let contextual = native_context || backend != Backend::Proxy || pass_runs;
     let operator_store = native_context
@@ -751,13 +797,7 @@ async fn dispatch_call(
         let project = request_project
             .as_deref()
             .or_else(|| reply.as_ref().and_then(|reply| reply.project_id.as_deref()));
-        let named_internal = !rest.caller_server.is_empty()
-            && ready
-                .tools
-                .registry()
-                .tools(&rest.caller_server)
-                .next()
-                .is_some();
+        let named_internal = ready.tools.is_internal_server(&rest.caller_server);
         match rest.resolve_id(ready.pool, project).await {
             Ok(false) if !named_internal => {
                 return Outcome::Answer(rest_shapes::unknown_server_reply(
@@ -799,6 +839,9 @@ async fn dispatch_call(
         // The worker still runs policy for an unbound call. The native gateway policy
         // requires a session, while unmarked direct REST can dispatch without that pass.
         if pass_runs && reply.session_id.is_none() && (external || backend != Backend::Proxy) {
+            if external {
+                return Outcome::Answer(super::surface::session_required(&parts.headers));
+            }
             return Outcome::Relay;
         }
         let context = CallContext::new(
@@ -934,9 +977,8 @@ async fn schema(
     Outcome::Answer(rest_shapes::ok(&rest_shapes::described(registered, server)))
 }
 
-/// The call entry's upstream leg on REST, which sends nothing: a REST call that is not
-/// Native goes through the Proxy backend.
-struct NoUpstream;
+/// The call entry's inert upstream for native REST and WebSocket dispatch.
+pub(crate) struct NoUpstream;
 
 impl Upstream for NoUpstream {
     fn send<'a>(

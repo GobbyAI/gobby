@@ -9,14 +9,21 @@ use std::{
     time::Duration,
 };
 
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
 use gobby_core::{
+    admission::{Admission, Caller},
     family::{ConfigEpoch, Extensions},
     mcp::{ToolCaller, ToolContext},
+    postgres_pool::{Pool, PoolSettings},
     route_family::RouteFamily,
 };
-use gobby_memory::{BackupFixtureError, MemoryFamily};
+use gobby_memory::{BackupFixtureError, MemoryFamily, backup_to_path};
 use gobby_test_support::database::{RunDatabase, new_run_suffix};
 use serde_json::{Value, json};
+use tower::ServiceExt;
 
 use super::{MEMORY, PROJECT, context, context_at_home, database, execute, get, pool};
 
@@ -231,7 +238,7 @@ async fn projectless_operators_restore_configured_records_without_borrowing_a_pr
 }
 
 /// Neither tool runs for `caller`: the configured file and the stored memories stay as they are.
-async fn assert_configured_backup_refused(caller: ToolContext) {
+async fn check_configured_backup_refusal(caller: ToolContext) -> axum::http::StatusCode {
     let db = database(true).await;
     let home = BackupFile::new();
     let path = home.0.join("operator-memories.jsonl");
@@ -248,13 +255,13 @@ async fn assert_configured_backup_refused(caller: ToolContext) {
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), contents);
     let (status, _) = get(&family, &format!("/api/memories/{id}")).await;
-    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    status
 }
 
 #[tokio::test]
 async fn a_projectless_bound_caller_cannot_use_the_configured_backup_manager() {
     let session = uuid::Uuid::new_v4().to_string();
-    assert_configured_backup_refused(ToolContext {
+    let status = check_configured_backup_refusal(ToolContext {
         session_id: Some(session.clone()),
         caller: Some(ToolCaller::Session {
             session_id: session,
@@ -264,15 +271,17 @@ async fn a_projectless_bound_caller_cannot_use_the_configured_backup_manager() {
         ..ToolContext::default()
     })
     .await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn an_operator_with_an_invalid_project_does_not_get_all_projects() {
-    assert_configured_backup_refused(ToolContext {
+    let status = check_configured_backup_refusal(ToolContext {
         project_id: Some("not-a-project-id".to_owned()),
         ..backup_tool_caller()
     })
     .await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
 }
 
 async fn check_served_backup_config(epoch: ConfigEpoch, usable: bool) -> [Value; 2] {
@@ -664,6 +673,48 @@ async fn empty_export_keeps_existing_backup() {
     assert_eq!(fs::read(&path).unwrap(), b"previous snapshot\n");
 }
 
+#[tokio::test]
+async fn offline_backup_round_trips_and_refuses_a_foreign_destination()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = database(true).await;
+    let source_pool = pool(source.url());
+    let project = PROJECT.parse()?;
+    let output = BackupFile::new();
+    let path = output.path();
+    let foreign = format!("{}\n", json!({"project_id": OTHER_BACKUP_PROJECT}));
+    fs::write(&path, &foreign)?;
+
+    let refusal = backup_to_path(&source_pool, &path, Some(project))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        format!(
+            "memory backup file {} may hold another project's memories",
+            path.display()
+        )
+    );
+    assert_eq!(fs::read_to_string(&path)?, foreign);
+    fs::remove_file(&path)?;
+
+    assert_eq!(backup_to_path(&source_pool, &path, Some(project)).await?, 1);
+    let encoded = fs::read_to_string(&path)?;
+    let record: Value = serde_json::from_str(&encoded)?;
+    assert_eq!(record["id"], MEMORY);
+    assert_eq!(record["project_id"], PROJECT);
+    assert!(encoded.ends_with('\n'));
+
+    let destination = database(false).await;
+    seed_project(&destination).await;
+    let destination_family = family(&destination).await;
+    assert_eq!(destination_family.restore_file_fixture(&path).await, Ok(1));
+    let (status, restored) = get(&destination_family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(restored["content"], record["content"]);
+    assert_eq!(restored["project_id"], record["project_id"]);
+    Ok(())
+}
+
 async fn assert_trusted_target_round_trip(path: &Path, project: Option<&str>) {
     let source = database(true).await;
     let source_family = family(&source).await;
@@ -945,6 +996,46 @@ async fn restore_rejects_malformed_or_missing_owner_without_writes() {
 }
 
 #[tokio::test]
+async fn restore_refuses_an_unarmed_pool_without_writing() {
+    let db = database(false).await;
+    seed_project(&db).await;
+    let unarmed = Arc::new(
+        Pool::build(
+            db.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-memory-unarmed-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("build unarmed fixture pool"),
+    );
+    let restorer = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&restorer, &context(unarmed))
+        .await
+        .expect("start restore fixture");
+    let observer = family(&db).await;
+    let route = format!("/api/memories/{MEMORY}");
+    assert_eq!(
+        get(&observer, &route).await.0,
+        axum::http::StatusCode::NOT_FOUND
+    );
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let row = incoming(MEMORY, "Must not be restored without a fence");
+    fs::write(&path, format!("{row}\n")).expect("write the restore fixture");
+
+    assert_eq!(
+        restorer.restore_file_fixture(&path).await,
+        Err(BackupFixtureError::Failed)
+    );
+    assert_eq!(
+        get(&observer, &route).await.0,
+        axum::http::StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn restore_rejects_non_exporter_timestamp_forms_atomically() {
     let db = database(false).await;
     seed_project(&db).await;
@@ -1073,8 +1164,40 @@ async fn restore_leap_second_uses_native_timestamp_normalization() {
     assert_eq!(restored["created_at"], "2017-01-01T00:00:00+00:00");
 }
 
+pub(super) async fn upload_restore(family: &MemoryFamily, body: String) -> Value {
+    let family: &dyn RouteFamily<()> = family;
+    let response = family
+        .router()
+        .oneshot(
+            Request::post("/api/memories/backup/restore")
+                .extension(Admission::Admitted(Caller::BreakGlass))
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, usize::MAX).await.unwrap();
+    assert_eq!(
+        parts.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).unwrap()
+}
+
 #[tokio::test]
 async fn restore_reconciles_only_committed_winning_outcomes() {
+    restore_winning_outcomes(false).await;
+}
+
+#[tokio::test]
+async fn restore_upload_reconciles_only_committed_winning_outcomes() {
+    restore_winning_outcomes(true).await;
+}
+
+async fn restore_winning_outcomes(upload: bool) {
     const REACTIVATED: &str = "00000000-0000-4000-8000-000000000013";
     const CREATED: &str = "00000000-0000-4000-8000-000000000014";
     const KEPT: &str = "00000000-0000-4000-8000-000000000015";
@@ -1092,23 +1215,28 @@ async fn restore_reconciles_only_committed_winning_outcomes() {
     )
     .await;
     let (context, _transport) = super::writes::vector_projection_context(&db).await;
-    let family = MemoryFamily::record_fixture();
+    let family = if upload {
+        MemoryFamily::serve_records(true)
+    } else {
+        MemoryFamily::record_fixture()
+    };
     RouteFamily::<()>::start(&family, &context).await.unwrap();
-    let backup = BackupFile::new();
-    let path = backup.path();
     let mut kept = incoming(KEPT, "Stale backup content");
     kept["updated_at"] = json!("2000-01-01T00:00:00Z");
-    fs::write(
-        &path,
-        format!(
-            "{}\n{}\n{}\n{kept}\n",
-            incoming(MEMORY, "Winning update"),
-            incoming(REACTIVATED, "Winning reactivation"),
-            incoming(CREATED, "Winning creation"),
-        ),
-    )
-    .unwrap();
-    assert_eq!(family.restore_file_fixture(&path).await, Ok(3));
+    let rows = format!(
+        "{}\n{}\n{}\n{kept}\n",
+        incoming(MEMORY, "Winning update"),
+        incoming(REACTIVATED, "Winning reactivation"),
+        incoming(CREATED, "Winning creation"),
+    );
+    if upload {
+        assert_eq!(upload_restore(&family, rows).await["restored"], 3);
+    } else {
+        let backup = BackupFile::new();
+        let path = backup.path();
+        fs::write(&path, rows).unwrap();
+        assert_eq!(family.restore_file_fixture(&path).await, Ok(3));
+    }
     for (id, content) in [
         (MEMORY, "Winning update"),
         (REACTIVATED, "Winning reactivation"),

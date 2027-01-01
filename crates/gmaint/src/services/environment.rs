@@ -117,9 +117,8 @@ pub(super) struct Bootstrap {
 }
 
 impl Bootstrap {
-    pub(super) fn read(home: &Path) -> Result<Self, String> {
-        let path = home.join("bootstrap.yaml");
-        let metadata = match fs::metadata(&path) {
+    pub(super) fn read(path: &Path) -> Result<Self, String> {
+        let metadata = match fs::metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self {
@@ -132,7 +131,7 @@ impl Bootstrap {
             Err(error) => return Err(format!("cannot stat bootstrap.yaml: {error}")),
         };
         require_private(&metadata)?;
-        let text = fs::read_to_string(&path)
+        let text = fs::read_to_string(path)
             .map_err(|error| format!("cannot read bootstrap.yaml: {error}"))?;
         Self::parse(&text)
     }
@@ -240,12 +239,21 @@ pub async fn resolve(
         if password.is_empty() {
             return Err(format!("FalkorDB SecretStore entry '{name}' is empty"));
         }
-        runtime.hide(&password);
-        runtime.set("GOBBY_FALKORDB_HOST", host)?;
-        runtime.set("GOBBY_FALKORDB_PASSWORD", password)?;
-        runtime.set("GOBBY_FALKORDB_PORT", port.to_string())?;
+        set_falkor(&mut runtime, host, port, &password)?;
     }
     Ok(runtime)
+}
+
+pub(super) fn set_falkor(
+    runtime: &mut ComposeRuntime,
+    host: &str,
+    port: u16,
+    password: &str,
+) -> Result<(), String> {
+    runtime.hide(password);
+    runtime.set("GOBBY_FALKORDB_HOST", host)?;
+    runtime.set("GOBBY_FALKORDB_PASSWORD", password)?;
+    runtime.set("GOBBY_FALKORDB_PORT", port.to_string())
 }
 
 pub(super) fn resolve_qdrant_install(
@@ -271,9 +279,9 @@ fn set_qdrant_ports(runtime: &mut ComposeRuntime, http: u16) -> Result<(), Strin
 /// The variables that every compose run needs, without the hub: compose fills in the whole file
 /// whatever the profiles are.
 pub fn resolve_postgres(home: &Path, assets: &Path) -> Result<ComposeRuntime, String> {
-    let path = home.join("bootstrap.yaml");
+    let path = gobby_core::bootstrap::runtime_bootstrap_path(home);
     let bootstrap =
-        Bootstrap::read(home).map_err(|error| format!("Invalid {}: {error}", path.display()))?;
+        Bootstrap::read(&path).map_err(|error| format!("Invalid {}: {error}", path.display()))?;
     postgres_runtime(&bootstrap, &path, assets)
 }
 

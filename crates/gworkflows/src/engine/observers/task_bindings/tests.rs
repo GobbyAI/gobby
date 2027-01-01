@@ -26,6 +26,144 @@ fn state(value: Value) -> Map<String, Value> {
     value.as_object().expect("session variable object").clone()
 }
 
+/// The map that a binding or turn refers to.
+fn shared_map<'a>(variables: &'a Map<String, Value>, holder: &Value) -> &'a Value {
+    let key = holder["checkout_tasks"].as_str().expect("a reference");
+    &variables["task_tool_checkout_maps"][key]
+}
+
+/// A turn's calls repeat the same registered checkouts, so equal maps are stored once (#27758).
+#[test]
+fn equal_checkout_maps_are_stored_once_and_leave_with_their_last_binding() {
+    let call = |id: &str| {
+        hook(
+            HookEventType::BeforeTool,
+            json!({"tool_name": "Bash", "verification_execution_id": id}),
+        )
+    };
+    let facts = |roots: Value| CheckoutFacts {
+        roots: state(roots),
+        selected_lineage: BTreeSet::new(),
+    };
+    let first = facts(json!({"/owned": "owned", "/outside": null}));
+    let reordered = facts(json!({"/outside": null, "/owned": "owned"}));
+    let grown = facts(json!({"/owned": "owned", "/outside": null, "/new": null}));
+    let mut variables = state(json!({"claimed_tasks": {"owned": {}}}));
+    for (id, facts) in [
+        ("one", &first),
+        ("two", &reordered),
+        ("background", &grown),
+        ("bare", &CheckoutFacts::default()),
+    ] {
+        start_in(&mut variables, &call(id), facts);
+    }
+    let turn = hook(HookEventType::BeforeAgent, json!({"turn_id": "turn-1"}));
+    assert!(begin_turn_in(&mut variables, &turn, &first));
+
+    let maps = |variables: &Map<String, Value>| {
+        variables["task_tool_checkout_maps"]
+            .as_object()
+            .expect("shared maps")
+            .len()
+    };
+    let bindings = &variables[BINDINGS];
+    assert_eq!(maps(&variables), 2);
+    for holder in [
+        &bindings["codex:one"],
+        &bindings["codex:two"],
+        &variables[TURN],
+    ] {
+        assert_eq!(
+            shared_map(&variables, holder),
+            &json!({"/owned": "owned", "/outside": null})
+        );
+    }
+    assert_eq!(
+        shared_map(&variables, &bindings["codex:background"]),
+        &json!({"/owned": "owned", "/outside": null, "/new": null})
+    );
+    assert_eq!(bindings["codex:bare"]["checkout_tasks"], json!({}));
+
+    // A prompt keeps the turn marker, a turn's end drops it, and a session's end drops all.
+    variables[BINDINGS]["codex:background"]["background"] = json!(true);
+    for (boundary, kept) in [
+        (Boundary::Prompt, 2),
+        (Boundary::TurnEnd, 1),
+        (Boundary::SessionEnd, 0),
+    ] {
+        assert!(matches!(
+            clear_pending(&mut variables, Uuid::nil(), boundary),
+            Ok(true)
+        ));
+        assert_eq!(maps(&variables), kept, "{boundary:?}");
+        if kept > 0 {
+            shared_map(&variables, &variables[BINDINGS]["codex:background"])
+                .as_object()
+                .expect("the background call keeps its map");
+        }
+    }
+}
+
+/// A running background call keeps the map that it shares with the ended turn (#27758).
+#[test]
+fn a_map_shared_with_the_turn_stays_while_a_background_call_refers_to_it() {
+    let facts = CheckoutFacts {
+        roots: state(json!({"/owned": "owned"})),
+        selected_lineage: BTreeSet::new(),
+    };
+    let mut variables = state(json!({"claimed_tasks": {"owned": {}}}));
+    let turn = hook(HookEventType::BeforeAgent, json!({"turn_id": "turn-1"}));
+    assert!(begin_turn_in(&mut variables, &turn, &facts));
+    let call = hook(
+        HookEventType::BeforeTool,
+        json!({"tool_name": "Bash", "verification_execution_id": "background"}),
+    );
+    start_in(&mut variables, &call, &facts);
+    variables[BINDINGS]["codex:background"]["background"] = json!(true);
+    assert_eq!(
+        variables[BINDINGS]["codex:background"]["checkout_tasks"],
+        variables[TURN]["checkout_tasks"]
+    );
+
+    assert!(matches!(
+        clear_pending(&mut variables, Uuid::nil(), Boundary::TurnEnd),
+        Ok(true)
+    ));
+    assert!(!variables.contains_key(TURN));
+    assert_eq!(
+        shared_map(&variables, &variables[BINDINGS]["codex:background"]),
+        &json!({"/owned": "owned"})
+    );
+    assert!(matches!(
+        clear_pending(&mut variables, Uuid::nil(), Boundary::SessionEnd),
+        Ok(true)
+    ));
+    assert_eq!(variables["task_tool_checkout_maps"], json!({}));
+}
+
+/// Python reads the same fixture in test_checkout_edit_attribution.py (#27758).
+#[test]
+fn a_started_call_stores_the_shared_map_that_python_reads() {
+    let stored: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/shared_checkout_maps.json"
+    ))
+    .expect("the stored state");
+    let mut variables = state(json!({
+        "claimed_tasks": stored["claimed_tasks"],
+        "task_selection_history": stored["task_selection_history"]
+    }));
+    let call = hook(
+        HookEventType::BeforeTool,
+        json!({"tool_name": "Bash", "verification_execution_id": "call"}),
+    );
+    let facts = CheckoutFacts {
+        roots: state(json!({"/unowned": null, "/owned": "owned"})),
+        selected_lineage: BTreeSet::new(),
+    };
+    start_in(&mut variables, &call, &facts);
+    assert_eq!(Value::Object(variables), stored);
+}
+
 /// The queued hook of a completed call still has to credit its files or say that it cannot (#27453).
 /// Without a hook the entry ends at the first boundary after its time, and always with its session.
 /// A call that ends in both maps is one line.
@@ -115,9 +253,13 @@ fn task_binding_start_freezes_selection_checkouts_and_outer_call_id() {
         &json!({
             "started_at": 0.0, "task_id": "leaf", "tool_name": "Bash", "pending": true,
             "fences_switch": true,
-            "checkout_tasks": {"/parent": "leaf", "/owned": "owned", "/outside": null, "/unowned": null},
+            "checkout_tasks": call["checkout_tasks"],
             "native_outer_call_id": "outer"
         })
+    );
+    assert_eq!(
+        shared_map(&variables, call),
+        &json!({"/parent": "leaf", "/owned": "owned", "/outside": null, "/unowned": null})
     );
     assert_eq!(
         start_in(&mut variables, &before, &checkouts),
@@ -378,8 +520,12 @@ fn task_turn_begin_records_a_codex_turn_with_its_selection_and_checkouts() {
         variables[TURN],
         json!({
             "turn_id": "turn-1", "started_at": 1.5, "selection_count": 2,
-            "checkout_tasks": {"/parent": "leaf", "/owned": "owned", "/outside": null}
+            "checkout_tasks": variables[TURN]["checkout_tasks"]
         })
+    );
+    assert_eq!(
+        shared_map(&variables, &variables[TURN]),
+        &json!({"/parent": "leaf", "/owned": "owned", "/outside": null})
     );
     assert_eq!(variables["unrelated"], true);
 }
@@ -398,8 +544,12 @@ fn task_turn_begin_counts_selections_without_a_current_one() {
         variables[TURN],
         json!({
             "turn_id": "turn-2", "started_at": 0.0, "selection_count": 0,
-            "checkout_tasks": {"/owned": "owned", "/outside": null}
+            "checkout_tasks": variables[TURN]["checkout_tasks"]
         })
+    );
+    assert_eq!(
+        shared_map(&variables, &variables[TURN]),
+        &json!({"/owned": "owned", "/outside": null})
     );
 }
 

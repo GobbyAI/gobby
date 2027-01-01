@@ -33,6 +33,7 @@ pub struct CallContext {
     /// The call's authority, created from the verified credential; `None` when the
     /// request yielded none.
     pub effect_authority: Option<EffectAuthority>,
+    pub(super) worker_fence: Option<gobby_terminals::write_api::Fence>,
     /// The credential and selected session resolved on the native MCP transport.
     pub(crate) operator_after: Option<OperatorAfterCaller>,
     /// Whether the call is the CLI's own internal call, which the policy pass is told.
@@ -101,6 +102,7 @@ impl CallContext {
             session_id: session_id.into(),
             project_id,
             effect_authority: None,
+            worker_fence: None,
             operator_after: None,
             cli_internal: false,
             policy_not_after: OnceLock::new(),

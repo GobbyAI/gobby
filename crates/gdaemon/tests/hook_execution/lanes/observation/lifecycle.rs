@@ -7,7 +7,6 @@
 //! door where the row is about the pass's own answer. Acknowledgement rows seed the hub's
 //! `session_variables` and `inter_session_messages` rows and read them back.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -90,7 +89,7 @@ struct Executions {
     seen: Mutex<Vec<Admitted>>,
     answer: Answer,
     hold: Option<Duration>,
-    marker: Arc<AtomicBool>,
+    marker: Arc<tokio::sync::Notify>,
 }
 
 impl Executions {
@@ -99,7 +98,7 @@ impl Executions {
             seen: Mutex::new(Vec::new()),
             answer,
             hold: None,
-            marker: Arc::new(AtomicBool::new(false)),
+            marker: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -108,7 +107,7 @@ impl Executions {
             seen: Mutex::new(Vec::new()),
             answer: empty,
             hold: Some(hold),
-            marker: Arc::new(AtomicBool::new(false)),
+            marker: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -140,7 +139,7 @@ impl AdapterExecution for Executions {
         Box::pin(async move {
             if let Some(hold) = hold {
                 tokio::time::sleep(hold).await;
-                marker.store(true, Ordering::SeqCst);
+                marker.notify_one();
             }
             answer()
         })
@@ -429,11 +428,9 @@ fn a_door_handlers_staged_effects_win_over_the_rule_pass() -> Result<()> {
     Ok(())
 }
 
-/// A4b: an event web chat does not own for the provider dispatches nothing and answers no
-/// decision (LifecycleEvent::is_owned_by_web_chat; AGY's own hook ingress owns them). Cases:
-/// AGY SessionStart and AGY BeforeTool.
+/// Native AGY chat passes each lifecycle request through the rule door once.
 #[test]
-fn a_non_owned_event_dispatches_nothing() -> Result<()> {
+fn agy_web_chat_dispatches_lifecycle_policy() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let session = chat_session("agy")?;
     for event in [LifecycleEvent::SessionStart, LifecycleEvent::BeforeTool] {
@@ -445,7 +442,7 @@ fn a_non_owned_event_dispatches_nothing() -> Result<()> {
             tool_data(),
             soon(),
         )?;
-        assert!(executions.seen().is_empty(), "{event:?} dispatches nothing");
+        assert_eq!(executions.seen().len(), 1, "{event:?} dispatches once");
         assert_eq!(pass.decision, LifecycleDecision::NoDecision, "{event:?}");
         assert!(pass.prompt_delivery.is_none(), "{event:?}");
     }
@@ -518,8 +515,14 @@ fn before_tool_whose_deadline_expires_in_flight_is_blocked_and_the_pass_stops() 
         started + Duration::from_millis(150),
     ));
     let answered = started.elapsed();
-    // Outlive the pass's own wait, so a pass still running would have set the marker.
-    runtime.block_on(async { tokio::time::sleep(hold + Duration::from_millis(300)).await });
+    // A pass that survived the deadline would signal this marker.
+    let marker = runtime.block_on(async {
+        tokio::time::timeout(
+            hold + Duration::from_millis(300),
+            executions.marker.notified(),
+        )
+        .await
+    });
 
     assert_eq!(executions.seen().len(), 1, "the pass started in time");
     assert!(
@@ -532,7 +535,7 @@ fn before_tool_whose_deadline_expires_in_flight_is_blocked_and_the_pass_stops() 
         "answered at the deadline, not after the pass: {answered:?}"
     );
     assert!(
-        !executions.marker.load(Ordering::SeqCst),
+        marker.is_err(),
         "the cancelled pass scheduled nothing after the deadline"
     );
     Ok(())
@@ -1412,15 +1415,17 @@ fn an_acknowledgement_whose_caller_times_out_mid_commit_settles_once() -> Result
     assert!(delivery.pending().is_some(), "the delivery stays owed");
     hold.rollback()?;
 
-    let completed = (0..100).any(|_| {
-        std::thread::sleep(Duration::from_millis(100));
-        variables(&hub, SESSION)
-            .ok()
-            .and_then(|stored| stored.get("synthetic_flag").cloned())
-            == Some(json!("own"))
-    });
-    assert!(
-        completed,
+    // Join the row-lock queue behind the acknowledgement transaction.
+    let mut settled = holder.transaction()?;
+    settled.batch_execute("SET LOCAL lock_timeout = '10s'")?;
+    settled.execute(
+        "SELECT 1 FROM session_variables WHERE session_id = $1::text::uuid FOR UPDATE",
+        &[&SESSION],
+    )?;
+    settled.rollback()?;
+    assert_eq!(
+        variables(&hub, SESSION)?.get("synthetic_flag"),
+        Some(&json!("own")),
         "the commit the caller stopped waiting for completes"
     );
     reset_settlement(&hub)?;

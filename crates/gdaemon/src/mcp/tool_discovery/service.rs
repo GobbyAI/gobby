@@ -19,7 +19,12 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::Operation;
-use crate::mcp::{registry, registry_hook::NativeToolsSlot};
+use crate::mcp::{
+    external::{WorkerInventorySnapshot, WorkerInventoryUnavailable},
+    intercept::NativeTools,
+    registry,
+    registry_hook::NativeToolsSlot,
+};
 use crate::serve::{SearchState, ToolEmbeddingFill};
 
 mod models;
@@ -30,6 +35,10 @@ const COLLECTION: &str = "tool_embeddings";
 const QDRANT_URL: &str = "databases.qdrant.url";
 const QDRANT_KEY: &str = "databases.qdrant.api_key";
 const VECTOR_TIMEOUT: Duration = Duration::from_secs(5);
+const INVENTORY_UNAVAILABLE: &str = "Worker tool inventory is unavailable. Please retry.";
+
+#[cfg(all(test, unix))]
+mod inventory_tests;
 
 pub(super) async fn read_for_caller(
     context: &FamilyContext,
@@ -88,6 +97,23 @@ async fn project_from_cwd(cwd: Option<&str>) -> Option<Uuid> {
 }
 
 async fn read(
+    context: &FamilyContext,
+    project: Uuid,
+    operation: Operation,
+    query: &str,
+    body: &Value,
+) -> Value {
+    let Ok((_, inventory)) = catalog_snapshot(context) else {
+        return failure(operation, query, INVENTORY_UNAVAILABLE);
+    };
+    let response = search_or_recommend(context, project, operation, query, body).await;
+    if inventory.check_current().is_err() {
+        return failure(operation, query, INVENTORY_UNAVAILABLE);
+    }
+    response
+}
+
+async fn search_or_recommend(
     context: &FamilyContext,
     project: Uuid,
     operation: Operation,
@@ -161,6 +187,9 @@ pub(super) async fn fallback(
     description: Option<&str>,
     deadline: Instant,
 ) -> Value {
+    let Ok((_, inventory)) = catalog_snapshot(context) else {
+        return Value::Array(Vec::new());
+    };
     let mut query = format!("Tool similar to: {tool}");
     if let Some(description) = description.filter(|text| !text.is_empty()) {
         query.push_str("\nDescription: ");
@@ -185,6 +214,9 @@ pub(super) async fn fallback(
     .take(3)
     .collect::<Vec<_>>();
     let rates = success_rates(context, project, &rows).await;
+    if inventory.check_current().is_err() {
+        return Value::Array(Vec::new());
+    }
     let mut scores: Vec<_> = rows
         .into_iter()
         .map(|item| {
@@ -297,10 +329,24 @@ async fn qdrant_config(context: &FamilyContext, epoch: &ConfigEpoch) -> Option<Q
     })
 }
 
+fn catalog_snapshot(
+    context: &FamilyContext,
+) -> Result<(Option<Arc<NativeTools>>, WorkerInventorySnapshot), WorkerInventoryUnavailable> {
+    let tools = context
+        .extension::<NativeToolsSlot>()
+        .and_then(|slot| slot.get());
+    let inventory = match &tools {
+        Some(tools) => tools.worker_inventory_snapshot()?,
+        None => WorkerInventorySnapshot::default(),
+    };
+    Ok((tools, inventory))
+}
+
 async fn visible_servers(
     context: &FamilyContext,
     project: Uuid,
 ) -> Option<BTreeMap<String, String>> {
+    let (tools, inventory) = catalog_snapshot(context).ok()?;
     let pool = context.serve_pool()?;
     let mut visible: BTreeMap<String, String> = registry::list_runtime(&pool, project, false)
         .await
@@ -308,14 +354,24 @@ async fn visible_servers(
         .into_iter()
         .map(|server| (server.id.to_string(), server.name))
         .collect();
-    if let Some(tools) = context
-        .extension::<NativeToolsSlot>()
-        .and_then(|slot| slot.get())
-    {
-        for (server, _) in tools.registry().servers() {
+    if let Some(tools) = tools {
+        let internal: std::collections::BTreeSet<&str> = tools
+            .registry()
+            .servers()
+            .map(|(name, _)| name)
+            .chain(
+                inventory
+                    .inventory()
+                    .into_iter()
+                    .flat_map(|inventory| inventory.keys().map(String::as_str)),
+            )
+            .collect();
+        visible.retain(|_, name| !internal.contains(name.as_str()));
+        for server in internal {
             visible.insert(server.to_owned(), server.to_owned());
         }
     }
+    inventory.check_current().ok()?;
     Some(visible)
 }
 

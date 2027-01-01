@@ -112,7 +112,7 @@ impl Workspace<LiveDaemon> {
                     .begin_attaching(request_id.clone(), Transport::Direct, snapshot.generation);
                 let outcome = request_direct_source(
                     &self.daemon,
-                    self.gobby_home.as_deref(),
+                    self.bootstrap_path().as_deref(),
                     &terminal_id,
                     &request_id,
                 )
@@ -412,16 +412,12 @@ impl Workspace<LiveDaemon> {
             let request_id = uuid::Uuid::new_v4().to_string();
             pane.begin_attaching(request_id.clone(), Transport::Direct, generation);
             let daemon = self.daemon.clone();
-            let gobby_home = self.gobby_home.clone();
+            let bootstrap = self.bootstrap_path();
             let attempt = Instant::now();
             let retry: RecoveryFuture = Box::pin(async move {
-                let outcome = request_direct_source(
-                    &daemon,
-                    gobby_home.as_deref(),
-                    &terminal_id,
-                    &request_id,
-                )
-                .await;
+                let outcome =
+                    request_direct_source(&daemon, bootstrap.as_deref(), &terminal_id, &request_id)
+                        .await;
                 Recovery {
                     pane_id,
                     generation,
@@ -486,12 +482,12 @@ impl Workspace<LiveDaemon> {
 
 async fn request_direct_source(
     daemon: &LiveDaemon,
-    gobby_home: Option<&Path>,
+    bootstrap: Option<&Path>,
     terminal_id: &str,
     request_id: &str,
 ) -> Result<DirectAttach, FrameError> {
     let (reply, attachment) = request_direct_attachment(daemon, terminal_id, request_id).await?;
-    match connect_direct_reply(gobby_home, &reply).await {
+    match connect_direct_reply(bootstrap, &reply).await {
         Ok((locator, source)) => Ok((reply, attachment, locator, source)),
         Err(error) => {
             let cleanup = daemon
@@ -555,7 +551,7 @@ async fn request_direct_attachment(
 }
 
 async fn connect_direct_reply(
-    gobby_home: Option<&Path>,
+    bootstrap: Option<&Path>,
     reply: &Value,
 ) -> Result<(AttachLocator, UnixSocketFrameSource), FrameError> {
     let locator = direct_reply_locator(reply)?;
@@ -569,8 +565,8 @@ async fn connect_direct_reply(
         .and_then(Value::as_u64)
         .and_then(|value| u16::try_from(value).ok())
         .unwrap_or(24);
-    let source = match gobby_home {
-        Some(home) => UnixSocketFrameSource::from_gobby_home(home, &locator, cols, rows).await?,
+    let source = match bootstrap {
+        Some(path) => UnixSocketFrameSource::from_bootstrap(path, &locator, cols, rows).await?,
         None => UnixSocketFrameSource::from_env(&locator, cols, rows).await?,
     };
     Ok((locator, source))

@@ -36,12 +36,15 @@ use super::routing::Dispatch;
 use crate::front_door::internal_call::VerifiedCredential;
 
 pub mod config;
+pub(crate) mod cron;
 mod decisions;
 pub use decisions::DecisionsFamily;
+mod external_call;
 mod hook_compat;
 pub(crate) use hook_compat::{DEFAULT_CREDENTIAL_TTL, HOOK_NO_CALLER, HookProxyCall};
 mod hook_session;
 pub(crate) use hook_session::call_for_hook_session;
+pub mod machine;
 pub mod memory;
 pub use memory::dispatch_memory_write;
 mod native_binding;
@@ -53,6 +56,8 @@ pub mod review_learning;
 /// What the gateway verified for one invocation. It has no `Debug` and no serde, because it
 /// holds the outbound credential.
 struct Receipt {
+    /// What a call of the gateway's own external backend runs under.
+    scope: AuthorizedScope,
     caller: ToolCaller,
     principal: Option<String>,
     session_id: Option<String>,
@@ -290,6 +295,7 @@ impl BoundDispatch {
     fn mint(scope: &AuthorizedScope, caller: ToolCaller, outbound: Outbound) -> Self {
         let authority = scope.authority();
         let receipt = Arc::new(Receipt {
+            scope: scope.clone(),
             caller,
             principal: intercept::authority_principal(authority),
             session_id: scope.session_id().map(str::to_owned),
@@ -637,7 +643,25 @@ async fn dispatch(
             };
             invoke_native(&tools, metrics, (server, tool), args, &receipt, handler).await
         }
-        Dispatch::Proxy => proxy(&tools, (server, tool), args, &receipt).await,
+        Dispatch::Proxy => match (tools.external_for(server), &receipt.outbound) {
+            // A receipt for native tools only stays refused here: its caller is checked by the
+            // path that mints it.
+            (None, _) | (_, Outbound::NativeOnly) => {
+                proxy(&tools, (server, tool), args, &receipt).await
+            }
+            (Some(external), Outbound::Credential(_) | Outbound::DaemonOwned(_)) => {
+                let scope = receipt.scope.clone();
+                external_call::call(
+                    external,
+                    scope,
+                    (server, tool),
+                    args,
+                    None,
+                    super::external::ArgumentMode::AsSupplied,
+                )
+                .await
+            }
+        },
     }
 }
 

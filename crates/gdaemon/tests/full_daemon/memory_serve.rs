@@ -13,6 +13,8 @@ use crate::common::gw2_harness::{
 use crate::mcp_gw2_agent::{CALL_PATH, assert_blocked, post};
 use crate::mcp_gw2_harness::create_rule;
 
+#[path = "memory_serve/backend_change.rs"]
+mod backend_change;
 #[path = "memory_serve/maintenance_tools.rs"]
 mod maintenance_tools;
 #[path = "memory_serve/read_tools.rs"]
@@ -41,8 +43,7 @@ fn native_mem2_writes_obey_gateway_policy_before_dispatch() {
         "recluster_knowledge_graph_entities",
         "reindex_embeddings",
     ];
-    let keys = writes.map(|tool| format!("{RECORDS}:{tool}"));
-    let daemon = memory_serve(false, &keys.each_ref().map(String::as_str));
+    let daemon = memory_serve(true, &[]);
     let agent = daemon.agent_session(SEED_PROJECT_ID);
     create_rule(
         &daemon,
@@ -203,13 +204,18 @@ fn memory_serve(native: bool, tools: &[&str]) -> GatewayHarness {
     memory_serve_seeded(native, tools, |_| Ok(()))
 }
 
-fn select_native_fixture_route(context: &SeedContext<'_>, family: &str) -> Result<(), String> {
-    let path = context.home.join("bootstrap.yaml");
+/// Names `family`'s backend in the fixture's bootstrap file, or removes the entry.
+fn write_fixture_route(home: &Path, family: &str, backend: Option<&str>) -> Result<(), String> {
+    let path = home.join("bootstrap.yaml");
     let contents = fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let yaml = gobby_runtime::yaml::load(&contents).map_err(|error| error.to_string())?;
     let mut bootstrap: Value = serde_json::from_str(&gobby_runtime::json::dumps(&yaml))
         .map_err(|error| error.to_string())?;
-    bootstrap["front_door"]["routes"][family] = json!("native");
+    match (backend, &mut bootstrap["front_door"]["routes"]) {
+        (Some(backend), routes) => routes[family] = json!(backend),
+        (None, Value::Object(routes)) => drop(routes.remove(family)),
+        (None, _) => {}
+    }
     fs::write(path, bootstrap.to_string()).map_err(|error| error.to_string())
 }
 
@@ -279,9 +285,8 @@ fn start_memory_serve(
     GatewayHarness::start_with_native_tools(
         HarnessOptions {
             configure: Some(Box::new(move |context| {
-                if native {
-                    select_native_fixture_route(context, "memory")?;
-                }
+                let backend = if native { "native" } else { "proxy" };
+                write_fixture_route(context.home, "memory", Some(backend))?;
                 seed(context)
             })),
             backend_script: Some(POLICY_PROBE_BOOTSTRAP),
@@ -296,16 +301,11 @@ fn start_memory_serve(
 fn memory_recovery_has_one_owner_for_each_serve_selection() {
     let mut differences = Vec::new();
     let mut observations = Vec::new();
-    for (label, native_http, tools) in [
-        ("Proxy", false, &[][..]),
-        ("HTTP only", true, &[][..]),
-        ("MCP only", false, &["gobby-memory:memory_stats"][..]),
-        ("both Native", true, &["gobby-memory:memory_stats"][..]),
-    ] {
+    for (label, native) in [("Proxy", false), ("Native", true)] {
         let orphan = uuid::Uuid::new_v4().to_string();
         let seed_orphan = orphan.clone();
         let (observed, witness) = mpsc::channel();
-        let daemon = start_memory_serve(native_http, tools, move |context| {
+        let daemon = start_memory_serve(native, &[], move |context| {
             seed_applied_config(context)?;
             let (connection, locker) = lock_recovery_fixture(context.database_url, &seed_orphan)
                 .map_err(|error| error.to_string())?;
@@ -335,7 +335,7 @@ fn memory_recovery_has_one_owner_for_each_serve_selection() {
         observations.push(format!(
             "{label}: first observed claimants {owners:?}, final statuses {statuses:?}, Python recovery calls {python_calls}",
         ));
-        let (expected_owner, expected_python_calls) = if native_http {
+        let (expected_owner, expected_python_calls) = if native {
             ("Rust daemon", 0)
         } else {
             ("Python worker", 1)
@@ -448,7 +448,7 @@ fn ran_in_python(daemon: &GatewayHarness, server: &str, name: &str) -> bool {
 
 #[test]
 fn worker_serve_connects_native_memory_record_tools() {
-    let daemon = memory_serve(false, &["gobby-memory:memory_stats"]);
+    let daemon = memory_serve(true, &[]);
     let (status, stats) = tool(&daemon, RECORDS, STATS, json!({}));
     assert_eq!(status, 200, "{stats}");
     assert!(stats["result"]["stats"].is_object(), "{stats}");
@@ -493,8 +493,8 @@ fn worker_serve_connects_native_memory_crossrefs() {
 }
 
 #[test]
-fn worker_serve_refuses_selected_native_dream_tools_until_bound() {
-    let daemon = memory_serve(false, &["gobby-memory:memory_dream_status"]);
+fn worker_serve_connects_native_memory_dream_tools() {
+    let daemon = memory_serve_seeded(true, &[], seed_applied_config);
     let run_id = seed_dream_run(&daemon);
     let (status, dream) = tool(
         &daemon,
@@ -503,10 +503,10 @@ fn worker_serve_refuses_selected_native_dream_tools_until_bound() {
         json!({"run_id": run_id}),
     );
     assert_eq!(status, 200, "{dream}");
-    assert_eq!(
-        dream,
-        json!({"success": false, "error": "memory dream coordinator is unavailable"})
-    );
+    assert!(dream.to_string().contains(&run_id), "{dream}");
+    for answer in [&dream, &dream["result"]] {
+        assert_ne!(answer["success"], false, "{dream}");
+    }
     assert!(!ran_in_python(&daemon, RECORDS, "memory_dream_status"));
     daemon.teardown();
 }
@@ -703,6 +703,169 @@ fn backup_record(id: &str, project: &str, global: bool) -> Value {
     })
 }
 
+const RESTORE_UPLOAD: &str = "/api/memories/backup/restore";
+
+fn upload_backup(daemon: &GatewayHarness, records: &[Value]) -> (u16, Value) {
+    let (origin, _, _, _, _) = daemon.replay_target();
+    let mut payload = String::new();
+    for record in records {
+        payload.push_str(&record.to_string());
+        payload.push('\n');
+    }
+    let response = gobby_test_support::http_sender::agent()
+        .post(&format!("{origin}{RESTORE_UPLOAD}"))
+        .set(
+            "Authorization",
+            &format!("Bearer {}", daemon.operator_key()),
+        )
+        .set("Content-Type", "application/x-ndjson")
+        .send_bytes(payload.as_bytes())
+        .unwrap_or_else(|error| {
+            error
+                .into_response()
+                .expect("hub returned an HTTP response")
+        });
+    let status = response.status();
+    let body = response.into_string().expect("read hub response");
+    (
+        status,
+        serde_json::from_str(&body).expect("JSON hub response"),
+    )
+}
+
+fn uploaded_projects(daemon: &GatewayHarness, first: &str, second: &str) -> Vec<String> {
+    daemon
+        .query(
+            "SELECT project_id::text FROM memories
+             WHERE id IN ($1::text::uuid, $2::text::uuid) ORDER BY project_id",
+            &[&first, &second],
+        )
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[test]
+fn memory_backup_upload_keeps_original_projects() {
+    let other = uuid::Uuid::new_v4().to_string();
+    let other_for_seed = other.clone();
+    let daemon = memory_serve_seeded(true, &BACKUP_TOOLS, move |context| {
+        crate::common::gw2_harness::seed_project(context, &other_for_seed, "Other restore project")
+    });
+    let first = uuid::Uuid::new_v4().to_string();
+    let second = uuid::Uuid::new_v4().to_string();
+    let (status, body) = upload_backup(
+        &daemon,
+        &[
+            backup_record(&first, SEED_PROJECT_ID, false),
+            backup_record(&second, &other, false),
+        ],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["restored"], 2);
+    let mut expected = vec![SEED_PROJECT_ID.to_owned(), other];
+    expected.sort_unstable();
+    assert_eq!(uploaded_projects(&daemon, &first, &second), expected);
+    daemon.teardown();
+}
+
+#[test]
+fn memory_backup_upload_rejects_an_unknown_project_atomically() {
+    let daemon = memory_serve(true, &BACKUP_TOOLS);
+    let first = uuid::Uuid::new_v4().to_string();
+    let second = uuid::Uuid::new_v4().to_string();
+    let unknown = uuid::Uuid::new_v4().to_string();
+    let (status, body) = upload_backup(
+        &daemon,
+        &[
+            backup_record(&first, SEED_PROJECT_ID, false),
+            backup_record(&second, &unknown, false),
+        ],
+    );
+    assert_eq!(status, 422, "{body}");
+    assert!(body.to_string().contains("project"));
+    assert!(uploaded_projects(&daemon, &first, &second).is_empty());
+    daemon.teardown();
+}
+
+#[test]
+fn memory_backup_upload_rejects_input_above_the_configured_limit() {
+    let daemon = memory_backup_configurable_serve();
+    apply_backup_setting(&daemon, "restore_max_bytes", json!(64));
+    let first = uuid::Uuid::new_v4().to_string();
+    let second = uuid::Uuid::new_v4().to_string();
+    let (status, body) = upload_backup(&daemon, &[backup_record(&first, SEED_PROJECT_ID, false)]);
+    assert_eq!(status, 413, "{body}");
+    assert!(body.to_string().contains("memory_backup.restore_max_bytes"));
+    assert!(uploaded_projects(&daemon, &first, &second).is_empty());
+    daemon.teardown();
+}
+
+#[test]
+fn memory_backup_upload_refuses_agents_and_browsers_before_reading_the_body() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    use gobby_daemon::front_door::admission::cookie::token_hash;
+
+    let daemon = memory_serve(true, &BACKUP_TOOLS);
+    let agent = daemon.agent_session(SEED_PROJECT_ID);
+    let browser = "fixture-memory-restore-browser";
+    let user_id = uuid::Uuid::new_v4().to_string();
+    daemon.execute(
+        "INSERT INTO users (id, email, name, password_hash)
+         VALUES ($1::text::uuid, 'restore@example.test', 'Restore', 'fixture')",
+        &[&user_id],
+    );
+    daemon.execute(
+        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at)
+         VALUES (gen_random_uuid(), $1::text::uuid, $2, now() + interval '1 hour')",
+        &[&user_id, &token_hash(browser)],
+    );
+    let (origin, _, _, _, _) = daemon.replay_target();
+    let authority = origin.strip_prefix("http://").expect("local HTTP fixture");
+    for (headers, expected_status, expected_reason) in [
+        (agent.headers(), "401", "route_not_permitted"),
+        (
+            vec![("cookie", format!("gobby_session={browser}"))],
+            "403",
+            "Memory restore upload requires operator API credentials",
+        ),
+    ] {
+        let mut stream = TcpStream::connect(authority).expect("connect to the fixture hub");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("bound time waiting for the response");
+        write!(
+            stream,
+            "POST {RESTORE_UPLOAD} HTTP/1.1\r\nHost: {authority}\r\n\
+             Content-Type: application/x-ndjson\r\nContent-Length: 100\r\nConnection: close\r\n"
+        )
+        .expect("write request headers");
+        for (name, value) in headers {
+            write!(stream, "{name}: {value}\r\n").expect("write caller header");
+        }
+        stream
+            .write_all(b"\r\n")
+            .expect("end headers without a body");
+        let mut status = String::new();
+        let mut response = BufReader::new(stream);
+        response
+            .read_line(&mut status)
+            .expect("refusal arrives before the body is sent");
+        assert!(
+            status.starts_with(&format!("HTTP/1.1 {expected_status} ")),
+            "{status:?}"
+        );
+        let mut details = String::new();
+        response
+            .read_to_string(&mut details)
+            .expect("read the refusal without sending a request body");
+        assert!(details.contains(expected_reason), "{details:?}");
+    }
+    daemon.teardown();
+}
+
 fn write_restore_source(path: &Path, records: &[Value]) {
     let mut jsonl = String::new();
     for record in records {
@@ -719,7 +882,7 @@ const BACKUP_TOOLS: [&str; 2] = [
 
 fn memory_backup_configurable_serve() -> GatewayHarness {
     memory_serve_seeded(true, &BACKUP_TOOLS, |context| {
-        select_native_fixture_route(context, "runtime")
+        write_fixture_route(context.home, "runtime", Some("native"))
     })
 }
 

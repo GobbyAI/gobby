@@ -112,6 +112,35 @@ fn expired() -> CompletionHandoff {
 }
 
 #[test]
+fn the_orphan_monitor_reaps_an_expired_run_once() -> anyhow::Result<()> {
+    run(async |fixture| {
+        park(&fixture, 25).await?;
+        let deliveries = Arc::new(Deliveries::default());
+        let extensions = installed(
+            handles(Arc::clone(&fixture.pool), &fixture.homes),
+            deliveries.clone(),
+        );
+        let entry = crate::periodic::natives::registered()
+            .find(|entry| entry.group == "agent-monitor" && entry.step == "daemon-stop-orphans")
+            .expect("missing native orphan-reaper entry");
+        let step = build(&fixture, extensions, entry.construct)?;
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+
+        let first = step
+            .run(gobby_core::periodic::NativeStop(stopped.clone()))
+            .await;
+        assert!(first.ok, "{:?}", first.error);
+        assert_eq!(first.count, Some(1));
+        assert_eq!(reaped(&fixture).await?, json!([true, "expired"]));
+        let second = step.run(gobby_core::periodic::NativeStop(stopped)).await;
+        assert!(second.ok, "{:?}", second.error);
+        assert_eq!(second.count, Some(0));
+        assert_eq!(deliveries.handoffs(), [expired()]);
+        Ok(())
+    })
+}
+
+#[test]
 fn a_parked_run_whose_window_is_over_is_handed_off_once_and_released() -> anyhow::Result<()> {
     run(async |fixture| {
         park(&fixture, 25).await?;

@@ -684,3 +684,10 @@ class MemoryBackupConfig(BaseModel):
         default=Path(".gobby/memories.jsonl"),
         description="Path to the memories backup file (relative to project root or absolute)",
     )
+    restore_max_bytes: int = Field(
+        default=128 * 1024 * 1024,
+        ge=1,
+        le=512 * 1024 * 1024,
+        strict=True,
+        description="Maximum JSONL backup upload size in bytes for native memory restore",
+    )

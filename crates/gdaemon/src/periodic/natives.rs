@@ -34,9 +34,12 @@ use crate::hook_inbox_drain::periodic as hook_inbox;
 use crate::periodic::agent_monitor;
 use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
 use crate::periodic::dispatch_mutex_refresh;
+use crate::periodic::parked_resume;
+use crate::periodic::prompt_steps;
 use crate::periodic::run_endings;
 use crate::periodic::run_lease::RunLease;
 use crate::periodic::run_recovery;
+use crate::periodic::stuck_steps;
 use gobby_codeindex::jobs::native as code_index;
 
 use crate::periodic::registry::{
@@ -307,8 +310,11 @@ const fn expiry(construct: Construct, step: &'static str) -> NativeEntry {
 const COMPACT_WORKFLOW_PRUNE: &str = "compact-workflow-prune";
 const PIPELINES_CUT: &str = "CP-WAVE4-CUT";
 
-fn pipelines_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
+fn pipelines_cut_active(id: &str, context: &NativeContext<'_>) -> bool {
     id == PIPELINES_CUT
+        && context
+            .family
+            .is_some_and(crate::pipeline_host::recovery::cut_active)
 }
 
 fn compact_workflow_prune(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
@@ -359,6 +365,8 @@ impl NativeStep for CompactWorkflowPrune {
     }
 }
 
+pub(crate) const MCP_OAUTH_KEEPALIVE_STEP: &str = oauth_keepalive::ENTRY.step;
+
 /// Every native step that overlays a step of the loop inventory, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     oauth_keepalive::ENTRY,
@@ -378,9 +386,18 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         unhealthy_agents::step,
     )
     .cut(unhealthy_agents::CUT, unhealthy_agents::cut_active),
+    run_endings::DAEMON_STOP_ORPHANS,
     dispatch_mutex_refresh::ENTRY,
+    parked_resume::ENTRY,
     run_endings::RECONCILE,
     run_endings::INITIALIZATION_TIMEOUT,
+    prompt_steps::TRUST,
+    prompt_steps::LOOP,
+    prompt_steps::APPROVAL,
+    prompt_steps::QUEUED_CONTINUATION,
+    prompt_steps::PERIODIC_ENTER,
+    stuck_steps::PROVIDER_STALLS,
+    stuck_steps::AUTONOMOUS_STUCK,
     NativeEntry::existing(
         agent_monitor::GROUP,
         run_recovery::RUN_RECOVERY_STEP,
@@ -584,6 +601,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cohort(comms_retention::COHORT)
     .cut(comms_retention::CUT, comms_retention::cut_active),
+    comms_retention::OLD_ATTACHMENTS,
     NativeEntry::existing(
         agent_cleanup::ZOMBIES,
         agent_cleanup::ZOMBIES,

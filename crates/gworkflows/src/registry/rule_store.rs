@@ -3,12 +3,63 @@
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_templates::sync::rules::touch_revision_in_pool;
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::condition::value::{Builtin, Value as PyValue, call_builtin};
 
 /// The columns every read selects, in `RuleRow` order.
 const COLUMNS: &str = "id::text, name, description, enabled, priority, source, tags::text, \
      project_id::text, definition_json::text, sources::text";
+
+pub(super) async fn import_checkout(
+    txn: &Transaction<'_>,
+    project: Option<Uuid>,
+    machine: Option<Uuid>,
+) -> Result<(Option<Uuid>, Option<String>), TransactionError> {
+    let Some(project) = project else {
+        return Ok((None, None));
+    };
+    let row = txn
+        .query_opt(
+            "SELECT c.root_path FROM projects p LEFT JOIN project_checkouts c
+            ON p.id = c.project_id AND c.machine_id = $2
+         WHERE p.id = $1",
+            &[&project, &machine],
+        )
+        .await?;
+    match row {
+        Some(row) => Ok((
+            Some(project),
+            row.try_get(0).map_err(TransactionError::Server)?,
+        )),
+        None => Ok((None, None)),
+    }
+}
+
+pub(super) async fn audit_entries(
+    txn: &Transaction<'_>,
+    session: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<Value>, TransactionError> {
+    let rows = txn
+        .query(
+            "SELECT jsonb_build_object(
+             'id', id,
+             'timestamp', to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS') ||
+                 CASE WHEN EXTRACT(MICROSECONDS FROM timestamp)::int % 1000000 = 0 THEN ''
+                 ELSE to_char(timestamp AT TIME ZONE 'UTC', '.US') END || '+00:00',
+             'event_type', event_type, 'tool_name', tool_name, 'rule_id', rule_id,
+             'result', result, 'reason', reason
+         ) FROM workflow_audit_log
+         WHERE ($1::uuid IS NULL OR session_id = $1)
+         ORDER BY timestamp DESC LIMIT $2",
+            &[&session, &limit],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| row.try_get(0).map_err(TransactionError::Server))
+        .collect()
+}
 
 /// One live or tombstoned registry row, as `RuleDefinitionRow.from_row` reads it.
 #[derive(Clone, Debug)]

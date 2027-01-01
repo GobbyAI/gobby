@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gobby_core::bootstrap::HubDatabaseBootstrap;
@@ -12,6 +12,7 @@ use super::super::daemon_probe::{serving_daemon, HEALTH_PATH};
 use super::super::operator::{probe::Probe, OperatorClient, OperatorOutput};
 use super::super::operator_dispatch::OperatorContext;
 use super::super::protected_runs::clear_proved_runs;
+use super::super::service::selection::{restart_route, RestartRoute};
 use super::super::{start, stop};
 use super::{
     answer, await_replacement, request, Halt, Options, Replacement, HEALTH_TIMEOUT, LEFT_ALONE,
@@ -53,6 +54,20 @@ pub(super) async fn restart(
     readiness: Duration,
     output: &mut OperatorOutput,
 ) -> Result<(), Halt> {
+    let restart_route = if start::service_is_test_protected() {
+        RestartRoute::Normal
+    } else {
+        restart_route(context)
+            .await
+            .map_err(|error| Halt::Refused(error.to_string()))?
+    };
+    if let RestartRoute::Direct { incumbent } = restart_route {
+        prove_start(context, false, output)
+            .await
+            .map_err(Halt::Refused)?;
+        stop_and_start(context, incumbent, options, output).await;
+        return Ok(());
+    }
     if !options.full && !options.docker {
         let pid_file = context.gobby_home.join("gobby.pid");
         let serving = serving_daemon(&pid_file, bootstrap.daemon_port)
@@ -64,7 +79,7 @@ pub(super) async fn restart(
                 &bootstrap.bind_host,
                 bootstrap.daemon_port,
             );
-            let key = gobby_core::local_token::read_api_key_for(&context.gobby_home).ok();
+            let key = context.daemon_api_key();
             let client = OperatorClient::new(&url, key.as_deref().map(str::trim))
                 .map_err(|error| Halt::Refused(error.message))?;
             if matches!(
@@ -86,7 +101,7 @@ pub(super) async fn restart(
             .await
             .map_err(Halt::Refused)?;
     }
-    stop_and_start(context, options, output).await;
+    stop_and_start(context, None, options, output).await;
     Ok(())
 }
 
@@ -150,7 +165,12 @@ impl Route<'_> {
     }
 }
 
-async fn stop_and_start(context: &OperatorContext, options: &Options, output: &mut OperatorOutput) {
+async fn stop_and_start(
+    context: &OperatorContext,
+    incumbent: Option<PathBuf>,
+    options: &Options,
+    output: &mut OperatorOutput,
+) {
     let stopping = stop::Options {
         docker: options.docker,
         force: options.force,
@@ -159,16 +179,46 @@ async fn stop_and_start(context: &OperatorContext, options: &Options, output: &m
         restart: true,
         ..stop::Options::default()
     };
-    append(output, stop::stop_for_restart(context, &stopping).await);
+    dispatch_stop_start(
+        context,
+        incumbent,
+        stopping,
+        options.verbose,
+        output,
+        stop::stop_for_restart,
+        start::start,
+    )
+    .await;
+}
+
+pub(in crate::command) async fn dispatch_stop_start(
+    context: &OperatorContext,
+    incumbent: Option<PathBuf>,
+    mut stopping: stop::Options,
+    verbose: bool,
+    output: &mut OperatorOutput,
+    stop_daemon: impl AsyncFnOnce(&OperatorContext, &stop::Options) -> OperatorOutput,
+    start_daemon: impl AsyncFnOnce(&[String], &OperatorContext, bool) -> OperatorOutput,
+) {
+    let incumbent = incumbent.map(|path| {
+        stopping.checked_only = true;
+        let mut current = context.clone();
+        current.config_path = Some(path);
+        current
+    });
+    append(
+        output,
+        stop_daemon(incumbent.as_ref().unwrap_or(context), &stopping).await,
+    );
     if output.exit != 0 {
         return;
     }
-    let arguments: &[String] = if options.verbose {
+    let arguments: &[String] = if verbose {
         &["--verbose".to_owned()]
     } else {
         &[]
     };
-    append(output, start::start(arguments, context, true).await);
+    append(output, start_daemon(arguments, context, true).await);
 }
 
 fn append(output: &mut OperatorOutput, next: OperatorOutput) {

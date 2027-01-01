@@ -6,12 +6,16 @@ use std::{
 
 use chrono::{SecondsFormat, Utc};
 use gobby_core::{
-    bootstrap::{postgres_database_url_from_bootstrap_file, read_files_home_view_at},
-    child::CancelSignal,
+    bootstrap::{BOOTSTRAP_PATH_ENV, read_files_home_view_at},
+    child::{CancelSignal, ProviderEnvironment},
 };
 use gobby_maintenance::{
     files_archive::{HomeClaim, KEY_FILE_NAMES, maintenance_claim},
-    pack::{ArchiveSummary, Locations, PackArchive, UnpackPlan},
+    hub_backup::volumes::ColdServiceLimits,
+    pack::{
+        ArchiveSummary, DockerVolumes, Locations, PackArchive, PackBootstrap, UnpackPlan,
+        VolumeNames, VolumeRole,
+    },
     postgres_backup::{
         DUMP_NAME, HubDatabase, METADATA_NAME, PostgresBackup, RestoreOptions, SUMS_NAME,
     },
@@ -20,14 +24,10 @@ use serde_json::{Value, json};
 
 use super::{ArchiveCommand, Options, UnpackOptions};
 use crate::logging::raw_stderr;
+use crate::oneshot::hub_backup::local_cold_limits;
 use crate::oneshot::managed_services::cancel_on_signal;
 
-const FILES: [&str; 4] = [
-    "bootstrap.yaml",
-    "machine_id",
-    KEY_FILE_NAMES[0],
-    KEY_FILE_NAMES[1],
-];
+const FILES: [&str; 3] = ["machine_id", KEY_FILE_NAMES[0], KEY_FILE_NAMES[1]];
 const DIRECTORIES: [&str; 6] = [
     "session_transcripts",
     "session_summaries",
@@ -74,8 +74,8 @@ fn perform(action: ArchiveCommand) -> Result<i32, String> {
 }
 
 fn destination_files(home: &Path) -> Result<PathBuf, String> {
-    let view =
-        read_files_home_view_at(&home.join("bootstrap.yaml")).map_err(|error| error.to_string())?;
+    let view = read_files_home_view_at(&gobby_core::bootstrap::runtime_bootstrap_path(home))
+        .map_err(|error| error.to_string())?;
     Ok(view.files_home.unwrap_or_else(|| home.join("files")))
 }
 
@@ -90,26 +90,34 @@ async fn pack(
         format!("gobby-pack-{}.tar.gz", Utc::now().format("%Y%m%d-%H%M%S")).into()
     }));
     let project = cwd.join(".gobby");
+    let selected = std::env::var_os(BOOTSTRAP_PATH_ENV);
+    let capture = |home: &Path| {
+        PackBootstrap::capture(home, selected.as_deref().map(Path::new))
+            .map_err(|error| error.to_string())
+    };
+    let environment: ProviderEnvironment = std::env::vars_os().collect();
     if options.dry_run {
         if preflight {
             check_pack_output(&output)?;
         }
-        let files_home = destination_files(home)?;
-        let postgres_configured = pack_has_postgres(home)?;
+        let bootstrap = capture(home)?;
+        let names = pack_volume_names(home, options.no_docker)?;
         if preflight {
-            if postgres_configured {
+            if let Some(database_url) = bootstrap.database_url() {
                 PostgresBackup::new(home.to_path_buf(), std::env::vars_os().collect())
-                    .target()
+                    .hub_backup_target(database_url.to_owned())
                     .await?;
             }
         } else {
-            pack_preview(
-                home,
-                &files_home,
-                &project,
-                options.no_transcripts,
-                postgres_configured,
-            )?;
+            let mut volumes = Vec::new();
+            if let Some(names) = &names
+                && let Some(docker) =
+                    DockerVolumes::connect(home, names, &environment, cancel).await?
+            {
+                let roles = docker.existing().await?;
+                volumes.extend(roles.into_iter().map(|role| names.get(role)));
+            }
+            pack_preview(home, &bootstrap, &project, options.no_transcripts, &volumes)?;
         }
         return Ok(0);
     }
@@ -118,23 +126,31 @@ async fn pack(
     let claim = maintenance_claim(home).map_err(|error| error.to_string())?;
     let home = claim.gobby_home();
     check_pack_output(&output)?;
-    let files_home = destination_files(home)?;
+    let bootstrap = capture(home)?;
+    let files_home = bootstrap.files_home();
+    let default_files = home.join("files");
     let locations = Locations {
         home,
-        files_home: &files_home,
+        files_home: files_home.unwrap_or(&default_files),
         project_gobby: &project,
     };
-    let postgres_configured = pack_has_postgres(home)?;
+    let names = pack_volume_names(home, options.no_docker)?;
+    let postgres_configured = bootstrap.database_url().is_some();
     check_pack_cancel(cancel)?;
     let mut archive =
         PackArchive::create(&locations, &output, &claim).map_err(|error| error.to_string())?;
 
-    let mut items = Vec::new();
+    let (volumes, restarted) = match &names {
+        Some(names) => pack_volumes(&mut archive, home, names, &environment, cancel).await?,
+        None => (Vec::new(), true),
+    };
+    check_pack_cancel(cancel)?;
+    let mut items: Vec<_> = volumes.iter().map(|role| role.member()).collect();
     if postgres_configured {
         let postgres = PostgresBackup::new(home.to_path_buf(), std::env::vars_os().collect());
         println!("  Creating PostgreSQL logical backup...");
         archive
-            .append_postgres(&postgres, &HubDatabase, cancel)
+            .append_postgres(&postgres, &bootstrap, &HubDatabase, cancel)
             .await
             .map_err(|error| error.to_string())?;
         items.extend(
@@ -142,6 +158,13 @@ async fn pack(
         );
     } else {
         println!("  {NO_POSTGRES_BACKUP}");
+    }
+    check_pack_cancel(cancel)?;
+    if archive
+        .append_bootstrap(&bootstrap)
+        .map_err(|error| error.to_string())?
+    {
+        items.push("gobby/bootstrap.yaml".into());
     }
     for item in FILES
         .into_iter()
@@ -156,7 +179,7 @@ async fn pack(
         }
     }
     check_pack_cancel(cancel)?;
-    if exists(&files_home)? {
+    if files_home.map(exists).transpose()?.unwrap_or(false) {
         archive
             .append_files_home()
             .map_err(|error| error.to_string())?;
@@ -170,17 +193,13 @@ async fn pack(
         items.push("project-gobby".into());
     }
     check_pack_cancel(cancel)?;
-    if !options.no_docker {
-        println!(
-            "  Skipped Docker volume export. Use the Python command to include Docker volumes."
-        );
-    }
+    let volumes: Vec<_> = volumes.iter().map(|role| role.archived_name()).collect();
     let manifest = json!({
         "version": 1,
         "created_at": Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false),
         "hostname": std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_owned()),
         "items": items,
-        "docker_volumes": [],
+        "docker_volumes": volumes,
         "postgres_backup": postgres_configured,
     });
     archive
@@ -194,7 +213,63 @@ async fn pack(
         .len();
     println!("\nPacked: {} ({})", output.display(), human_size(size));
     println!("Warning: pack archives contain secrets; keep this file private.");
-    Ok(0)
+    // The archive is good, but the caller has services to repair.
+    Ok(i32::from(!restarted))
+}
+
+fn pack_volume_names(home: &Path, no_docker: bool) -> Result<Option<VolumeNames>, String> {
+    (!no_docker)
+        .then(|| VolumeNames::installed(home))
+        .transpose()
+}
+
+/// Adds the volumes that could be exported. Also tells whether their services run again.
+async fn pack_volumes(
+    archive: &mut PackArchive<'_>,
+    home: &Path,
+    names: &VolumeNames,
+    environment: &ProviderEnvironment,
+    cancel: &CancelSignal,
+) -> Result<(Vec<VolumeRole>, bool), String> {
+    let Some(docker) = DockerVolumes::connect(home, names, environment, cancel).await? else {
+        return Ok((Vec::new(), true));
+    };
+    let roles = docker.existing().await?;
+    if roles.is_empty() {
+        return Ok((roles, true));
+    }
+    for role in &roles {
+        println!("  Exporting Docker volume: {}...", names.get(*role));
+    }
+    let report = docker.export(&roles, local_cold_limits(home).await?).await;
+    let mut packed = Vec::new();
+    for (role, exported) in report.volumes {
+        match exported {
+            Ok(path) => {
+                archive
+                    .append_docker_volume(role, &path)
+                    .map_err(|error| error.to_string())?;
+                packed.push(role);
+            }
+            Err(reason) => raw_stderr(&format!(
+                "    Warning: Failed to export {}: {}",
+                names.get(role),
+                terminal_text(&reason)
+            )),
+        }
+    }
+    Ok((packed, services_restarted(report.restart)))
+}
+
+fn services_restarted(restart: Result<(), String>) -> bool {
+    restart
+        .inspect_err(|reason| {
+            raw_stderr(&format!(
+                "  Warning: Failed to restart Docker services: {}",
+                terminal_text(reason)
+            ));
+        })
+        .is_ok()
 }
 
 fn check_pack_cancel(cancel: &CancelSignal) -> Result<(), String> {
@@ -202,12 +277,6 @@ fn check_pack_cancel(cancel: &CancelSignal) -> Result<(), String> {
         return Err("Pack was interrupted before the archive was published".into());
     }
     Ok(())
-}
-
-fn pack_has_postgres(home: &Path) -> Result<bool, String> {
-    postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"))
-        .map(|url| url.is_some())
-        .map_err(|error| error.to_string())
 }
 
 fn check_pack_output(output: &Path) -> Result<(), String> {
@@ -269,9 +338,21 @@ async fn unpack(
         }
         return Ok(0);
     }
-    if plan.has_docker_volumes() && !options.no_docker {
-        return Err("Docker volume restoration is unavailable. Use the Python command or pass --no-docker to skip those members".into());
-    }
+    let volumes = if plan.has_docker_volumes() && !options.no_docker {
+        let roles = plan
+            .check_docker_volumes()
+            .map_err(|error| error.to_string())?;
+        let names = VolumeNames::restored(home, &plan)?;
+        let environment: ProviderEnvironment = std::env::vars_os().collect();
+        if names.has_foreign()
+            && let Some(docker) = DockerVolumes::connect(home, &names, &environment, cancel).await?
+        {
+            docker.refuse_foreign(&roles).await?;
+        }
+        Some((roles, names))
+    } else {
+        None
+    };
     if !options.force && plan.would_overwrite().map_err(|error| error.to_string())? {
         raw_stderr(
             "Error: Archive members would overwrite existing files. Use --force to grant overwrite consent.",
@@ -287,21 +368,50 @@ async fn unpack(
 
     println!("Unpacking {}...", options.archive.display());
     show_manifest(&summary, false);
-    if let Err(error) = apply_unpack(&options, &claim, &plan, &summary, cancel).await {
-        raw_stderr(&format!("Error: {}.", error.trim_end_matches('.')));
-        return Ok(UNPACK_MAY_HAVE_WRITTEN);
+    match apply_unpack(&options, &claim, &plan, &summary, volumes, cancel).await {
+        Ok(true) => {}
+        Ok(false) => {
+            raw_stderr("Error: The unpack is incomplete, see the warnings above.");
+            return Ok(UNPACK_MAY_HAVE_WRITTEN);
+        }
+        Err(error) => {
+            raw_stderr(&format!("Error: {}.", error.trim_end_matches('.')));
+            return Ok(UNPACK_MAY_HAVE_WRITTEN);
+        }
+    }
+    if !preflight {
+        refresh_git_hooks(cwd);
     }
     println!("\nUnpack complete.");
     Ok(0)
 }
 
+fn refresh_git_hooks(cwd: &Path) {
+    if !cwd.join(".git").exists() {
+        return;
+    }
+    println!("  Installing git hooks...");
+    let report = gobby_core::install::git_hooks::install_git_hooks_with_options(cwd, true, false);
+    if let Some(error) = report.error {
+        raw_stderr(&format!("    Warning: {}", terminal_text(&error)));
+    } else {
+        println!("    Installed: {}", report.installed.join(", "));
+    }
+}
+
+/// Returns whether everything was restored. A Docker volume that failed leaves the rest usable.
 async fn apply_unpack(
     options: &UnpackOptions,
     claim: &HomeClaim,
     plan: &UnpackPlan,
     summary: &ArchiveSummary,
+    volumes: Option<(Vec<VolumeRole>, VolumeNames)>,
     cancel: &CancelSignal,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let limits = match &volumes {
+        Some(_) => Some(local_cold_limits(claim.gobby_home()).await?),
+        None => None,
+    };
     if !options.no_postgres {
         let postgres = PostgresBackup::new(
             claim.gobby_home().to_path_buf(),
@@ -327,7 +437,10 @@ async fn apply_unpack(
     for member in plan.restored_home_files() {
         println!("  Restored: {}", terminal_text(member));
     }
-    if plan.has_docker_volumes() {
+    let mut complete = true;
+    if let (Some((roles, names)), Some(limits)) = (volumes, limits) {
+        complete = unpack_volumes(claim.gobby_home(), plan, &roles, &names, limits, cancel).await?;
+    } else {
         for (name, _) in summary
             .members
             .iter()
@@ -343,7 +456,39 @@ async fn apply_unpack(
     {
         println!("  The remote hub API key must be enrolled before this installation can connect.");
     }
-    Ok(())
+    Ok(complete)
+}
+
+/// Returns whether every volume holds the archived data and its service runs as before.
+async fn unpack_volumes(
+    home: &Path,
+    plan: &UnpackPlan,
+    roles: &[VolumeRole],
+    names: &VolumeNames,
+    limits: ColdServiceLimits,
+    cancel: &CancelSignal,
+) -> Result<bool, String> {
+    let environment: ProviderEnvironment = std::env::vars_os().collect();
+    let Some(docker) = DockerVolumes::connect(home, names, &environment, cancel).await? else {
+        raw_stderr("  Warning: Docker not available, skipping volume import.");
+        return Ok(true);
+    };
+    for role in roles {
+        println!("  Importing Docker volume: {}...", names.get(*role));
+    }
+    let report = docker.import(plan, roles, limits).await;
+    let mut complete = services_restarted(report.restart);
+    for (role, imported) in report.volumes {
+        if let Err(reason) = imported {
+            complete = false;
+            raw_stderr(&format!(
+                "    Warning: Failed to import {}: {}",
+                names.get(role),
+                terminal_text(&reason)
+            ));
+        }
+    }
+    Ok(complete)
 }
 
 fn show_manifest(summary: &ArchiveSummary, dry_run: bool) {
@@ -386,17 +531,22 @@ fn pack_directories(no_transcripts: bool) -> impl Iterator<Item = &'static str> 
 
 fn pack_preview(
     home: &Path,
-    files_home: &Path,
+    bootstrap: &PackBootstrap,
     project: &Path,
     no_transcripts: bool,
-    postgres_configured: bool,
+    volumes: &[&str],
 ) -> Result<(), String> {
     println!("Pack contents (dry run):\n");
     let mut total = 0_u64;
     let mut skipped = Vec::new();
+    if let Some(size) = bootstrap.archived_size() {
+        total = size;
+        println!("  gobby/bootstrap.yaml ({})", human_size(size));
+    }
     for file in FILES {
-        if exists(&home.join(file))? {
-            let size = fs::symlink_metadata(home.join(file))
+        let source = home.join(file);
+        if exists(&source)? {
+            let size = fs::symlink_metadata(source)
                 .map_err(|error| error.to_string())?
                 .len();
             total = total.saturating_add(size);
@@ -413,14 +563,19 @@ fn pack_preview(
             skipped.push(format!("{directory}/"));
         }
     }
-    if exists(files_home)? {
+    if let Some(files_home) = bootstrap.files_home()
+        && exists(files_home)?
+    {
         total = total.saturating_add(show_directory("gobby/files", files_home)?);
     }
     if exists(project)? {
         let resolved = project.canonicalize().map_err(|error| error.to_string())?;
         total = total.saturating_add(show_directory("project-gobby", &resolved)?);
     }
-    if postgres_configured {
+    for volume in volumes {
+        println!("  docker-volumes/{volume}.tar.gz (size unknown)");
+    }
+    if bootstrap.database_url().is_some() {
         for file in [DUMP_NAME, METADATA_NAME, SUMS_NAME] {
             println!("  gobby/postgres/{file} (created during pack)");
         }

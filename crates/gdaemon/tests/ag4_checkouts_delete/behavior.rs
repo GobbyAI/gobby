@@ -8,9 +8,8 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request};
 use gobby_agents::CheckoutsFamily;
 use gobby_agents::effects::{
-    CheckoutRead, CheckoutReadReply, CheckoutStatus, CheckoutStatusRequest, EffectFailure,
-    LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects, MergeOutcome, RemoveOutcome,
-    WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
+    CheckoutRead, CheckoutReadReply, EffectFailure, LocalRemoveOutcome, LocalWorkspaceRemove,
+    MachineEffects, MergeOutcome, RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
 };
 use gobby_core::admission::{Admission, Caller};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
@@ -841,14 +840,6 @@ impl MachineEffects for RemoteEffects {
             }
             Ok(self.outcome)
         })
-    }
-
-    fn checkout_status(
-        &self,
-        _machine_id: Uuid,
-        _request: CheckoutStatusRequest,
-    ) -> gobby_core::route_family::BoxFut<'_, Result<CheckoutStatus, EffectFailure>> {
-        Box::pin(async { Err(unexpected_effect()) })
     }
 
     fn checkout_read(
