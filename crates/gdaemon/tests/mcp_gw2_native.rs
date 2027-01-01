@@ -388,6 +388,8 @@ fn wait_for_connected(harness: &GatewayHarness, prefix: &str, connected: bool) {
     .unwrap_or_else(|| panic!("no add answered connected={connected} after {added} adds"));
 }
 
+#[path = "mcp_gw2_native/agent_block_list.rs"]
+mod agent_block_list;
 #[path = "mcp_gw2_native/managed_gmcp.rs"]
 mod managed_gmcp;
 #[path = "mcp_gw2_native/native_cold_evaluation.rs"]

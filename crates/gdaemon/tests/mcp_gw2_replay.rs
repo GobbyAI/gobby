@@ -216,6 +216,24 @@ fn case_groups(manifest: &Path) -> BTreeMap<String, Vec<(String, PathBuf)>> {
     groups
 }
 
+/// Prints why the daemon activated no agent, before its home is removed: the stored state shows
+/// only that the activation is missing. Each line carries a session id and a kind.
+#[cfg(unix)]
+fn print_activation_log(home: &Path) {
+    for entry in fs::read_dir(home.join("logs")).expect("read the daemon's log folder") {
+        let path = entry.expect("read a log entry").path();
+        if !path.is_file() {
+            continue;
+        }
+        let log = fs::read(&path).expect("read a daemon log");
+        for line in String::from_utf8_lossy(&log).lines().filter(|line| {
+            line.contains("Session activation") || line.contains("rule template failed")
+        }) {
+            println!("activation log: {line}");
+        }
+    }
+}
+
 #[cfg(unix)]
 fn replay_mount(native_mount: bool) -> usize {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -256,6 +274,7 @@ fn replay_mount(native_mount: bool) -> usize {
             .args(cases.iter().map(|(_, path)| path))
             .output()
             .expect("launch the gateway recorder");
+        print_activation_log(&home);
         daemon.teardown();
         assert!(
             output.status.success(),
