@@ -18,7 +18,8 @@ use uuid::Uuid;
 use super::{Failure, Handles, admitted_task, answer, body, confined, connect, internal};
 use crate::model::isoformat;
 use crate::write::WriteError;
-use crate::write::claims::{Claim, ClaimMode, ClaimPath, claim_task};
+use crate::write::claim_transfer::CheckoutProbe;
+use crate::write::claims::claim_over_http;
 
 /// Delivers an assignment notice after the claim transaction has committed.
 pub trait AssignmentNotifier: Send + Sync {
@@ -31,6 +32,9 @@ pub trait AssignmentNotifier: Send + Sync {
 
 /// Install in the family's context to enable the native claim route.
 pub struct AssignmentNotifierPort(pub Arc<dyn AssignmentNotifier>);
+
+/// Reads the checkouts whose pre-claim edits an HTTP claim adopts. Install it with the notifier.
+pub struct CheckoutProbePort(pub Arc<dyn CheckoutProbe>);
 
 pub(crate) fn matches(method: &Method, path: &str) -> bool {
     *method == Method::POST
@@ -56,7 +60,7 @@ async fn claim_inner(
     bytes: &[u8],
 ) -> Result<Value, Failure> {
     let notifier = handles.assignment.as_ref().ok_or(Failure::Unavailable)?;
-    let (session_ref, mode) = decode(&parts.headers, bytes)?;
+    let (session_ref, force) = decode(&parts.headers, bytes)?;
     // The claim route has no browser scope. Keep this true in an in-process router too.
     if confined(parts)?.is_some() {
         return Err(Failure::Refused(Refusal::new(
@@ -76,18 +80,10 @@ async fn claim_inner(
     let recipient = session.parse().map_err(internal)?;
     let pool = handles.pool.as_ref().ok_or(Failure::Unavailable)?;
     drop(client);
-    let mut task = claim_task(
-        pool,
-        &Claim {
-            task_id,
-            session_id: &session,
-            mode,
-            path: ClaimPath::Http,
-            handed: false,
-        },
-    )
-    .await
-    .map_err(claim_failure)?;
+    let probe = handles.probe.as_ref().map(|port| port.0.as_ref());
+    let mut task = claim_over_http(pool, task_id, recipient, force, probe)
+        .await
+        .map_err(claim_failure)?;
 
     if let Ok(client) = connect(&handles.pool).await {
         super::add_owner_refs(&client, std::slice::from_mut(&mut task)).await;
@@ -116,7 +112,8 @@ fn claim_failure(error: WriteError) -> Failure {
         WriteError::Invalid(_)
         | WriteError::TaskClosed(_)
         | WriteError::AlreadyClaimed { .. }
-        | WriteError::UnadoptedEdits { .. } => {
+        | WriteError::UnadoptedEdits { .. }
+        | WriteError::PendingEditsChanged => {
             Failure::value_error(StatusCode::BAD_REQUEST, error.to_string())
         }
         _ => internal(error),
@@ -136,7 +133,7 @@ fn publish_claim(
 
 /// `TaskClaimRequest` (`tasks_lifecycle_routes.py:24-28`) read from a required body
 /// (`body::required`), reporting every field error in declaration order.
-fn decode(headers: &HeaderMap, bytes: &[u8]) -> Result<(String, ClaimMode<'static>), Failure> {
+fn decode(headers: &HeaderMap, bytes: &[u8]) -> Result<(String, bool), Failure> {
     let body = body::required(headers, bytes)?;
     let mut errors = Vec::new();
     let session = match body.get("session_id") {
@@ -169,14 +166,7 @@ fn decode(headers: &HeaderMap, bytes: &[u8]) -> Result<(String, ClaimMode<'stati
         }
     };
     match (session, force) {
-        (Some(session), Some(force)) if errors.is_empty() => {
-            let mode = if force {
-                ClaimMode::Force
-            } else {
-                ClaimMode::Guarded
-            };
-            Ok((session, mode))
-        }
+        (Some(session), Some(force)) if errors.is_empty() => Ok((session, force)),
         _ => Err(body::invalid(errors)),
     }
 }

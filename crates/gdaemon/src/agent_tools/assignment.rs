@@ -2,21 +2,24 @@ use std::sync::Arc;
 
 use gobby_agents::messaging::admission::{MessagingService, SendMessage, Target};
 use gobby_agents::messaging::mailbox::Mailbox;
+use gobby_core::daemon_git::DaemonGit;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::family::Extensions;
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::mcp::{LauncherScope, ToolCaller};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use gobby_tasks::{AssignmentNotifier, AssignmentNotifierPort};
+use gobby_tasks::{AssignmentNotifier, AssignmentNotifierPort, CheckoutProbePort};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::attachment_facts::MailboxFacts;
 use super::attachment_wakes::WorkerWake;
+use crate::task_checkout_probe::GitCheckoutProbe;
 
-/// Put the assignment notifier in the extensions serve starts the families with. Without a
-/// UUID machine ID it binds nothing, and the Tasks family leaves the claim route proxied.
+/// Put the assignment notifier, and the probe that reads a claimant's earlier edits, in the
+/// extensions serve starts the families with. Without a UUID machine ID it binds nothing, and
+/// the Tasks family leaves the claim route proxied.
 pub fn install_assignment_notifier(
     extensions: &mut Extensions,
     pool: &Arc<Pool>,
@@ -30,6 +33,11 @@ pub fn install_assignment_notifier(
         );
         return;
     };
+    extensions.insert(CheckoutProbePort(Arc::new(GitCheckoutProbe::new(
+        Arc::clone(pool),
+        DaemonGit::new(),
+        machine_id,
+    ))));
     extensions.insert(assignment_notifier(
         Arc::clone(pool),
         machine_id,

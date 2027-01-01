@@ -1,5 +1,5 @@
-//! The Tasks route family under `/api/tasks`: the four task reads, and the create, update,
-//! delete and dependency edge writes.
+//! The Tasks route family under `/api/tasks`: the four task reads, the create, update,
+//! delete and dependency edge writes, and the claim once an assignment notifier is bound.
 //!
 //! Every other request under the prefix is proxied unchanged whatever the
 //! family's backend. A caller a browser cookie confines to
@@ -20,7 +20,7 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, ProxiedCheck, RouteFamily};
 
 use crate::closure::{ClosureEvaluator, ClosureEvaluatorPort};
-use crate::{AssignmentNotifierPort, http};
+use crate::{AssignmentNotifierPort, CheckoutProbePort, http};
 
 const PREFIX: &str = "/api/tasks";
 
@@ -38,6 +38,7 @@ pub struct TasksFamily {
     pool: Mutex<Option<Arc<Pool>>>,
     publisher: Mutex<Option<Arc<dyn FramePublisher>>>,
     assignment: Mutex<Option<Arc<AssignmentNotifierPort>>>,
+    probe: Mutex<Option<Arc<CheckoutProbePort>>>,
     closure_evaluator: Mutex<Option<Arc<dyn ClosureEvaluator>>>,
     home: Mutex<Option<PathBuf>>,
 }
@@ -66,14 +67,21 @@ impl TasksFamily {
             pool: Mutex::new(None),
             publisher: Mutex::new(None),
             assignment: Mutex::new(None),
+            probe: Mutex::new(None),
             closure_evaluator: Mutex::new(None),
             home: Mutex::new(None),
         }
     }
 
+    /// Whether the family answers the request. It takes claim only once its start has bound the
+    /// assignment notifier.
     fn owns(&self, method: &Method, path: &str) -> bool {
         if read(method, path).is_some() {
             return true;
+        }
+        if http::claim::matches(method, path) {
+            return matches!(self.activation, None | Some(TasksActivation::Close))
+                && self.assignment().is_some();
         }
         match self.activation {
             None | Some(TasksActivation::Close) => write(method, path),
@@ -197,6 +205,11 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
             pool: self.pool(),
             publisher,
             assignment: self.assignment(),
+            probe: self
+                .probe
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             closure: self.closure_evaluator(),
             home: self
                 .home
@@ -207,11 +220,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
     }
 
     fn claims(&self, parts: &Parts) -> bool {
-        let (method, path) = (&parts.method, parts.uri.path());
-        self.owns(method, path)
-            || (self.activation.is_none()
-                && http::claim::matches(method, path)
-                && self.assignment().is_some())
+        self.owns(&parts.method, parts.uri.path())
     }
 
     fn check_proxied<'a>(
@@ -250,6 +259,8 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) =
                 ctx.extension::<AssignmentNotifierPort>();
+            *self.probe.lock().unwrap_or_else(PoisonError::into_inner) =
+                ctx.extension::<CheckoutProbePort>();
             *self
                 .closure_evaluator
                 .lock()

@@ -1,5 +1,5 @@
-//! `claim_task`'s claim for the calling session: who may take it, and the edits the session
-//! made before it (src/gobby/mcp_proxy/tools/tasks/_lifecycle_claim.py:116-189,
+//! `claim_task`'s claim for the calling session, and the HTTP route's for a named one: who may
+//! take it, and the edits the session made before it (src/gobby/mcp_proxy/tools/tasks/_lifecycle_claim.py:116-189,
 //! src/gobby/workflows/state_manager.py:576-600).
 
 use gobby_core::postgres_pool::{Pool, Transaction};
@@ -83,6 +83,49 @@ pub(crate) async fn claim_for_session(
             task,
             already_selected,
         })
+    })
+    .await
+}
+
+/// The HTTP route's claim of `task_id` for the session its request names, with that session's
+/// unchanged pre-claim edits (`claim_task`, src/gobby/storage/tasks/_transitions.py:142-234).
+///
+/// Unlike [`claim_for_session`] it takes no claim lock and asks nothing of the claimant's
+/// status or project, as in Python. Closure and ownership are judged before the edits.
+pub(crate) async fn claim_over_http(
+    pool: &Pool,
+    task_id: &str,
+    claimant: Uuid,
+    force: bool,
+    probe: Option<&dyn CheckoutProbe>,
+) -> Result<Value, WriteError> {
+    let session_id = claimant.to_string();
+    let observed = observe(pool, Some(claimant), task_id, probe).await?;
+    pool.transaction(None, async |tx| {
+        let prior = lock_open_task(tx, task_id, None).await?;
+        tx.acquire_lock(&SessionVariableTransfer::new(
+            std::iter::once(claimant).chain(prior),
+        ))
+        .await?;
+        if let Some(owner) = prior.filter(|owner| !force && *owner != claimant) {
+            return Err(WriteError::AlreadyClaimed {
+                task_id: task_id.to_owned(),
+                claimed_by: owner.to_string(),
+            });
+        }
+        adopt_observed(tx, claimant, task_id, &observed).await?;
+        let claim = Claim {
+            task_id,
+            session_id: &session_id,
+            mode: if force {
+                ClaimMode::Force
+            } else {
+                ClaimMode::Guarded
+            },
+            path: ClaimPath::Http,
+            handed: false,
+        };
+        claim_locked(tx, &claim, claimant, prior, None).await
     })
     .await
 }
