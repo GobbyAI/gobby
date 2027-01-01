@@ -12,9 +12,7 @@ use super::super::click::{Arguments, Click, ValueOption};
 use super::super::comms::Console;
 use super::super::operator::{OperatorClient, OperatorOutput, OperatorReply};
 use super::super::rollback::python_repr;
-use super::{
-    escape_terminal_text, filled, known_fields, local_time, printed, refused, CommandError,
-};
+use super::{escape_terminal_text, filled, known_fields, local_time, printed, CommandError};
 
 const NAME: ValueOption = ValueOption {
     long: "--name",
@@ -687,6 +685,14 @@ fn text(value: &Value, field: &str) -> Result<String, CommandError> {
 
 fn invalid_response() -> CommandError {
     CommandError::connection("invalid cron response")
+}
+
+fn refused(stderr: String) -> OperatorOutput {
+    OperatorOutput {
+        exit: 1,
+        stderr,
+        ..OperatorOutput::default()
+    }
 }
 
 fn missing(selector: &str) -> OperatorOutput {
