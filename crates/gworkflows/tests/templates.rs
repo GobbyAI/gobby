@@ -84,6 +84,58 @@ fn sandbox_refuses_mutation_and_unsafe_attributes() {
     }
 }
 
+/// Python's `TemplateEngine(strict_undefined=False)` answers, recorded with the same context: an
+/// unsafe attribute is an undefined value whose use raises `SecurityError`, reading it alone is
+/// empty text, and every other failure leaves the source (templating.py:308-325).
+#[test]
+fn rule_mode_refuses_the_use_of_an_unsafe_attribute() {
+    let renderer = subject();
+    let context = json!({"text": "synthetic", "number": 3});
+    let context = context.as_object().unwrap();
+    let mut wrong = Vec::new();
+    for (source, owner) in [
+        ("{{ text.__class__.__mro__ }}", "str"),
+        ("{{ text.__class__.name }}", "str"),
+        ("{{ text['__class__'].name }}", "str"),
+        ("{{ text['__class__']['name'] }}", "str"),
+        ("{{ (text|attr('__class__')).name }}", "str"),
+        ("{{ text.__class__() }}", "str"),
+        ("{{ ''.__class__.__mro__ }}", "str"),
+        ("{{ number.__class__.__mro__ }}", "int"),
+        ("{{ absent.__class__.name }}", "Undefined"),
+        ("{{ text.__class__ + 1 }}", "str"),
+        ("{% set kept = text.__class__ %}{{ kept.name }}", "str"),
+        ("{{ '{0.__class__.name}'.format(text) }}", "str"),
+    ] {
+        let rendered = renderer.render(Mode::Rule, source, context);
+        let expected = Err(RenderError::Security(format!(
+            "access to attribute '__class__' of '{owner}' object is unsafe."
+        )));
+        if rendered != expected {
+            wrong.push((source, rendered));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "these templates were not refused: {wrong:#?}"
+    );
+    for (source, expected) in [
+        ("{{ text.__class__ }}", ""),
+        ("{{ text.__class__ | default('d') }}", "d"),
+        ("{{ absent }}", ""),
+        ("{{ absent.name }}", "{{ absent.name }}"),
+        ("{{ text._private.name }}", "{{ text._private.name }}"),
+        ("{{ text + number }}", "{{ text + number }}"),
+        ("{{ text | nofilter }}", "{{ text | nofilter }}"),
+    ] {
+        assert_eq!(
+            renderer.render(Mode::Rule, source, context).as_deref(),
+            Ok(expected),
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn prompt_renderer_delimits_untrusted_and_refuses_without_renderer() {
     let fixture: Value =
