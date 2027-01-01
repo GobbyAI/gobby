@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 fn runtime_root(home: &Path) -> PathBuf {
     home.join("tools/srt").join(SRT_VERSION)
@@ -246,6 +247,121 @@ printf 'v21.0.0\n'
         set_mode(&npm, 0o755)?;
 
         assert_reaches_acquisition(home.path(), &mut install_command(home.path()))?;
+        Ok(())
+    }
+
+    /// Put `script` in place of the link to Node, so the installer runs it from `bin`.
+    fn replace_node(home: &Path, script: &str) -> Result<()> {
+        let node = home.join("bin/node");
+        fs::remove_file(&node)?;
+        fs::write(&node, script)?;
+        set_mode(&node, 0o755)
+    }
+
+    fn assert_unprobed_refusal(home: &Path, reason: &str) -> Result<()> {
+        let output = install_command(home).output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            !home.join(NODE_PROBED).exists(),
+            "installer probed Node before the refusal: {stderr}"
+        );
+        assert!(stderr.contains(reason), "expected {reason}, got {stderr}");
+        assert!(!runtime_root(home).exists());
+        Ok(())
+    }
+
+    fn setup_install_parent(home: &Path) -> Result<PathBuf> {
+        let parent = home.join("tools/srt");
+        fs::create_dir_all(&parent)?;
+        Ok(parent)
+    }
+
+    #[test]
+    fn refuses_other_account_writable_install_parent_before_node_invocation() -> Result<()> {
+        let home = fixture_home()?;
+        setup_toolchain(home.path())?;
+        let parent = setup_install_parent(home.path())?;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777))?;
+
+        assert_unprobed_refusal(home.path(), "managed SRT install directory is not trusted")?;
+
+        assert_eq!(
+            fs::read_dir(parent)?.count(),
+            0,
+            "installer wrote into an untrusted directory"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn install_parent_replaced_during_the_node_probe_is_refused() -> Result<()> {
+        let home = fixture_home()?;
+        setup_toolchain(home.path())?;
+        let parent = setup_install_parent(home.path())?;
+        // The replacement is read-only, so an installer that accepts it fails before any download.
+        replace_node(
+            home.path(),
+            "#!/bin/sh\ncd \"${0%/*}/../tools\" || exit 64\n\
+             /bin/mv srt moved && /bin/mkdir -m 500 srt || exit 65\n\
+             printf 'v22.12.0\\n'\n",
+        )?;
+
+        let output = install_command(home.path()).output()?;
+
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(home.path().join("tools/moved").is_dir(), "{stderr}");
+        assert!(
+            stderr.contains("managed SRT install directory changed"),
+            "installer accepted a replaced install directory: {stderr}"
+        );
+        assert_eq!(fs::read_dir(parent)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn held_install_lock_is_refused_before_node_invocation() -> Result<()> {
+        let home = fixture_home()?;
+        setup_toolchain(home.path())?;
+        let parent = setup_install_parent(home.path())?;
+        let lock = fs::File::create(parent.join(format!(".{SRT_VERSION}.lock")))?;
+        lock.try_lock()?;
+
+        assert_unprobed_refusal(
+            home.path(),
+            "managed SRT install lock could not be acquired",
+        )
+    }
+
+    #[test]
+    fn node_probe_descendants_end_with_the_probe() -> Result<()> {
+        for exit_code in [0, 70] {
+            let home = fixture_home()?;
+            setup_toolchain(home.path())?;
+            replace_node(
+                home.path(),
+                &format!(
+                    "#!/bin/sh\n/bin/sleep 60 </dev/null >/dev/null 2>&1 &\n\
+                     printf '%s' \"$!\" > \"${{0%/*}}/descendant.pid\"\n\
+                     printf 'v21.0.0\\n'\nexit {exit_code}\n"
+                ),
+            )?;
+
+            let output = install_command(home.path()).output()?;
+
+            assert_eq!(output.status.code(), Some(1));
+            let pid: i32 = fs::read_to_string(home.path().join("bin/descendant.pid"))?.parse()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // SAFETY: signal 0 only checks whether the process exists.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "descendant {pid} outlived a probe that exited {exit_code}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         Ok(())
     }
 }
