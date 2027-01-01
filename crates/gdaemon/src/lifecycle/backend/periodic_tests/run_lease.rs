@@ -270,9 +270,10 @@ fn with_bound_steps(test: impl FnOnce(&mut Fixture<'_>) -> Result<()>) -> Result
                 || STEPS.iter().any(|(step, ..)| *step == entry.step)
         })
         .copied()
-        // Dormant in production: only this fixture switches its cut on.
+        // Dormant in production: only this fixture switches these cuts on.
         .map(|entry| match entry.step {
             COMMS_OLD => entry.cut("CP-WAVE5-CUT", |_, _| true),
+            "compact-workflow-prune" => entry.cut("CP-WAVE4-CUT", |_, _| true),
             _ => entry,
         })
         .collect();
