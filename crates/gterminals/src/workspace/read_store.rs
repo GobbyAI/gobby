@@ -42,7 +42,8 @@ impl WorkspaceReadStore {
             let target = repository::resolve_local(&self.pool, self.machine, reference).await?;
             return Ok(target
                 .require_local(self.machine)?
-                .into_workspace(reference)?.id);
+                .into_workspace(reference)?
+                .id);
         }
         let project = selection
             .project_id

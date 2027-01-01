@@ -107,12 +107,7 @@ impl WorkspaceOutcome {
 }
 
 impl WorkspaceChange {
-    fn new(
-        kind: &'static str,
-        workspace_id: Uuid,
-        tabs: Vec<Value>,
-        panes: Vec<Value>,
-    ) -> Self {
+    fn new(kind: &'static str, workspace_id: Uuid, tabs: Vec<Value>, panes: Vec<Value>) -> Self {
         Self {
             kind,
             workspace_id,
@@ -134,7 +129,9 @@ impl WorkspaceReadStore {
         let named = match request.name {
             "workspace.create" => return Ok(None),
             "tab.rebalance" if text(fields, "workspace").is_some() => "workspace",
-            "workspace.rename" | "workspace.set_focus_hints" | "workspace.select"
+            "workspace.rename"
+            | "workspace.set_focus_hints"
+            | "workspace.select"
             | "tab.reorder" => "workspace",
             "tab.rename" | "tab.move" | "tab.rebalance" => "tab",
             "pane.swap" | "pane.move" | "pane.resize" | "pane.rename" => "pane",
@@ -193,11 +190,7 @@ impl WorkspaceReadStore {
     }
 
     async fn pane_id(&self, reference: &str, node: Option<&str>) -> Result<Uuid, WorkspaceOpError> {
-        Ok(self
-            .target(reference, node)
-            .await?
-            .into_pane(reference)?
-            .id)
+        Ok(self.target(reference, node).await?.into_pane(reference)?.id)
     }
 }
 
@@ -379,15 +372,8 @@ impl<O: SpawnOwners> WorkspaceReadSweeper<O> {
             None => None,
         };
         let axis = Axis::try_from(text(fields, "axis").unwrap_or("horizontal"))?;
-        let change = ops::move_pane(
-            &self.pool,
-            &self.owners,
-            pane,
-            destination.id,
-            beside,
-            axis,
-        )
-        .await?;
+        let change =
+            ops::move_pane(&self.pool, &self.owners, pane, destination.id, beside, axis).await?;
         let mut homes = vec![destination.workspace_id];
         if source != destination.workspace_id {
             homes.push(source);
@@ -448,8 +434,12 @@ async fn titled_tab(
 }
 
 fn moved_tabs(workspace: Uuid, change: &LayoutChange) -> Result<WorkspaceOutcome, Error> {
-    let moved =
-        WorkspaceChange::new("tab.moved", workspace, encode_all(change.tabs.iter())?, vec![]);
+    let moved = WorkspaceChange::new(
+        "tab.moved",
+        workspace,
+        encode_all(change.tabs.iter())?,
+        vec![],
+    );
     Ok(WorkspaceOutcome::new(
         WorkspaceReply::Rows(encode(change)?),
         vec![moved],
@@ -480,7 +470,8 @@ fn integer(fields: &Map<String, Value>, name: &str) -> Option<i64> {
 
 fn uuid(value: &str) -> Result<Uuid, Error> {
     // workspaces.py:79–83
-    value.trim().parse().map_err(|_| {
-        Error::InvalidRef(format!("{} is not a uuid", python_repr(value)).into())
-    })
+    value
+        .trim()
+        .parse()
+        .map_err(|_| Error::InvalidRef(format!("{} is not a uuid", python_repr(value)).into()))
 }
