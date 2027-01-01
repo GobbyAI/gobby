@@ -394,3 +394,97 @@ async fn runs_json_sends_zero_limit_and_a_direct_uuid() {
     assert!(output.stderr.is_empty());
     assert_eq!(output.requests, expected_requests(&exchanges));
 }
+
+#[tokio::test]
+async fn add_schedule_refusal_does_not_mask_daemon_body_error() {
+    for (schedule, detail, stderr) in [
+        (
+            "not a cron schedule",
+            "Invalid cron schedule",
+            "Error: Invalid cron schedule: not a cron schedule\n",
+        ),
+        (
+            "0 7 * * *",
+            "Invalid cron request body",
+            "Invalid cron request body\n",
+        ),
+    ] {
+        let arguments = [
+            "add", "-n", "fixture", "-s", schedule, "-t", "handler", "-c", "{}",
+        ]
+        .map(str::to_owned);
+        let mut create = CronExchange::new(
+            "POST",
+            "/api/cron/operator/jobs",
+            400,
+            json!({"detail": detail}),
+        );
+        create.body = Some(json!({
+            "project_id": "",
+            "name": "fixture",
+            "schedule_type": "cron",
+            "cron_expr": schedule,
+            "interval_seconds": null,
+            "timezone": null,
+            "action_type": "handler",
+            "action_config": {},
+            "description": null,
+        }));
+        let exchanges = [create];
+        let output = run_operator_cron(&arguments, &exchanges).await;
+        assert_eq!(output.requests, expected_requests(&exchanges));
+        assert_eq!(output.exit, 1);
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, stderr);
+    }
+}
+
+#[tokio::test]
+async fn edit_matches_python_invalid_schedule_refusal() {
+    let schedule = "not a cron schedule";
+    let arguments = ["edit", "fixture", "--schedule", schedule].map(str::to_owned);
+    let mut edit = CronExchange::new(
+        "PATCH",
+        format!("/api/cron/jobs/{MUTATION_JOB}"),
+        400,
+        json!({"detail": "Invalid cron schedule"}),
+    );
+    edit.body = Some(json!({
+        "schedule_type": "cron",
+        "cron_expr": schedule,
+        "interval_seconds": null,
+    }));
+    let exchanges = [find_job("fixture", false), edit];
+    let output = run_operator_cron(&arguments, &exchanges).await;
+    assert_eq!(output.requests, expected_requests(&exchanges));
+    assert_eq!(output.exit, 1);
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        "Error: Invalid cron schedule: not a cron schedule\n"
+    );
+}
+
+#[tokio::test]
+async fn add_refuses_unknown_explicit_project_before_create() {
+    let arguments = [
+        "add",
+        "-n",
+        "fixture",
+        "-s",
+        "24h",
+        "-t",
+        "handler",
+        "-c",
+        "{}",
+        "-p",
+        "unknown-project",
+    ]
+    .map(str::to_owned);
+    let exchanges = [CronExchange::new("GET", "/api/projects", 200, json!([]))];
+    let output = run_operator_cron(&arguments, &exchanges).await;
+    assert_eq!(output.requests, expected_requests(&exchanges));
+    assert_eq!(output.exit, 1);
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, "Project not found: unknown-project\n");
+}
