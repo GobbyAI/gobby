@@ -530,6 +530,35 @@ mod tests {
     }
 
     #[test]
+    fn codex_project_update_rechecks_config_after_publishing_backup() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let directory = home.path().join(".codex");
+        fs::create_dir(&directory)?;
+        let path = directory.join("config.toml");
+        let backup = path.with_extension("toml.bak");
+        fs::write(&path, "# original\n")?;
+        let outside_edit_pending = std::cell::Cell::new(true);
+
+        super::update_codex_project_config(
+            home.path(),
+            |text| Ok(format!("{text}trusted = true\n")),
+            || {
+                if backup.exists() && outside_edit_pending.replace(false) {
+                    fs::write(&path, "# outside edit\n")?;
+                }
+                Ok(())
+            },
+        )?;
+
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            "# outside edit\ntrusted = true\n"
+        );
+        assert_eq!(fs::read_to_string(&backup)?, "# outside edit\n");
+        Ok(())
+    }
+
+    #[test]
     fn rewritten_config_keeps_its_private_mode() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let existing = dir.path().join("claude.json");

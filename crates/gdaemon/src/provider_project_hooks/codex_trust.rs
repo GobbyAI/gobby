@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, Result, ensure};
 use gobby_core::provider_hook_config::{
-    CODEX_EVENTS, codex_hook_hash, codex_trust_key_path, is_stale_generated_path, shell_quote,
+    CODEX_EVENTS, codex_hook_hash, codex_trust_key_path, shell_quote,
 };
 use serde_json::Value;
 use toml_edit::{DocumentMut, Item, Table, TableLike};
@@ -318,7 +318,7 @@ fn confirmed_missing_generated(path: &Path, home: &Path) -> bool {
                 .is_some_and(|root| root.is_dir() && canonical_parent.starts_with(root));
         }
     }
-    is_stale_generated_path(path, Some(home))
+    false
 }
 
 fn seed_first_run(tui: &mut dyn TableLike) -> Result<()> {

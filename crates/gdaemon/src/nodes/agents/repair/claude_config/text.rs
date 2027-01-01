@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 use super::{PYTHON_TIMING, acquire};
 
+mod acl;
+
 const ATTEMPTS: usize = 3;
 
 /// Reapply a text edit to a fresh snapshot when an outside writer changes it.
@@ -71,6 +73,24 @@ impl Parent {
                 && file_id(&fs::symlink_metadata(&self.canonical)?) == self.identity,
             "config parent changed while preparing the edit"
         );
+        self.check_custody().with_context(|| {
+            format!(
+                "verify exclusive write custody of {}",
+                self.canonical.display()
+            )
+        })
+    }
+
+    fn check_custody(&self) -> Result<()> {
+        let metadata = self.held.metadata()?;
+        ensure!(
+            metadata.uid() == nix::unistd::geteuid().as_raw() && metadata.mode() & 0o022 == 0,
+            "config directory must be owned by the current user and writable only by its owner"
+        );
+        ensure!(
+            !acl::has_extended_acl(&self.held)?,
+            "config directory has an extended access control list"
+        );
         Ok(())
     }
 }
@@ -127,6 +147,7 @@ impl Config {
             ensure!(
                 metadata.is_symlink()
                     && file_id(&metadata) == expected
+                    && self.owner == Some(metadata.uid())
                     && self.alias.canonicalize()? == self.target,
                 "config link changed while preparing the edit"
             );
@@ -149,6 +170,12 @@ impl Config {
         };
         let metadata = file.metadata()?;
         require_owned_file(&metadata, self.owner)?;
+        if self.owner.is_some() {
+            ensure!(
+                metadata.mode() & 0o022 == 0 && !acl::has_extended_acl(&file)?,
+                "Codex config must be writable only by its owner and have no extended access control list"
+            );
+        }
         let mut text = String::new();
         file.read_to_string(&mut text)?;
         Ok(Some(Snapshot {
@@ -183,21 +210,28 @@ impl Config {
             let updated = change(original)?;
             let changed = before.is_none() || updated != original;
             let mode = before.as_ref().map_or(0o600, |snapshot| snapshot.mode);
+            self.check()?;
             let staged = changed
                 .then(|| PendingWrite::new(&self.target_parent, &self.target, &updated, mode))
                 .transpose()?;
             let backup = self.stage_backup(before.as_ref().filter(|_| changed))?;
             lock.check()?;
             self.check()?;
+            verify()?;
             if before != self.snapshot()? {
                 continue;
             }
-            verify()?;
             if let Some(backup) = backup {
                 if let Some(metadata) = metadata_if_present(&backup.destination)? {
                     require_owned_file(&metadata, self.owner)?;
                 }
                 backup.publish()?;
+                lock.check()?;
+                verify()?;
+                self.check()?;
+                if before != self.snapshot()? {
+                    continue;
+                }
             }
             if let Some(staged) = staged {
                 staged.publish()?;

@@ -88,5 +88,9 @@ pub fn codex_hook_hash(event: &str, matcher: Option<&Value>, handler: &Value) ->
         identity.insert("matcher", matcher.clone());
     }
     let encoded = serde_json::to_vec(&identity).ok()?;
-    Some(format!("sha256:{:x}", Sha256::digest(encoded)))
+    let digest: String = Sha256::digest(encoded)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(format!("sha256:{digest}"))
 }

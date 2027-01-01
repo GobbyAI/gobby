@@ -331,8 +331,21 @@ fn later_install_prunes_dead_managed_state_and_preserves_other_entries() -> Resu
     fs::create_dir_all(foreign_hooks.parent().context("live hooks parent")?)?;
     fs::write(&foreign_hooks, b"{\"hooks\":{}}\n")?;
     let foreign_hook_key = session_end_key(&foreign_hooks, 9)?;
+    let unrelated_temp_path = fixture
+        .home
+        .parent()
+        .context("fixture temp directory")?
+        .canonicalize()?
+        .join("unrelated");
+    let unrelated_temp_key = format!(
+        "{}/.codex/hooks.json:session_end:0:0",
+        unrelated_temp_path.display()
+    );
     config.push_str(&format!(
         "\n[projects.'/keep']\ntrust_level = 'trusted'\n\n[hooks.state.{foreign_hook_key:?}]\ntrusted_hash = 'foreign'\n\n[hooks.state.{prior_sibling_key:?}]\ntrusted_hash = 'dead-file-sibling'\n\n[hooks.state.{malformed_key:?}]\ntrusted_hash = 'malformed-key'\n"
+    ));
+    config.push_str(&format!(
+        "\n[hooks.state.{unrelated_temp_key:?}]\ntrusted_hash = 'unrelated-temp'\n"
     ));
     fixture.write_config(&config)?;
     fs::remove_dir_all(&fixture.project)?;
@@ -348,6 +361,7 @@ fn later_install_prunes_dead_managed_state_and_preserves_other_entries() -> Resu
     assert!(!state.contains_key(&prior_hook_key));
     assert!(!state.contains_key(&prior_sibling_key));
     assert!(state.contains_key(&malformed_key));
+    assert!(state.contains_key(&unrelated_temp_key));
     assert_eq!(
         state.get(&foreign_hook_key).context("foreign hook trust")?["trusted_hash"].as_str(),
         Some("foreign")
@@ -357,6 +371,61 @@ fn later_install_prunes_dead_managed_state_and_preserves_other_entries() -> Resu
         config["projects"]["/keep"]["trust_level"].as_str(),
         Some("trusted")
     );
+    Ok(())
+}
+
+#[test]
+fn shared_config_parents_receive_no_trust() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    for linked_target in [false, true] {
+        let fixture = Fixture::new()?;
+        let original = "# existing config\n";
+        fixture.write_config(original)?;
+        let alias = fixture.config();
+        let target = if linked_target {
+            let directory = fixture.home.join("shared");
+            fs::create_dir(&directory)?;
+            let target = directory.join("config.toml");
+            fs::rename(&alias, &target)?;
+            symlink(&target, &alias)?;
+            target
+        } else {
+            alias.clone()
+        };
+        let directory = target.parent().context("config directory")?;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o775))?;
+
+        let error = fixture
+            .install()
+            .expect_err("shared parent must refuse trust");
+
+        assert!(error.to_string().contains("exclusive write custody"));
+        assert_eq!(fs::read_to_string(&target)?, original);
+        assert!(!alias.with_extension("toml.bak").exists());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn config_parent_with_extended_acl_receives_no_trust() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = "# existing config\n";
+    fixture.write_config(original)?;
+    let alias = fixture.config();
+    let directory = alias.parent().context("Codex config directory")?;
+    let status = std::process::Command::new("/bin/chmod")
+        .args(["+a", "everyone allow delete_child"])
+        .arg(directory)
+        .status()?;
+    anyhow::ensure!(status.success(), "could not set test directory ACL");
+
+    let error = fixture.install().expect_err("shared ACL must refuse trust");
+
+    assert!(error.to_string().contains("extended access control list"));
+    assert_eq!(fs::read_to_string(&alias)?, original);
+    assert!(!alias.with_extension("toml.bak").exists());
     Ok(())
 }
 

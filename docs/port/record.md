@@ -11670,9 +11670,14 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   Codex and Python can write without taking the native lock, so a race remains
   after the final comparison. The worktree install seeds packaged models only.
   Native spawn and resume own any active project-policy model additions. The
-  installed-worktree trust writer uses the Unix provider config lock. Windows
-  reports Codex worktree hook trust as unavailable and stays outside native
-  provider activation under #27750.
+  writer requires owner-only write access and no extended access control list
+  on the config and its publishing directories. Native pruning is limited to
+  confirmed missing paths under existing managed worktree and clone roots.
+  If the installed hook template or executable path changes, an old position
+  can retain a digest that no longer matches the handler there. The installed
+  trust writer uses the Unix provider config lock with ACL checks on macOS and
+  Linux. Windows reports Codex worktree hook trust as unavailable and stays
+  outside native provider activation under #27750.
 <!-- gport:end found:V1B -->
 
 ### V2
