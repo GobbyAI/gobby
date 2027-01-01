@@ -386,6 +386,34 @@ async fn a_missing_start_is_stored_only_for_the_targets_own_session() -> anyhow:
     Ok(())
 }
 
+/// A chat restored after a detach, while its transcript cannot be read, has no known start:
+/// the one from before the detach is forgotten.
+#[tokio::test]
+async fn a_restore_after_a_detach_forgets_the_earlier_start() -> anyhow::Result<()> {
+    let Some(rig) = Rig::open().await? else {
+        return Ok(());
+    };
+    rig.bindings
+        .attach_conversation(CHANNEL, CHAT, HOLDER)
+        .await?;
+    assert_eq!(rig.known(HOLDER), young(500));
+    rig.bindings
+        .detach_conversation(CHANNEL, CHAT, HOLDER)
+        .await?;
+    store::set_telegram_agent_target(&rig.db.pool, CHANNEL_ID, CHAT, Some(HOLDER), None, &[])
+        .await?;
+    lock(&rig.comms.points).remove(&HOLDER);
+
+    let channel = store::channel_by_name(&rig.db.pool, CHANNEL)
+        .await?
+        .expect("the planted channel");
+    let restored = rig.bindings.restore_telegram_targets(&channel).await;
+    assert_eq!(restored, [HOLDER]);
+    assert_eq!(rig.bindings.raw_holder(CHANNEL_ID, CHAT), Some(HOLDER));
+    assert_eq!(rig.known(HOLDER), None);
+    Ok(())
+}
+
 /// Row 19: a restart gives the stored start to the session it was stored for, on the same
 /// file. Any other start is replaced at once by the transcript's end. An old start is kept
 /// and marked expired.

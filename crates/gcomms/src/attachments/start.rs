@@ -233,10 +233,20 @@ impl ConversationBindings {
     /// outlive the limit.
     pub fn attachment_start(&self, session_id: Uuid) -> Option<AttachmentStart> {
         let state = self.state();
-        let mut holders = state.holders.iter();
-        if !holders.any(|(_, holder)| holder.session_id == session_id) {
+        if !state.holds(session_id) {
             return None;
         }
         state.starts.get(&session_id).copied().map(KnownStart::seen)
+    }
+
+    /// Where a reader of the session's transcript begins: byte 0 when its chat's start is
+    /// unknown, as in Python, and `None` when no chat in memory holds the session. One lock
+    /// covers both answers, so a detach in between never turns into byte 0.
+    pub fn mirror_offset(&self, session_id: Uuid) -> Option<u64> {
+        let state = self.state();
+        state.holds(session_id).then(|| {
+            let start = state.starts.get(&session_id);
+            start.map_or(0, |start| start.point.offset)
+        })
     }
 }

@@ -2323,8 +2323,7 @@ async fn rejected_target_write_keeps_the_successor_mirror_offset() -> Result<()>
     .await?;
 
     // A target restored with its start becomes the holder without measuring the transcript
-    // again. The start keeps its first time, so a later one that the refused attachment had
-    // remembered would win.
+    // again, and nothing remembered from before the restore counts.
     let targets = json!({
         "telegram_agent_targets": {conversation.as_str(): session},
         "telegram_agent_target_starts": {conversation.as_str(): start},

@@ -305,6 +305,12 @@ impl BindingState {
         }
     }
 
+    /// Whether `session_id` holds, live or stale, any conversation.
+    fn holds(&self, session_id: Uuid) -> bool {
+        let mut holders = self.holders.iter();
+        holders.any(|(_, holder)| holder.session_id == session_id)
+    }
+
     /// Whether `session_id` holds, live or stale, a conversation other than `key`.
     fn holds_elsewhere(&self, key: &BindingKey, session_id: Uuid) -> bool {
         self.holders
@@ -567,6 +573,11 @@ impl ConversationBindings {
             };
             let key = BindingKey::new(channel.id, conversation_id);
             let mut state = self.state();
+            // A start remembered past a detach is not this chat's. One from another chat that
+            // the session holds stays.
+            if !state.holds(session_id) {
+                state.starts.remove(&session_id);
+            }
             state.set_holder(key.clone(), session_id);
             state.managed.insert(key);
             state.restore_start(session_id, start);
