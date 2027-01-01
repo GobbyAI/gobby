@@ -121,7 +121,7 @@ const HELD: Row = Row {
     ..SPAWNED
 };
 
-const ROWS: [Row; 20] = [
+const ROWS: [Row; 21] = [
     SPAWNED,
     Row {
         name: "named-run-own-session",
@@ -221,6 +221,13 @@ const ROWS: [Row; 20] = [
         name: "hand-started-definition-missing",
         spawned: false,
         definition: Definition::Missing,
+        native: Want::Recorded,
+        ..HELD
+    },
+    Row {
+        name: "hand-started-definition-terminal-backend",
+        spawned: false,
+        definition: Definition::TerminalBackend,
         native: Want::Recorded,
         ..HELD
     },
