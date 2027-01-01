@@ -405,7 +405,8 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
                 ));
             }
         };
-        let execute = self.execute_with_settings(id, Some(config));
+        // The aggregate sweep's future is large. Keep it out of the cancellation select's frame.
+        let execute = Box::pin(self.execute_with_settings(id, Some(config)));
         let completed = if let Some(mut stop) = stop {
             tokio::select! {
                 biased;
