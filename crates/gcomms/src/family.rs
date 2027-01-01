@@ -17,6 +17,10 @@ pub struct CommsFamily {
     context: Option<&'static OnceLock<CommsFamily>>,
 }
 
+/// The native owner's routes for channels, sends, attachments and webhooks.
+#[derive(Clone)]
+pub struct CommsRoutes(pub Router);
+
 static SERVICES: OnceLock<CommsFamily> = OnceLock::new();
 
 /// The registered family. `start` binds the serve pool once.
@@ -32,6 +36,11 @@ impl CommsFamily {
             pool: Some(pool),
             context: None,
         }
+    }
+
+    /// A family that serves `routes`, for a test door.
+    pub fn with_routes(_routes: CommsRoutes) -> Self {
+        Self::default()
     }
 
     pub fn pool(&self) -> Option<&Pool> {

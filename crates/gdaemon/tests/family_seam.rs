@@ -58,6 +58,10 @@ use gobby_daemon::state::{NodeServices, RuntimeState};
 #[cfg(unix)]
 use gobby_terminals::write_api::TokenSlot;
 
+#[cfg(unix)]
+#[path = "family_seam/comms_routes.rs"]
+mod comms_routes;
+
 /// A family whose claim rows answer with a fixed marker and count their handler runs.
 struct Fixture {
     claims: &'static [RouteClaim],
@@ -841,6 +845,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         [
             "attention",
             "auth",
+            "communications",
             "cron",
             "code_index",
             "health",
@@ -1973,9 +1978,11 @@ async fn communications_family_is_dormant_by_default() {
     assert_eq!(
         family.prefixes(),
         [
+            "/api/comms/attachment",
             "/api/comms/channels",
             "/api/comms/messages",
-            "/api/comms/send"
+            "/api/comms/send",
+            "/api/comms/webhooks"
         ]
     );
     let key = format!("Bearer {}", gobby_core::api_key_format::encode(&[0x2c; 32]));
