@@ -618,32 +618,20 @@ impl Capture<'_> {
         .into_iter()
         .map(OsString::from)
         .collect();
-        let output = self.run_owned(&name, args, self.cancel).await?;
-        if output.code == 0 {
-            Ok(())
-        } else {
-            Err(volume_archive_error(&output))
-        }
-    }
-
-    /// Runs the container `name` to its end, or removes it when the run was cut off.
-    async fn run_owned(
-        &self,
-        name: &str,
-        args: Vec<OsString>,
-        cancel: &CancelSignal,
-    ) -> io::Result<Output> {
-        match self.run(args, ARCHIVE_LIMIT, cancel).await {
-            Ok(output) if output.code == 0 || !cancel.is_cancelled() => Ok(output),
+        match self.run(args, ARCHIVE_LIMIT, self.cancel).await {
+            Ok(output) if output.code == 0 => Ok(()),
+            Ok(output) if !self.cancel.is_cancelled() => Err(volume_archive_error(&output)),
             Ok(_) | Err(DockerError::Interrupted | DockerError::TimedOut) => {
-                let error = if cancel.is_cancelled() {
+                let error = if self.cancel.is_cancelled() {
                     interrupted()
                 } else {
                     io::Error::new(io::ErrorKind::TimedOut, "volume capture timed out")
                 };
-                self.remove_owned_container(name).await.map_err(|cleanup| {
-                    io::Error::new(error.kind(), format!("{error}; {cleanup}"))
-                })?;
+                self.remove_owned_container(&name)
+                    .await
+                    .map_err(|cleanup| {
+                        io::Error::new(error.kind(), format!("{error}; {cleanup}"))
+                    })?;
                 Err(error)
             }
             Err(error) => Err(docker_error(error)),

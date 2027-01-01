@@ -1,8 +1,8 @@
 //! The Docker volumes of the FalkorDB and Qdrant services in a portable archive.
 
 use std::ffi::OsString;
-use std::fs::{self, Permissions};
-use std::io;
+use std::fs::Permissions;
+use std::io::{self, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,11 +10,11 @@ use std::time::Duration;
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
 use serde_yaml::Value;
 
-use super::UnpackPlan;
+use super::{UnpackPlan, unpack::METADATA_LIMIT};
 use crate::hub_backup::integrity::open_regular_binary;
 use crate::hub_backup::inventory::check_volume_archive;
 use crate::hub_backup::volumes::{
-    ColdServiceLimits, ColdWindow, Held, VolumeServices, capture, is_volume_name,
+    BYTES_LIMIT, ColdServiceLimits, ColdWindow, Held, VolumeServices, capture, is_volume_name,
     restore::{RECOVERY, VolumeRestore},
 };
 use crate::services::docker_guard::{Docker, DockerError, Invocation, Output};
@@ -72,31 +72,57 @@ impl VolumeRole {
 
 /// The volumes that the installation's Compose file gives to the two services.
 #[derive(Debug)]
-pub struct VolumeNames([String; 2]);
+pub struct VolumeNames {
+    names: [String; 2],
+    /// The services whose name only an archive gave. An existing volume of that name belongs to
+    /// somebody else.
+    foreign: Vec<VolumeRole>,
+}
 
 impl VolumeNames {
     /// Reads the installed Compose file. Without one, the defaults apply.
     pub fn installed(home: &Path) -> Result<Self, String> {
-        match fs::read(home.join(COMPOSE_FILE)) {
-            Ok(text) => Self::from_compose(&text),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self(
-                VolumeRole::ALL.map(|role| role.archived_name().to_owned()),
-            )),
+        let defaults = || VolumeRole::ALL.map(|role| role.archived_name().to_owned());
+        let mut text = Vec::new();
+        let read = open_regular_binary(&home.join(COMPOSE_FILE))
+            .and_then(|file| file.take(METADATA_LIMIT + 1).read_to_end(&mut text));
+        match read {
+            Ok(size) if size as u64 > METADATA_LIMIT => Err(format!("{COMPOSE_FILE} is too large")),
+            Ok(_) => Self::from_compose(&text),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
+                names: defaults(),
+                foreign: Vec::new(),
+            }),
             Err(error) => Err(format!("Could not read {COMPOSE_FILE}: {error}")),
         }
     }
 
     /// The names after an unpack: an archived Compose file replaces the installed one.
     pub fn restored(home: &Path, plan: &UnpackPlan) -> Result<Self, String> {
-        match plan.metadata_bytes(COMPOSE_FILE) {
-            Ok(Some(text)) => Self::from_compose(&text),
-            Ok(None) => Self::installed(home),
-            Err(error) => Err(format!("Could not read the archived Compose file: {error}")),
-        }
+        let mut restored = match plan.metadata_bytes(COMPOSE_FILE) {
+            Ok(Some(text)) => Self::from_compose(&text)?,
+            Ok(None) => return Self::installed(home),
+            Err(error) => {
+                return Err(format!("Could not read the archived Compose file: {error}"));
+            }
+        };
+        let installed = Self::installed(home).ok();
+        let foreign = VolumeRole::ALL.into_iter().filter(|role| {
+            let name = restored.get(*role);
+            let own = installed.as_ref().map(|installed| installed.get(*role));
+            name != role.archived_name() && Some(name) != own
+        });
+        restored.foreign = foreign.collect();
+        Ok(restored)
+    }
+
+    /// Whether an archive brought a name that this installation does not use.
+    pub fn has_foreign(&self) -> bool {
+        !self.foreign.is_empty()
     }
 
     pub fn get(&self, role: VolumeRole) -> &str {
-        let [falkordb, qdrant] = &self.0;
+        let [falkordb, qdrant] = &self.names;
         match role {
             VolumeRole::Falkordb => falkordb,
             VolumeRole::Qdrant => qdrant,
@@ -115,7 +141,10 @@ impl VolumeNames {
                 )
             })
         });
-        Ok(Self([falkordb?, qdrant?]))
+        Ok(Self {
+            names: [falkordb?, qdrant?],
+            foreign: Vec::new(),
+        })
     }
 }
 
@@ -252,6 +281,29 @@ impl<'a> DockerVolumes<'a> {
         Ok(roles)
     }
 
+    /// Refuses to replace a volume that this installation does not use.
+    pub async fn refuse_foreign(&self, roles: &[VolumeRole]) -> Result<(), String> {
+        let list = ["volume", "ls", "--quiet"];
+        let listed = self.docker(&list, CONTROL_LIMIT).await.map_err(reason)?;
+        if listed.code != 0 || listed.stdout_cut {
+            return Err("the Docker volumes could not be listed".into());
+        }
+        let existing = text(&listed);
+        for role in roles
+            .iter()
+            .filter(|role| self.names.foreign.contains(role))
+        {
+            let name = self.names.get(*role);
+            if existing.lines().any(|line| line.trim() == name) {
+                return Err(format!(
+                    "The Docker volume {name} of the archived {COMPOSE_FILE} exists, but this \
+                     installation does not use it. Remove the volume or pass --no-docker"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Writes one checked archive for each volume while its service is stopped.
     pub async fn export(
         &self,
@@ -271,7 +323,8 @@ impl<'a> DockerVolumes<'a> {
             .await?;
             let exported = root.join(format!("volumes/{name}.tar.gz"));
             // An archive that unpack would refuse is no backup.
-            check_volume_archive(open_regular_binary(&exported)?, "The volume", RECOVERY)?;
+            let archive = open_regular_binary(&exported)?;
+            check_volume_archive(archive, "The volume", RECOVERY, BYTES_LIMIT)?;
             Ok(exported)
         };
         self.while_stopped(
@@ -292,6 +345,11 @@ impl<'a> DockerVolumes<'a> {
         roles: &[VolumeRole],
         limits: ColdServiceLimits,
     ) -> VolumeReport<()> {
+        if self.names.has_foreign()
+            && let Err(reason) = self.refuse_foreign(roles).await
+        {
+            return VolumeReport::failed(roles, &reason);
+        }
         for role in roles {
             let path = self.staging.path().join(role.file_name());
             if let Err(error) = plan.stage_docker_volume(*role, &path) {

@@ -346,7 +346,14 @@ async fn unpack(
         let roles = plan
             .check_docker_volumes()
             .map_err(|error| error.to_string())?;
-        Some((roles, VolumeNames::restored(home, &plan)?))
+        let names = VolumeNames::restored(home, &plan)?;
+        let environment: ProviderEnvironment = std::env::vars_os().collect();
+        if names.has_foreign()
+            && let Some(docker) = DockerVolumes::connect(home, &names, &environment, cancel).await?
+        {
+            docker.refuse_foreign(&roles).await?;
+        }
+        Some((roles, names))
     } else {
         None
     };

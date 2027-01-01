@@ -27,8 +27,9 @@ use crate::{
         restore::{Placed, refuse_link},
     },
     hub_backup::{
-        integrity::open_exclusive_binary, inventory::check_volume_archive,
-        volumes::restore::RECOVERY,
+        integrity::open_exclusive_binary,
+        inventory::check_volume_archive,
+        volumes::{BYTES_LIMIT, restore::RECOVERY},
     },
     postgres_backup::{Database, PostgresBackup, RestoreOptions},
 };
@@ -40,6 +41,9 @@ use super::{
     },
     require_claim,
 };
+
+/// The most that is read into memory of a configuration file, archived or installed.
+pub(super) const METADATA_LIMIT: u64 = 1024 * 1024;
 
 /// Validated member locations in a private, anonymous decoded copy of the input.
 #[derive(Debug)]
@@ -105,7 +109,7 @@ impl UnpackPlan {
                 .find(|role| !member.directory && member.relative.as_str() == role.file_name())
                 .ok_or_else(|| unsafe_member(&member.name, "it is not a Docker volume of Gobby"))?;
             let label = format!("Docker volume member {}", member_name(&member.name));
-            check_volume_archive(self.reader(member), &label, RECOVERY)?;
+            check_volume_archive(self.reader(member), &label, RECOVERY, BYTES_LIMIT)?;
             roles.push(role);
         }
         Ok(roles)
@@ -369,6 +373,12 @@ impl UnpackPlan {
         else {
             return Ok(None);
         };
+        if member.size > METADATA_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the archived {name} is too large"),
+            ));
+        }
         let mut bytes = Vec::new();
         self.reader(member).read_to_end(&mut bytes)?;
         Ok(Some(bytes))

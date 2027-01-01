@@ -10,8 +10,8 @@ use std::path::Path;
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
 
 use super::{
-    CONTROL_LIMIT, Capture, Held, RUN_LABEL, ServiceControl, VolumeServices, docker_error,
-    interrupted, invalid, mount_source, validate_inputs, volume_archive_error,
+    ARCHIVE_LIMIT, CONTROL_LIMIT, Capture, Held, RUN_LABEL, ServiceControl, VolumeServices,
+    docker_error, interrupted, invalid, mount_source, validate_inputs, volume_archive_error,
 };
 use crate::services::docker_guard::{Docker, Output};
 
@@ -130,10 +130,9 @@ impl VolumeRestore<'_> {
                 )));
             }
             Ok(INCOMPLETE) => return Err(incomplete(volume, None)),
-            Ok(code) => io::Error::other(format!(
-                "the data could not be exchanged (exit {code}); the previous data is in place"
-            )),
-            Err(error) => error,
+            Ok(code) => io::Error::other(format!("the data could not be exchanged (exit {code})")),
+            Err(Failure::MayRun(error)) => return Err(incomplete(volume, Some(&error))),
+            Err(Failure::Ended(error)) => error,
         };
         // The scripts tell a complete volume from an unfinished exchange, whatever cut them off.
         let fresh = CancelSignal::new();
@@ -152,7 +151,7 @@ impl VolumeRestore<'_> {
         file: &str,
         id: &str,
         services: &VolumeServices<'_>,
-    ) -> io::Result<i32> {
+    ) -> Result<i32, Failure> {
         let capture = self.capture();
         let create = ["volume", "create", volume].map(OsString::from).to_vec();
         let created = capture
@@ -160,7 +159,7 @@ impl VolumeRestore<'_> {
             .await
             .map_err(docker_error)?;
         if created.code != 0 {
-            return Err(io::Error::other("the Docker volume could not be created"));
+            return Err(io::Error::other("the Docker volume could not be created").into());
         }
         let extracted = self
             .script(volume, EXTRACT, id, Some(file), self.cancel)
@@ -168,7 +167,7 @@ impl VolumeRestore<'_> {
         match extracted.code {
             0 => {}
             code @ (LEFTOVER | INCOMPLETE) => return Ok(code),
-            _ => return Err(volume_archive_error(&extracted)),
+            _ => return Err(volume_archive_error(&extracted).into()),
         }
         // The extraction can take long enough for another container to start.
         let control = ServiceControl {
@@ -179,7 +178,7 @@ impl VolumeRestore<'_> {
         };
         control.unmounted(volume, self.cancel).await?;
         if self.cancel.is_cancelled() {
-            return Err(interrupted());
+            return Err(interrupted().into());
         }
         // An interrupt from here on would only leave the exchange half done.
         let swapped = self
@@ -188,6 +187,7 @@ impl VolumeRestore<'_> {
         Ok(swapped.code)
     }
 
+    /// Runs one script in a container of its own, and returns only when that container is gone.
     async fn script(
         &self,
         volume: &str,
@@ -195,7 +195,7 @@ impl VolumeRestore<'_> {
         id: &str,
         archive: Option<&str>,
         cancel: &CancelSignal,
-    ) -> io::Result<Output> {
+    ) -> Result<Output, Failure> {
         let name = format!("gobby-volume-restore-{}", uuid::Uuid::new_v4());
         let label = format!("{RUN_LABEL}={name}");
         let target = format!("type=volume,src={volume},dst=/target,volume-nocopy");
@@ -233,7 +233,7 @@ impl VolumeRestore<'_> {
                     return Err(invalid("invalid volume archive name"));
                 }
                 let stage = mount_source(self.staging)?;
-                Ok((
+                io::Result::Ok((
                     format!("type=bind,src={stage},dst=/backup,readonly"),
                     format!("/backup/{file}"),
                 ))
@@ -248,7 +248,18 @@ impl VolumeRestore<'_> {
             args.push(path);
         }
         let args = args.into_iter().map(OsString::from).collect();
-        self.capture().run_owned(&name, args, cancel).await
+        let capture = self.capture();
+        let run = capture.run(args, ARCHIVE_LIMIT, cancel).await;
+        // The end of the client proves nothing about its container, which can still move entries.
+        capture
+            .remove_owned_container(&name)
+            .await
+            .map_err(Failure::MayRun)?;
+        match run {
+            Ok(output) if output.code == 0 || !cancel.is_cancelled() => Ok(output),
+            Ok(_) => Err(interrupted().into()),
+            Err(error) => Err(docker_error(error).into()),
+        }
     }
 
     fn capture(&self) -> Capture<'_> {
@@ -259,6 +270,19 @@ impl VolumeRestore<'_> {
             image: self.image,
             cancel: self.cancel,
         }
+    }
+}
+
+/// Why a step has no exit code of its own.
+enum Failure {
+    /// The container of the step may still run, so nobody can judge the volume yet.
+    MayRun(io::Error),
+    Ended(io::Error),
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        Self::Ended(error)
     }
 }
 

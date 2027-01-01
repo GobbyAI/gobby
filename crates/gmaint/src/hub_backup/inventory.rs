@@ -94,12 +94,12 @@ pub(crate) fn check_volume_archive(
     source: impl Read,
     label: &str,
     reserved: &str,
+    limit: u64,
 ) -> io::Result<()> {
     const MEMBERS: usize = 1_000_000;
-    // A decoder that ends early leaves the tar stream truncated, which is an error below.
-    let source = MultiGzDecoder::new(BufReader::new(source)).take(super::volumes::BYTES_LIMIT);
+    let mut source = MultiGzDecoder::new(BufReader::new(source)).take(limit);
     let mut paths = HashSet::new();
-    tar_inventory_with(source, label, |path, entry| {
+    tar_inventory_with(&mut source, label, |path, entry| {
         if path.split('/').next() == Some(reserved) {
             return Err(invalid(format!(
                 "{path:?} uses the reserved name {reserved}"
@@ -127,7 +127,13 @@ pub(crate) fn check_volume_archive(
         }
         Ok(())
     })
-    .map(drop)
+    .and_then(|_| {
+        // At the limit the input only looks finished, and what follows was not checked.
+        if source.limit() == 0 {
+            return Err(invalid(format!("it unpacks to {limit} bytes or more")));
+        }
+        Ok(())
+    })
     .map_err(|error| io::Error::new(error.kind(), format!("{label} is refused: {error}")))
 }
 
@@ -186,4 +192,37 @@ pub(super) fn aggregate_digest<Record: AsRef<[u8]> + Ord>(records: &mut [Record]
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
+mod tests {
+    use std::io::Write as _;
+
+    use super::*;
+
+    #[test]
+    fn a_volume_archive_that_reaches_the_limit_is_refused() -> io::Result<()> {
+        let mut header = tar::Header::new_gnu();
+        header.set_path("data")?;
+        header.set_size(4);
+        header.set_mode(0o600);
+        header.set_cksum();
+        let mut builder = tar::Builder::new(Vec::new());
+        builder.append(&header, &b"data"[..])?;
+        let mut plain = builder.into_inner()?;
+        let end = plain.len() as u64;
+        // The tar ends here. What follows lies behind the limit of the first check.
+        plain.extend([0; 4096]);
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(&plain)?;
+        let archive = gzip.finish()?;
+
+        let check = |limit| check_volume_archive(archive.as_slice(), "volume", "reserved", limit);
+        let refusal = check(end).err().map(|error| error.to_string());
+        assert!(
+            refusal.is_some_and(|reason| reason.contains("unpacks to")),
+            "the rest was not checked"
+        );
+        check(1 << 20)
+    }
 }
