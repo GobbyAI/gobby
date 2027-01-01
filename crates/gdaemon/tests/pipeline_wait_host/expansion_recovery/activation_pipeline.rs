@@ -89,8 +89,53 @@ impl WaitHost for CaptureWait {
 fn model_pipeline_applies_and_delivers_the_committed_result() -> Result<()> {
     let fixture = fixture();
     let checkout = tempfile::tempdir()?;
-    seed_checkout(&fixture, checkout.path())?;
-    init_sources(checkout.path())?;
+    apply_model_pipeline(&fixture, checkout.path(), "src/widget.rs")?;
+    Ok(())
+}
+
+#[test]
+fn expansion_annotation_grants_no_plan_access_outside_the_registered_checkout() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let plan = outside.path().canonicalize()?.join(PLAN_PATH);
+    fs::create_dir_all(plan.parent().context("fixture plan directory")?)?;
+    fs::write(&plan, ORIGINAL)?;
+    let requested = plan.to_str().context("fixture plan path")?;
+    let child = apply_model_pipeline(&fixture, checkout.path(), requested)?;
+    let annotations = fixture.query(
+        "SELECT file_path, annotation_source FROM task_affected_files WHERE task_id = $1",
+        &[&child],
+    );
+    assert_eq!(annotations.len(), 1);
+    assert_eq!(annotations[0].get::<_, String>(0), requested);
+    assert_eq!(annotations[0].get::<_, String>(1), "expansion");
+
+    let (runtime, _) = runtime(&pool(&fixture), &Default::default());
+    let mut request = start_request(Some(requested), false);
+    request.parent_task_id = child;
+    let error = fixture
+        .run(runtime.start(FIRST, request))
+        .expect_err("an annotation must not admit a plan outside the registered checkout");
+    assert_eq!(
+        error.to_string(),
+        "Plan file is outside the project plan folder"
+    );
+    assert!(
+        fixture
+            .query(
+                "SELECT id FROM expansion_runs WHERE parent_task_id = $1",
+                &[&child],
+            )
+            .is_empty()
+    );
+    assert_eq!(fs::read_to_string(plan)?, ORIGINAL);
+    Ok(())
+}
+
+fn apply_model_pipeline(fixture: &Fixture, checkout: &Path, affected_file: &str) -> Result<Uuid> {
+    seed_checkout(fixture, checkout)?;
+    init_sources(checkout)?;
     fixture.query(
         "INSERT INTO prompts (id, name, content, scope, project_id)
          VALUES (gen_random_uuid(), 'fixture/model-user', $1, 'project', $3),
@@ -129,14 +174,17 @@ fn model_pipeline_applies_and_delivers_the_committed_result() -> Result<()> {
         reply: json!({
             "phases": [{
                 "id": "phase-1", "title": "Foundation", "task_ids": ["task-1"],
-                "test_intent": {"behaviors": ["Reads widget configuration"]}
+                "test_intent": {
+                    "behaviors": ["Reads widget configuration"],
+                    "suggested_test_files": ["tests/test_widget.py"]
+                }
             }],
             "tasks": [{
                 "id": "task-1", "phase_id": "phase-1", "title": "Read widget configuration",
                 "description": "Read the configuration for the synthetic widget.",
                 "category": "code", "priority": 2, "task_type": "task",
                 "validation": "A fixture configuration is read.",
-                "affected_files": ["src/widget.rs"]
+                "affected_files": [affected_file]
             }],
             "dependencies": [], "execution_groups": []
         })
@@ -152,7 +200,7 @@ fn model_pipeline_applies_and_delivers_the_committed_result() -> Result<()> {
             active_values: Arc::new(active_values.as_object().context("active values")?.clone()),
         })
     }))?;
-    let pool = pool(&fixture);
+    let pool = pool(fixture);
     let waiter = Arc::new(CompletionWaiter::default());
     let runtime = ExpansionRuntime::new(
         Arc::clone(&pool),
@@ -242,5 +290,5 @@ fn model_pipeline_applies_and_delivers_the_committed_result() -> Result<()> {
     let id: Uuid = children[0].get(0);
     assert_eq!(outputs["created_task_ids"], json!([id]));
     assert_eq!(children[0].get::<_, String>(1), "Read widget configuration");
-    Ok(())
+    Ok(id)
 }

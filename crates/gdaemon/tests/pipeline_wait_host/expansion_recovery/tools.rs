@@ -786,6 +786,82 @@ fn a_task_that_leaves_the_project_before_the_write_gets_no_run() -> Result<()> {
 }
 
 #[test]
+fn stale_sweep_leaves_the_run_untouched_when_its_parent_leaves_the_admitted_project() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    let id = run(&fixture, "running", 60, false);
+    let before = row(&fixture, id);
+    let tools = Tools::new(&fixture)?;
+    let blocker: i32 = fixture.query("SELECT pg_backend_pid()", &[])[0].get(0);
+
+    fixture.sql("BEGIN; SET LOCAL lock_timeout = '3s'");
+    fixture.query("SELECT id FROM expansion_runs WHERE id = $1 FOR UPDATE", &[&id]);
+    let registry = tools.registry;
+    let start = fixture.spawn(async move {
+        registry
+            .call(
+                OPS_SERVER,
+                START,
+                context(Some(FIRST), PROJECT),
+                json!({"task_id": "#1", "plan_file": PLAN_PATH}),
+            )
+            .await
+    });
+
+    let blocked = fixture.run(async {
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                let waiting: bool = tools
+                    .pool
+                    .transaction(None, async |tx| {
+                        tx.query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                             WHERE $1 = ANY(pg_blocking_pids(pid))) AS waiting",
+                            &[&blocker],
+                        )
+                        .await?
+                        .try_get(0)
+                        .map_err(gobby_core::postgres_pool::TransactionError::from)
+                    })
+                    .await?;
+                if waiting {
+                    return Ok::<_, gobby_core::postgres_pool::TransactionError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    });
+    if !matches!(blocked, Ok(Ok(()))) {
+        fixture.sql("ROLLBACK");
+        anyhow::bail!("start never reached the locked stale run: {blocked:?}");
+    }
+    fixture.query(
+        "UPDATE tasks SET project_id = $1 WHERE id = $2",
+        &[&OTHER_PROJECT, &ROOT],
+    );
+    fixture.sql("COMMIT");
+
+    let answer = fixture.run(start)?;
+    assert_eq!(
+        row(&fixture, id),
+        before,
+        "stale sweep wrote after the parent left the admitted project"
+    );
+    assert_eq!(fixture.query("SELECT id FROM expansion_runs", &[]).len(), 1);
+    assert!(
+        fixture
+            .query("SELECT 1 FROM completion_subscribers", &[])
+            .is_empty()
+    );
+    if let Ok(answer) = answer {
+        assert!(answer.get("error").is_some(), "start accepted a stale parent");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_start_without_a_subscriber_still_ends_a_wait() -> Result<()> {
     let fixture = fixture();
     let checkout = tempfile::tempdir()?;
