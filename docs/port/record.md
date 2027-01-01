@@ -12612,6 +12612,7 @@ and explicit `deny` response before the vendor hook times out.
 - After an unpack error, the daemon returns automatically when the restore failed before it began writing. Once database or file changes may have started, the daemon stays stopped and the command names `gobby start` for recovery after inspection.
 - PostgreSQL archive commands use the resolved maintenance home for Docker. Native pack reports that it skips Docker volume export. Native unpack refuses Docker volume members unless the operator explicitly chooses `--no-docker`, in which case it reports the skipped members.
 - The archived API key can be published only after the ordinary files have been restored and the archived machine ID matches the destination machine ID. Both checks use the same maintenance claim.
+- The row `full_daemon::archive_client::unpack_replaces_a_running_daemon` runs `unpack --no-postgres` around a real daemon in a private home. It does not cover the check that no service is installed (owed by the installed-service proof of #27373), the managed-services start and the start proof, the start's dependency check, or pack with PostgreSQL while a daemon runs.
 - Before activation, run an isolated archive exercise with the installed gclient and its paired installed gdaemon. Confirm Git hook reinstallation after unpack and decide whether pack should include Docker volumes.
 
 ### #27642 Aged attachment sweep on Windows

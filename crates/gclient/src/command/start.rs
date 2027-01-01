@@ -628,6 +628,12 @@ async fn exposures(
     }
 }
 
+/// The start after the caller's own stop, for a private home without the installed tools.
+#[cfg(all(test, unix))]
+pub(super) async fn start_without_dependency_check(context: &OperatorContext) -> OperatorOutput {
+    start_on_host(&[], context, true, |_| Vec::new()).await
+}
+
 #[cfg(all(test, unix))]
 async fn launch(
     context: &OperatorContext,
