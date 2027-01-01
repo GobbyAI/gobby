@@ -520,6 +520,8 @@ async fn key_resolver_checks_out_from_the_injected_pool() -> Result<()> {
 
 #[tokio::test]
 async fn machines_api_lists_rows_with_connection_state() -> Result<()> {
+    use gobby_daemon::nodes::release_frames::{Refusal, RefusalReason};
+
     channel_database(async |db| {
         let user: Uuid = db
             .admin
@@ -556,12 +558,44 @@ async fn machines_api_lists_rows_with_connection_state() -> Result<()> {
             )
             .await?;
         let hub = channel_hub(db, channel_timing()).await?;
+        hub.nodes
+            .registry
+            .release_target_cache()
+            .refresh(async || Ok::<_, anyhow::Error>(Some(semver::Version::new(0, 4, 22))))
+            .await?;
+        hub.nodes.registry.record_refusal(
+            db.machine,
+            Refusal {
+                reason: RefusalReason::NodeTooOld,
+                hub_contract: 5,
+                node_contract: Some(4),
+                target_release: Some("0.4.21".into()),
+                message: "Update the node.".into(),
+            },
+            "0.4.20".into(),
+            "2026-01-06T01:02:03Z".parse()?,
+        );
         let (pending, _pending_close, _commands) = hub.nodes.registry.register(tied);
         // An admitted slot must remain disconnected until its acknowledgement.
         let (status, body) = send(hub.addr, get("/api/machines")).await;
         assert_eq!(status, StatusCode::OK);
         let rows = body["machines"].as_array().expect("machine list");
         assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["target_release"], "0.4.22");
+        assert_eq!(
+            rows[2]["refusal"],
+            serde_json::json!({
+                "reason": "node_too_old",
+                "message": "Update the node.",
+                "at": "2026-01-06T01:02:03Z",
+            })
+        );
+        assert!(rows[0]["refusal"].is_null());
+        assert!(rows[1]["refusal"].is_null());
+        let machine_path = format!("/api/machines/{}", db.machine);
+        let (status, disconnected) = send(hub.addr, get(&machine_path)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(disconnected, rows[2]);
         assert_eq!(
             rows.iter()
                 .map(|row| row["id"].as_str().unwrap())
@@ -580,6 +614,8 @@ async fn machines_api_lists_rows_with_connection_state() -> Result<()> {
             "last_heartbeat_at",
             "node_version",
             "connected",
+            "target_release",
+            "refusal",
         ];
         for row in rows {
             let object = row.as_object().expect("machine object");
@@ -635,7 +671,7 @@ async fn machines_api_lists_rows_with_connection_state() -> Result<()> {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(live["id"], tied.to_string());
         assert_eq!(live["connected"], true);
-        assert_eq!(live.as_object().unwrap().len(), 11);
+        assert_eq!(live.as_object().unwrap().len(), fields.len());
         let (_, list) = send(hub.addr, get("/api/machines")).await;
         assert_eq!(list["machines"][1], live);
         hub.nodes.registry.remove(tied, pending);
@@ -652,11 +688,12 @@ async fn machines_api_lists_rows_with_connection_state() -> Result<()> {
         let mut peer = open_channel(hub.addr).await?;
         hello(&mut peer, "inventory-live").await?;
         ack(&mut peer, db.machine).await?;
-        let machine_path = format!("/api/machines/{}", db.machine);
         let (status, machine) = send(hub.addr, get(&machine_path)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(machine["connected"], true);
         assert_eq!(machine["node_version"], "inventory-live");
+        assert_eq!(machine["target_release"], "0.4.22");
+        assert!(machine["refusal"].is_null());
         let standalone = channel_door(
             db,
             channel_timing(),
@@ -665,13 +702,11 @@ async fn machines_api_lists_rows_with_connection_state() -> Result<()> {
         .await?;
         let (_, body) = send(standalone.addr, get("/api/machines")).await;
         assert_eq!(body["machines"].as_array().unwrap().len(), 3);
-        assert!(
-            body["machines"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|row| row["connected"] == false)
-        );
+        for row in body["machines"].as_array().unwrap() {
+            assert_eq!(row["connected"], false);
+            assert_eq!(row.get("target_release"), Some(&serde_json::Value::Null));
+            assert_eq!(row.get("refusal"), Some(&serde_json::Value::Null));
+        }
         drop(peer);
         timeout(TIMEOUT, async {
             let mut poll = tokio::time::interval(Duration::from_millis(5));
