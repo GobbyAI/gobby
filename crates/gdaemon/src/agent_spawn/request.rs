@@ -88,6 +88,15 @@ pub(super) fn routed_refusal(code: &str, error: impl Into<String>) -> Value {
     json!({"success": false, "error_code": code, "error": error.into(), "stage": "none"})
 }
 
+/// Only a refusal on the way to another machine names its code and stage.
+pub(super) fn refusal_on(remote: bool, code: &str, error: impl Into<String>) -> Value {
+    if remote {
+        routed_refusal(code, error)
+    } else {
+        refusal(error)
+    }
+}
+
 fn yes() -> bool {
     true
 }

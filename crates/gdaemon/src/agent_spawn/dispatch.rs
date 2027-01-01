@@ -11,10 +11,11 @@ use tokio::time::Instant;
 use crate::hub_launch::HubLaunchRequest;
 use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt, LaunchRoute};
 use crate::node_commands::{
-    DroidMode, Sandbox, SandboxBackend, SandboxMode, SpawnMode, SpawnMonitor, SpawnPayload,
-    SpawnWorkspace,
+    DroidMode, ExitReason, Sandbox, SandboxBackend, SandboxMode, SpawnMode, SpawnMonitor,
+    SpawnPayload, SpawnWorkspace,
 };
 use crate::nodes::agents::commands::PREPARE_TIMEOUT;
+use crate::nodes::agents::launch::LaunchFailure;
 
 use super::admission::Attempt;
 use super::preflight::Selection;
@@ -109,15 +110,21 @@ pub(super) fn resolve_sandbox(
         sandbox.allow_git_network = true;
         sandbox.allow_package_registries = true;
     }
-    if let Some(roots) = write_grant.and_then(|grant| grant["canonical_roots"].as_array()) {
-        for entry in roots {
-            let root = entry.as_str()?;
-            if !sandbox.extra_write_paths.iter().any(|path| path == root) {
-                sandbox.extra_write_paths.push(root.to_owned());
-            }
+    for root in grant_roots(write_grant)? {
+        if !sandbox.extra_write_paths.contains(&root) {
+            sandbox.extra_write_paths.push(root);
         }
     }
     Some(sandbox)
+}
+
+/// The canonical roots of a write grant, empty without one. `None` is a grant that cannot be read.
+pub(super) fn grant_roots(write_grant: Option<&Value>) -> Option<Vec<String>> {
+    let Some(roots) = write_grant.and_then(|grant| grant["canonical_roots"].as_array()) else {
+        return Some(Vec::new());
+    };
+    let roots = roots.iter().map(|root| root.as_str().map(str::to_owned));
+    roots.collect()
 }
 
 pub(super) fn payload(
@@ -179,6 +186,7 @@ pub(super) fn payload(
         source_root: selected.root.clone(),
         build_root: selected.build_root.clone(),
         credential_authority_roots: Vec::new(),
+        external_write_roots: None,
         workspace,
         agent_name: Some(args.agent.clone()),
         api_base: None,
@@ -272,13 +280,14 @@ pub(super) fn use_endpoint(payload: &mut SpawnPayload, endpoint: &LaunchEndpoint
     payload.extra_env.extend(endpoint.child_env.clone());
 }
 
+/// Prepare and launch once. The error is a preparation on this machine that failed.
 pub(super) async fn run(
     host: &SpawnHost,
     attempt: &Attempt,
     payload: SpawnPayload,
     budget: Duration,
     prompt: Option<&mut crate::wake_host::LaunchRegistration<'_>>,
-) -> LaunchOutcome {
+) -> Result<LaunchOutcome, LaunchFailure> {
     let deadline = Instant::now() + budget;
     let plan;
     let machine = attempt.identity.machine_id.to_string();
@@ -290,22 +299,21 @@ pub(super) async fn run(
             .unwrap_or(&payload.source_root);
         let mut preparation = host.io.prepare_hub(&payload, cwd);
         plan = match tokio::time::timeout_at(deadline, &mut preparation).await {
-            Ok(Some(plan)) => plan,
-            Ok(None) => {
-                tracing::warn!(run_id = %attempt.identity.run_id, stage = "prepare", "Agent launch preparation unavailable");
-                return LaunchOutcome::NotDispatched;
-            }
+            Ok(prepared) => prepared?,
             Err(_) => {
                 tracing::warn!(run_id = %attempt.identity.run_id, stage = "prepare", "Agent launch preparation timed out");
                 // Preparation may still be issuing credentials. Keep dispatch closed and wait
                 // for preparation to finish before allowing same-lease retirement.
-                let _ = preparation.await;
-                return LaunchOutcome::NotDispatched;
+                let detail = preparation.await.err().map(|failure| failure.detail);
+                return Err(LaunchFailure::new(
+                    ExitReason::PrepareTimeout,
+                    detail.unwrap_or_default(),
+                ));
             }
         };
         if let Some(prompt) = prompt {
             let Some(path) = plan.prompt_path.clone() else {
-                return LaunchOutcome::NotDispatched;
+                return Ok(LaunchOutcome::NotDispatched);
             };
             prompt.attach_prompt(path);
         }
@@ -328,13 +336,13 @@ pub(super) async fn run(
         LaunchRoute::Node(Box::new(payload))
     };
     if !host.authorized().await {
-        return LaunchOutcome::InDoubt;
+        return Ok(LaunchOutcome::InDoubt);
     }
     if attempt.identity.machine_id == host.machine && !host.record_dispatch(attempt).await {
-        return LaunchOutcome::NotDispatched;
+        return Ok(LaunchOutcome::NotDispatched);
     }
     if Instant::now() >= deadline {
-        return LaunchOutcome::NotDispatched;
+        return Ok(LaunchOutcome::NotDispatched);
     }
     let result = tokio::time::timeout_at(
         deadline,
@@ -347,8 +355,8 @@ pub(super) async fn run(
         ),
     )
     .await;
-    match result {
+    Ok(match result {
         Ok(LaunchReceipt { identity, outcome }) if identity == attempt.identity => outcome,
         _ => LaunchOutcome::InDoubt,
-    }
+    })
 }

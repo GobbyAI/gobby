@@ -1001,6 +1001,72 @@ fn a_host_that_keeps_the_terminal_leaves_the_run_and_its_intent() {
     }
 }
 
+/// The intent of a stop that was cut short is for the attempt the stop was asked for.
+#[test]
+fn a_retry_of_a_cut_short_stop_leaves_a_replacement() {
+    let (fixture, run) = seeded("running", "live");
+    let terminal = FakeTerminal {
+        stop: StopReply::Stays,
+        ..FakeTerminal::live()
+    };
+    let (outcome, _) = Call::new(&terminal, Tool::Stop).on(&fixture, &run);
+    assert!(
+        matches!(outcome, Err(StopFailure::Stop(None))),
+        "{outcome:?}"
+    );
+    assert_a_retry_leaves_a_replacement(&fixture, TerminalAction::Cancel);
+    fixture.teardown();
+}
+
+/// The ending is bound to the attempt that was stopped, not to one that takes its place.
+#[test]
+fn an_attempt_that_appears_during_a_stop_is_not_ended() {
+    let (fixture, run) = seeded("running", "live");
+    let respawn = format!(
+        "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
+        terminal_for(RUN)
+    );
+    let terminal = FakeTerminal::live().meanwhile(&fixture, "stop", respawn);
+    let (outcome, deliveries) = Call::new(&terminal, Tool::Stop).on(&fixture, &run);
+    assert!(
+        matches!(outcome, Err(StopFailure::CaptureConflict)),
+        "{outcome:?}"
+    );
+    assert_eq!(terminal.effects(), ["capture", "stop"]);
+    assert_eq!(stored_run(&fixture, RUN)["status"], "running");
+    let row = fixture.stored(TERMINAL_ROW, terminal_for(RUN));
+    assert_eq!(row["state"], "live");
+    assert_eq!(deliveries, []);
+    fixture.teardown();
+}
+
+/// With the terminal exited under the lock there is no host call, and an attempt that
+/// replaces it before the ending is stored is not exited by that ending or by a later retry.
+#[test]
+fn an_attempt_that_replaces_an_exited_terminal_is_not_ended() {
+    for (tool, action) in [
+        (Tool::Stop, TerminalAction::Cancel),
+        (CANCEL, TerminalAction::Cancel),
+        (FAIL, TerminalAction::Fail),
+    ] {
+        let (fixture, run) = seeded("running", "exited");
+        retry_the_attempt_after_the_intent(&fixture);
+        let terminal = FakeTerminal::live();
+        let (outcome, deliveries) = Call::new(&terminal, tool).on(&fixture, &run);
+        assert!(
+            matches!(outcome, Err(StopFailure::CaptureConflict)),
+            "{tool:?}: {outcome:?}"
+        );
+        assert!(terminal.calls().is_empty(), "{:?}", terminal.calls());
+        assert_eq!(stored_run(&fixture, RUN)["status"], "running");
+        assert_eq!(deliveries, []);
+        assert_a_retry_withdraws(&fixture, action);
+        let row = fixture.stored(TERMINAL_ROW, terminal_for(RUN));
+        assert_eq!(row["state"], "pending");
+        fixture.teardown();
+    }
+}
+
 #[test]
 fn a_delivery_refused_while_the_daemon_stops_keeps_the_ending() {
     let (fixture, run) = seeded("running", "live");

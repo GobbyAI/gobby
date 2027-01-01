@@ -1,6 +1,7 @@
 //! Git effects in an admitted checkout, independent of merge-resolution rows.
 
 use std::future::Future;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -9,7 +10,9 @@ use gobby_core::git_child::{GitExit, GitOutput};
 use super::GitVerificationError;
 use super::repository::Repository;
 
+mod clone_transfer;
 mod push;
+pub use clone_transfer::TemporaryRef;
 
 /// A caller's authority over the checkout for the duration of one request.
 pub trait CheckoutAuthority: Sync {
@@ -75,6 +78,16 @@ impl GuardedCheckout {
         self.0.owns_repository_of(&other.0)
     }
 
+    /// The inode shared by every held checkout of this Git repository.
+    pub async fn repository_id(&self) -> Result<(u64, u64), GitVerificationError> {
+        let dir = self.0.common_directory().await?;
+        let metadata = dir
+            .metadata()
+            .map_err(|_| GitVerificationError::RefusedCheckout)?;
+        self.current()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
     /// Verify the checkout still identifies the held repository.
     pub fn current(&self) -> Result<(), GitVerificationError> {
         self.0.current()
@@ -98,6 +111,11 @@ impl GuardedCheckout {
     /// Read the index as NUL-separated staged entries.
     pub async fn index(&self) -> Result<String, GitVerificationError> {
         self.0.index().await
+    }
+
+    /// Staged entries with assume-unchanged and skip-worktree tags, excluding stat cache data.
+    pub async fn index_entries(&self) -> Result<String, GitVerificationError> {
+        self.0.text(&["ls-files", "-v", "--stage", "-z"]).await
     }
 
     /// Read the NUL-separated records of Git porcelain v1 status.
@@ -205,9 +223,45 @@ impl GuardedCheckout {
         authority: &A,
         change: Change<'_>,
     ) -> Result<GitOutput, ChangeError<A::Error>> {
+        self.change_checked(authority, change, None, None).await
+    }
+
+    /// Apply a landing effect only while HEAD still names the expected starting commit.
+    pub async fn change_at<A: CheckoutAuthority>(
+        &self,
+        authority: &A,
+        change: Change<'_>,
+        expected_head: &str,
+        reflog: Option<&str>,
+    ) -> Result<GitOutput, ChangeError<A::Error>> {
+        self.change_checked(authority, change, Some(expected_head), reflog)
+            .await
+    }
+
+    async fn change_checked<A: CheckoutAuthority>(
+        &self,
+        authority: &A,
+        change: Change<'_>,
+        expected_head: Option<&str>,
+        reflog: Option<&str>,
+    ) -> Result<GitOutput, ChangeError<A::Error>> {
         let args = self.prepare(change).await.map_err(ChangeError::Refused)?;
+        if let Some(expected) = expected_head
+            && self.oid("HEAD").await.as_deref() != Ok(expected)
+        {
+            return Err(ChangeError::Refused(GitVerificationError::RefusedCheckout));
+        }
         authority.check().await.map_err(ChangeError::Denied)?;
-        let result = self.0.run(&args).await;
+        let result = if let Some(marker) = reflog {
+            self.0
+                .run_with_env(
+                    &args,
+                    &[("GIT_REFLOG_ACTION", std::ffi::OsStr::new(marker))],
+                )
+                .await
+        } else {
+            self.0.run(&args).await
+        };
         authority
             .check()
             .await

@@ -35,7 +35,7 @@ struct ResumeStep {
 
 /// Settling comes first on every pass: a successor whose terminal is still in doubt is left for a
 /// later one, and nothing else ends it.
-async fn resume(host: &SpawnHost) -> Result<usize, SpawnError> {
+async fn resume(host: &Arc<SpawnHost>) -> Result<usize, SpawnError> {
     host.settle_relaunches().await?;
     host.retry_parked().await
 }
