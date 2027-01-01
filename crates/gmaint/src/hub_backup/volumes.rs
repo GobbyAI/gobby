@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{fs, io, path::Path, time::Duration};
 
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
@@ -15,10 +16,13 @@ use super::manifest::ArtifactRecord;
 use crate::services::docker_guard::{Docker, DockerError, Invocation, Output};
 use crate::services::lock;
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(crate) mod restore;
+
 const ARCHIVE_LIMIT: Duration = Duration::from_secs(3600);
 const CONTROL_LIMIT: Duration = Duration::from_secs(15);
 #[cfg(unix)]
-const BYTES_LIMIT: u64 = 32 * 1024 * 1024 * 1024;
+pub(crate) const BYTES_LIMIT: u64 = 32 * 1024 * 1024 * 1024;
 #[cfg(unix)]
 const FREE_RESERVE: u64 = 64 * 1024 * 1024;
 const BLOCK_BYTES: u64 = 512;
@@ -68,16 +72,18 @@ fn validate_inputs(volumes: &[&str], image: &str) -> io::Result<()> {
         return Err(invalid("volume capture requires a local Docker image ID"));
     }
     for (index, volume) in volumes.iter().enumerate() {
-        if !volume.starts_with(|ch: char| ch.is_ascii_alphanumeric())
-            || !volume
-                .bytes()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-' | b'.'))
-            || volumes[..index].contains(volume)
-        {
+        if !is_volume_name(volume) || volumes[..index].contains(volume) {
             return Err(invalid("invalid or duplicate Docker volume name"));
         }
     }
     Ok(())
+}
+
+pub(crate) fn is_volume_name(name: &str) -> bool {
+    name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-' | b'.'))
 }
 
 /// Caller-resolved service limits, in whole positive seconds.
@@ -105,100 +111,25 @@ pub async fn capture_cold(
     cancel: &CancelSignal,
 ) -> io::Result<(Vec<ArtifactRecord>, Map<String, Value>)> {
     validate_inputs(volumes, image)?;
-    if services.limits.stop_grace_seconds == 0 || services.limits.restart_health_seconds == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cold volume service limits must be positive",
-        ));
-    }
+    let window = ColdWindow {
+        docker,
+        environment,
+        volumes,
+        services,
+        operation: "cold hub volume backup",
+        cancel,
+    };
+    window.check_limits()?;
     if volumes.is_empty() {
         return capture(docker, environment, root, volumes, image, cancel).await;
     }
-    if services.containers.is_empty() {
+    if window.services.containers.is_empty() {
         return Err(invalid(
             "cold volume capture requires admitted managed services",
         ));
     }
-    for (index, id) in services.containers.iter().enumerate() {
-        if id.len() != 64
-            || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || services.containers[..index].contains(id)
-        {
-            return Err(invalid("invalid or duplicate managed container ID"));
-        }
-    }
-
-    let control = ServiceControl {
-        docker,
-        environment,
-        home: services.home,
-        limits: services.limits,
-    };
-    let lock = lock::acquire(
-        services.home,
-        "cold hub volume backup",
-        CONTROL_LIMIT,
-        cancel,
-    )
-    .await
-    .map_err(io::Error::other)?;
-    let mut running = Vec::new();
-    for &id in services.containers {
-        if control.state(id, cancel).await?.running {
-            running.push(id);
-        }
-    }
-    if cancel.is_cancelled() {
-        return Err(interrupted());
-    }
-    let mut restart = RestoreServices {
-        control: &control,
-        running: &running,
-        lock: Some(lock),
-        stop: None,
-    };
-    let archived = async {
-        if !running.is_empty() {
-            restart.stop().await?;
-        }
-        for id in services.containers {
-            let state = control.state(id, cancel).await?;
-            if state.running {
-                return Err(io::Error::other(format!(
-                    "managed container {id} still running after stop"
-                )));
-            }
-            if state.exit_code == 137 && running.contains(id) {
-                return Err(io::Error::other(format!(
-                    "managed container {id} had an unclean stop (exit 137)"
-                )));
-            }
-        }
-        if cancel.is_cancelled() {
-            return Err(interrupted());
-        }
-        for volume in volumes {
-            let filter = format!("volume={volume}");
-            let mounts = control
-                .run(
-                    &["ps", "--no-trunc", "--quiet", "--filter", &filter],
-                    cancel,
-                )
-                .await?;
-            if !mounts.trim_ascii().is_empty() {
-                return Err(io::Error::other(
-                    "a running container still mounts a backup volume",
-                ));
-            }
-        }
-        if cancel.is_cancelled() {
-            return Err(interrupted());
-        }
-        capture(docker, environment, root, volumes, image, cancel).await
-    }
-    .await;
-
-    match (archived, restart.finish().await) {
+    let archive = async || capture(docker, environment, root, volumes, image, cancel).await;
+    match window.run(&Held::default(), archive).await {
         (result, Ok(())) => result,
         (Ok(_), Err(restart)) => Err(io::Error::other(format!(
             "Service restart failed: {restart}"
@@ -209,14 +140,146 @@ pub async fn capture_cold(
     }
 }
 
+/// Containers that stay stopped after a cold window, because their volume may be incomplete.
+#[derive(Default)]
+pub(crate) struct Held(Mutex<Vec<String>>);
+
+impl Held {
+    fn ids(&self) -> MutexGuard<'_, Vec<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One stop of the services that mount `volumes`.
+pub(crate) struct ColdWindow<'a> {
+    pub docker: &'a Docker,
+    pub environment: &'a ProviderEnvironment,
+    pub volumes: &'a [&'a str],
+    pub services: VolumeServices<'a>,
+    pub operation: &'a str,
+    pub cancel: &'a CancelSignal,
+}
+
+impl ColdWindow<'_> {
+    fn check_limits(&self) -> io::Result<()> {
+        let limits = self.services.limits;
+        if limits.stop_grace_seconds == 0 || limits.restart_health_seconds == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cold volume service limits must be positive",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Runs `work` while no container mounts the volumes, then starts the services that ran
+    /// before, except the held ones. Returns the end of the work and of the restart.
+    pub(crate) async fn run<T>(
+        self,
+        held: &Held,
+        work: impl AsyncFnOnce() -> io::Result<T>,
+    ) -> (io::Result<T>, io::Result<()>) {
+        let control = ServiceControl {
+            docker: self.docker,
+            environment: self.environment,
+            home: self.services.home,
+            limits: self.services.limits,
+        };
+        let (containers, cancel) = (self.services.containers, self.cancel);
+        let (lock, running) = match self.admit(&control).await {
+            Ok(admitted) => admitted,
+            Err(error) => return (Err(error), Ok(())),
+        };
+        let mut restart = RestoreServices {
+            control: &control,
+            running: &running,
+            held,
+            lock: Some(lock),
+            stop: None,
+        };
+        let result = async {
+            if !running.is_empty() {
+                restart.stop().await?;
+            }
+            for id in containers {
+                let state = control.state(id, cancel).await?;
+                if state.running {
+                    return Err(io::Error::other(format!(
+                        "managed container {id} still running after stop"
+                    )));
+                }
+                if state.exit_code == 137 && running.contains(id) {
+                    return Err(io::Error::other(format!(
+                        "managed container {id} had an unclean stop (exit 137)"
+                    )));
+                }
+            }
+            if cancel.is_cancelled() {
+                return Err(interrupted());
+            }
+            for volume in self.volumes {
+                control.unmounted(volume, cancel).await?;
+            }
+            if cancel.is_cancelled() {
+                return Err(interrupted());
+            }
+            work().await
+        }
+        .await;
+        (result, restart.finish().await)
+    }
+
+    async fn admit(
+        &self,
+        control: &ServiceControl<'_>,
+    ) -> io::Result<(lock::ServicesLock, Vec<&str>)> {
+        self.check_limits()?;
+        let containers = self.services.containers;
+        for (index, id) in containers.iter().enumerate() {
+            if id.len() != 64
+                || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || containers[..index].contains(id)
+            {
+                return Err(invalid("invalid or duplicate managed container ID"));
+            }
+        }
+        let lock = lock::acquire(
+            self.services.home,
+            self.operation,
+            CONTROL_LIMIT,
+            self.cancel,
+        )
+        .await
+        .map_err(io::Error::other)?;
+        let mut running = Vec::new();
+        for &id in containers {
+            if control.state(id, self.cancel).await?.running {
+                running.push(id);
+            }
+        }
+        if self.cancel.is_cancelled() {
+            return Err(interrupted());
+        }
+        Ok((lock, running))
+    }
+}
+
 struct RestoreServices<'a> {
     control: &'a ServiceControl<'a>,
     running: &'a [&'a str],
+    held: &'a Held,
     lock: Option<lock::ServicesLock>,
     stop: Option<tokio::task::JoinHandle<io::Result<()>>>,
 }
 
 impl RestoreServices<'_> {
+    /// The services to start again.
+    fn restarted(&self) -> Vec<String> {
+        let held = self.held.ids();
+        let running = self.running.iter().map(|id| (*id).to_owned());
+        running.filter(|id| !held.contains(id)).collect()
+    }
+
     async fn stop(&mut self) -> io::Result<()> {
         let docker = self.control.docker.clone();
         let environment = self.control.environment.clone();
@@ -240,7 +303,9 @@ impl RestoreServices<'_> {
     }
 
     async fn finish(&mut self) -> io::Result<()> {
-        let result = self.control.restart(self.running).await;
+        let ids = self.restarted();
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        let result = self.control.restart(&ids).await;
         self.lock = None;
         result
     }
@@ -259,7 +324,7 @@ impl Drop for RestoreServices<'_> {
         let environment = self.control.environment.clone();
         let home = self.control.home.to_owned();
         let limits = self.control.limits;
-        let ids: Vec<_> = self.running.iter().map(|id| (*id).to_owned()).collect();
+        let ids = self.restarted();
         let stop = self.stop.take();
         // Keep the service lock until the compensating restart finishes.
         drop(runtime.spawn(async move {
@@ -358,6 +423,22 @@ impl ServiceControl<'_> {
                 format!("{first}. Stop retry also failed: {retry}"),
             )),
         }
+    }
+
+    async fn unmounted(&self, volume: &str, cancel: &CancelSignal) -> io::Result<()> {
+        let filter = format!("volume={volume}");
+        let mounts = self
+            .run(
+                &["ps", "--no-trunc", "--quiet", "--filter", &filter],
+                cancel,
+            )
+            .await?;
+        if !mounts.trim_ascii().is_empty() {
+            return Err(io::Error::other(
+                "a running container still mounts a backup volume",
+            ));
+        }
+        Ok(())
     }
 
     async fn state(&self, id: &str, cancel: &CancelSignal) -> io::Result<ContainerState> {
@@ -491,12 +572,7 @@ impl Capture<'_> {
         compressed: bool,
         limit: u64,
     ) -> io::Result<()> {
-        let stage = staging
-            .to_str()
-            .filter(|path| path.starts_with('/') && !path.contains([',', '"', '\n', '\r']))
-            .ok_or_else(|| {
-                invalid("volume capture requires a representable private staging path")
-            })?;
+        let stage = mount_source(staging)?;
         let name = format!("gobby-hub-backup-{}", uuid::Uuid::new_v4());
         let label = format!("{RUN_LABEL}={name}");
         let source = format!("type=volume,src={volume},dst=/source,readonly,volume-nocopy");
@@ -542,20 +618,32 @@ impl Capture<'_> {
         .into_iter()
         .map(OsString::from)
         .collect();
-        match self.run(args, ARCHIVE_LIMIT, self.cancel).await {
-            Ok(output) if output.code == 0 => Ok(()),
-            Ok(output) if !self.cancel.is_cancelled() => Err(volume_archive_error(&output)),
+        let output = self.run_owned(&name, args, self.cancel).await?;
+        if output.code == 0 {
+            Ok(())
+        } else {
+            Err(volume_archive_error(&output))
+        }
+    }
+
+    /// Runs the container `name` to its end, or removes it when the run was cut off.
+    async fn run_owned(
+        &self,
+        name: &str,
+        args: Vec<OsString>,
+        cancel: &CancelSignal,
+    ) -> io::Result<Output> {
+        match self.run(args, ARCHIVE_LIMIT, cancel).await {
+            Ok(output) if output.code == 0 || !cancel.is_cancelled() => Ok(output),
             Ok(_) | Err(DockerError::Interrupted | DockerError::TimedOut) => {
-                let error = if self.cancel.is_cancelled() {
+                let error = if cancel.is_cancelled() {
                     interrupted()
                 } else {
                     io::Error::new(io::ErrorKind::TimedOut, "volume capture timed out")
                 };
-                self.remove_owned_container(&name)
-                    .await
-                    .map_err(|cleanup| {
-                        io::Error::new(error.kind(), format!("{error}; {cleanup}"))
-                    })?;
+                self.remove_owned_container(name).await.map_err(|cleanup| {
+                    io::Error::new(error.kind(), format!("{error}; {cleanup}"))
+                })?;
                 Err(error)
             }
             Err(error) => Err(docker_error(error)),
@@ -631,6 +719,14 @@ impl Capture<'_> {
             })
             .await
     }
+}
+
+/// A staging folder as Docker's comma-separated mount option can name it.
+fn mount_source(staging: &Path) -> io::Result<&str> {
+    staging
+        .to_str()
+        .filter(|path| path.starts_with('/') && !path.contains([',', '"', '\n', '\r']))
+        .ok_or_else(|| invalid("volume capture requires a representable private staging path"))
 }
 
 fn volume_archive_error(output: &Output) -> io::Error {

@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+use std::collections::HashSet;
 use std::{
     io::{self, BufReader, Cursor, Read},
     path::Path,
@@ -8,7 +10,7 @@ use gobby_core::json::{CANONICAL, Json, dumps};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tar::{Archive, EntryType};
+use tar::{Archive, Entry, EntryType};
 
 use super::integrity::{digest_reader, hex_digest, open_regular_binary};
 
@@ -35,6 +37,14 @@ pub fn tar_stream_inventory(mut source: impl Read, label: &str) -> io::Result<Co
 }
 
 fn tar_inventory(source: impl Read, label: &str) -> io::Result<ContentInventory> {
+    tar_inventory_with(source, label, |_, _| Ok(()))
+}
+
+fn tar_inventory_with<Source: Read>(
+    source: Source,
+    label: &str,
+    mut admit: impl FnMut(&str, &mut Entry<'_, Source>) -> io::Result<()>,
+) -> io::Result<ContentInventory> {
     let mut archive = Archive::new(source);
     let mut records = Vec::new();
     for entry in archive.entries()? {
@@ -43,6 +53,7 @@ fn tar_inventory(source: impl Read, label: &str) -> io::Result<ContentInventory>
         let raw_path = std::str::from_utf8(&raw_path).map_err(io::Error::other)?;
         let path = normalized_member_path(raw_path)
             .ok_or_else(|| invalid(format!("{label} refuses unsafe member path: {raw_path:?}")))?;
+        admit(&path, &mut entry)?;
         let kind = entry.header().entry_type();
         let record = if kind.is_dir() {
             json!({"path": path, "type": "directory"})
@@ -74,6 +85,50 @@ fn tar_inventory(source: impl Read, label: &str) -> io::Result<ContentInventory>
         members: records.len(),
         sha256: aggregate_digest(&mut records),
     })
+}
+
+/// Reads a gzipped volume archive to its end and refuses what a restore must not extract.
+/// `reserved` is the top folder that the restore itself uses.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(crate) fn check_volume_archive(
+    source: impl Read,
+    label: &str,
+    reserved: &str,
+) -> io::Result<()> {
+    const MEMBERS: usize = 1_000_000;
+    // A decoder that ends early leaves the tar stream truncated, which is an error below.
+    let source = MultiGzDecoder::new(BufReader::new(source)).take(super::volumes::BYTES_LIMIT);
+    let mut paths = HashSet::new();
+    tar_inventory_with(source, label, |path, entry| {
+        if path.split('/').next() == Some(reserved) {
+            return Err(invalid(format!(
+                "{path:?} uses the reserved name {reserved}"
+            )));
+        }
+        if entry.header().mode()? & 0o6000 != 0 {
+            return Err(invalid(format!("{path:?} has a setuid or setgid bit")));
+        }
+        for extension in entry.pax_extensions()?.into_iter().flatten() {
+            let key = extension?.key_bytes().to_ascii_lowercase();
+            if [&b"xattr"[..], b"acl", b"fflags"]
+                .iter()
+                .any(|name| key.windows(name.len()).any(|part| part == *name))
+            {
+                return Err(invalid(format!(
+                    "{path:?} has extended attributes or access lists"
+                )));
+            }
+        }
+        if !paths.insert(path.to_owned()) {
+            return Err(invalid(format!("{path:?} appears more than once")));
+        }
+        if paths.len() > MEMBERS {
+            return Err(invalid(format!("more than {MEMBERS} members")));
+        }
+        Ok(())
+    })
+    .map(drop)
+    .map_err(|error| io::Error::new(error.kind(), format!("{label} is refused: {error}")))
 }
 
 fn normalized_member_path(path: &str) -> Option<String> {

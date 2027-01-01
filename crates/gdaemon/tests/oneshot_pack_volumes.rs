@@ -528,7 +528,8 @@ fn a_failed_move_puts_the_old_volume_back() -> anyhow::Result<()> {
 fn an_incomplete_swap_keeps_both_trees_and_its_service_down() -> anyhow::Result<()> {
     for call in MOVES {
         let machine = Machine::new()?;
-        let (archive, _) = older_archive(&machine)?;
+        let older = tree(&machine.volume(FALKORDB))?;
+        let (archive, newer) = older_archive(&machine)?;
         machine.fault("moves-fail", &format!("{call} 99\n"))?;
         let output = machine.unpack(&archive)?;
         let shown = text(&output);
@@ -539,14 +540,24 @@ fn an_incomplete_swap_keeps_both_trees_and_its_service_down() -> anyhow::Result<
         assert_eq!(machine.running()?, 1, "move {call}");
 
         let interrupted = tree(&machine.volume(FALKORDB))?;
-        for data in [&b"newer\n"[..], b"falkordb data\n"] {
-            assert!(
-                interrupted
-                    .iter()
-                    .any(|(_, content)| content.as_deref() == Some(data)),
-                "move {call} lost data"
-            );
-        }
+        // What lies in the volume itself completes the tree that was being moved.
+        let recovery = machine.volume(FALKORDB).join(RECOVERY);
+        let mut previous = tree(&recovery.join("old"))?;
+        let mut imported = tree(&recovery.join("new"))?;
+        let moving = if call == MOVES[0] {
+            &mut previous
+        } else {
+            &mut imported
+        };
+        moving.extend(
+            interrupted
+                .iter()
+                .filter(|(name, _)| !name.starts_with(RECOVERY))
+                .cloned(),
+        );
+        moving.sort();
+        assert_eq!(previous, newer, "move {call} lost previous data");
+        assert_eq!(imported, older, "move {call} lost imported data");
         // Nobody repaired the volume, yet the service was started by hand.
         fs::remove_file(machine.docker().join("moves-fail"))?;
         fs::write(&graph, [])?;
@@ -721,6 +732,23 @@ fn compose_volumes_that_are_not_two_own_named_volumes_are_refused() -> anyhow::R
         assert!(!machine.root.path().join("out.tar.gz").exists());
         assert!(!machine.docker().join("calls").exists(), "Docker was asked");
     }
+    Ok(())
+}
+
+#[test]
+fn an_archived_compose_file_names_the_volumes_that_it_brings() -> anyhow::Result<()> {
+    let machine = Machine::new()?;
+    let before = tree(&machine.volume(FALKORDB))?;
+    let (archive, _) = older_archive(&machine)?;
+    let compose = machine.home.join("services/docker-compose.yml");
+    let archived = fs::read_to_string(&compose)?;
+    machine.compose(&archived.replace("fixture_", "installed_"))?;
+
+    let output = machine.unpack(&archive)?;
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(fs::read_to_string(&compose)?, archived);
+    assert_eq!(tree(&machine.volume(FALKORDB))?, before);
+    assert!(!machine.volume("installed_falkordb").exists());
     Ok(())
 }
 

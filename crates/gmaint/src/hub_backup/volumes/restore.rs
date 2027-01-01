@@ -1,0 +1,272 @@
+//! Replaces the content of a Docker volume, or leaves it as it was.
+//!
+//! The archive is extracted into a private folder inside the volume first. A second container
+//! then exchanges both trees by renames under a mark that it wrote to the disk before.
+
+use std::ffi::OsString;
+use std::io;
+use std::path::Path;
+
+use gobby_core::child::{CancelSignal, ProviderEnvironment};
+
+use super::{
+    CONTROL_LIMIT, Capture, Held, RUN_LABEL, ServiceControl, VolumeServices, docker_error,
+    interrupted, invalid, mount_source, validate_inputs, volume_archive_error,
+};
+use crate::services::docker_guard::{Docker, Output};
+
+/// The folder that every restore uses, so that a leftover one is always found.
+pub(crate) const RECOVERY: &str = ".gobby-volume-restore";
+
+/// An unfinished exchange, which only the operator can resolve.
+const INCOMPLETE: i32 = 74;
+/// A folder without an exchange in it: the volume itself is complete.
+const LEFTOVER: i32 = 73;
+/// The new data is in place, but the old data could not be removed.
+const NOT_REMOVED: i32 = 75;
+
+/// Arguments of the scripts: the volume, the ID of this restore, and for the first one the
+/// archive. Each script ends with a code of its own.
+const EXTRACT: &str = r#"
+r=$1/.gobby-volume-restore
+if [ -e "$r/swap" ]; then exit 74; fi
+if [ -e "$r" ] || [ -L "$r" ]; then exit 73; fi
+mkdir -m 700 "$r" && mkdir "$r/stage-$2" "$r/new" "$r/old" || exit 1
+chown "$(stat -c %u:%g "$1")" "$r/new" && chmod "$(stat -c %a "$1")" "$r/new" || exit 1
+tar xzf "$3" -C "$r/new" || exit 1
+"#;
+
+/// Every move is a rename inside one filesystem. `sync` separates the mark from the moves on
+/// both sides, so that a volume without the mark is complete after a power loss too.
+const SWAP: &str = r#"
+t=$1 r=$1/.gobby-volume-restore phase=old
+[ -e "$r/stage-$2" ] && [ ! -e "$r/swap" ] || exit 1
+owner=$(stat -c %u:%g "$t") && mode=$(stat -c %a "$t") || exit 1
+move() {
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ "$entry" != "$r" ] || continue
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        mv "$entry" "$2/" || return 1
+    done
+}
+undo() {
+    if [ "$phase" = new ]; then move "$t" "$r/new" || exit 74; fi
+    move "$r/old" "$t" && chown "$owner" "$t" && chmod "$mode" "$t" || exit 74
+    sync && rm "$r/swap" && sync || exit 74
+    exit 1
+}
+trap '' HUP INT TERM
+sync && : > "$r/swap" && sync || exit 1
+move "$t" "$r/old" || undo
+phase=new
+move "$r/new" "$t" || undo
+chown "$(stat -c %u:%g "$r/new")" "$t" && chmod "$(stat -c %a "$r/new")" "$t" || undo
+sync && rm "$r/swap" && sync || exit 74
+rm -rf "$r" || exit 75
+"#;
+
+/// Removes what this restore extracted. It never touches an exchange.
+const DISCARD: &str = r#"
+r=$1/.gobby-volume-restore
+if [ -e "$r/swap" ]; then exit 74; fi
+[ -e "$r/stage-$2" ] || exit 0
+rm -rf "$r" || exit 1
+"#;
+
+impl Held {
+    fn hold(&self, containers: &[&str]) {
+        self.ids()
+            .extend(containers.iter().map(|id| (*id).to_owned()));
+    }
+
+    fn release(&self, containers: &[&str]) {
+        self.ids().retain(|id| !containers.contains(&id.as_str()));
+    }
+}
+
+/// Restores volumes inside one cold window.
+pub(crate) struct VolumeRestore<'a> {
+    pub docker: &'a Docker,
+    pub environment: &'a ProviderEnvironment,
+    /// Holds the archives, readable by the operator only.
+    pub staging: &'a Path,
+    pub image: &'a str,
+    pub cancel: &'a CancelSignal,
+    pub held: &'a Held,
+}
+
+impl VolumeRestore<'_> {
+    /// Replaces the content of `volume` with the staged archive `file`. Its containers stay
+    /// held unless the volume is known to be complete, with its old or its new content.
+    pub(crate) async fn volume(
+        &self,
+        volume: &str,
+        file: &str,
+        services: &VolumeServices<'_>,
+    ) -> io::Result<()> {
+        validate_inputs(&[volume], self.image)?;
+        if self.cancel.is_cancelled() {
+            return Err(interrupted());
+        }
+        self.held.hold(services.containers);
+        let id = uuid::Uuid::new_v4().to_string();
+        let failure = match self.exchange(volume, file, &id, services).await {
+            Ok(0) => {
+                self.held.release(services.containers);
+                return Ok(());
+            }
+            Ok(NOT_REMOVED) => {
+                self.held.release(services.containers);
+                return Err(io::Error::other(format!(
+                    "the new data is in place, but the previous data could not be removed. \
+                     Remove the folder {RECOVERY} inside the volume {volume}"
+                )));
+            }
+            Ok(LEFTOVER) => {
+                self.held.release(services.containers);
+                return Err(io::Error::other(format!(
+                    "an earlier import left the folder {RECOVERY} inside the volume {volume}. \
+                     The volume is unchanged. Check and remove that folder, then try again"
+                )));
+            }
+            Ok(INCOMPLETE) => return Err(incomplete(volume, None)),
+            Ok(code) => io::Error::other(format!(
+                "the data could not be exchanged (exit {code}); the previous data is in place"
+            )),
+            Err(error) => error,
+        };
+        // The scripts tell a complete volume from an unfinished exchange, whatever cut them off.
+        let fresh = CancelSignal::new();
+        match self.script(volume, DISCARD, &id, None, &fresh).await {
+            Ok(output) if output.code == 0 => {
+                self.held.release(services.containers);
+                Err(failure)
+            }
+            _ => Err(incomplete(volume, Some(&failure))),
+        }
+    }
+
+    async fn exchange(
+        &self,
+        volume: &str,
+        file: &str,
+        id: &str,
+        services: &VolumeServices<'_>,
+    ) -> io::Result<i32> {
+        let capture = self.capture();
+        let create = ["volume", "create", volume].map(OsString::from).to_vec();
+        let created = capture
+            .run(create, CONTROL_LIMIT, self.cancel)
+            .await
+            .map_err(docker_error)?;
+        if created.code != 0 {
+            return Err(io::Error::other("the Docker volume could not be created"));
+        }
+        let extracted = self
+            .script(volume, EXTRACT, id, Some(file), self.cancel)
+            .await?;
+        match extracted.code {
+            0 => {}
+            code @ (LEFTOVER | INCOMPLETE) => return Ok(code),
+            _ => return Err(volume_archive_error(&extracted)),
+        }
+        // The extraction can take long enough for another container to start.
+        let control = ServiceControl {
+            docker: self.docker,
+            environment: self.environment,
+            home: services.home,
+            limits: services.limits,
+        };
+        control.unmounted(volume, self.cancel).await?;
+        if self.cancel.is_cancelled() {
+            return Err(interrupted());
+        }
+        // An interrupt from here on would only leave the exchange half done.
+        let swapped = self
+            .script(volume, SWAP, id, None, &CancelSignal::new())
+            .await?;
+        Ok(swapped.code)
+    }
+
+    async fn script(
+        &self,
+        volume: &str,
+        script: &str,
+        id: &str,
+        archive: Option<&str>,
+        cancel: &CancelSignal,
+    ) -> io::Result<Output> {
+        let name = format!("gobby-volume-restore-{}", uuid::Uuid::new_v4());
+        let label = format!("{RUN_LABEL}={name}");
+        let target = format!("type=volume,src={volume},dst=/target,volume-nocopy");
+        let mut args = vec![
+            "run",
+            "--rm",
+            "--name",
+            &name,
+            "--label",
+            &label,
+            "--pull",
+            "never",
+            "--network",
+            "none",
+            "--cap-drop",
+            "ALL",
+            // The archive keeps the owners and modes of the services that wrote it.
+            "--cap-add",
+            "CHOWN",
+            "--cap-add",
+            "FOWNER",
+            // On Linux the staging folder belongs to the operator with mode 0700, and the
+            // folders of a volume can belong to the user of its service.
+            "--cap-add",
+            "DAC_OVERRIDE",
+            "--security-opt",
+            "no-new-privileges",
+            "--read-only",
+            "--mount",
+            &target,
+        ];
+        let paths = archive
+            .map(|file| {
+                if !file.bytes().all(|byte| byte.is_ascii_graphic()) || file.contains('/') {
+                    return Err(invalid("invalid volume archive name"));
+                }
+                let stage = mount_source(self.staging)?;
+                Ok((
+                    format!("type=bind,src={stage},dst=/backup,readonly"),
+                    format!("/backup/{file}"),
+                ))
+            })
+            .transpose()?;
+        if let Some((source, _)) = &paths {
+            args.extend(["--mount", source]);
+        }
+        args.extend(["--entrypoint", "/bin/sh", self.image, "-c", script]);
+        args.extend(["volume-restore", "/target", id]);
+        if let Some((_, path)) = &paths {
+            args.push(path);
+        }
+        let args = args.into_iter().map(OsString::from).collect();
+        self.capture().run_owned(&name, args, cancel).await
+    }
+
+    fn capture(&self) -> Capture<'_> {
+        Capture {
+            docker: self.docker,
+            environment: self.environment,
+            root: self.staging,
+            image: self.image,
+            cancel: self.cancel,
+        }
+    }
+}
+
+fn incomplete(volume: &str, cause: Option<&io::Error>) -> io::Error {
+    let cause = cause.map_or_else(String::new, |cause| format!("{cause}. "));
+    io::Error::other(format!(
+        "{cause}The volume {volume} may be incomplete, so its service stays stopped. \
+         The folder {RECOVERY} inside the volume keeps the previous data in old and the \
+         imported data in new; entries that were already moved are in the volume itself"
+    ))
+}

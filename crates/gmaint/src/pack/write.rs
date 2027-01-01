@@ -18,9 +18,10 @@ use crate::files_archive::{
     FilesArchiveError, HomeClaim, OperatorPath, SpecialKind,
     write::{StagedArchive, append_pack_files, open_pack_project, state},
 };
+use crate::hub_backup::integrity::open_regular_binary;
 use crate::postgres_backup::{DUMP_NAME, Database, METADATA_NAME, PostgresBackup, SUMS_NAME};
 
-use super::{ArchiveError, Locations, require_claim};
+use super::{ArchiveError, Locations, VolumeRole, require_claim};
 
 type Writer = Builder<GzEncoder<File>>;
 
@@ -133,6 +134,21 @@ impl<'a> PackArchive<'a> {
                 file,
             )?;
         }
+        self.writer = Some(writer);
+        Ok(())
+    }
+
+    /// Stores the exported archive of one Docker volume.
+    pub fn append_docker_volume(
+        &mut self,
+        role: VolumeRole,
+        exported: &Path,
+    ) -> Result<(), ArchiveError> {
+        require_claim(self.claim.gobby_home(), self.claim)?;
+        let mut writer = self.writer.take().ok_or(ArchiveError::FailedStage)?;
+        let file = open_regular_binary(exported)?;
+        let size = file.metadata()?.len();
+        append_private(&mut writer, Path::new(&role.member()), size, file)?;
         self.writer = Some(writer);
         Ok(())
     }
