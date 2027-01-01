@@ -13,9 +13,11 @@ use gobby_tasks::mcp::{OPS_SERVER, compose, expansion_candidate_fragments};
 use gobby_templates::decode_definition_yaml;
 use gobby_workflows::templates::Templates;
 
-use super::*;
 use super::super::tools::Allowing;
-use crate::pipeline_tool_host::{CountingPolicy, Launchers, NoSessions, NoUpstream, api_key_launcher};
+use super::*;
+use crate::pipeline_tool_host::{
+    CountingPolicy, Launchers, NoSessions, NoUpstream, api_key_launcher,
+};
 
 struct Model {
     release: Arc<Notify>,
@@ -140,7 +142,11 @@ fn apply_model_pipeline(fixture: &Fixture, checkout: &Path, affected_file: &str)
         "INSERT INTO prompts (id, name, content, scope, project_id)
          VALUES (gen_random_uuid(), 'fixture/model-user', $1, 'project', $3),
                 (gen_random_uuid(), 'fixture/model-system', $2, 'project', $3)",
-        &[&"{{ title | untrusted }}", &"Synthetic model fixture", &PROJECT],
+        &[
+            &"{{ title | untrusted }}",
+            &"Synthetic model fixture",
+            &PROJECT,
+        ],
     );
     let active_values = json!({
         "ai.generation.endpoints.activation-fixture.api_base": "http://127.0.0.1:9/v1",
@@ -226,7 +232,8 @@ fn apply_model_pipeline(fixture: &Fixture, checkout: &Path, affected_file: &str)
             let tool = mcp["tool"].as_str()?;
             (mcp["server"] == OPS_SERVER).then(|| (ToolKey::new(OPS_SERVER, tool), Backend::Native))
         });
-    let mut fragments = candidate_fragments(Arc::clone(&pool), runtime, Arc::new(Allowing), MACHINE);
+    let mut fragments =
+        candidate_fragments(Arc::clone(&pool), runtime, Arc::new(Allowing), MACHINE);
     fragments.extend(expansion_candidate_fragments(
         Arc::clone(&pool),
         Arc::new(Allowing),
@@ -285,7 +292,10 @@ fn apply_model_pipeline(fixture: &Fixture, checkout: &Path, affected_file: &str)
         fixture.run(CompletionReads::native(pool).read(run)),
         Ok(DurableCompletion::Settled(live))
     );
-    let children = fixture.query("SELECT id, title FROM tasks WHERE parent_task_id = $1", &[&ROOT]);
+    let children = fixture.query(
+        "SELECT id, title FROM tasks WHERE parent_task_id = $1",
+        &[&ROOT],
+    );
     assert_eq!(children.len(), 1);
     let id: Uuid = children[0].get(0);
     assert_eq!(outputs["created_task_ids"], json!([id]));

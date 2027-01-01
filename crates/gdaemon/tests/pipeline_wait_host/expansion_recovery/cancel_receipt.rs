@@ -14,7 +14,11 @@ fn contains(bytes: &[u8], marker: &[u8]) -> bool {
     bytes.windows(marker.len()).any(|window| window == marker)
 }
 
-async fn relay(mut client: TcpStream, mut server: TcpStream, lost: Arc<AtomicBool>) -> io::Result<()> {
+async fn relay(
+    mut client: TcpStream,
+    mut server: TcpStream,
+    lost: Arc<AtomicBool>,
+) -> io::Result<()> {
     // The fixture pool uses NoTls. Its startup packet has a length but no type byte.
     let startup_size = client.read_u32().await?;
     if !(8..=65536).contains(&startup_size) {
@@ -156,13 +160,19 @@ fn cancel_with_a_lost_commit_reply_delivers_to_both_lanes_once() -> Result<()> {
         assert_eq!(reads.read(id).await, Ok(DurableCompletion::Settled(live)));
         assert_eq!(notices_for(&fixture, FIRST, id), 1);
 
-        let mut retry_wait = std::pin::pin!(waiter.wait(id, Some(Duration::from_secs(5)), &pending));
+        let mut retry_wait =
+            std::pin::pin!(waiter.wait(id, Some(Duration::from_secs(5)), &pending));
         assert_pending(retry_wait.as_mut());
         assert_eq!(runtime.cancel(id).await?.status, ExpansionStatus::Cancelled);
         assert_pending(retry_wait.as_mut());
         assert_eq!(notices_for(&fixture, FIRST, id), 1);
         relay_task.abort();
-        assert!(relay_task.await.expect_err("fixture relay stopped").is_cancelled());
+        assert!(
+            relay_task
+                .await
+                .expect_err("fixture relay stopped")
+                .is_cancelled()
+        );
         Ok::<_, anyhow::Error>(())
     })
 }
