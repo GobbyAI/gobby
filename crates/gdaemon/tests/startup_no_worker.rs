@@ -1539,9 +1539,9 @@ fn wait_for_dream_recovery(
         if usable {
             return row["restart_recovery_pending"] == false;
         }
-        // Pending alone also describes a round that has not reached the step yet.
+        // A failed Dream reconcile leaves the daemon ready with memory refused.
         row["done"] == true
-            && row["restart_recovery_pending"] == true
+            && row["restart_recovery_pending"] == false
             && std::fs::read_to_string(&recovery_log).is_ok_and(|log| {
                 log.contains(
                     "recovery step memory_dream_reconcile failed: native recovery step failed",
