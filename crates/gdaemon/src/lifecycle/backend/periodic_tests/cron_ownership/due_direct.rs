@@ -17,7 +17,6 @@ use crate::lifecycle::worker_handshake::RunnerMode;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::ActivationEntry;
-use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::recovery_step::RecoverySlot;
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::executor::ActionResult;
@@ -200,23 +199,15 @@ async fn due_and_direct_case(hub: &Hub, native_handler: &'static str) -> Result<
     let direct_claims = seed_claims(&db, &jobs, machine, native_handler).await?;
     let before = jobs.snapshot(&db.client).await?;
     let pool = Arc::clone(&db.pool);
-    let nightly = if native_handler == NIGHTLY_HANDLER {
-        let pool = Pool::build(
-            db.url(),
-            PoolSettings {
-                max_size: 3,
-                application_name: "gobby-gdaemon-fixture-nightly-dream-owner".into(),
-                acquire_timeout: ADMIT_WAIT,
-            },
-        )?;
-        Some(Arc::new(MemoryDreamService::new(
-            Arc::new(pool),
+    // The service writes on the scheduler's own pool, as in the daemon, so the claim's fence
+    // covers every write of the nightly run.
+    let nightly = (native_handler == NIGHTLY_HANDLER).then(|| {
+        Arc::new(MemoryDreamService::new(
+            Arc::clone(&pool),
             EmptyDreamPlanner,
             DreamServiceConfig::default(),
-        )))
-    } else {
-        None
-    };
+        ))
+    });
     let (dispatch, mut dispatched) = tokio::sync::mpsc::unbounded_channel();
     let (finish, mut finished) = tokio::sync::mpsc::unbounded_channel();
     let protection_pool = pool.clone();

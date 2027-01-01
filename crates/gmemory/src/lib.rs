@@ -143,7 +143,21 @@ impl MemoryFamily {
         mcp::dream_tools::dispatch(binding, tool, context, arguments).await
     }
 
-    /// The one gate for dream routes and tools: a bound service and this spawn's recovery.
+    /// Run the nightly dream in its caller. Dropping the call ends the run.
+    pub async fn run_nightly_dream(&self) -> Result<String, dream::NightlyDreamError> {
+        // Before this spawn's reconcile a run could join one that its dead owner left active.
+        let service = self
+            .dream_binding()
+            .get()
+            .filter(|_| self.admits_dreams())
+            .ok_or_else(|| {
+                dream::NightlyDreamError::Failed(dream::service::UNAVAILABLE.to_owned())
+            })?;
+        Arc::clone(service).run_nightly().await
+    }
+
+    /// The one gate for dream routes, tools and nightly runs: a bound service and this spawn's
+    /// recovery.
     fn admits_dreams(&self) -> bool {
         let admits = if self.serves_native_http() {
             Gate::admits_served_dreams

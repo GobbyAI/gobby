@@ -14,7 +14,10 @@ use gobby_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::{
+    sync::{Mutex, oneshot},
+    task::JoinSet,
+};
 use uuid::Uuid;
 
 use super::{
@@ -44,10 +47,15 @@ pub(crate) trait DreamService: Send + Sync {
         offset: i64,
         limit: i64,
     ) -> BoxFut<'_, Result<Value, DreamStoreError>>;
-    fn revert(&self, id: Uuid) -> BoxFut<'_, Result<Value, DreamApplyError>>;
+    fn revert(self: Arc<Self>, id: Uuid) -> BoxFut<'static, Result<Value, DreamApplyError>>;
+    fn run_nightly(self: Arc<Self>) -> BoxFut<'static, Result<String, super::NightlyDreamError>>;
 }
 
 impl<P: DreamPlanner + Send + 'static> DreamService for MemoryDreamService<P> {
+    fn run_nightly(self: Arc<Self>) -> BoxFut<'static, Result<String, super::NightlyDreamError>> {
+        Box::pin(async move { MemoryDreamService::run_nightly(&self).await })
+    }
+
     fn suspend(&self) -> BoxFut<'_, ()> {
         Box::pin(async { self.background.lock().await.suspend().await })
     }
@@ -91,8 +99,8 @@ impl<P: DreamPlanner + Send + 'static> DreamService for MemoryDreamService<P> {
         Box::pin(self.store.decision_page(id, offset, limit))
     }
 
-    fn revert(&self, id: Uuid) -> BoxFut<'_, Result<Value, DreamApplyError>> {
-        Box::pin(MemoryDreamService::revert(self, id))
+    fn revert(self: Arc<Self>, id: Uuid) -> BoxFut<'static, Result<Value, DreamApplyError>> {
+        Box::pin(async move { MemoryDreamService::revert(&self, id).await })
     }
 }
 
@@ -331,8 +339,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         super::nightly::action_config(&self.settings().sweep)
     }
 
-    /// Run the nightly aggregate inline, or report the run that already owns admission.
-    pub async fn run_nightly(&self) -> Result<String, super::NightlyDreamError> {
+    async fn nightly(&self) -> Result<String, super::NightlyDreamError> {
         let epoch = self.context.as_ref().map(FamilyContext::config_epoch);
         if epoch.as_ref().is_some_and(|epoch| {
             epoch.revision <= 0
@@ -468,7 +475,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         self.store.reconcile_interrupted_runs().await
     }
 
-    pub async fn revert(&self, id: Uuid) -> Result<Value, DreamApplyError> {
+    async fn revert_and_reconcile(&self, id: Uuid) -> Result<Value, DreamApplyError> {
         let _execution = self.execution.lock().await;
         let mut result = self.store.revert_run(id, SystemTime::now()).await?;
         let restored = ["restored", "deleted_created_memories"]
@@ -491,31 +498,17 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         Ok(result)
     }
 
-    pub async fn run(&self, request: &DreamRunRequest) -> Result<DreamRun, DreamServiceError> {
-        self.execute_admission(self.admit(request).await?).await
-    }
-
-    pub async fn run_all_due_projects(
-        &self,
-        request: &DreamRunRequest,
-    ) -> Result<DreamRun, DreamServiceError> {
-        self.execute_admission(self.admit_all_due_projects(request).await?)
-            .await
-    }
-
     async fn execute_admission(&self, admission: Admission) -> Result<DreamRun, DreamServiceError> {
         match admission {
-            Admission::Admitted(id) | Admission::Resumed(id) => Ok(self.execute_run(id).await?),
+            Admission::Admitted(id) | Admission::Resumed(id) => {
+                Ok(self.execute_with_settings(id, None).await?)
+            }
             Admission::Coalesced(active) => Ok(self
                 .status(active.run_id)
                 .await?
                 .ok_or(DreamStoreError::UnknownRun(active.run_id))?),
             Admission::Conflict(active) => Err(DreamServiceError::Conflict(active.run_id)),
         }
-    }
-
-    pub async fn execute_run(&self, id: Uuid) -> Result<DreamRun, DreamStoreError> {
-        self.execute_with_settings(id, None).await
     }
 
     async fn execute_with_settings(
@@ -640,7 +633,7 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
         if let Admission::Admitted(id) | Admission::Resumed(id) = admission {
             let service = Arc::clone(self);
             background.jobs.spawn(capture.scope(async move {
-                if let Err(error) = service.execute_run(id).await {
+                if let Err(error) = service.execute_with_settings(id, None).await {
                     let error = DreamSweepError::Store(error);
                     if fail_scope(&service.store, id, &error).await.is_err() {
                         tracing::warn!(target: "gobby.memory", "Could not persist memory dream run failure for {id}");
@@ -649,6 +642,84 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
             }));
         }
         Ok(admission)
+    }
+
+    /// Runs `work` as a job of this service, so a suspend, a stop or a caller that goes away ends it.
+    /// `None` says that the service is closed or closed before the work was done. The job keeps the
+    /// caller's fence. Without one it uses the pool's own, so a local revoke still refuses it.
+    async fn own<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> Option<T> {
+        let answer = {
+            let mut background = self.background.lock().await;
+            if !matches!(background.state, BackgroundState::Open) {
+                return None;
+            }
+            while background.jobs.try_join_next().is_some() {}
+            let (mut reply, answer) = oneshot::channel();
+            background.jobs.spawn(FenceCapture::carry(async move {
+                tokio::select! {
+                    output = work => drop(reply.send(output)),
+                    () = reply.closed() => {}
+                }
+            }));
+            answer
+        };
+        answer.await.ok()
+    }
+
+    pub async fn run(
+        self: &Arc<Self>,
+        request: &DreamRunRequest,
+    ) -> Result<DreamRun, DreamServiceError> {
+        self.run_admitted(request.clone(), false).await
+    }
+
+    pub async fn run_all_due_projects(
+        self: &Arc<Self>,
+        request: &DreamRunRequest,
+    ) -> Result<DreamRun, DreamServiceError> {
+        self.run_admitted(request.clone(), true).await
+    }
+
+    async fn run_admitted(
+        self: &Arc<Self>,
+        request: DreamRunRequest,
+        all_due: bool,
+    ) -> Result<DreamRun, DreamServiceError> {
+        let service = Arc::clone(self);
+        self.own(async move {
+            let admission = service.admit_request(&request, all_due).await?;
+            service.execute_admission(admission).await
+        })
+        .await
+        .ok_or(DreamServiceError::ShuttingDown)?
+    }
+
+    pub async fn execute_run(self: &Arc<Self>, id: Uuid) -> Result<DreamRun, DreamServiceError> {
+        let service = Arc::clone(self);
+        let run = self
+            .own(async move { service.execute_with_settings(id, None).await })
+            .await
+            .ok_or(DreamServiceError::ShuttingDown)?;
+        Ok(run?)
+    }
+
+    /// Run the nightly aggregate, or report the run that already owns admission.
+    pub async fn run_nightly(self: &Arc<Self>) -> Result<String, super::NightlyDreamError> {
+        let service = Arc::clone(self);
+        self.own(async move { service.nightly().await })
+            .await
+            .ok_or(DreamServiceError::ShuttingDown)?
+    }
+
+    /// Revert a run. A stop ends it between two memories, and a later revert finishes the rest.
+    pub async fn revert(self: &Arc<Self>, id: Uuid) -> Result<Value, DreamApplyError> {
+        let service = Arc::clone(self);
+        self.own(async move { service.revert_and_reconcile(id).await })
+            .await
+            .ok_or(DreamApplyError::ShuttingDown)?
     }
 
     pub async fn shutdown(&self) -> Result<Vec<Uuid>, DreamStoreError> {
