@@ -62,7 +62,9 @@ async fn merge_usage_matches_python_without_a_daemon() {
     ] {
         let case = golden(name);
         let output = operator_dispatch::run(&case.invocation.argv, &context).await;
-        case.assert_output(output.exit, &output.stdout, &output.stderr);
+        assert_eq!(output.exit, case.response.exit, "exit status: {name}");
+        assert_eq!(output.stdout, case.response.stdout, "stdout: {name}");
+        assert_eq!(output.stderr, case.response.stderr, "stderr: {name}");
     }
 }
 
