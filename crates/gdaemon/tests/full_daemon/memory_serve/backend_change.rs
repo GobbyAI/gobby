@@ -249,8 +249,13 @@ fn native_memory_leaves_every_other_server_reachable() {
             }),
         );
         assert_eq!(reply["isError"], false, "{server}:{tool}: {reply}");
-        assert_eq!(
-            reply["structuredContent"]["success"], true,
+        // A refusal is also answered without `isError`, as text with `"success": false`.
+        let text = reply["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .replace(' ', "");
+        assert!(
+            !text.is_empty() && !text.contains(r#""success":false"#),
             "{server}:{tool}: {reply}"
         );
         assert_eq!(
