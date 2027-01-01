@@ -105,8 +105,10 @@
     {
       "command": "transcript.process",
       "query": {
-        "offset": 0
+        "offset": 0,
+        "timeout_ms": 5000
       },
+      "invalid_timeouts_ms": [0, 30001],
       "result": {
         "transcript_page": {
           "next_offset": 3,

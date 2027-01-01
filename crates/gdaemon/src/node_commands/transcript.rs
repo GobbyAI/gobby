@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::CommandTag;
+use super::{CommandTag, positive_u64};
 
 literal_string!(ReadName, "transcript.read");
 literal_string!(WindowName, "transcript.window");
@@ -23,6 +23,8 @@ literal_string!(RestoreName, "transcript.restore");
 literal_string!(CompactBoundaryName, "transcript.compact_boundary");
 literal_string!(ProcessName, "transcript.process");
 literal_string!(TranscriptOrigin, "transcript");
+
+pub(crate) const PROCESS_TIMEOUT_LIMIT_MS: u64 = 30_000;
 
 fn contract_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     let value = u64::deserialize(deserializer)?;
@@ -38,6 +40,16 @@ fn search_group_budget<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usi
         return Err(de::Error::custom(
             "group_budget is outside the search budget",
         ));
+    }
+    Ok(value)
+}
+
+fn process_timeout<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let value = positive_u64(deserializer)?;
+    if value > PROCESS_TIMEOUT_LIMIT_MS {
+        return Err(de::Error::custom(format_args!(
+            "timeout_ms must be at most {PROCESS_TIMEOUT_LIMIT_MS}"
+        )));
     }
     Ok(value)
 }
@@ -93,7 +105,11 @@ transcript_payload!(CompactBoundaryPayload {
     since: String,
     deadline: String,
 });
-transcript_payload!(ProcessPayload { offset: u64 });
+transcript_payload!(ProcessPayload {
+    offset: u64,
+    #[serde(deserialize_with = "process_timeout")]
+    timeout_ms: u64,
+});
 
 pub type ReadCommand = TranscriptCommand<ReadName, ReadPayload>;
 pub type WindowCommand = TranscriptCommand<WindowName, WindowPayload>;

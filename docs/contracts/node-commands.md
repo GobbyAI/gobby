@@ -447,7 +447,7 @@ native owner route is active.
 | `transcript.status` | Inspect the recorded transcript and its archive | `transcript_status` |
 | `transcript.restore` | Restore the archived transcript on its node | `restored_bytes` |
 | `transcript.compact_boundary` | Detect a Codex compaction between `since` and `deadline` | `compact_boundary` |
-| `transcript.process` | Parse a transcript page from `offset` | `transcript_page` |
+| `transcript.process` | Parse a transcript page from `offset` within `timeout_ms` | `transcript_page` |
 
 The search reply includes `groups_scanned` and a `resume_group` that is null
 when the session is exhausted. `groups_scanned` accounts for whole rendered
@@ -462,9 +462,12 @@ when the archive is absent. The hub combines these facts with its selected
 session. HTTP uses the full status projection and MCP uses the archive facts.
 
 The processing page carries `next_offset`, `eof`, `source_hash`, message
-statistics, token events, and unmodeled observations. The hub binds the page
-to the pending request and selected row. When the source hash changes between
-pages, the hub discards the partial result and starts again from offset zero.
+statistics, token events, and unmodeled observations. The request requires a
+`timeout_ms` from 1 to 30,000 inclusive, measured per page. At the deadline,
+the node ends the page at the last complete record if it made progress.
+When it made no progress, the node returns a timeout error. The hub binds the
+page to the pending request and selected row. When the source hash changes
+between pages, the hub discards the partial result and starts again from offset zero.
 The node keeps its local transcript cache and archive. The hub owns shared
 rows and supplies session and project IDs when it persists results.
 

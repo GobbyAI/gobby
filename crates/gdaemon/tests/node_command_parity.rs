@@ -191,6 +191,25 @@ fn transcript_commands_round_trip() {
             assert_eq!(&decoded, frame, "{name} {kind}");
         }
         if name == "transcript.process" {
+            let mut invalid = command.clone();
+            invalid["payload"]
+                .as_object_mut()
+                .expect("processing payload")
+                .remove("timeout_ms");
+            assert!(
+                round_trip_json("command", &invalid.to_string()).is_err(),
+                "processing accepted a command without a timeout"
+            );
+            for timeout in case["invalid_timeouts_ms"]
+                .as_array()
+                .expect("invalid timeouts")
+            {
+                invalid["payload"]["timeout_ms"] = timeout.clone();
+                assert!(
+                    round_trip_json("command", &invalid.to_string()).is_err(),
+                    "processing accepted timeout_ms={timeout}"
+                );
+            }
             let mut missing_model = reply.clone();
             missing_model["result"]["transcript_page"]["token_events"][0]
                 .as_object_mut()
