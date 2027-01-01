@@ -188,6 +188,10 @@ def _record_backend(home: Path) -> None:
     from gobby.servers.websocket.native_bridge import BRIDGE_PATH
 
     if (home / "gw2-count-connections").exists():
+        from gobby.hooks.health_monitor import HealthMonitor
+
+        # Count external connections without the worker's periodic check of itself.
+        patch.object(HealthMonitor, "start", return_value=None).start()
         _record_worker_connections(home)
 
     original_app = FastAPI.__call__
