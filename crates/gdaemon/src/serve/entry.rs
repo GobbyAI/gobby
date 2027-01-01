@@ -23,7 +23,8 @@ use crate::startup::StartForm;
 use crate::startup::readiness::ReadinessProbes;
 
 #[cfg(any(unix, windows))]
-pub(super) const TASK_WRITE_TOOLS: [(&str, &str); 25] = [
+pub(super) const TASK_WRITE_TOOLS: [(&str, &str); 27] = [
+    ("gobby-tasks", "add_dependency"),
     ("gobby-tasks", "add_label"),
     ("gobby-tasks", "backup_tasks"),
     ("gobby-tasks", "claim_task"),
@@ -35,6 +36,7 @@ pub(super) const TASK_WRITE_TOOLS: [(&str, &str); 25] = [
     ("gobby-tasks", "hand_off_task_claim"),
     ("gobby-tasks", "link_task_to_session"),
     ("gobby-tasks", "release_task_claim"),
+    ("gobby-tasks", "remove_dependency"),
     ("gobby-tasks", "remove_label"),
     ("gobby-tasks", "reopen_task"),
     ("gobby-tasks", "update_observed_files"),
@@ -319,6 +321,7 @@ mod tests {
             (
                 "gobby-tasks",
                 &[
+                    "add_dependency",
                     "add_label",
                     "auto_link_commits",
                     "backup_tasks",
@@ -335,6 +338,7 @@ mod tests {
                     "list_attestations",
                     "record_attestation",
                     "release_task_claim",
+                    "remove_dependency",
                     "remove_label",
                     "reopen_task",
                     "repair_closed_candidate",

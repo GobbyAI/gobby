@@ -495,6 +495,12 @@ fn one_tui_exit_settles_only_its_session_once() -> Result<()> {
             !settle_lost_tui(&fixture.monitor, &capture, Err(ProbeError::Unreadable)).await?,
             "an unreadable TUI birth cannot settle the session"
         );
+        for birth in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                !settle_lost_tui(&fixture.monitor, &capture, Ok(birth)).await?,
+                "an invalid TUI birth cannot settle the session"
+            );
+        }
         let (first, second) = tokio::join!(
             settle_lost_tui(&fixture.monitor, &capture, Err(ProbeError::Gone)),
             settle_lost_tui(&fixture.monitor, &capture, Err(ProbeError::Gone)),

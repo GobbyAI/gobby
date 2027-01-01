@@ -390,13 +390,6 @@ impl MachineEffects for RecoveryEffects {
     ) -> gobby_core::route_family::BoxFut<'_, Result<RemoveOutcome, EffectFailure>> {
         Box::pin(async { Err(unexpected_effect()) })
     }
-    fn checkout_status(
-        &self,
-        _machine: Uuid,
-        _request: CheckoutStatusRequest,
-    ) -> gobby_core::route_family::BoxFut<'_, Result<CheckoutStatus, EffectFailure>> {
-        Box::pin(async { Err(unexpected_effect()) })
-    }
     fn checkout_read(
         &self,
         _machine: Uuid,

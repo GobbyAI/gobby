@@ -15,6 +15,7 @@ use gobby_core::postgres_pool::FenceCapture;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::kept_replies::KeptReplies;
 use crate::processor::{ProcessorEvent, ProcessorHost, QuotaSignal, check_generation};
 use crate::processor_effects::{self, Eligibility, Published};
 use crate::processor_usage::{
@@ -151,6 +152,8 @@ pub(crate) struct Registration {
     /// shares it, so one that replaces another waits for the other's work to finish.
     pub(crate) turn: TurnLock,
     progress: Mutex<Progress>,
+    /// Outside the progress, which starts over when the transcript is replaced.
+    pub(crate) kept: KeptReplies,
 }
 
 /// The turn lock that every registration of one session shares.
@@ -170,6 +173,7 @@ impl Registration {
             source,
             turn,
             progress: Mutex::new(progress),
+            kept: KeptReplies::default(),
         }
     }
 

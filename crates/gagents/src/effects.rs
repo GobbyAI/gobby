@@ -207,28 +207,6 @@ pub enum RemoveOutcome {
     Busy,
 }
 
-/// A `checkout.status` payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckoutStatusRequest {
-    /// The project the checkout belongs to.
-    pub project_id: String,
-    /// The owning machine's registered checkout.
-    pub root_path: String,
-}
-
-/// A `checkout.status` result.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckoutStatus {
-    /// The current branch, or `None` on a detached HEAD.
-    pub current_branch: Option<String>,
-    /// The number of local branches.
-    pub branch_count: u64,
-    /// Commits ahead of the upstream, or `None` with no upstream.
-    pub ahead: Option<u64>,
-    /// Commits behind the upstream, or `None` with no upstream.
-    pub behind: Option<u64>,
-}
-
 /// A `checkout.read` payload: one query run in `cwd`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckoutRead {
@@ -392,13 +370,6 @@ pub trait MachineEffects: Send + Sync {
         machine_id: Uuid,
         request: WorkspaceRemove,
     ) -> BoxFut<'_, Result<RemoveOutcome, EffectFailure>>;
-
-    /// Sends `checkout.status` to `machine_id`.
-    fn checkout_status(
-        &self,
-        machine_id: Uuid,
-        request: CheckoutStatusRequest,
-    ) -> BoxFut<'_, Result<CheckoutStatus, EffectFailure>>;
 
     /// Sends `checkout.read` to `machine_id`.
     fn checkout_read(

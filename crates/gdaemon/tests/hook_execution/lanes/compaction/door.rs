@@ -293,6 +293,7 @@ pub(in super::super) fn installed_pass(hub: &Hub, config: ConfigEpoch) -> Result
             pending_tool_contexts: Arc::new(UnboundPendingContexts),
             activation: Arc::new(UnboundActivation),
             inline_tools: NativeToolsSlot::default(),
+            composer: None,
         },
     );
     Ok(Arc::new(Installed(passes.hook.driver)))

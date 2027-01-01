@@ -1,16 +1,17 @@
-//! Dormant operator reads for session feedback and review runs.
+//! Dormant operator commands for session feedback and review runs.
 
 use std::fmt::Write;
 use std::time::Duration;
 
-use reqwest::Method;
-use serde_json::Value;
+use reqwest::{Method, StatusCode};
+use serde_json::{json, Value};
 
 use super::click::{Arguments, Click, ValueOption};
 use super::operator::{
-    escape_terminal_multiline, escape_terminal_text, status_error, OperatorOutput,
+    escape_terminal_multiline, escape_terminal_text, status_error, OperatorClient, OperatorOutput,
+    OperatorReply,
 };
-use super::operator_dispatch::{not_ported, OperatorContext};
+use super::operator_dispatch::OperatorContext;
 use super::rollback::python_repr;
 
 const GROUP: Click<'static> = Click {
@@ -76,39 +77,46 @@ const STATUS_HELP: &str = concat!(
     "\n  Show the unreviewed backlog, the latest review run and the review schedule.\n\nOptions:\n",
     "  --json  Print the raw daemon response\n  --help  Show this message and exit.\n",
 );
+const REVIEW_HELP: &str = concat!(
+    "\n  Run one feedback review pass in the daemon and print its digest.\n\nOptions:\n",
+    "  --dry-run  Distill and render the digest without filing tasks or marking rows\n",
+    "             reviewed\n",
+    "  --help     Show this message and exit.\n",
+);
 
 const fn option(long: &'static str) -> ValueOption {
     ValueOption { long, short: None }
 }
 
-enum Read {
+enum Verb {
     Digest,
     Entries,
     Page { section: &'static str },
+    Review,
     Status,
 }
 
 pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
-    run_read(arguments, context)
+    run_verb(arguments, context)
         .await
         .unwrap_or_else(|output| output)
 }
 
-async fn run_read(
+async fn run_verb(
     arguments: &[String],
     context: &OperatorContext,
 ) -> Result<OperatorOutput, OperatorOutput> {
     let (command, tail) = GROUP.subcommand(arguments, GROUP_HELP)?;
     let (verb, description, switches, values) = match command {
-        "digest" => (Read::Digest, DIGEST_HELP, &[][..], DIGEST_OPTIONS),
+        "digest" => (Verb::Digest, DIGEST_HELP, &[][..], DIGEST_OPTIONS),
         "list" => (
-            Read::Entries,
+            Verb::Entries,
             LIST_HELP,
             &["--json", "--unreviewed"][..],
             LIST_OPTIONS,
         ),
         "observations" => (
-            Read::Page {
+            Verb::Page {
                 section: "observations",
             },
             "\n  Read one page of the frozen review batch.\n",
@@ -116,17 +124,17 @@ async fn run_read(
             PAGE_OPTIONS,
         ),
         "results" => (
-            Read::Page { section: "results" },
+            Verb::Page { section: "results" },
             "\n  Read accepted findings and their recorded task outcomes.\n",
             &[][..],
             PAGE_OPTIONS,
         ),
-        "status" => (Read::Status, STATUS_HELP, &["--json"][..], &[][..]),
-        "review" => return Ok(not_ported("feedback review")),
+        "review" => (Verb::Review, REVIEW_HELP, &["--dry-run"][..], &[][..]),
+        "status" => (Verb::Status, STATUS_HELP, &["--json"][..], &[][..]),
         _ => return Err(GROUP.unknown_command(command)),
     };
     let positionals = match verb {
-        Read::Page { .. } => &["RUN_ID"][..],
+        Verb::Page { .. } => &["RUN_ID"][..],
         _ => &[][..],
     };
     let command = format!("feedback {command}");
@@ -150,10 +158,11 @@ async fn run_read(
     }
     click.exact_positions(&args.positions, positionals)?;
     match verb {
-        Read::Digest => digest(context, args.value("--run-id")).await,
-        Read::Entries => entries(context, &click, &args).await,
-        Read::Page { section } => page(context, &click, &args, section).await,
-        Read::Status => status(context, args.has("--json")).await,
+        Verb::Digest => digest(context, args.value("--run-id")).await,
+        Verb::Entries => entries(context, &click, &args).await,
+        Verb::Page { section } => page(context, &click, &args, section).await,
+        Verb::Review => review(context, args.has("--dry-run")).await,
+        Verb::Status => status(context, args.has("--json")).await,
     }
 }
 
@@ -174,6 +183,10 @@ async fn request(
         )
         .await
         .map_err(|error| failure(&format!("Could not reach daemon: {}", error.message)))?;
+    response_body(reply)
+}
+
+fn response_body(reply: OperatorReply) -> Result<Value, OperatorOutput> {
     if reply.status.is_server_error() {
         return Err(failure(&status_error(reply.status)));
     }
@@ -199,6 +212,75 @@ async fn request(
     Ok(body)
 }
 
+async fn start_review(context: &OperatorContext, dry_run: bool) -> Result<Value, OperatorOutput> {
+    const UNAVAILABLE: &str = "feedback review service is unavailable";
+    let client = context.client().map_err(|error| failure(&error.message))?;
+    let response = client
+        .send(
+            Method::POST,
+            &["api", "feedback", "review"],
+            &[],
+            None,
+            Some(&json!({"dry_run": dry_run})),
+            Duration::from_secs(1860),
+        )
+        .await
+        .map_err(|error| failure(&format!("Could not reach daemon: {}", error.message)))?;
+    let status = response.status();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        let unavailable = OperatorClient::bounded_reply(response)
+            .await
+            .ok()
+            .and_then(|reply| reply.body)
+            .is_some_and(|body| body["detail"] == UNAVAILABLE);
+        return Err(if unavailable {
+            failure(UNAVAILABLE)
+        } else {
+            failure(&status_error(status))
+        });
+    }
+    let reply = OperatorClient::read_reply(response)
+        .await
+        .map_err(|error| failure(&format!("Could not reach daemon: {}", error.message)))?;
+    response_body(reply)
+}
+
+async fn review(
+    context: &OperatorContext,
+    dry_run: bool,
+) -> Result<OperatorOutput, OperatorOutput> {
+    let started = start_review(context, dry_run).await?;
+    if started["status"] == "no_rows" {
+        return Ok(stdout("No unreviewed feedback rows.\n".to_owned()));
+    }
+
+    let id = started["run_id"].as_str().unwrap_or_default();
+    let mut output = format!("Review run: {}\n", escape_terminal_text(id));
+    if dry_run {
+        output.push_str("Dry run — no tasks filed, no rows marked reviewed.\n");
+    }
+    for (label, field) in [
+        ("Rows considered", "rows_considered"),
+        ("Tasks filed", "tasks_filed"),
+        ("Deduplicated", "deduplicated"),
+    ] {
+        let value = started.get(field).map_or_else(|| "0".to_owned(), display);
+        let _ = writeln!(output, "{label}: {value}");
+    }
+    if !id.is_empty() {
+        let run = match request(context, &["api", "feedback", "review", id], &[]).await {
+            Ok(run) => run,
+            Err(mut error) => {
+                error.stdout = output;
+                return Err(error);
+            }
+        };
+        let markdown = digest_markdown(&run["run"]);
+        let _ = writeln!(output, "\n{}", escape_terminal_multiline(markdown));
+    }
+    Ok(stdout(output))
+}
+
 async fn digest(
     context: &OperatorContext,
     id: Option<&str>,
@@ -219,12 +301,19 @@ async fn digest(
     if let Some(error) = run["error"].as_str().filter(|text| !text.is_empty()) {
         let _ = writeln!(output, "Error: {}", escape_terminal_text(error));
     }
-    let markdown = run["digest_md"]
+    let _ = writeln!(
+        output,
+        "\n{}",
+        escape_terminal_multiline(digest_markdown(run))
+    );
+    Ok(stdout(output))
+}
+
+fn digest_markdown(run: &Value) -> &str {
+    run["digest_md"]
         .as_str()
         .filter(|text| !text.is_empty())
-        .unwrap_or("(no digest recorded)");
-    let _ = writeln!(output, "\n{}", escape_terminal_multiline(markdown));
-    Ok(stdout(output))
+        .unwrap_or("(no digest recorded)")
 }
 
 async fn entries(

@@ -4,8 +4,8 @@
 //! Dormant. No host binds [`RunTerminal`] yet. Nothing may call [`terminate_run`] until the
 //! caller hands each run it ended to the daemon's completion deliverer after commit, which
 //! also revokes the run's credentials, as Python's terminal transition does.
-//! The capture runs outside the write fence. An admitted stop runs inside it, holding the run
-//! row from its last check through the host stop; any other stop runs outside it.
+//! The capture runs outside the write fence. The stop runs inside it, holding the run row from
+//! its last check through the host stop.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -24,8 +24,8 @@ use crate::runs::completion::ComposedResult;
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
     Admitted, CaptureState, IntentOutcome, RunEnding, SandboxViolations, TerminalCapture,
-    TerminationIntent, record_termination_intent, status_from_stored, store_capture_as,
-    store_ending, superseded, superseded_in,
+    TerminationIntent, bind_intent, status_from_stored, store_capture_as, store_ending,
+    store_intent, superseded, superseded_in,
 };
 
 /// A terminal's full text, and how much of it the host dropped.
@@ -234,22 +234,102 @@ pub async fn capture_then_stop(
     terminal: &dyn RunTerminal,
     intent: &TerminationIntent<'_>,
 ) -> Result<StoppedTerminal, StopFailure> {
-    let state = match record_termination_intent(pool, intent)
+    stop_attempt(pool, terminal, intent)
         .await
-        .map_err(StopFailure::Storage)?
-    {
-        IntentOutcome::Recorded(state) => state,
-        IntentOutcome::NotActive { status } => return Err(StopFailure::NotActive { status }),
-        IntentOutcome::NotFound => return Err(StopFailure::NotFound),
-    };
-    stop_recorded(pool, terminal, intent, state, None, None).await
+        .map(|(stopped, _)| stopped)
 }
 
-/// The rest of [`capture_then_stop`], once the intent is recorded with `state`. With
-/// `admitted`, a capture made after the run became another instance is not stored, so
-/// nothing is stopped and the call fails with [`StopFailure::CaptureConflict`]; so does a
-/// stop once the admitted run has changed, which [`fenced_stop`] checks with the run row
-/// held through the stop. With
+/// The run instance a stop was recorded for, and the attempt its terminal held. `None` when the
+/// run has no terminal row, which leaves no attempt to bind.
+struct Attempt {
+    admitted: Admitted,
+    incarnation: Option<TerminalIncarnation>,
+}
+
+/// [`capture_then_stop`], which also returns the attempt it stopped.
+async fn stop_attempt(
+    pool: &Pool,
+    terminal: &dyn RunTerminal,
+    intent: &TerminationIntent<'_>,
+) -> Result<(StoppedTerminal, Attempt), StopFailure> {
+    let (state, attempt) = pool
+        .fenced_transaction(None, async |tx| admit(tx, intent).await)
+        .await
+        .map_err(StopFailure::Storage)??;
+    // A run with no terminal has no attempt to bind, so no call reaches the host.
+    let terminal: &dyn RunTerminal = if attempt.incarnation.is_some() {
+        terminal
+    } else {
+        &NoTerminal
+    };
+    let stopped = stop_recorded(
+        pool,
+        terminal,
+        intent,
+        state,
+        &attempt.admitted,
+        attempt.incarnation.as_ref(),
+    )
+    .await?;
+    Ok((stopped, attempt))
+}
+
+/// Stores `intent` for the run instance and the terminal attempt it locks. A terminal row of
+/// another run or machine is refused before anything is stored.
+async fn admit(
+    tx: &Transaction<'_>,
+    intent: &TerminationIntent<'_>,
+) -> Result<Result<(CaptureState, Attempt), StopFailure>, RunReadError> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT status, machine_id, terminal_id, started_at, child_session_id
+             FROM agent_runs WHERE id = $1 FOR UPDATE",
+            &[&intent.run_id],
+        )
+        .await?
+    else {
+        return Ok(Err(StopFailure::NotFound));
+    };
+    let status = status_from_stored(row.get(0))?;
+    if !matches!(status, RunStatus::Pending | RunStatus::Running) {
+        return Ok(Err(StopFailure::NotActive { status }));
+    }
+    let terminal_id: Option<Uuid> = row.get(2);
+    let locked = match terminal_id {
+        Some(terminal_id) => get_for_update(tx, terminal_id).await?,
+        None => None,
+    };
+    if locked.as_ref().is_some_and(|terminal| {
+        terminal.machine_id != row.get::<_, Uuid>(1) || terminal.agent_run_id != Some(intent.run_id)
+    }) {
+        return Ok(Err(StopFailure::OtherAttempt));
+    }
+    let state = match store_intent(tx, intent).await? {
+        IntentOutcome::Recorded(state) => state,
+        IntentOutcome::NotActive { status } => return Ok(Err(StopFailure::NotActive { status })),
+        IntentOutcome::NotFound => return Ok(Err(StopFailure::NotFound)),
+    };
+    // The intent outlives this call when the stop fails or the daemon goes, so it names its
+    // attempt.
+    bind_intent(tx, intent.run_id).await?;
+    let attempt = Attempt {
+        admitted: Admitted {
+            terminal_id,
+            started_at: row.get(3),
+            child_session: Some(row.get(4)),
+            // Another writer's ending clears the request time. The terminal is still stopped
+            // then, and that ending stands.
+            requested_at: None,
+        },
+        incarnation: locked.as_ref().map(TerminalIncarnation::from),
+    };
+    Ok(Ok((state, attempt)))
+}
+
+/// The rest of [`capture_then_stop`], once the intent is recorded with `state`. A capture made
+/// after the run became another instance than `admitted` is not stored, so nothing is stopped
+/// and the call fails with [`StopFailure::CaptureConflict`]; so does a stop once the admitted
+/// run has changed, which [`fenced_stop`] checks with the run row held through the stop. With
 /// `bound`, every host call names that attempt, and the first that finds another one fails
 /// the call with [`StopFailure::OtherAttempt`].
 pub(crate) async fn stop_recorded(
@@ -257,7 +337,7 @@ pub(crate) async fn stop_recorded(
     terminal: &dyn RunTerminal,
     intent: &TerminationIntent<'_>,
     state: CaptureState,
-    admitted: Option<&Admitted>,
+    admitted: &Admitted,
     bound: Option<&TerminalIncarnation>,
 ) -> Result<StoppedTerminal, StopFailure> {
     stop_recorded_guarded(
@@ -278,7 +358,7 @@ pub(crate) async fn stop_recorded_guarded(
     terminal: &dyn RunTerminal,
     intent: &TerminationIntent<'_>,
     state: CaptureState,
-    admitted: Option<&Admitted>,
+    admitted: &Admitted,
     bound: Option<&TerminalIncarnation>,
     still_eligible: &mut impl AsyncFnMut() -> bool,
 ) -> Result<(StoppedTerminal, bool), StopFailure> {
@@ -311,7 +391,7 @@ pub(crate) async fn stop_recorded_guarded(
                 dropped_bytes: output.dropped_bytes,
                 total_bytes: output.total_bytes,
             };
-            store_capture_as(pool, intent.run_id, &state, &capture, admitted)
+            store_capture_as(pool, intent.run_id, &state, &capture, Some(admitted))
                 .await
                 .map_err(StopFailure::Storage)?
                 .ok_or(StopFailure::CaptureConflict)?;
@@ -319,10 +399,6 @@ pub(crate) async fn stop_recorded_guarded(
         }
         captured = Some(output.text);
     }
-    let Some(admitted) = admitted else {
-        let effect = stop_if_present(terminal, bound).await?;
-        return Ok((StoppedTerminal { effect, captured }, true));
-    };
     // Presence is read before the run row is held, so a host that writes the run while it
     // answers cannot wait on this call's own lock; only an unconfirmed stop reads it again
     // inside the hold.
@@ -443,28 +519,6 @@ fn missed_dispatch(failure: &RunReadError) -> bool {
     }
 }
 
-async fn stop_if_present(
-    terminal: &dyn RunTerminal,
-    bound: Option<&TerminalIncarnation>,
-) -> Result<StopEffect, StopFailure> {
-    if !is_present(terminal, bound).await? {
-        return Ok(StopEffect::AlreadyAbsent);
-    }
-    let outcome = held(
-        terminal
-            .stop(bound, HOST_DEADLINE)
-            .await
-            .map_err(|failure| StopFailure::Stop(Some(failure)))?,
-    )?;
-    if outcome == StopOutcome::Confirmed {
-        Ok(StopEffect::Killed)
-    } else if is_present(terminal, bound).await? {
-        Err(StopFailure::Stop(None))
-    } else {
-        Ok(StopEffect::AlreadyAbsent)
-    }
-}
-
 async fn is_present(
     terminal: &dyn RunTerminal,
     bound: Option<&TerminalIncarnation>,
@@ -496,19 +550,49 @@ fn failure_note(reason: &str) -> CapturedOutput {
 }
 
 /// [`capture_then_stop`], then ends the run, its terminal row and its sessions in one
-/// transaction. Delivers no completion.
+/// transaction. Delivers no completion. A run or terminal attempt that replaced the stopped one
+/// is left as it is, and the call fails with [`StopFailure::CaptureConflict`].
 pub async fn terminate_run(
     pool: &Pool,
     terminal: &dyn RunTerminal,
     sessions: StatusSink,
     request: &RunTermination<'_>,
 ) -> Result<EndedRun, StopFailure> {
-    let stopped = capture_then_stop(pool, terminal, &request.intent).await?;
-    let (ended, _) = end_stopped_run(pool, sessions, request, &stopped, None).await?;
+    let (ended, _) = stop_and_end_run(pool, terminal, sessions, request, None).await?;
     Ok(ended)
 }
 
-/// Ends a run whose terminal is stopped or absent, in one transaction.
+/// [`terminate_run`] with the `composed` result of the run's own exit, which also returns what
+/// the ending stored.
+pub(crate) async fn stop_and_end_run(
+    pool: &Pool,
+    terminal: &dyn RunTerminal,
+    sessions: StatusSink,
+    request: &RunTermination<'_>,
+    composed: Option<&ComposedResult>,
+) -> Result<(EndedRun, StoredEnding), StopFailure> {
+    let (stopped, attempt) = stop_attempt(pool, terminal, &request.intent).await?;
+    let (ended, stored) = end_bound_run(
+        pool,
+        sessions,
+        request,
+        &stopped,
+        composed,
+        Some(&attempt.admitted),
+        attempt
+            .incarnation
+            .as_ref()
+            .map_or(EndBinding::Run, EndBinding::Terminal),
+    )
+    .await?;
+    // A run still active was not ended because it, or its terminal's attempt, was replaced.
+    if matches!(ended.status, RunStatus::Pending | RunStatus::Running) {
+        return Err(StopFailure::CaptureConflict);
+    }
+    Ok((ended, stored))
+}
+
+/// Ends a run whose caller has no terminal to stop, in one transaction.
 pub(crate) async fn end_stopped_run(
     pool: &Pool,
     sessions: StatusSink,

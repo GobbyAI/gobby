@@ -59,7 +59,7 @@ use serde_json::{Value, json};
 use crate::fixture_database::migrated_database;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::common::fixture_args::fixture_args;
 use crate::mcp_intercept::{
@@ -68,6 +68,9 @@ use crate::mcp_intercept::{
 };
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 use crate::mcp_spawn_preview;
+
+#[path = "mcp_proxy_compat/pipeline_evaluation.rs"]
+mod pipeline_evaluation;
 
 /// The Native fixture server and the Proxy fixture server, which has no entry.
 const NATIVE: &str = "fixture-proxy-native";
@@ -96,6 +99,7 @@ struct Log {
     sends: Mutex<Vec<Value>>,
     handed: Mutex<Vec<Handed>>,
     leases: AtomicUsize,
+    lease_finished: Notify,
     /// Connections the scripted endpoint accepted, with or without a request.
     connections: AtomicUsize,
     /// How long the scripted worker takes to answer an after phase, in milliseconds.
@@ -191,10 +195,17 @@ enum Ep {
     Reply(Value),
     /// Answers this status with this body.
     Status(u16, Value),
-    /// As [`Ep::Echo`] with this result and no tweak, after this long.
-    Slow(Duration, Value),
+    /// As [`Ep::Echo`] with this result and no tweak, once the test releases the reply.
+    Held(Arc<ReplyGate>, Value),
     /// Reads the request and closes without answering.
     Lost,
+}
+
+#[derive(Default)]
+struct ReplyGate {
+    received: Notify,
+    release: Notify,
+    finished: Notify,
 }
 
 fn untouched(_: &mut Value) {}
@@ -234,6 +245,7 @@ async fn endpoint(log: Arc<Log>, steps: Arc<Mutex<VecDeque<Ep>>>) -> SocketAddr 
                     .expect("the send log")
                     .push(json!({"target": target, "body": request}));
                 let step = steps.lock().expect("the endpoint script").pop_front();
+                let mut gate = None;
                 let (status, reply) = match step {
                     Some(Ep::Echo(result, tweak)) => {
                         let mut reply = echoed(&request, result);
@@ -242,8 +254,10 @@ async fn endpoint(log: Arc<Log>, steps: Arc<Mutex<VecDeque<Ep>>>) -> SocketAddr 
                     }
                     Some(Ep::Reply(reply)) => (200, reply),
                     Some(Ep::Status(status, reply)) => (status, reply),
-                    Some(Ep::Slow(delay, result)) => {
-                        tokio::time::sleep(delay).await;
+                    Some(Ep::Held(held, result)) => {
+                        held.received.notify_one();
+                        held.release.notified().await;
+                        gate = Some(held);
                         (200, echoed(&request, result))
                     }
                     Some(Ep::Lost) | None => return,
@@ -256,6 +270,9 @@ async fn endpoint(log: Arc<Log>, steps: Arc<Mutex<VecDeque<Ep>>>) -> SocketAddr 
                 let _ = stream.write_all(head.as_bytes()).await;
                 let _ = stream.write_all(bytes.as_bytes()).await;
                 let _ = stream.shutdown().await;
+                if let Some(gate) = gate {
+                    gate.finished.notify_one();
+                }
             });
         }
     });
@@ -364,6 +381,7 @@ impl LeaseStore for CountingLeases {
     ) -> BoxFut<'a, Result<(), LeaseError>> {
         Box::pin(async move {
             self.0.leases.fetch_add(1, Ordering::SeqCst);
+            self.0.lease_finished.notify_one();
             Ok(())
         })
     }
@@ -505,7 +523,16 @@ impl Fixture {
             .expect("the fixture family composes");
         let entries = ["native_tool", "large_tool", "rust_only_tool"]
             .map(|tool| (ToolKey::new(NATIVE, tool), Backend::Native));
-        Self::over(hub, registry, entries.into(), log, proxy, unreachable).await
+        Self::over(
+            hub,
+            registry,
+            entries.into(),
+            log,
+            proxy,
+            unreachable,
+            false,
+        )
+        .await
     }
 
     /// As [`Fixture::with`], over `registry` routed by `entries`.
@@ -516,6 +543,7 @@ impl Fixture {
         log: Arc<Log>,
         proxy: bool,
         unreachable: Option<SocketAddr>,
+        observe_python_connections: bool,
     ) -> Self {
         let before = Arc::new(Mutex::new(VecDeque::new()));
         let steps = Arc::new(Mutex::new(VecDeque::new()));
@@ -563,7 +591,11 @@ impl Fixture {
             .expect("the native runtime");
         let sessions = runtime.sessions().expect("the MCP session table");
         sessions.admit(SESSION, api_key_owner(KEY), &sessions.snapshot());
-        let (backend, relayed) = stub_backend(Arc::new(Mutex::new(200))).await;
+        let (backend, relayed) = if observe_python_connections {
+            (scripted, Default::default())
+        } else {
+            stub_backend(Arc::new(Mutex::new(200))).await
+        };
         let state = FrontDoorState {
             context: Arc::new(context),
             ..FrontDoorState::new(backend, BackendState::Down, auth(Arc::new(FixedKey(KEY))))
@@ -1073,13 +1105,17 @@ fn the_wrapper_limit_bounds_the_endpoint_wait_and_never_cuts_off_completion() {
 
         let times_out = Fixture::new(&hub, true).await;
         times_out.decide(ticketed(REMOTE, &wait, arguments.clone()));
-        times_out.endpoint(Ep::Slow(past_the_limit, json!({"success": true})));
+        let gate = Arc::new(ReplyGate::default());
+        times_out.endpoint(Ep::Held(Arc::clone(&gate), json!({"success": true})));
         let (_, result) = times_out.call(REMOTE, &wait, arguments, None).await;
         let timed_out = parsed(&result)["mcp_wrapper_timeout"] == true
             || text(&result) == "Error: the call may have run; its reply was lost";
         assert!(timed_out, "{result}");
         // The endpoint's late reply arrives with nobody waiting; nothing completes it.
-        tokio::time::sleep(past_the_limit).await;
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), gate.finished.notified())
+            .await
+            .expect("the endpoint attempted its late reply");
         assert_eq!(times_out.log.events(), ["op before", "endpoint"]);
     });
 }
@@ -1103,23 +1139,20 @@ fn a_proxy_call_outlives_its_dropped_connection() {
                 "success": false, "error": "fixture refusal", "error_code": "INVALID_ARGUMENTS",
                 "schema": {"type": "object"},
             });
-            fixture.endpoint(Ep::Slow(Duration::from_secs(1), refusal));
+            let gate = Arc::new(ReplyGate::default());
+            fixture.endpoint(Ep::Held(Arc::clone(&gate), refusal));
             tokio::select! {
                 answer = fixture.call(REMOTE, &tool, arguments, None) => {
                     panic!("the call answered before its connection dropped: {answer:?}")
                 }
-                () = async {
-                    while fixture.sends().is_empty() {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                } => {}
-            }
-            let leased = tokio::time::timeout(Duration::from_secs(5), async {
-                while fixture.log.leases.load(Ordering::SeqCst) == 0 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                received = tokio::time::timeout(Duration::from_secs(5), gate.received.notified()) => {
+                    received.expect("the request reached the endpoint");
                 }
-            })
-            .await;
+            }
+            gate.release.notify_one();
+            let leased =
+                tokio::time::timeout(Duration::from_secs(5), fixture.log.lease_finished.notified())
+                    .await;
             observed.push((leased.is_ok(), fixture.log.events()));
         }
         let finished = (
@@ -1551,7 +1584,7 @@ fn a_cold_native_evaluate_spawn_makes_no_python_call() {
                 BackendTable::compiled_default(&registry).backend(AGENTS, PREVIEW)
             };
             let entries = vec![(ToolKey::new(AGENTS, PREVIEW), backend)];
-            Fixture::over(&hub, registry, entries, Arc::default(), true, None).await
+            Fixture::over(&hub, registry, entries, Arc::default(), true, None, false).await
         };
         let calls = |fixture: &Fixture| {
             (

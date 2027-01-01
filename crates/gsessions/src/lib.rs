@@ -37,6 +37,7 @@ pub mod hub_reads;
 pub mod inherited_tty_subagent;
 mod injected_context;
 pub mod jobs;
+mod kept_replies;
 pub mod lineage;
 pub mod list;
 pub mod lookup;

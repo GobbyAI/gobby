@@ -227,24 +227,56 @@ fn production_mcp_create_claim_and_escalation_use_the_startup_bindings() {
     assert_eq!(restore["success"], false, "{restore}");
     assert_eq!(restore["error_code"], "forbidden", "{restore}");
 
-    for tool in ["add_dependency", "remove_dependency"] {
-        let before = backend_log(&daemon).len();
-        let response = request(
-            &daemon,
-            &token,
-            tool,
-            json!({"task_id": created_id, "depends_on": unassigned_id}),
-        );
-        assert_eq!(response["success"], true, "{tool}: {response}");
-        assert!(
-            backend_log(&daemon)[before..].iter().any(|event| {
-                event["event"] == "internal_call"
-                    && event["server_name"] == "gobby-tasks"
-                    && event["tool_name"] == tool
-            }),
-            "{tool} did not reach the Python worker"
-        );
-    }
+    let mut edges = || -> i64 {
+        db.query_one(
+            "SELECT count(*) FROM task_dependencies
+             WHERE task_id = $1::text::uuid AND depends_on = $2::text::uuid
+               AND dep_type = 'blocks'",
+            &[&created_id, &unassigned_id],
+        )
+        .expect("count the dependency edges")
+        .get(0)
+    };
+    let edge = json!({"task_id": created_id, "depends_on": unassigned_id});
+    let added = call(&daemon, &token, "add_dependency", edge.clone());
+    assert_eq!(
+        added,
+        json!({
+            "added": true, "task_id": created_id, "depends_on": unassigned_id,
+            "dep_type": "blocks",
+        })
+    );
+    assert_eq!(edges(), 1);
+
+    // The envelope of the recorded case tasks_mcp_add_dependency_real_cycle.
+    let before = backend_log(&daemon).len();
+    let cycle = request(
+        &daemon,
+        &token,
+        "add_dependency",
+        json!({"task_id": unassigned_id, "depends_on": created_id}),
+    );
+    assert_no_relay(&daemon, before, "add_dependency");
+    assert_eq!(
+        cycle,
+        json!({
+            "success": false,
+            "error": format!(
+                "Adding dependency {unassigned_id} blocks {created_id} would create a cycle"
+            ),
+            "error_code": "EXECUTION_ERROR",
+            "server_name": "gobby-tasks",
+            "tool_name": "add_dependency",
+            "fallback_suggestions": [],
+        })
+    );
+
+    let removed = call(&daemon, &token, "remove_dependency", edge);
+    assert_eq!(
+        removed,
+        json!({"removed": true, "task_id": created_id, "depends_on": unassigned_id})
+    );
+    assert_eq!(edges(), 0);
     drop(db);
     daemon.teardown().expect("teardown isolated daemon");
 }

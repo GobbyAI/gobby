@@ -458,6 +458,29 @@ impl RuntimeState {
             if started && stopped.is_ok() {
                 supervisor.teardown_phase("services_stopped");
             }
+            // The listing needs the pool the revoke closes.
+            #[cfg(unix)]
+            {
+                use crate::nodes::agents::sandbox::{MONITORS, MONITORS_END};
+                let end = supervisor.teardown_end(MONITORS_END).or(uncommitted_end);
+                let runs_listed = async {
+                    let Some(pool) = &serve_pool else {
+                        return false;
+                    };
+                    pool.read_snapshot(async |tx| {
+                        tx.query(
+                            "SELECT id FROM agent_runs WHERE status IN ('pending', 'running')",
+                            &[],
+                        )
+                        .await
+                    })
+                    .await
+                    .is_ok()
+                };
+                MONITORS
+                    .end_at_stop(outcome.as_ref().ok().copied(), end, &home, runs_listed)
+                    .await;
+            }
             // Until the old epoch rotates, a write still bound to it would pass its check, so
             // the revoke precedes a failed stop's error too.
             if let Some(pool) = &serve_pool {

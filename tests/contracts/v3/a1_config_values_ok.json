@@ -910,6 +910,7 @@
           "refresh_enabled": false
         },
         "python_worker": {
+          "place_wait_ms": 1000,
           "queue_capacity": 4
         },
         "recommend_tools": {
@@ -2163,6 +2164,7 @@
           "refresh_enabled": false
         },
         "python_worker": {
+          "place_wait_ms": 1000,
           "queue_capacity": 4
         },
         "recommend_tools": {
