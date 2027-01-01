@@ -87,6 +87,15 @@ struct Owner {
 
 impl Owner {
     async fn start(fixture: &cron_fixture::TestDb, machine: Uuid, token: &str) -> Result<Self> {
+        Self::start_with_dream_job(fixture, machine, token, None).await
+    }
+
+    async fn start_with_dream_job(
+        fixture: &cron_fixture::TestDb,
+        machine: Uuid,
+        token: &str,
+        epoch: Option<ConfigEpoch>,
+    ) -> Result<Self> {
         let pool = Arc::new(Pool::build(
             fixture.url(),
             PoolSettings {
@@ -111,10 +120,11 @@ impl Owner {
         let mut extensions = Extensions::new();
         extensions.insert(registry.clone());
         extensions.insert(progress.clone());
-        let (config_publisher, config) = config_channel(ConfigEpoch {
+        let repair_job = epoch.is_some();
+        let (config_publisher, config) = config_channel(epoch.unwrap_or(ConfigEpoch {
             revision: 1,
             active_values: Arc::default(),
-        });
+        }));
         let context = FamilyContext::new(ContextParts {
             publisher: Arc::new(NoPublisher),
             backend: None,
@@ -169,6 +179,11 @@ impl Owner {
         )
         .with_authority(lease.subscribe())
         .with_native_handlers(vec![memory_dream::HANDLER], Some(Arc::new(handlers)));
+        let binding = if repair_job {
+            binding.with_dream_job(context.clone())
+        } else {
+            binding
+        };
         let cron = CronLease::new(
             Arc::new(binding),
             CronRuntime {
@@ -683,5 +698,66 @@ async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
     assert!(repaired.next_run_at.is_some());
     assert_eq!(repaired.timezone, host_zone.name());
     legacy.end().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unusable_dream_settings_leave_the_job_untouched_and_other_cron_runs_recovered() -> Result<()> {
+    use gobby_cron::jobs::{Jobs, NewJob};
+    use gobby_cron::schedule::ScheduleType;
+    use serde_json::Map;
+
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated PostgreSQL hub required")?;
+    let machine = tests::machine(&fixture).await?;
+    let token = Uuid::new_v4().to_string();
+    let mut owner = Owner::start(&fixture, machine, &token).await?;
+    owner.cron.recover().await?;
+    memory_dream::reconcile_job(&owner.pool, fixture.project, true, "15 3 * * *", &owner.job_config)
+        .await?;
+    let dream_row = async || {
+        fixture.client.query_one(
+            "SELECT to_jsonb(j) FROM cron_jobs AS j WHERE name = $1",
+            &[&memory_dream::JOB_NAME],
+        ).await.map(|row| row.get::<_, Value>(0))
+    };
+    let before = dream_row().await?;
+    let unrelated = Jobs::create(
+        &owner.pool,
+        NewJob {
+            project_id: fixture.project,
+            name: "unrelated cron recovery fixture".into(),
+            display_name: None,
+            description: None,
+            schedule_type: ScheduleType::Cron,
+            cron_expr: Some("0 4 * * *".into()),
+            interval_seconds: None,
+            run_at: None,
+            timezone: "UTC".into(),
+            action_type: ActionType::Handler,
+            action_config: Map::from_iter([("handler".into(), "fixture.unrelated".into())]),
+            enabled: true,
+        },
+        Utc::now(),
+    )
+    .await?;
+    let unrelated = unrelated.id.parse()?;
+    let invalid = ConfigEpoch {
+        revision: 2,
+        active_values: Arc::new(Map::from_iter([("memory.dream.schedule_cron".into(), "invalid".into())])),
+    };
+    for epoch in [invalid, ConfigEpoch::unpublished()] {
+        let run = owner.admit(fixture.project, unrelated).await?;
+        assert!(active(cron_run(&fixture, run).await?.status));
+        owner.end().await?;
+
+        owner = Owner::start_with_dream_job(&fixture, machine, &token, Some(epoch)).await?;
+        assert_eq!(owner.cron.recover().await?.interrupted, 1);
+        assert_eq!(cron_run(&fixture, run).await?.status, RunStatus::Interrupted);
+        assert_eq!(dream_row().await?, before);
+        assert!(owner.context.degraded().contains("memory_dream_cron"));
+    }
+    owner.end().await?;
     Ok(())
 }

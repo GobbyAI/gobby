@@ -345,13 +345,17 @@ impl CronLease {
         #[cfg(unix)]
         if let Some(context) = &self.binding.dream_job {
             self.require_authority()?;
-            self.authority
+            if let Err(error) = self.authority
                 .clone()
                 .scope(super::memory_dream::reconcile_at_start(
                     &self.binding.pool,
                     context,
                 ))
-                .await?;
+                .await
+            {
+                context.degraded().mark("memory_dream_cron");
+                tracing::warn!(target: "gobby.lifecycle", %error, "nightly memory dream job reconciliation failed");
+            }
         }
         let mut tries = Tries::new("cron recovery", None);
         loop {

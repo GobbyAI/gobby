@@ -25,16 +25,8 @@ pub(crate) fn register(
     handlers: &mut NativeCronHandlers,
     family: &'static MemoryFamily,
 ) -> Result<()> {
-    handlers.register(HANDLER, move |_, _, mut stop| async move {
-        // The runner only signals a lost lease or a timeout. Dropping the dream ends its job.
-        let result = tokio::select! {
-            biased;
-            _ = stop.wait_for(|stopping| *stopping) => {
-                return RunOutcome::Failed("the nightly memory dream was stopped".into());
-            }
-            result = family.run_nightly_dream() => result,
-        };
-        match result {
+    handlers.register(HANDLER, move |_, _, stop| async move {
+        match family.run_nightly_dream(stop).await {
             Ok(output) => RunOutcome::Action(ActionResult {
                 status: RunStatus::Completed,
                 output: Some(output),
@@ -47,6 +39,7 @@ pub(crate) fn register(
 
 pub(super) async fn reconcile_at_start(pool: &Pool, context: &FamilyContext) -> Result<()> {
     let epoch = context.config_epoch();
+    anyhow::ensure!(epoch.revision > 0, "memory dream settings are unpublished");
     let settings = DreamServiceConfig::from_epoch(&epoch);
     let schedule = epoch
         .active_values
