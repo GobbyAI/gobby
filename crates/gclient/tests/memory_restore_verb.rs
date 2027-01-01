@@ -276,11 +276,13 @@ async fn restore_unknown_option_matches_the_recording_offline() {
     let args: Vec<_> = golden.invocation.argv.iter().map(String::as_str).collect();
     let output = OperatorProgram::new().run(OFFLINE, None, &args).await;
 
-    golden.assert_output(
-        output.status.code().expect("command exit code"),
-        text(&output.stdout),
-        text(&output.stderr),
+    assert_eq!(
+        output.status.code(),
+        Some(golden.response.exit),
+        "exit status"
     );
+    assert_eq!(text(&output.stdout), golden.response.stdout, "stdout");
+    assert_eq!(text(&output.stderr), golden.response.stderr, "stderr");
 }
 
 #[tokio::test]
@@ -297,11 +299,13 @@ async fn restore_reports_the_resolved_explicit_missing_path_offline() {
     let cwd = program.cwd().canonicalize().expect("resolve fixture cwd");
     let stderr = text(&output.stderr).replace(cwd.to_str().expect("UTF-8 cwd"), "@root:cwd@");
 
-    golden.assert_output(
-        output.status.code().expect("command exit code"),
-        text(&output.stdout),
-        &stderr,
+    assert_eq!(
+        output.status.code(),
+        Some(golden.response.exit),
+        "exit status"
     );
+    assert_eq!(text(&output.stdout), golden.response.stdout, "stdout");
+    assert_eq!(stderr, golden.response.stderr, "stderr");
 }
 
 #[tokio::test]

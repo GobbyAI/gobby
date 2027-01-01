@@ -246,19 +246,36 @@ async fn a_crashed_restore_does_not_strand_the_daemon_lease() -> Result<()> {
     fixture.wait_for_blocked(&mut restore, pid).await?;
     let mut next_daemon = fixture.lease()?;
     assert!(!next_daemon.try_acquire().await?);
+    let restore_owner = next_daemon
+        .owner()
+        .await?
+        .context("blocked restore did not own the daemon lease")?;
 
     restore.kill().await?;
     transaction.rollback().await?;
-    let _lifetime = timeout(BOUND, async {
-        loop {
-            if let Some(lifetime) = next_daemon.begin_lifetime(None).await? {
-                return Ok::<_, anyhow::Error>(lifetime);
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .context("the crashed restore stranded the daemon lease")??;
+
+    // Join PostgreSQL's lock wait if the killed process's backend is still closing.
+    let observer = blocker.transaction().await?;
+    observer
+        .query_one(
+            "SELECT set_config('lock_timeout', $1, true)",
+            &[&format!("{}ms", BOUND.as_millis())],
+        )
+        .await?;
+    observer
+        .query(
+            "SELECT pg_advisory_xact_lock(classid::integer, objid::integer)
+             FROM pg_locks WHERE pid = $1 AND locktype = 'advisory'
+               AND objsubid = 2 AND granted",
+            &[&restore_owner.pid],
+        )
+        .await
+        .context("the crashed restore stranded the daemon lease")?;
+    observer.commit().await?;
+    let _lifetime = next_daemon
+        .begin_lifetime(None)
+        .await?
+        .context("a successor could not acquire the freed daemon lease")?;
 
     assert!(fixture.restored_records().await?.is_empty());
     next_daemon.release().await?;
