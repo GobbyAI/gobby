@@ -37,7 +37,7 @@ use crate::front_door::internal_call::VerifiedCredential;
 
 pub mod config;
 pub(crate) mod cron;
-mod decisions;
+pub(crate) mod decisions;
 pub use decisions::DecisionsFamily;
 mod external_call;
 mod hook_compat;

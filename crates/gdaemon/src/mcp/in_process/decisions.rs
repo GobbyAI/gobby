@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gobby_ai::AiState;
@@ -17,16 +17,73 @@ struct EvaluateArgs {
     timeout_seconds: Option<Value>,
 }
 
-/// The decision tools for explicit registration by their owning activation.
-pub struct DecisionsFamily(Arc<AiState>);
+/// The AI state the tool answers from. Serve fills it after it composes the registry.
+pub(crate) type AiSlot = Arc<OnceLock<Arc<AiState>>>;
+
+/// The decision tools. A call before the slot is filled answers as an unconfigured service.
+pub struct DecisionsFamily(AiSlot);
 
 impl DecisionsFamily {
     pub const SERVER: &str = "gobby-decisions";
     pub const EVALUATE: &str = "evaluate";
 
     pub fn new(ai: Arc<AiState>) -> Self {
+        Self(Arc::new(OnceLock::from(ai)))
+    }
+
+    pub(crate) fn with_slot(ai: AiSlot) -> Self {
         Self(ai)
     }
+}
+
+/// Python's `evaluate` schema. The tool publishes it, and the handler answers the values it
+/// forbids with the decisions failure envelope.
+fn evaluate_schema() -> Value {
+    let text = json!({"type": "string", "minLength": 1});
+    let question = |kind: &str, field: Option<(&str, Value)>| {
+        let mut properties = json!({"type": {"const": kind}, "instructions": text});
+        let mut required = vec!["type", "instructions"];
+        if let Some((name, schema)) = field {
+            properties[name] = schema;
+            required.push(name);
+        }
+        json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        })
+    };
+    let criteria = json!({
+        "type": "object",
+        "minProperties": 2,
+        "maxProperties": 255,
+        "additionalProperties": text,
+    });
+    let levels = json!({"type": "array", "minItems": 2, "maxItems": 10, "items": text});
+    json!({
+        "type": "object",
+        "properties": {
+            "state": {"type": "object"},
+            "questions": {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 64,
+                "propertyNames": {"pattern": "^[A-Za-z0-9_.-]{1,100}$"},
+                "additionalProperties": {
+                    "oneOf": [
+                        question("choice", Some(("criteria", criteria))),
+                        question("noul", None),
+                        question("score", Some(("levels", levels))),
+                        question("box", Some(("image_path", text.clone()))),
+                    ],
+                },
+            },
+            "timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
+        },
+        "required": ["state", "questions"],
+        "additionalProperties": false,
+    })
 }
 
 impl ToolFamily for DecisionsFamily {
@@ -34,12 +91,17 @@ impl ToolFamily for DecisionsFamily {
         let ai = Arc::clone(&self.0);
         let evaluate = ToolDefinition::new(
             Self::EVALUATE,
-            "Answer decision questions through the configured decision service",
+            "Answer decision questions through the configured decision service. Each question runs on \
+             the endpoint configured for its type: choice, noul, score, or box.",
             move |_: ToolContext, args: EvaluateArgs| {
                 let ai = Arc::clone(&ai);
-                async move { Ok::<Value, ToolError>(evaluate_request(&ai, args).await) }
+                async move {
+                    let ai = ai.get().map(Arc::as_ref);
+                    Ok::<Value, ToolError>(evaluate_request(ai, args).await)
+                }
             },
         )
+        .publishing(evaluate_schema())
         .read_only(true)
         // A call is paid egress and can upload a file the caller names, so no other tool may
         // make it.
@@ -52,7 +114,7 @@ impl ToolFamily for DecisionsFamily {
     }
 }
 
-async fn evaluate_request(ai: &AiState, args: EvaluateArgs) -> Value {
+async fn evaluate_request(ai: Option<&AiState>, args: EvaluateArgs) -> Value {
     let timeout = match args.timeout_seconds.as_ref().map(parse_timeout).transpose() {
         Ok(timeout) => timeout,
         Err(detail) => return request_failure("invalid_request", detail),
@@ -63,19 +125,22 @@ async fn evaluate_request(ai: &AiState, args: EvaluateArgs) -> Value {
     if let Err(detail) = validate_tool_questions(&args.questions) {
         return request_failure("invalid_request", detail);
     }
-    if ai.config().is_none_or(|config| {
-        DecisionKind::ALL.iter().all(|&kind| {
-            matches!(
-                config.decision_route(kind),
-                DecisionRoute::Unavailable { .. }
-            )
+    let configured = |ai: &&AiState| {
+        ai.config().is_some_and(|config| {
+            DecisionKind::ALL.iter().any(|&kind| {
+                !matches!(
+                    config.decision_route(kind),
+                    DecisionRoute::Unavailable { .. }
+                )
+            })
         })
-    }) {
+    };
+    let Some(ai) = ai.filter(configured) else {
         return request_failure(
             "unconfigured",
             "no decisions endpoint is configured for any type",
         );
-    }
+    };
     let questions: Vec<_> = args.questions.into_iter().collect();
     evaluate_tool_with_timeout(ai, &Value::Object(args.state), &questions, timeout).await
 }

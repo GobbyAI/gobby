@@ -444,6 +444,13 @@ where
         extensions.insert(worker_ops.clone());
         let publisher: Arc<dyn gobby_core::family::FramePublisher> =
             Arc::new(BroadcastBrokerPublisher::new(broker.clone()));
+        // Before the landing tools, which refresh the index through the same trigger.
+        super::code_index_edit::install_for_native(
+            &mut extensions,
+            bootstrap.mode,
+            crate::front_door::registry::FAMILIES,
+            &bootstrap.front_door.routes,
+        );
         let (task_writes, close_and_landing) = task_tools.fragments(
             &pool,
             &bootstrap.front_door.routes,
@@ -521,6 +528,13 @@ where
             Arc::clone(&pool),
             home.to_owned(),
         ));
+        if let Some(machine) = machine_id.as_ref().ok().and_then(|id| id.parse().ok()) {
+            extensions.insert(crate::front_door::sessions::read_services(
+                &pool,
+                machine,
+                Arc::new(gobby_chat::resume_read::ChatResumeReader::new(None)),
+            ));
+        }
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(gobby_core::bootstrap::DaemonPort(bootstrap.daemon_port));
         extensions.insert(mcp::StatusPorts {
@@ -712,12 +726,6 @@ where
             );
             crate::cron_runtime::install_output_files(&mut extensions, home, &activation);
         }
-        super::code_index_edit::install_for_native(
-            &mut extensions,
-            bootstrap.mode,
-            families,
-            &bootstrap.front_door.routes,
-        );
         super::speech::install_for_native(
             &mut extensions,
             families,

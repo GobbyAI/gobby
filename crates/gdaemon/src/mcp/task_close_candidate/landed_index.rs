@@ -1,34 +1,75 @@
 use std::path::{Component, Path};
+use std::sync::Arc;
 
+use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::route_family::BoxFut;
 use gobby_tasks::landing::{LandedIndex, LandedPaths};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
+use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
 
 // Match the Python worker's per-batch bounds below the transport limit.
 const MAX_PATHS: usize = 512;
 const MAX_PATH_BYTES: usize = 64 * 1024;
 
-pub(super) struct WorkerLandedIndex(pub(super) WorkerOps);
+/// The owner that re-indexes landed paths: the native edit trigger when serve runs one, else
+/// the Python worker.
+pub(super) fn bind<C: WorkerChannel + Send + 'static>(
+    trigger: Option<Arc<EditTrigger>>,
+    worker: WorkerOps<C>,
+) -> Arc<dyn LandedIndex> {
+    match trigger {
+        Some(trigger) => Arc::new(NativeLandedIndex(trigger)),
+        None => Arc::new(WorkerLandedIndex(worker)),
+    }
+}
 
-impl LandedIndex for WorkerLandedIndex {
+struct NativeLandedIndex(Arc<EditTrigger>);
+
+impl LandedIndex for NativeLandedIndex {
     fn refresh<'a>(&'a self, landed: LandedPaths<'a>) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            if !self.queue_batches(&landed).await {
-                tracing::warn!(
-                    target: "gobby.tasks",
-                    commit = %landed.commit,
-                    "Index refresh incomplete after landing"
-                );
+            let trigger = Arc::clone(&self.0);
+            let checkout = landed.checkout.to_owned();
+            let paths = landed.paths.clone();
+            // The trigger resolves every path on disk.
+            let queued = tokio::task::spawn_blocking(move || {
+                for path in &paths {
+                    trigger.notify_file_changed(&checkout, Path::new(path));
+                }
+            })
+            .await;
+            if queued.is_err() {
+                warn_incomplete(&landed);
             }
         })
     }
 }
 
-impl WorkerLandedIndex {
+fn warn_incomplete(landed: &LandedPaths<'_>) {
+    tracing::warn!(
+        target: "gobby.tasks",
+        commit = %landed.commit,
+        "Index refresh incomplete after landing"
+    );
+}
+
+struct WorkerLandedIndex<C>(WorkerOps<C>);
+
+impl<C: WorkerChannel + Send + 'static> LandedIndex for WorkerLandedIndex<C> {
+    fn refresh<'a>(&'a self, landed: LandedPaths<'a>) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            if !self.queue_batches(&landed).await {
+                warn_incomplete(&landed);
+            }
+        })
+    }
+}
+
+impl<C: WorkerChannel + Send + 'static> WorkerLandedIndex<C> {
     async fn queue_batches(&self, landed: &LandedPaths<'_>) -> bool {
         let Some(paths): Option<Vec<_>> = landed
             .paths
@@ -93,3 +134,6 @@ fn wire_bytes(path: &str) -> Option<usize> {
     let bytes = serde_json::to_string(path).ok()?.len() + 1;
     (bytes + 2 <= MAX_PATH_BYTES).then_some(bytes)
 }
+
+#[cfg(test)]
+mod tests;

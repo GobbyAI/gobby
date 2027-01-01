@@ -118,6 +118,7 @@ pub fn fill_native_tools(ctx: &FamilyContext) {
 /// Shared by the tool handlers and family startup, which installs AI after registry composition.
 #[derive(Default)]
 struct ToolAiServices {
+    decisions: super::in_process::decisions::AiSlot,
     capacity: Arc<OnceLock<Arc<UsageService>>>,
     #[cfg(unix)]
     resolver: Arc<OnceLock<Arc<dyn MergeResolver>>>,
@@ -125,6 +126,7 @@ struct ToolAiServices {
 
 impl ToolAiServices {
     fn bind(&self, state: &Arc<AiState>) {
+        let _ = self.decisions.set(Arc::clone(state));
         if let Some(usage) = state.provider_usage() {
             let _ = self.capacity.set(usage);
         }
@@ -328,6 +330,9 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         Arc::clone(&ai_services.capacity),
     ));
+    families.push(Box::new(super::in_process::DecisionsFamily::with_slot(
+        Arc::clone(&ai_services.decisions),
+    )));
     if let Some(ops) = deps.services.get::<gobby_terminals::WorkspaceOps>() {
         families.push(Box::new(gobby_terminals::WorkspaceMcp::new(Some(ops))));
     }

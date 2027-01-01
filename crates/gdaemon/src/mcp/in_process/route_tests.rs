@@ -35,7 +35,7 @@ use crate::mcp::in_process::{
 };
 use crate::mcp::intercept::{self, Interception};
 use crate::mcp::registry_hook::{
-    NativeToolsSlot, ServeDeps, fill_native_tools, production_registry,
+    NativeToolsSlot, ServeDeps, bind_tool_ai, fill_native_tools, production_registry,
 };
 use crate::mcp::resolve::{AliasTable, PROXY_NAMESPACE};
 use crate::mcp::runtime::{self, NativeRuntime};
@@ -686,6 +686,14 @@ fn decision_mcp_result(reply: &str) -> Value {
 async fn configured_decision_replay(
     response_delay: Duration,
 ) -> (Gateway, Arc<DecisionReplay>, Value) {
+    let (ai, host, recording) = configured_decision_state(response_delay);
+    let gateway = Gateway::with_decisions(Arc::new(Scoping), Some(ai)).await;
+    (gateway, host, recording)
+}
+
+fn configured_decision_state(
+    response_delay: Duration,
+) -> (Arc<AiState>, Arc<DecisionReplay>, Value) {
     let recording = decision_capture(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/contracts/v3/catalog_ai_decisions_noul.json"
@@ -730,9 +738,51 @@ async fn configured_decision_replay(
         response: group["loopback_fakes"]["decision"]["replies"][0]["body"].clone(),
         response_delay,
     });
-    let ai = decision_replay_state(Some(config), &host);
-    let gateway = Gateway::with_decisions(Arc::new(Scoping), Some(ai)).await;
-    (gateway, host, recording)
+    (decision_replay_state(Some(config), &host), host, recording)
+}
+
+/// Serve composes the registry before the AI family starts, so the production tool refuses
+/// until startup binds the AI state and then answers from it.
+#[tokio::test]
+async fn production_decisions_answer_once_startup_binds_the_ai_state() {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut ServeDeps {
+        composer_release: None,
+        pool: Arc::new(failing_pool()),
+        services: &mut services,
+        #[cfg(unix)]
+        worker_ops: crate::lifecycle::worker_ops::WorkerOps::new(watch::channel(None).1),
+    })
+    .expect("compose the production registry");
+    let (ai, host, recording) = configured_decision_state(Duration::ZERO);
+    let evaluate = || {
+        registry.call(
+            DecisionsFamily::SERVER,
+            DecisionsFamily::EVALUATE,
+            ToolContext::default(),
+            recording["invocation"]["arguments"].clone(),
+        )
+    };
+    let unconfigured = decision_capture(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/v3/catalog_ai_decisions_unconfigured.json"
+    )));
+    assert_eq!(
+        evaluate().await.expect("the answer before startup"),
+        unconfigured["response"]
+    );
+    assert!(host.requests.lock().expect("observed requests").is_empty());
+
+    services.insert(ai);
+    bind_tool_ai(&context(services, None, None));
+    assert_eq!(
+        evaluate().await.expect("the answer after startup"),
+        json!({
+            "success": true,
+            "answers": recording["response"]["result"]["answers"],
+        })
+    );
+    assert_eq!(host.requests.lock().expect("observed requests").len(), 1);
 }
 
 #[tokio::test]
@@ -792,21 +842,25 @@ async fn decisions_caller_timeout_caps_the_endpoint_without_opening_cooldown() {
 #[tokio::test]
 async fn decisions_refuse_invalid_caller_timeouts_before_transport() {
     let (gateway, host, mut invocation) = configured_decision_replay(Duration::ZERO).await;
-    for (timeout, detail) in [
-        (json!(true), "timeout_seconds must be a number"),
-        (json!("1"), "timeout_seconds must be a number"),
-        (json!(0), "timeout_seconds must be finite and above 0"),
-        (json!(-1), "timeout_seconds must be finite and above 0"),
+    let wrong_type = |kind: &str| {
+        format!(
+            "Error: Invalid arguments: [\"Invalid type for parameter 'timeout_seconds': expected number, got {kind}\"]"
+        )
+    };
+    let out_of_range = "Error: invalid_request: timeout_seconds must be finite and above 0";
+    for (timeout, refusal) in [
+        (json!(true), wrong_type("boolean")),
+        (json!("1"), wrong_type("string")),
+        (json!(0), out_of_range.to_owned()),
+        (json!(-1), out_of_range.to_owned()),
     ] {
         invocation["invocation"]["arguments"]["timeout_seconds"] = timeout;
         let reply = Gateway::native_reply(&gateway.runtime, decision_request(&invocation)).await;
         let result = decision_mcp_result(&reply);
         assert_eq!(result["isError"], true, "{reply}");
-        assert_eq!(
-            result["content"][0]["text"],
-            format!("Error: invalid_request: {detail}"),
-            "{reply}"
-        );
+        // A schema refusal appends the tool's schema after its first line.
+        let text = result["content"][0]["text"].as_str().expect("error text");
+        assert_eq!(text.lines().next(), Some(refusal.as_str()), "{reply}");
     }
     assert!(host.requests.lock().expect("observed requests").is_empty());
 }
