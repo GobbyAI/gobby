@@ -7,7 +7,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use gix_lock::{Fail, File as IndexLock};
+use gix_lock::File as IndexLock;
+use gix_lock::acquire::Fail;
 use rustix::fs::{AtFlags, renameat, unlinkat};
 
 use super::super::STATUS_TIMEOUT;
