@@ -131,7 +131,12 @@ fn the_third_loop_prompt_dismissal_ends_a_run_without_a_task() -> anyhow::Result
 
         let failed = ending_state(&fixture, RUN).await?;
         assert_eq!(failed["status"], "error");
-        assert_eq!(failed["error"], "doom loop: dismissed loop prompt 3+ times");
+        let error = failed["error"].as_str().expect("failure payload");
+        assert_eq!(
+            error.lines().next(),
+            Some("doom loop: dismissed loop prompt 3+ times")
+        );
+        assert!(error.ends_with("[full capture in agent_runs.result]"));
         assert_eq!(*endings.stops.lock().unwrap(), [uuid(PANE)]);
         assert!(endings.checkpoints.lock().unwrap().is_empty());
         assert_eq!(held(&fixture, OTHER_RUN).await?["status"], "running");

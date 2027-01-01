@@ -43,9 +43,11 @@ const HELD_BACK: &[(&str, &str)] = &[
     ("agent-monitor", "reconcile-pending-terminations"),
     ("agent-monitor", "initialization-timeout"),
     ("agent-monitor", "trust-prompts"),
+    ("agent-monitor", "loop-prompts"),
     ("agent-monitor", "approval-prompts"),
     ("agent-monitor", "queued-continuation-prompts"),
     ("agent-monitor", "periodic-enters"),
+    ("agent-monitor", "daemon-stop-orphans"),
     ("agent-monitor", "provider-stalls"),
     ("agent-monitor", "autonomous-stuck-agents"),
     #[cfg(unix)]

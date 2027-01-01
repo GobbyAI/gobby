@@ -38,6 +38,8 @@ use crate::pane_detection::{
 use crate::run_terminal::{RunHost, settled_snapshot_in, slot_is_gone};
 use crate::wake_host::TerminalRoute;
 
+mod loop_dismissal;
+
 const TARGET: &str = "gobby.agents";
 const PASS_FAILED: &str = "the agent monitor could not read the runs to answer";
 
@@ -58,6 +60,15 @@ pub(super) const TRUST: NativeEntry = NativeEntry::existing(
     Some("agents"),
     false,
     trust_prompts,
+)
+.cut(unhealthy_agents::CUT, cut_active);
+
+pub(super) const LOOP: NativeEntry = NativeEntry::existing(
+    agent_monitor::GROUP,
+    "loop-prompts",
+    Some("agents"),
+    false,
+    |context| step(context, Work::Loop),
 )
 .cut(unhealthy_agents::CUT, cut_active);
 
@@ -108,6 +119,7 @@ pub(crate) struct PromptMemory(Mutex<HashMap<Uuid, RunMemory>>);
 struct RunMemory {
     /// When a step last typed into the run's pane.
     last_key: Option<Instant>,
+    last_loop_answer: Option<Instant>,
     detected: RunDetectState,
 }
 
@@ -142,6 +154,7 @@ pub(crate) fn periodic_enters(context: &NativeContext<'_>) -> io::Result<Arc<dyn
 #[derive(Clone, Copy)]
 enum Work {
     Trust,
+    Loop,
     Approval,
     QueuedContinuation,
     PeriodicEnter,
@@ -164,6 +177,11 @@ fn step(context: &NativeContext<'_>, work: Work) -> io::Result<Arc<dyn NativeSte
     let lanes = family
         .extension::<LaneHandles>()
         .ok_or_else(|| refused("the lane handles"))?;
+    let loop_effects = if matches!(work, Work::Loop) {
+        Some(loop_dismissal::Effects::new(family).ok_or_else(|| refused("the run ending host"))?)
+    } else {
+        None
+    };
     let machine_id = read_machine_id_from_home(context.home)
         .ok()
         .and_then(|id| id.parse().ok())
@@ -183,6 +201,7 @@ fn step(context: &NativeContext<'_>, work: Work) -> io::Result<Arc<dyn NativeSte
             host,
             lanes,
             turns,
+            loop_effects,
             config: family.subscribe_config(),
             machine_id,
         }),
@@ -222,6 +241,7 @@ struct Prompts {
     host: Arc<PromptHost>,
     lanes: Arc<LaneHandles>,
     turns: DatabaseTurnReducer,
+    loop_effects: Option<loop_dismissal::Effects>,
     config: watch::Receiver<ConfigEpoch>,
     machine_id: Uuid,
 }
@@ -299,7 +319,7 @@ impl Prompts {
     async fn pass(&self, work: Work) -> Result<u64, TransactionError> {
         let settings = self.settings();
         let enabled = match work {
-            Work::Trust => true,
+            Work::Trust | Work::Loop => true,
             Work::Approval => settings.approvals,
             Work::QueuedContinuation => settings.periodic,
             Work::PeriodicEnter => settings.periodic && settings.interval.is_some(),
@@ -318,6 +338,7 @@ impl Prompts {
             let detector = PromptDetector::new(manifest);
             let answered = match work {
                 Work::Trust => self.answer_trust(run, &detector).await,
+                Work::Loop => self.answer_loop(run, &detector, now).await,
                 Work::Approval => self.answer_approval(run, &detector).await,
                 Work::QueuedContinuation => self.observe_queued(run, &detector).await,
                 Work::PeriodicEnter => {
