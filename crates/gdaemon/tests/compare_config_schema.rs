@@ -92,7 +92,14 @@ async fn config_schema_waives_only_its_native_only_keys() {
     let first = format!("/properties/{first}");
     let rows: Vec<_> = records(home.path())
         .iter()
-        .map(|row| json!([row["path"], row["outcome"], row["detail"], row["waiver"]["id"]]))
+        .map(|row| {
+            json!([
+                row["path"],
+                row["outcome"],
+                row["detail"],
+                row["waiver"]["id"]
+            ])
+        })
         .collect();
     assert_eq!(
         rows,
