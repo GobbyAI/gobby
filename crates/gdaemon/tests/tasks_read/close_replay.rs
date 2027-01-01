@@ -22,7 +22,7 @@ const DEFAULT_FALLBACK: &str = include_str!(
     "../../../gworkflows/tests/fixtures/closure_capture/closure_default_fallback_blocked.json"
 );
 
-struct Unpublished;
+pub(super) struct Unpublished;
 
 impl ConfigEpochSource for Unpublished {
     fn read(&self) -> BoxFut<'_, Result<ConfigEpoch>> {

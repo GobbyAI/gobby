@@ -19,7 +19,7 @@ use gobby_tasks::closure::{
     ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureEvaluatorPort,
     ClosureSnapshot,
 };
-use gobby_tasks::family::TasksFamily;
+use gobby_tasks::family::{TasksActivation, TasksFamily};
 use serde_json::{Value, json};
 use tower_service::Service;
 
@@ -254,14 +254,20 @@ async fn claims_claim_route(machine_id: Option<&str>) -> Result<bool> {
         startup: None,
         extensions,
     });
-    let family = TasksFamily::new();
+    let family = TasksFamily::production(TasksActivation::Close);
     RouteFamily::<()>::start(&family, &context)
         .await
         .map_err(|error| anyhow::anyhow!("starting Tasks test family: {error:?}"))?;
     let (parts, ()) = Request::post(format!("/api/tasks/{BLOCKER}/claim"))
         .body(())?
         .into_parts();
-    Ok(RouteFamily::<()>::claims(&family, &parts))
+    let claimed = RouteFamily::<()>::claims(&family, &parts);
+    assert_eq!(
+        RouteFamily::<()>::preflight_owned(&family, &parts.method, parts.uri.path()),
+        claimed,
+        "a claim and its preflight have one owner"
+    );
+    Ok(claimed)
 }
 
 #[tokio::test]
