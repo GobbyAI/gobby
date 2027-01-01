@@ -89,8 +89,8 @@ from gobby.storage.hub.postgres import PostgresHubDatabase
 from tests.contracts.pilot_replay import group_startup
 from tests.contracts.recorder_v3_startup import apply_family_startup
 
-manifest, group, project, machine_id = sys.argv[1:]
-entry = group_startup(group, "gateway", json.loads(Path(manifest).read_text()))
+manifest, family, group, project, machine_id = sys.argv[1:]
+entry = group_startup(group, family, json.loads(Path(manifest).read_text()))
 apply_family_startup(
     entry,
     database=PostgresHubDatabase(os.environ["REPLAY_DATABASE_URL"]),
@@ -109,24 +109,32 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from tests.contracts import http_corpus, pilot_policy
-from tests.contracts.pilot_replay import OBSERVED_TAG_PREFIX
+from tests.contracts.pilot_replay import OBSERVED_TAG_PREFIX, group_startup
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3 import RunDatabase, observe_template
 
-url, ws_port, project, pid, scratch, *paths = sys.argv[1:]
+url, ws_port, project, pid, scratch, manifest, family, *paths = sys.argv[1:]
+manifest = json.loads(Path(manifest).read_text())
 db_url = os.environ["REPLAY_DATABASE_URL"]
 run = RunDatabase(urlsplit(db_url).path.lstrip("/"), db_url, os.environ["DATABASE_URL"])
 home = Path(os.environ["GOBBY_HOME"])
 recorder_home = home.parent / pilot_policy.HOME_NAME
 recorder_home.mkdir()
 (recorder_home / "bootstrap.yaml").symlink_to(home / "bootstrap.yaml")
-daemon = RecorderDaemon(url, int(ws_port), home, Path(project), int(pid))
 operator = {"Authorization": "Bearer " + os.environ["REPLAY_OPERATOR_KEY"]}
 policy = pilot_policy.load_policy()
 for path in paths:
     case = json.loads(Path(path).read_text())
     name = case["name"]
     try:
+        group = f"own:{name}" if case.get("daemon") == "own" else family
+        if case.get("daemon") != "own" and case.get("group"):
+            group = f'{family}/{case["group"]}'
+        startup = group_startup(group, family, manifest) or {}
+        daemon = RecorderDaemon(
+            url, int(ws_port), home, Path(project), int(pid),
+            git_histories=startup.get("git_histories", {}),
+        )
         actual, tags = observe_template(
             run, daemon, case, operator=operator, scratch=Path(scratch),
             after_pass_observation=policy["after_pass_observation"],
@@ -171,7 +179,7 @@ fn recorder(python: &Path, repo: &Path, home: &Path, database: &str, script: &st
 }
 
 #[cfg(unix)]
-fn seed_startup(context: &SeedContext<'_>, group: &str) -> Result<(), String> {
+fn seed_startup(context: &SeedContext<'_>, family: &str, group: &str) -> Result<(), String> {
     crate::common::gw2_harness::unseed_echo_server(context)?;
     let output = recorder(
         context.python,
@@ -181,6 +189,7 @@ fn seed_startup(context: &SeedContext<'_>, group: &str) -> Result<(), String> {
         STARTUP,
     )
     .arg(v3_manifest())
+    .arg(family)
     .arg(group)
     .arg(context.project_dir)
     .arg(SEED_MACHINE_ID)
@@ -217,16 +226,17 @@ fn replay_mount(native_mount: bool) -> usize {
     let groups = case_groups(&v3_manifest()).into_iter().map(|(group, cases)| {
         let options = HarnessOptions {
             native_mount,
-            configure: Some(Box::new(move |context| seed_startup(context, &group))),
+            configure: Some(Box::new(move |context| seed_startup(context, "gateway", &group))),
             ..HarnessOptions::default()
         };
         (options, cases)
     });
-    replay_groups(groups, &[])
+    replay_groups("gateway", groups, &[])
 }
 
 #[cfg(unix)]
 fn replay_groups(
+    family: &str,
     groups: impl IntoIterator<Item = (HarnessOptions, Vec<(String, PathBuf)>)>,
     native_tools: &[&str],
 ) -> usize {
@@ -251,6 +261,8 @@ fn replay_groups(
             .arg(project)
             .arg(pid.to_string())
             .arg(scratch.path())
+            .arg(v3_manifest())
+            .arg(family)
             .args(cases.iter().map(|(_, path)| path))
             .output()
             .expect("launch the gateway recorder");
@@ -337,9 +349,10 @@ fn recorded_session_tools_replay_on_the_native_mount() {
     let tools: Vec<_> = tools.iter().map(String::as_str).collect();
     let options = HarnessOptions {
         native_mount: true,
+        configure: Some(Box::new(|context| seed_startup(context, "sessions_mcp", "sessions_mcp"))),
         ..HarnessOptions::default()
     };
-    assert_eq!(replay_groups([(options, cases)], &tools), suffixes.len());
+    assert_eq!(replay_groups("sessions_mcp", [(options, cases)], &tools), suffixes.len());
 }
 
 #[test]
