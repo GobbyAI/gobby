@@ -12659,6 +12659,12 @@ Deliberate differences from Python (coordinator rulings, December 30, 2026; to b
 
 Owed before the sweep is active on Windows: its Windows tests, and either proof that no other user can replace entries in the storage directory, or a removal through the same file handle whose age was checked.
 
+### #27751 Old attachments step of the communications cleanup (dormant)
+
+- The daily row's last step, `comms-old-attachments`, has a native registration. It runs the sweep that the native `comms-messages` step already runs, with the same age, batch limit and run lease, and does not depend on that step. Its differences from Python are the ones listed under #27642.
+- With both steps native, one daily run sweeps twice, so it can remove up to two batches of old files. Python removes one.
+- The Python worker keeps the step until CP-WAVE5-CUT: the registration refuses its cut.
+
 ### #27402 Web-chat wake recheck (dormant)
 
 - **Difference from Python:** Python dispatches a web-chat wake once per request. Rust repeats it with backoff while wake-requested mail stays unread, also after the chat accepted the wake. The delay is `session_lifecycle.wake_replay_delay`, by default 15 to 240 seconds. The mailbox acknowledgement ends the recheck, and pause, shutdown or a lost lease stops it.

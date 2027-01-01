@@ -601,6 +601,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cohort(comms_retention::COHORT)
     .cut(comms_retention::CUT, comms_retention::cut_active),
+    comms_retention::OLD_ATTACHMENTS,
     NativeEntry::existing(
         agent_cleanup::ZOMBIES,
         agent_cleanup::ZOMBIES,

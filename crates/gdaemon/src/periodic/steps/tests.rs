@@ -55,6 +55,7 @@ const HELD_BACK: &[(&str, &str)] = &[
     ("agent-monitor", "acknowledged-stale-sweep"),
     ("zombie-message-cleanup", "zombie-message-cleanup"),
     ("comms-message-cleanup", "delivered-mailbox-retention"),
+    ("comms-message-cleanup", "comms-old-attachments"),
     ("session-expire", "prompt-file-cleanup"),
     ("session-expire", "compact-workflow-prune"),
     ("approval-timeout-expiry", "approval-timeout-expiry"),
