@@ -28,7 +28,6 @@ chrono = "0.4"
 rustix = { version = "1", features = ["fs", "process", "time"] }
 serde_json = "1"
 sha2 = "0.11"
-tempfile = "3"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 tracing = "0.1.44"
@@ -36,4 +35,5 @@ uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 [dev-dependencies]
 gobby-test-support = { path = "../gtest-support" }
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
