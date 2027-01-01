@@ -383,6 +383,8 @@ fn wait_for_connected(harness: &GatewayHarness, prefix: &str, connected: bool) {
 
 #[path = "mcp_gw2_native_deadline.rs"]
 mod native_deadline;
+#[path = "mcp_gw2_native_rule_calls.rs"]
+mod native_rule_calls;
 #[path = "mcp_gw2_native_successor.rs"]
 mod native_successor;
 #[path = "mcp_gw2_native_task_reads.rs"]

@@ -229,7 +229,7 @@ pub(super) async fn run_turn(
                     let _ = control
                         .while_running(timeout_at(
                             deadline,
-                            speech.final_reply(&request.target.session_id, &id, &text),
+                            speech.final_reply(&request.target, &id, &text),
                         ))
                         .await;
                 }

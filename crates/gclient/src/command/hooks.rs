@@ -9,6 +9,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 
 use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
+use super::operator_dispatch::OperatorContext;
 use super::option_suggestion::no_such_option;
 
 mod project;
@@ -100,6 +101,28 @@ const SOURCES: [&str; 5] = ["claude", "grok", "agy", "codex", "droid"];
 const TEST_DEADLINE: Duration = Duration::from_secs(30);
 const NOT_RUNNING: &str = "Error: Gobby daemon is not running. Start it with: gobby start\n";
 const TEST_FAILED: &str = "Failed to execute test hook\n";
+
+pub(super) async fn run_operator(
+    arguments: &[String],
+    context: &OperatorContext,
+) -> OperatorOutput {
+    let mut words = arguments.iter().map(String::as_str);
+    let command = match words.next() {
+        Some("--") => words.next(),
+        command => command,
+    };
+    match command {
+        Some("list") => list(&words.collect::<Vec<_>>()),
+        Some("run") => {
+            let rest: Vec<_> = words.collect();
+            run::run(&rest, &context.cwd, &run::Host::current()).await
+        }
+        _ => match context.client() {
+            Ok(client) => run(arguments, &context.cwd, &client).await,
+            Err(error) => OperatorOutput::from_error(error),
+        },
+    }
+}
 
 /// Runs `gobby hooks <arguments>`.
 pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {

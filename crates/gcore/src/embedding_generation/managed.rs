@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -98,6 +100,67 @@ impl EmbeddingGenerationSnapshot {
             (AI_API_BASE, json!(proof.target_api_base)),
         ];
         let keys = expected.each_ref().map(|(key, _)| *key);
+        let effective = self.effective(&keys).map_err(|_| InvalidCompletion)?;
+        for (key, value) in expected {
+            match effective.get(key) {
+                Some(EffectiveValue::Override {
+                    value: stored,
+                    revision,
+                }) if *revision <= proof.committed_revision && stored == &value => (),
+                Some(EffectiveValue::Default(default)) if default == &value => (),
+                _ => return Err(InvalidCompletion),
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that `binding` still serves the captured settings. Writes to other config
+    /// keys raise the global revision and leave the binding current.
+    pub fn verify_serving(
+        &self,
+        binding: &EmbeddingServingBinding,
+    ) -> Result<(), EmbeddingGenerationError> {
+        let current = match (self.verified_completion()?, &binding.physical_names) {
+            (Some(proof), Some(_)) => {
+                proof.run_id == binding.generation && proof.committed_revision == binding.revision
+            }
+            (None, None) => self.serves_legacy(binding)?,
+            _ => false,
+        };
+        if current {
+            Ok(())
+        } else {
+            Err(EmbeddingGenerationError::StaleRetarget)
+        }
+    }
+
+    fn serves_legacy(
+        &self,
+        binding: &EmbeddingServingBinding,
+    ) -> Result<bool, EmbeddingGenerationError> {
+        let keys = [AI_MODEL, AI_DIM, AI_QUERY_PREFIX, AI_API_BASE];
+        let effective = self.effective(&keys)?;
+        let [Some(model), Some(dim), Some(prefix), Some(base)] =
+            keys.map(|key| match effective.get(key) {
+                Some(EffectiveValue::Override { value, .. } | EffectiveValue::Default(value)) => {
+                    Some(value)
+                }
+                _ => None,
+            })
+        else {
+            return Err(EmbeddingGenerationError::InvalidSnapshot);
+        };
+        let config = &binding.config;
+        Ok(model.as_str().map(str::trim) == Some(config.model.as_str())
+            && *dim == json!(binding.dim)
+            && prefix.as_str() == config.query_prefix.as_deref()
+            && base.as_str().map(normalized_base) == Some(normalized_base(&config.api_base)))
+    }
+
+    fn effective(
+        &self,
+        keys: &[&str],
+    ) -> Result<BTreeMap<String, EffectiveValue>, EmbeddingGenerationError> {
         let captured = CapturedConfig {
             revision: self.revision,
             rows: self
@@ -113,19 +176,8 @@ impl EmbeddingGenerationSnapshot {
                 .chain(self.excluded_rows.iter().cloned())
                 .collect(),
         };
-        let effective = classify_effective_values(&captured, self.revision, &keys)
-            .map_err(|_| InvalidCompletion)?;
-        for (key, value) in expected {
-            match effective.get(key) {
-                Some(EffectiveValue::Override {
-                    value: stored,
-                    revision,
-                }) if *revision <= proof.committed_revision && stored == &value => (),
-                Some(EffectiveValue::Default(default)) if default == &value => (),
-                _ => return Err(InvalidCompletion),
-            }
-        }
-        Ok(())
+        classify_effective_values(&captured, self.revision, keys)
+            .map_err(|_| EmbeddingGenerationError::InvalidSnapshot)
     }
 }
 

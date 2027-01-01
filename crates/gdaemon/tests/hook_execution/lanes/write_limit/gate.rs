@@ -19,8 +19,8 @@ use crate::hooks_ingress::{
 };
 
 use super::super::super::{
-    DENY_REASON, DROID_SESSION, NODE_PROJECT, Receipts, bound, carrying, claims, claude_render,
-    deny, hub_tool_call, no_receipt, prepared, staging, two_pages, uuid, with_receipts,
+    DENY_REASON, DROID_SESSION, Logs, NODE_PROJECT, Receipts, bound, carrying, claims,
+    claude_render, deny, hub_tool_call, no_receipt, prepared, staging, two_pages, uuid,
 };
 use super::super::compaction::door::installed_pass;
 use super::super::hold_open::Scripted;
@@ -219,6 +219,34 @@ fn a_lock_held_across_two_calls_refuses_both() -> Result<()> {
     Ok(())
 }
 
+/// Holds the context queue after the unfinished-start lookup and before returning the denial.
+struct DeniesWithHeldContext {
+    hub: Arc<Hub>,
+    recorder: Arc<Recorder>,
+    held: Mutex<Option<Held>>,
+}
+
+impl RuleDriver for DeniesWithHeldContext {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let hub = Arc::clone(&self.hub);
+            let held = tokio::task::spawn_blocking(move || Held::on(&hub, VARIABLES))
+                .await
+                .expect("the context lock task ran")
+                .expect("the context lock was taken");
+            *self.held.lock().expect("context holder mutex") = Some(held);
+            self.recorder.evaluate(input).await
+        })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        self.recorder.outcome_snapshot()
+    }
+}
+
 /// A Droid or Grok denial stands while the context queue it would also carry cannot be read. It
 /// goes out in time and without that context, and no receipt says the context was delivered.
 #[test]
@@ -227,29 +255,74 @@ fn a_denial_stands_while_its_context_queue_is_held() -> Result<()> {
         ("droid", "PreToolUse", DROID_SESSION),
         ("grok", "pre_tool_use", SESSION),
     ] {
-        let hub = Hub::new(Some(HUB))?;
+        let hub = Arc::new(Hub::new(Some(HUB))?);
         hub.session(session, EXTERNAL, HUB, source, PROJECT)?;
         let receipts = Receipts::new(prepared);
+        let driver = Arc::new(DeniesWithHeldContext {
+            hub: Arc::clone(&hub),
+            recorder: Recorder::new(deny),
+            held: Mutex::new(None),
+        });
         let door = binding(
             &hub,
             Parts {
                 config: config(),
-                ..with_receipts(&Recorder::new(deny), &receipts)
+                receipts: Some(receipts.clone()),
+                ..Parts::with(&driver)
             },
         );
-        let held = Held::on(&hub, VARIABLES)?;
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        let started = Instant::now();
+        // Give the rule pass time to run before checking what happens to its denial.
         let delivery =
-            bound(source, hook_type, session, &hub.project_dir).deadline(Instant::now() + LIMIT);
-        let answer = block_on(async { Ok(answered(&door, &delivery).await) })?;
-        held.release()?;
-        assert!(!runs(answer.as_ref()), "the {source} tool ran: {answer:?}");
+            bound(source, hook_type, session, &hub.project_dir).deadline(started + UNLIMITED);
+        let answer = tracing::subscriber::with_default(subscriber, || {
+            block_on(async { Ok(answered(&door, &delivery).await) })
+        })?;
+        let elapsed = started.elapsed();
+        let held = driver.held.lock().expect("context holder mutex").take();
+        let released = held.map(Held::release).transpose()?;
+        let reached = driver.recorder.seen().is_some();
+        let diagnostic = || {
+            format!(
+                "{source} after {elapsed:?}, recorder reached: {reached}, warnings: {:?}",
+                logs.lines()
+            )
+        };
+        assert!(
+            reached,
+            "the rule pass was skipped: {}, answer: {answer:?}",
+            diagnostic()
+        );
+        assert!(
+            released.is_some(),
+            "the context queue was never held: {}",
+            diagnostic()
+        );
+        assert!(
+            !runs(answer.as_ref()),
+            "the tool ran: {}, answer: {answer:?}",
+            diagnostic()
+        );
         let Some(Ok(outcome)) = &answer else {
-            anyhow::bail!("the {source} denial was lost: {answer:?}");
+            anyhow::bail!("denial was lost: {}, answer: {answer:?}", diagnostic());
         };
         let text = json!(outcome.response).to_string();
-        assert!(text.contains(DENY_REASON), "{source}: {text}");
-        assert!(!text.contains(RECEIPT), "{source}: {text}");
-        assert_eq!(receipts.seen(), [], "{source}: a receipt was stored");
+        assert!(text.contains(DENY_REASON), "{}: {text}", diagnostic());
+        assert!(!text.contains(RECEIPT), "{}: {text}", diagnostic());
+        assert_eq!(
+            receipts.seen(),
+            [],
+            "a receipt was stored: {}",
+            diagnostic()
+        );
     }
     Ok(())
 }

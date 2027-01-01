@@ -190,7 +190,8 @@ pub async fn serve(
             if check_capture(&fence).is_err() {
                 return internal_error();
             }
-            let reason = failure_reason(&body);
+            let pane = body.pane.as_deref().unwrap_or_default();
+            let reason = failure_reason(&body.code, &body.detail, pane);
             let failure = RemotePromptFailure {
                 machine_id: machine_id_parsed,
                 run_id,
@@ -422,12 +423,12 @@ async fn read_failure(body: Body) -> Result<PromptDeliveryFailureBody, &'static 
     serde_json::from_value(value).map_err(|_| INVALID_BODY)
 }
 
-fn failure_reason(body: &PromptDeliveryFailureBody) -> String {
+pub(crate) fn failure_reason(code: &str, detail: &str, pane: &str) -> String {
     const MAX_PANE_CHARS: usize = 1024;
     const TRUNCATED: &str = "[truncated]\n";
-    let code = redact_terminal_output(&body.code);
-    let detail = redact_terminal_output(&body.detail);
-    let pane = redact_terminal_output(body.pane.as_deref().unwrap_or_default());
+    let code = redact_terminal_output(code);
+    let detail = redact_terminal_output(detail);
+    let pane = redact_terminal_output(pane);
     let pane = redact_terminal_output(py_strip(&pane));
     let length = pane.chars().count();
     if length == 0 {

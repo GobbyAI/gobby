@@ -296,7 +296,7 @@ pub async fn capture(
     runner
         .exec(&docker, &args, limit, cancel, None, Some(output))
         .await
-        .map_err(|failure| failure.shown("Docker pg_dump"))?;
+        .map_err(|failure| failure.shown_for_database("Docker pg_dump", &target.database_url))?;
     dump.sync_all().map_err(unwritten)?;
 
     // The script gets a name only when no credential is left in it.
@@ -314,7 +314,12 @@ pub async fn capture(
     runner
         .exec(&docker, &args, limit, cancel, None, Some(output))
         .await
-        .map_err(|failure| failure.shown("Docker pg_dumpall --globals-only --no-role-passwords"))?;
+        .map_err(|failure| {
+            failure.shown_for_database(
+                "Docker pg_dumpall --globals-only --no-role-passwords",
+                &target.database_url,
+            )
+        })?;
     let mut script = String::new();
     printed
         .rewind()

@@ -31,6 +31,9 @@ const READ_BUFFER_BYTES: usize = 64 * 1024;
 /// logs grow; Python bounds a single event tail at 16 MiB, and this allows four such reads.
 pub(crate) const LISTING_READ_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
+mod detail_events;
+pub(crate) use detail_events::recent_events;
+
 /// The summary for one run: `raw` is its stored `resume_metadata_json -> 'sandbox'`, and
 /// `active` says its status is queued, pending or running. A log read spends `budget`; a count
 /// the budget cut short is marked truncated.
@@ -87,6 +90,7 @@ pub(crate) fn sandbox_detail_record(
     raw: Option<&Value>,
     gobby_home: &Path,
     budget: &mut u64,
+    include_events: bool,
 ) -> Value {
     let Some(Value::Object(raw)) = raw else {
         return Value::Null;
@@ -114,7 +118,8 @@ pub(crate) fn sandbox_detail_record(
             record.insert(key.into(), Value::String(path));
         }
     }
-    let (count, truncated) = match live_log.or(retained_log) {
+    let violation_log = live_log.or(retained_log);
+    let (count, truncated) = match &violation_log {
         Some((_, log)) => {
             let (count, truncated) = count_violation_lines(log.get(), budget);
             (Value::from(count), truncated)
@@ -131,6 +136,13 @@ pub(crate) fn sandbox_detail_record(
     record.insert("violation_count".into(), count);
     if truncated {
         record.insert("violation_count_truncated".into(), Value::Bool(true));
+    }
+    if include_events {
+        let events = match violation_log {
+            Some((_, log)) => detail_events::read_events(log.get()).unwrap_or_default(),
+            None => detail_events::stored_events(raw.get("recent_violations")),
+        };
+        record.insert("violations".into(), Value::Array(events));
     }
     Value::Object(record)
 }

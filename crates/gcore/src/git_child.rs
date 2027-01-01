@@ -376,5 +376,6 @@ mod held;
 mod tests;
 #[cfg(unix)]
 pub use held::{
-    configure_git_in_held_directory, run_git_in_held_directory, run_git_in_held_directory_capped,
+    configure_git_in_held_directory, inherit_mutation_locks, run_git_in_held_directory,
+    run_git_in_held_directory_capped, with_mutation_locks,
 };

@@ -3,6 +3,8 @@
 #[cfg(unix)]
 mod authority;
 #[cfg(unix)]
+mod clone_landing;
+#[cfg(unix)]
 mod landing;
 
 use crate::{
@@ -15,6 +17,8 @@ use crate::{
     checkout_tools::NO_PROJECT,
     deletion::Kind,
 };
+#[cfg(unix)]
+use gobby_core::git_child::with_mutation_locks;
 #[cfg(unix)]
 use gobby_core::postgres_pool::FenceCapture;
 #[cfg(not(unix))]
@@ -57,6 +61,10 @@ pub(crate) async fn mcp(
         }
         #[cfg(unix)]
         ("gobby-worktrees", "push_branch") => Some(push(context, project, caller, arguments).await),
+        #[cfg(unix)]
+        ("gobby-clones", "merge_clone") => {
+            Some(clone_landing::merge(context, project, caller, arguments).await)
+        }
         _ => None,
     }
 }
@@ -261,7 +269,7 @@ async fn merge(
         Probe::Refused(refusal) => return Ok(refusal),
         #[cfg(unix)]
         Probe::Unreconciled(target_worktree) => {
-            return landing::land(&names, target_worktree, &authority, task).await;
+            return landing::land(context.home(), &names, target_worktree, &authority, task).await;
         }
         #[cfg(not(unix))]
         Probe::Unreconciled(target_worktree) => {
@@ -652,9 +660,25 @@ async fn push(
                 gobby_source::merge::GitVerificationError::RefusedCheckout,
             )));
         }
-        let pushed = worktree
-            .push(&authority, remote, &source, &target, force_with_lease)
-            .await?;
+        let identity = project
+            .repository_id()
+            .await
+            .map_err(|e| PushError::Change(ChangeError::Refused(e)))?;
+        let Some(lock) =
+            crate::checkout_locks::target(context.home(), identity).map_err(|error| {
+                PushError::Change(ChangeError::Denied(DomainError::internal(error)))
+            })?
+        else {
+            return Err(PushError::Change(ChangeError::Denied(DomainError::new(
+                DomainErrorClass::Conflict,
+                "Target checkout is busy",
+            ))));
+        };
+        let pushed = with_mutation_locks(
+            vec![lock],
+            worktree.push(&authority, remote, &source, &target, force_with_lease),
+        )
+        .await?;
         project
             .current()
             .map_err(|_| PushError::Change(ChangeError::Unsettled))?;
@@ -680,7 +704,14 @@ async fn push(
         }
         Err(PushError::RefusedRemote) => "Push remote credentials or transport refused".into(),
         Err(PushError::Change(ChangeError::Refused(error))) => landing::guard_error(error),
-        Err(PushError::Change(ChangeError::Denied(error))) => return Err(error),
+        Err(PushError::Change(ChangeError::Denied(error))) => {
+            if error.class() == DomainErrorClass::Conflict
+                && error.message() == "Target checkout is busy"
+            {
+                return Ok(failure(error.message()));
+            }
+            return Err(error);
+        }
         Err(PushError::Change(ChangeError::Unsettled)) => {
             answer["error_code"] = json!("push_unsettled");
             "Push outcome is unsettled".into()

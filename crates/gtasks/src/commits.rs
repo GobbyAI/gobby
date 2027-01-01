@@ -20,6 +20,7 @@ pub(crate) use authority::task_commit::normalize_commit_sha;
 pub(crate) use authority::{MACHINE_MISMATCH, Verified, session_provenance, verified};
 pub use authority::{auto_link_commits, auto_link_session_commits};
 pub use service::{link_task_commit, unlink_task_commit};
+pub(crate) use service::{operator_auto_link, operator_link, operator_unlink};
 
 /// A `link_commit` call: the task reference, the commit and this daemon's machine.
 #[derive(Debug, Clone, Copy)]

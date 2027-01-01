@@ -206,6 +206,7 @@ impl<O: SpawnOwners + Send + Sync + 'static> WorkspaceOpService for ReadService<
     ) -> BoxFut<'a, Result<Value, WorkspaceOpError>> {
         Box::pin(async move {
             match request.name {
+                "list_nodes" => self.store.list_nodes(mcp_node(&request)?).await,
                 "list_workspaces" => self.store.list_inventory(mcp_node(&request)?).await,
                 "get_workspace" => {
                     let workspace = argument(&request, "workspace")

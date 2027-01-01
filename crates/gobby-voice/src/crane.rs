@@ -96,11 +96,17 @@ impl CraneLimits {
 pub struct CraneEngine {
     settings: CraneSettings,
     limits: Option<CraneLimits>,
-    generation: Mutex<Option<ClientGeneration>>,
+    generation: Mutex<GenerationSlot>,
     #[cfg(test)]
     preflight_gate: Mutex<Option<tests::PreflightGate>>,
     #[cfg(test)]
     queue_probe: Mutex<Option<tokio::sync::oneshot::Sender<usize>>>,
+}
+
+#[derive(Default)]
+struct GenerationSlot {
+    active: Option<ClientGeneration>,
+    closed: bool,
 }
 
 #[derive(Clone)]
@@ -125,7 +131,7 @@ impl CraneEngine {
         Self {
             settings,
             limits,
-            generation: Mutex::new(None),
+            generation: Mutex::default(),
             #[cfg(test)]
             preflight_gate: Mutex::new(None),
             #[cfg(test)]
@@ -138,7 +144,10 @@ impl CraneEngine {
             .generation
             .lock()
             .map_err(|_| EngineError::Unavailable)?;
-        if slot.is_none() {
+        if slot.closed {
+            return Err(EngineError::Unavailable);
+        }
+        if slot.active.is_none() {
             let client = Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -146,15 +155,27 @@ impl CraneEngine {
                 .read_timeout(self.settings.io_timeout)
                 .build()
                 .map_err(|_| EngineError::Upstream)?;
-            *slot = Some(ClientGeneration {
+            slot.active = Some(ClientGeneration {
                 client,
                 cancel: CancellationToken::new(),
                 requests: TaskTracker::new(),
             });
         }
-        let generation = slot.as_ref().ok_or(EngineError::Unavailable)?;
+        let generation = slot.active.as_ref().ok_or(EngineError::Unavailable)?;
         // Register while holding the same lock unload uses to retire this generation.
         Ok((generation.clone(), generation.requests.token()))
+    }
+
+    async fn retire_generation(&self, close: bool) {
+        let generation = self.generation.lock().ok().and_then(|mut slot| {
+            slot.closed |= close;
+            slot.active.take()
+        });
+        if let Some(generation) = generation {
+            generation.cancel.cancel();
+            generation.requests.close();
+            generation.requests.wait().await;
+        }
     }
 
     fn reference_preflight(
@@ -260,14 +281,11 @@ impl SpeechEngine for CraneEngine {
     }
 
     fn unload(&self) -> BoxFut<'_, ()> {
-        Box::pin(async {
-            let generation = self.generation.lock().ok().and_then(|mut slot| slot.take());
-            if let Some(generation) = generation {
-                generation.cancel.cancel();
-                generation.requests.close();
-                generation.requests.wait().await;
-            }
-        })
+        Box::pin(self.retire_generation(false))
+    }
+
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(self.retire_generation(true))
     }
 }
 
@@ -553,6 +571,39 @@ mod tests {
 
     const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
     const WAV: &[u8] = b"RIFF\x2a\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00\x02\x00\x10\x00data\x06\x00\x00\x00\x01\x00\x02\x00\x03\x00";
+
+    #[tokio::test]
+    async fn permanent_close_refuses_late_generation_admission_and_idle_remains_reusable() {
+        let engine = CraneEngine::new(CraneSettings::new(
+            "http://127.0.0.1:1",
+            "fixture.wav",
+            "fixture",
+        ));
+        let (_, lease) = engine.acquire().expect("initial generation");
+        drop(lease);
+        engine.retire_idle().await;
+        let (existing, lease) = engine.acquire().expect("generation reopened after idle");
+        drop(lease);
+        let (resume, paused) = oneshot::channel();
+        let late_admission = async {
+            paused.await.expect("resume after close");
+            engine.acquire()
+        };
+        tokio::pin!(late_admission);
+        assert!(futures_util::poll!(&mut late_admission).is_pending());
+        engine.close().await;
+        assert!(existing.cancel.is_cancelled());
+        resume.send(()).expect("resume late admission");
+        assert_eq!(late_admission.await.err(), Some(EngineError::Unavailable));
+        assert!(
+            engine
+                .generation
+                .lock()
+                .expect("generation")
+                .active
+                .is_none()
+        );
+    }
 
     pub(super) struct PreflightGate {
         entered: oneshot::Sender<()>,

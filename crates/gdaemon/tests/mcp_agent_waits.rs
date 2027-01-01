@@ -432,3 +432,6 @@ UPDATE agent_runs SET terminal_id = '{TERMINAL}' WHERE id = '{ACTIVE}';
         assert!(!response.to_string().contains(marker));
     })
 }
+
+#[path = "mcp_agent_waits/mutation_corpus.rs"]
+mod mutation_corpus;
