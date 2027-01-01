@@ -8,7 +8,7 @@ use crate::executions::{ExecutionStatus, StepStatus, StepUpdate};
 use super::{MachineOwner, RunControl, already_ended, internal, refused, terminal};
 
 impl RunControl {
-    pub(super) async fn cancel_bound(
+    pub(crate) async fn cancel_bound(
         &self,
         execution_id: Uuid,
         caller: Option<&dyn MachineOwner>,
