@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::os::fd::OwnedFd;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -49,6 +50,22 @@ async fn worker_answers(mut socket: tokio::net::UnixStream) -> Result<Value> {
     Ok(request)
 }
 
+fn inputs(backend: RouteBackend, extensions: Extensions, home: &Path) -> PrepareInputs {
+    PrepareInputs {
+        serve_pool: None,
+        home: home.to_path_buf(),
+        routes: BTreeMap::from([(HOOKS_FAMILY.to_owned(), backend)]),
+        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+        backend: None,
+        lease: None,
+        epoch_source: Arc::new(Unpublished),
+        cpu_count: 4,
+        families: vec![&HOOKS],
+        extensions,
+        startup: None,
+    }
+}
+
 async fn exercise(backend: RouteBackend) -> Result<()> {
     let session = WorkerSession::new(1).expect("nonzero synthetic generation");
     let spawn = attach(session)?;
@@ -71,21 +88,9 @@ async fn exercise(backend: RouteBackend) -> Result<()> {
     extensions.insert(WorkerOps::new(receiver));
     let home = tempfile::tempdir()?;
 
-    let started = prepare(PrepareInputs {
-        serve_pool: None,
-        home: home.path().to_path_buf(),
-        routes: BTreeMap::from([(HOOKS_FAMILY.to_owned(), backend)]),
-        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
-        backend: None,
-        lease: None,
-        epoch_source: Arc::new(Unpublished),
-        cpu_count: 4,
-        families: vec![&HOOKS],
-        extensions,
-        startup: None,
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("starting worker closure test families: {error:?}"))?;
+    let started = prepare(inputs(backend, extensions, home.path()))
+        .await
+        .map_err(|error| anyhow::anyhow!("starting worker closure test families: {error:?}"))?;
     let evaluator = started
         .ctx
         .extension::<ClosureEvaluatorPort>()
@@ -122,4 +127,27 @@ async fn production_task_close_binding_uses_worker_for_proxy() -> Result<()> {
 #[tokio::test]
 async fn production_task_close_binding_uses_worker_for_compare() -> Result<()> {
     exercise(RouteBackend::Compare).await
+}
+
+/// No worker is attached, so a call of the worker op fails instead of deciding.
+#[tokio::test]
+async fn production_task_close_binding_decides_without_the_worker_for_native() -> Result<()> {
+    let ops: WorkerOps = WorkerOps::new(watch::channel(None).1);
+    let mut extensions = Extensions::new();
+    extensions.insert(ops);
+    let home = tempfile::tempdir()?;
+    let started = prepare(inputs(RouteBackend::Native, extensions, home.path()))
+        .await
+        .map_err(|error| anyhow::anyhow!("starting native closure test families: {error:?}"))?;
+    let evaluator = started
+        .ctx
+        .extension::<ClosureEvaluatorPort>()
+        .expect("hooks native: production closure evaluator is unbound");
+    let decision = evaluator
+        .0
+        .evaluate(&snapshot(), &agent(), &rules())
+        .await?;
+    assert!(!decision.allowed);
+    assert_eq!(decision.blockers, ["synthetic reason"]);
+    Ok(())
 }
