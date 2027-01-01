@@ -1818,7 +1818,7 @@ fn disconnect_blocked_mcp(rig: &Rig, tool: &'static str, arguments: Value, lock:
     assert!(response.expect_err("client request was dropped").is_cancelled());
 }
 
-fn wait_for_mcp_effect(rig: &Rig, mut done: impl FnMut() -> bool) {
+fn assert_mcp_effect_persists(rig: &Rig, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !done() {
         assert!(Instant::now() < deadline, "the admitted operation did not persist after disconnect");
@@ -1836,19 +1836,13 @@ fn mcp_run_continues_after_request_disconnect() {
         "BEGIN; LOCK TABLE pipeline_executions IN SHARE MODE",
     );
     let store = rig.fx.store();
-    rig.fx.run(async {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let rows = store.list_executions(
-                    Some(ExecutionStatus::Completed), Default::default(), 10, 0,
-                ).await.expect("read completed pipeline runs");
-                if let Some(row) = rows.first() {
-                    assert_eq!(row.outputs_json, Some(json!({"result": "synthetic-label"})));
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }).await.expect("run did not complete after the request was dropped");
+    assert_mcp_effect_persists(&rig, || {
+        let rows = rig.fx.run(store.list_executions(
+            Some(ExecutionStatus::Completed), Default::default(), 10, 0,
+        )).expect("read completed pipeline runs");
+        let Some(row) = rows.first() else { return false };
+        assert_eq!(row.outputs_json, Some(json!({"result": "synthetic-label"})));
+        true
     });
 }
 
@@ -1866,7 +1860,7 @@ fn mcp_resume_continues_after_request_disconnect() {
                         WHERE execution_id = '{id}' AND step_id = 'produce'"));
     disconnect_blocked_mcp(&rig, "resume_pipeline", json!({"execution_id": id}),
         &format!("BEGIN; SELECT id FROM pipeline_executions WHERE id = '{id}' FOR UPDATE"));
-    wait_for_mcp_effect(&rig, || rig.fx.query_one(
+    assert_mcp_effect_persists(&rig, || rig.fx.query_one(
         "SELECT status FROM pipeline_executions WHERE id = $1", &[&id],
     ).get::<_, String>(0) == "completed");
     assert_eq!(rig.fx.execution(id).unwrap().outputs_json, Some(json!({"result": "synthetic-label"})));
@@ -1879,7 +1873,7 @@ fn mcp_approval_continues_after_request_disconnect() {
     let id = rig.finish(&run);
     disconnect_blocked_mcp(&rig, "approve_pipeline", json!({"token": rig.token(id)}),
         &format!("BEGIN; SELECT id FROM step_executions WHERE execution_id = '{id}' FOR UPDATE"));
-    wait_for_mcp_effect(&rig, || rig.fx.query_one(
+    assert_mcp_effect_persists(&rig, || rig.fx.query_one(
         "SELECT status FROM pipeline_executions WHERE id = $1", &[&id],
     ).get::<_, String>(0) == "completed");
     let step = &rig.fx.steps(id)[0];
@@ -1894,7 +1888,8 @@ fn mcp_cancel_continues_after_request_disconnect() {
     let id = rig.finish(&run);
     disconnect_blocked_mcp(&rig, "cancel_pipeline", json!({"execution_id": id}),
         &format!("BEGIN; SELECT id FROM pipeline_executions WHERE id = '{id}' FOR UPDATE"));
-    wait_for_mcp_effect(&rig, || rig.fx.query_one(
+    assert_mcp_effect_persists(&rig, || rig.fx.query_one(
         "SELECT status FROM pipeline_executions WHERE id = $1", &[&id],
     ).get::<_, String>(0) == "cancelled");
+    assert!(rig.fx.execution(id).expect("persisted cancelled execution").completed_at.is_some());
 }
