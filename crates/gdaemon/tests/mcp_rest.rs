@@ -259,10 +259,15 @@ fn counters() -> [u64; 3] {
 // ---------------------------------------------------------------------------------------
 // Claims and dormancy.
 
-/// The five gateway REST routes and the native registry collection read.
+/// The five gateway REST routes and the native registry collection, import, and item claims.
 fn claimed_requests() -> Vec<(Method, &'static str)> {
     vec![
         (Method::GET, "/api/mcp/servers"),
+        (Method::POST, "/api/mcp/servers"),
+        (Method::POST, "/api/mcp/servers/import"),
+        (Method::PUT, "/api/mcp/servers/fixture"),
+        (Method::PATCH, "/api/mcp/servers/fixture"),
+        (Method::DELETE, "/api/mcp/servers/fixture"),
         (Method::GET, "/api/mcp/tools"),
         (Method::POST, "/api/mcp/tools/call"),
         (Method::POST, "/api/mcp/tools/schema"),
