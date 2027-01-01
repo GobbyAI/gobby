@@ -146,8 +146,9 @@ pub(crate) fn bind_tool_ai(ctx: &FamilyContext) {
 }
 
 /// The daemon's resolved Gobby home, for the templates tool family, whose calls export under
-/// it. Serve inserts it in `ServeDeps::services` before composing. The composer leaves the
-/// family out while the bag holds none; it never supplies a home of its own.
+/// it, and the machine ID tool, which reads it. Serve inserts it in `ServeDeps::services`
+/// before composing. The composer leaves both out while the bag holds none; it never supplies
+/// a home of its own.
 #[derive(Clone, Debug)]
 pub struct TemplatesHome(pub PathBuf);
 
@@ -194,6 +195,12 @@ fn production_families_with_broker(
     };
     fragments.extend(read_fragments(Arc::clone(&deps.pool)));
     fragments.extend(close_and_landing);
+    if let Some(home) = deps.services.get::<TemplatesHome>() {
+        fragments.push(Fragment {
+            slot: Slot::HubIdentity,
+            family: Box::new(super::in_process::machine::MachineIdTool(home.0.clone())),
+        });
+    }
     fragments.push(Fragment {
         slot: Slot::HubProjects,
         family: Box::new(gobby_projects::projects::hub_tools(

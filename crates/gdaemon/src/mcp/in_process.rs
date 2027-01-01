@@ -43,6 +43,7 @@ mod hook_compat;
 pub(crate) use hook_compat::{DEFAULT_CREDENTIAL_TTL, HOOK_NO_CALLER, HookProxyCall};
 mod hook_session;
 pub(crate) use hook_session::call_for_hook_session;
+pub mod machine;
 pub mod memory;
 pub use memory::dispatch_memory_write;
 mod native_binding;

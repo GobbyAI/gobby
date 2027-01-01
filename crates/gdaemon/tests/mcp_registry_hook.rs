@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use axum::http::request::Parts;
 use gobby_core::family::{ConfigEpoch, Extensions};
-use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
+use gobby_core::mcp::{
+    ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry, ToolServer,
+};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::mcp::dispatch::CallContext;
@@ -79,7 +81,7 @@ impl ToolFamily for Family {
 
 /// The task and Projects fragments `production_families` composes first, in listing order.
 fn task_and_project_fragments() -> Vec<(String, Vec<String>)> {
-    let expected: [(&str, &[&str]); 13] = [
+    let expected: [(&str, &[&str]); 14] = [
         ("gobby-tasks", &["create_task"]),
         ("gobby-tasks", &["get_task", "list_tasks"]),
         ("gobby-tasks", &["delete_task"]),
@@ -104,6 +106,7 @@ fn task_and_project_fragments() -> Vec<(String, Vec<String>)> {
             &["get_affected_files", "find_file_overlaps"],
         ),
         ("gobby-tasks-ops", &["get_artifacts"]),
+        ("gobby-hub", &["get_machine_id"]),
         ("gobby-hub", &["list_all_projects"]),
         ("gobby-hub", &["list_cross_project_tasks"]),
     ];
@@ -366,7 +369,13 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     ));
     expected.push((
         "gobby-config".to_owned(),
-        vec!["patch_config_values".to_owned()],
+        [
+            "get_config_schema",
+            "get_config_values",
+            "patch_config_values",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
     ));
     expected.push((
         "gobby-results".to_owned(),
@@ -443,6 +452,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     assert_eq!(
         hub,
         [
+            "get_machine_id",
             "list_all_projects",
             "list_cross_project_tasks",
             "list_cross_project_sessions",
@@ -924,6 +934,83 @@ async fn hook_registration_policy_reads_production_read_only_flags() {
         slot.is_read_only("unknown_server", "capture_output").await,
     ];
     assert_eq!(read_only, [Ok(true), Ok(false), Ok(false), Ok(false)]);
+    for (server, tool) in [
+        ("gobby-config", "get_config_schema"),
+        ("gobby-config", "get_config_values"),
+        ("gobby-hub", "get_machine_id"),
+    ] {
+        assert_eq!(slot.is_read_only(server, tool).await, Ok(true), "{tool}");
+    }
+}
+
+/// A Python tool that raises answers its exception's text as an execution error.
+#[cfg(unix)]
+fn execution_error(answer: Result<Value, ToolError>) -> String {
+    match answer {
+        Err(ToolError::Failed { code, message }) if code == "EXECUTION_ERROR" => message,
+        other => panic!("no execution error: {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn config_values_before_the_runtime_is_ready_are_an_execution_error() {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
+    let answer = registry
+        .call(
+            "gobby-config",
+            "get_config_values",
+            ToolContext::default(),
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        execution_error(answer),
+        "Configuration runtime is not ready"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_machine_id_tool_reads_the_served_homes_file() {
+    const MACHINE: &str = "27722000-0000-4000-8000-000000000001";
+    let home = tempfile::tempdir().expect("home");
+    let file = home.path().join("machine_id");
+    let mut services = Extensions::new();
+    let mut deps = serve_deps(&mut services);
+    deps.services.insert(TemplatesHome(home.path().to_owned()));
+    let registry = production_registry(&mut deps).expect("registry");
+    let call = || {
+        registry.call(
+            "gobby-hub",
+            "get_machine_id",
+            ToolContext::default(),
+            json!({}),
+        )
+    };
+    let missing = json!({
+        "success": false,
+        "error": "machine_id not found - daemon may not have initialized properly",
+    });
+    assert_eq!(call().await.expect("an absent file"), missing);
+    std::fs::write(&file, "\n").expect("empty machine id");
+    assert_eq!(call().await.expect("an empty file"), missing);
+    std::fs::write(&file, format!("{MACHINE}\n")).expect("machine id");
+    assert_eq!(
+        call().await.expect("a machine id"),
+        json!({"success": true, "machine_id": MACHINE})
+    );
+    const FAILED: &str = "Failed to retrieve or create machine ID: ";
+    std::fs::write(&file, "7".repeat(4097)).expect("an oversized machine id");
+    assert!(execution_error(call().await).starts_with(FAILED));
+    std::fs::remove_file(&file).expect("remove the machine id");
+    let made = std::process::Command::new("mkfifo").arg(&file).status();
+    assert!(made.expect("mkfifo").success());
+    assert!(execution_error(call().await).starts_with(FAILED));
+    std::fs::remove_file(&file).expect("remove the pipe");
+    std::fs::create_dir(&file).expect("an unreadable machine id");
+    assert!(execution_error(call().await).starts_with(FAILED));
 }
 
 fn serve_deps(services: &mut Extensions) -> ServeDeps<'_> {
