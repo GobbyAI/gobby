@@ -9,9 +9,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 
+use gobby_agents::effects::CreateEffects;
 use gobby_ai::AiState;
 use gobby_ai::providers::usage::UsageService;
-use gobby_core::family::{Extensions, FamilyContext};
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::composer::ComposerReleasePort;
@@ -23,6 +24,7 @@ use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 
 use crate::agent_tools::coordination_wait;
+use crate::checkout_create_effects::CheckoutCreateEffects;
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::front_door::sessions;
 #[cfg(unix)]
@@ -297,6 +299,7 @@ fn production_families_with_broker(
         #[cfg(unix)]
         deps.worker_ops.clone(),
     ));
+    families.extend(checkout_families(deps));
     if coordination_wait::NATIVE_CUT {
         families.push(coordination_wait::candidate_family(Arc::clone(&deps.pool)));
     }
@@ -352,6 +355,38 @@ fn production_families_with_broker(
         gobby_obs::feedback::FeedbackReviewService::new(Arc::clone(&deps.pool), Default::default()),
     )));
     families
+}
+
+/// The gobby-worktrees and gobby-clones families over the served pool, home and effects, and
+/// nothing when the bag holds no home. The checkout routes read the create effects from the
+/// same bag. The families keep a copy of the bag taken before the registry exists, so nothing
+/// in it can own them back.
+fn checkout_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
+    let Some(home) = deps.services.get::<TemplatesHome>() else {
+        return Vec::new();
+    };
+    let home = home.0.clone();
+    if deps.services.get::<Arc<dyn CreateEffects>>().is_none() {
+        let effects: Arc<dyn CreateEffects> = Arc::new(CheckoutCreateEffects::new(
+            home.clone(),
+            Arc::clone(&deps.pool),
+        ));
+        deps.services.insert(effects);
+    }
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    gobby_agents::checkout_tools::families(FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(&deps.pool)),
+        config,
+        home,
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: deps.services.clone(),
+    }))
 }
 
 #[cfg(unix)]

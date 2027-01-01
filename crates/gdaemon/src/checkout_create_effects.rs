@@ -1,8 +1,6 @@
 //! The production [`CreateEffects`] of a native worktree create: the isolation marker, the
 //! Cargo target link and the code-index pin.
 //!
-//! Dormant: nothing installs it yet.
-//!
 //! Ports `utils/project_context.py:433-496` and `agents/cargo_target.py:214-311`. The new
 //! checkout holds branch content, and an agent may write to the source checkout, so either
 //! can hold links. Every write goes through a held folder that no link was followed to

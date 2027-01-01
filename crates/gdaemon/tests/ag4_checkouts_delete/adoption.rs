@@ -767,6 +767,102 @@ async fn worktree_path_registered_on_another_machine_refuses() -> Result<()> {
     Ok(())
 }
 
+// worktrees/_lifecycle.py and _clones_operations.py delete by id without comparing the row's
+// project with the caller's. The owner of the row's machine decides.
+async fn delete_by_id_from_another_project(kind: Kind) -> Result<()> {
+    let fixture = Fixture::open(kind).await?;
+    let (elsewhere, stranger, foreign_machine) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let conn = fixture.pool.get().await?;
+    conn.execute(
+        "INSERT INTO projects(id,name) VALUES ($1,'other-fixture-project')",
+        &[&elsewhere],
+    )
+    .await?;
+    conn.execute(
+        "INSERT INTO users(id,email,name,password_hash) VALUES ($1,'stranger@example.invalid','Stranger','fixture')",
+        &[&stranger],
+    )
+    .await?;
+    conn.execute(
+        "INSERT INTO machines(id,hostname,owner_user_id) VALUES ($1,'foreign-fixture-machine',$2)",
+        &[&foreign_machine, &stranger],
+    )
+    .await?;
+    drop(conn);
+    let (server, tool, arguments, table) = match kind {
+        Kind::Worktree => (
+            "gobby-worktrees",
+            "delete_worktree",
+            json!({"worktree_id":fixture.id}),
+            "worktrees",
+        ),
+        Kind::Clone => (
+            "gobby-clones",
+            "delete_clone",
+            json!({"clone_id":fixture.id}),
+            "clones",
+        ),
+    };
+    let delete = async |user: Uuid| {
+        let caller = Caller::ApiKey {
+            user_id: user.to_string(),
+            machine_id: fixture.machine.to_string(),
+            key_id: Uuid::nil().to_string(),
+        };
+        gobby_agents::mcp::call(
+            &fixture.context,
+            elsewhere,
+            &caller,
+            server,
+            tool,
+            &arguments,
+        )
+        .await
+        .unwrap_or_else(|error| gobby_core::domain_error::mcp::error_result(&error))
+    };
+    let move_to = async |machine: Uuid| -> Result<()> {
+        let conn = fixture.pool.get().await?;
+        conn.execute(
+            &format!("UPDATE {table} SET machine_id=$1 WHERE id=$2"),
+            &[&machine, &fixture.id],
+        )
+        .await?;
+        Ok(())
+    };
+
+    let reply = delete(stranger).await;
+    assert_eq!(reply["structuredContent"]["class"], "forbidden", "{reply}");
+    move_to(foreign_machine).await?;
+    let reply = delete(fixture.owner).await;
+    assert_eq!(reply["structuredContent"]["class"], "forbidden", "{reply}");
+    move_to(fixture.machine).await?;
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
+    assert!(fixture.checkout.exists());
+
+    let reply = delete(fixture.owner).await;
+    match kind {
+        Kind::Worktree => {
+            assert_eq!(reply["event"]["worktree_id"], json!(fixture.id), "{reply}");
+            assert_eq!(reply["event"]["project_id"], json!(fixture.project));
+        }
+        Kind::Clone => assert_eq!(
+            reply,
+            json!({"message":format!("Deleted clone {}", fixture.id)})
+        ),
+    }
+    fixture.assert_deleted().await
+}
+
+#[tokio::test]
+async fn a_worktree_is_deleted_by_id_from_another_project() -> Result<()> {
+    delete_by_id_from_another_project(Kind::Worktree).await
+}
+
+#[tokio::test]
+async fn a_clone_is_deleted_by_id_from_another_project() -> Result<()> {
+    delete_by_id_from_another_project(Kind::Clone).await
+}
+
 // worktrees/_helpers.py:63-89 resolves explicit project_path; native additionally
 // refuses mismatched project identity rather than switching the validated context.
 async fn checkout_survives_project_path_refusal(

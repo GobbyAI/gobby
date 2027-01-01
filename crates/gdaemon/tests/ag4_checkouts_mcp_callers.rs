@@ -77,20 +77,34 @@ const WITHOUT_NATIVE_HANDLER: &[&str] = &[
 /// The handled tools that, called with these arguments, go through Python's
 /// `resolve_project_context` and refuse a call with no project context and no
 /// `project_path` (`worktrees/_helpers.py:63-117`; `_crud.py:133-139,179`,
-/// `_cleanup.py:64,128`, `_sync.py:98`). `list_worktrees` resolves only without a
+/// `_cleanup.py:64,128`, `_sync.py:98,176,905`). `list_worktrees` resolves only without a
 /// `project_id` argument, and `delete_worktree` only when it adopts a `worktree_path`
-/// (`_lifecycle.py:180`). The other handled tools give a non-session caller with no project
-/// no native answer: Python's route serves it (the #26006 activation condition).
+/// (`_lifecycle.py:180`).
 const PROJECT_RESOLVING: &[&str] = &[
     "list_worktrees",
     "get_worktree_stats",
     "detect_stale_worktrees",
     "cleanup_stale_worktrees",
     "sync_worktree",
+    #[cfg(unix)]
+    "merge_worktree",
+    #[cfg(unix)]
+    "push_branch",
 ];
 
 const NO_PROJECT: &str =
     "No project_path provided and no project context available. Pass project_path parameter.";
+
+/// The clone tools that refuse without the context project's repository, before they look the
+/// clone up (`_clones_operations.py:71,273,370`).
+const CLONE_REPOSITORY: &[&str] = &[
+    "sync_clone",
+    "delete_clone",
+    #[cfg(unix)]
+    "merge_clone",
+];
+
+const NO_CLONE_REPOSITORY: &str = "Clone tools require a git repository context";
 
 struct Fixture {
     registry: ToolRegistry,
@@ -98,7 +112,7 @@ struct Fixture {
     /// The project checkout root, holding `.gobby/project.json`.
     source: String,
     _temp: TempDir,
-    _database: RunDatabase,
+    database: RunDatabase,
 }
 
 impl Fixture {
@@ -200,7 +214,7 @@ impl Fixture {
             context,
             source,
             _temp: temp,
-            _database: database,
+            database,
         })
     }
 
@@ -368,10 +382,11 @@ enum Expect {
     NoUser,
     /// Python's refusal of a session the caller does not speak for.
     NotCallerSession(&'static str),
-    /// A non-session caller with no project: Python's refusal on the tools that resolve a
-    /// project, after the hub guard's machine-ownership check that unbound work skips, and
-    /// no native answer on the rest.
-    NoProject { skips_ownership: bool },
+    /// A non-session caller with no project, as Python's daemon without a default project
+    /// answers it: a refusal on the tools that need a project, after the hub guard's
+    /// machine-ownership check that unbound work skips, and the caller's route answer on the
+    /// tools that address their row by id.
+    NoProject(Caller, Option<&'static str>),
 }
 
 fn table() -> Vec<(&'static str, ToolContext, Expect)> {
@@ -518,9 +533,7 @@ fn table() -> Vec<(&'static str, ToolContext, Expect)> {
                 Some(SESSION),
                 None,
             ),
-            Expect::NoProject {
-                skips_ownership: false,
-            },
+            Expect::NoProject(api_key(OWNER), Some(SESSION)),
         ),
         (
             "browser, no project",
@@ -531,30 +544,40 @@ fn table() -> Vec<(&'static str, ToolContext, Expect)> {
                 None,
                 None,
             ),
-            Expect::NoProject {
-                skips_ownership: false,
-            },
+            Expect::NoProject(
+                Caller::Browser {
+                    user_id: OWNER.into(),
+                },
+                None,
+            ),
         ),
         (
             "daemon-owned, unbound, no project",
             context(Some(daemon_owned(LauncherScope::unbound())), None, None),
-            Expect::NoProject {
-                skips_ownership: true,
-            },
+            Expect::NoProject(Caller::BreakGlass, None),
         ),
     ]
 }
 
-/// The no-project answer; the hub guard checks every tool but the list tools for machine
-/// ownership first (`hub/remote_workspaces.py:54,305-361`).
-fn no_project(tool: &str, passes_ownership: bool) -> Result<Value, (String, String)> {
-    if !PROJECT_RESOLVING.contains(&tool) {
-        Err(("unavailable".into(), "Checkout tools are not active".into()))
-    } else if passes_ownership || tool == "list_worktrees" {
-        Ok(json!({"success": false, "error": NO_PROJECT}))
+/// The answer of a tool whose result depends on the project itself when there is none, or
+/// `None` for a tool that answers as it does with one. The hub guard checks every tool but the
+/// list tools for machine ownership first (`hub/remote_workspaces.py:54,305-361`).
+fn no_project(tool: &str, passes_ownership: bool) -> Option<Value> {
+    let answer = if PROJECT_RESOLVING.contains(&tool) {
+        json!({"success": false, "error": NO_PROJECT})
+    } else if CLONE_REPOSITORY.contains(&tool) {
+        json!({"success": false, "error": NO_CLONE_REPOSITORY})
+    } else if tool == "get_clone_stats" {
+        // `count_by_status(None)` matches no row (`_clones_read.py:297-303`).
+        json!({"project_id": null, "counts": {}, "total": 0})
     } else {
-        Ok(no_user())
-    }
+        return None;
+    };
+    Some(if passes_ownership || tool == "list_worktrees" {
+        answer
+    } else {
+        no_user()
+    })
 }
 
 fn no_user() -> Value {
@@ -589,8 +612,16 @@ async fn replay(machine_owner: &'static str) -> Result<Vec<String>> {
                 }
                 Expect::NoUser => Ok(no_user()),
                 Expect::NotCallerSession(session) => Err(not_caller_session(session)),
-                Expect::NoProject { skips_ownership } => {
-                    no_project(&tool, *skips_ownership || machine_owner == OWNER)
+                Expect::NoProject(caller, session) => {
+                    let passes = matches!(caller, Caller::BreakGlass) || machine_owner == OWNER;
+                    match no_project(&tool, passes) {
+                        Some(answer) => Ok(answer),
+                        None => {
+                            fixture
+                                .oracle(caller, *session, &server, &tool, &arguments)
+                                .await?
+                        }
+                    }
                 }
             };
             let actual = fixture.native(&context, &server, &tool, &arguments).await;
@@ -672,6 +703,341 @@ async fn machine_ownership_is_checked_before_a_project_path_is_read() -> Result<
                 assert_eq!(actual, Ok(expected.clone()), "{label}");
             }
         }
+    }
+    Ok(())
+}
+
+const OTHER_PROJECT: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7a0e";
+/// A stale clone of `OTHER_PROJECT` on this machine.
+const OTHER_CLONE: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7a0f";
+/// A `cleanup` clone of `PROJECT` on this machine.
+const CLEANUP_CLONE: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7a10";
+/// A machine of the callers' user that is not this one, with no live node.
+const REMOTE: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7a11";
+const REMOTE_WORKTREE: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7a12";
+const REMOTE_CLONE: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7a13";
+
+/// The caller with an API key of the owner, outside every project.
+fn outside_projects() -> ToolContext {
+    context(
+        Some(ToolCaller::ApiKey {
+            user_id: OWNER.into(),
+        }),
+        Some(SESSION),
+        None,
+    )
+}
+
+/// Rows of a second project and of a second machine.
+async fn seed_other_rows(fixture: &Fixture) -> Result<()> {
+    let url = fixture.database.url().to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let id = |text: &str| text.parse::<Uuid>();
+        let mut db = connect_readwrite_without_grant(&url)?;
+        db.execute(
+            "INSERT INTO projects(id, name) VALUES ($1, 'mcp-caller-other-project')",
+            &[&id(OTHER_PROJECT)?],
+        )?;
+        db.execute(
+            "INSERT INTO machines(id, hostname, owner_user_id) VALUES ($1, 'mcp-caller-remote', $2)",
+            &[&id(REMOTE)?, &id(OWNER)?],
+        )?;
+        for (clone, project, machine, branch, status, age_hours) in [
+            (OTHER_CLONE, OTHER_PROJECT, MACHINE, "other-clone", "active", 72),
+            (CLEANUP_CLONE, PROJECT, MACHINE, "cleanup-clone", "cleanup", 0),
+            (REMOTE_CLONE, PROJECT, REMOTE, "remote-clone", "active", 0),
+        ] {
+            db.execute(
+                "INSERT INTO clones(id, project_id, machine_id, branch_name, clone_path, remote_url, status, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, 'file:///nonexistent', $6, now() - make_interval(hours => $7))",
+                &[
+                    &id(clone)?,
+                    &id(project)?,
+                    &id(machine)?,
+                    &branch,
+                    &format!("/nonexistent/{branch}"),
+                    &status,
+                    &age_hours,
+                ],
+            )?;
+        }
+        db.execute(
+            "INSERT INTO worktrees(id, project_id, machine_id, branch_name, worktree_path) \
+             VALUES ($1, $2, $3, 'remote-worktree', '/nonexistent/remote-worktree')",
+            &[&id(REMOTE_WORKTREE)?, &id(PROJECT)?, &id(REMOTE)?],
+        )?;
+        Ok(())
+    })
+    .await?
+}
+
+/// Python's clone tools filter by the context project only where they list, and its stats and
+/// stale reads match no row without one (`_clones_read.py:33,83-92,222,297`,
+/// `storage/clones.py:648-711`). The stats leave out `cleanup` rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn clone_reads_without_a_project_reach_every_project() -> Result<()> {
+    let fixture = Fixture::open(OWNER).await?;
+    seed_other_rows(&fixture).await?;
+    let outside = outside_projects();
+    let clones = "gobby-clones";
+
+    for (clone, project) in [(CLONE, PROJECT), (OTHER_CLONE, OTHER_PROJECT)] {
+        let row = fixture
+            .native(&outside, clones, "get_clone", &json!({"clone_id": clone}))
+            .await
+            .map_err(|error| anyhow::anyhow!("get_clone {clone}: {error:?}"))?;
+        assert_eq!(row["clone"]["id"], clone, "{row}");
+        assert_eq!(row["clone"]["project_id"], project, "{row}");
+    }
+    let listed = fixture
+        .native(&outside, clones, "list_clones", &json!({}))
+        .await
+        .map_err(|error| anyhow::anyhow!("list_clones: {error:?}"))?;
+    let mut ids: Vec<_> = listed["clones"]
+        .as_array()
+        .context("listed clones")?
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [CLONE, OTHER_CLONE, CLEANUP_CLONE], "{listed}");
+
+    let stale = |rows: &[&str], answer: Result<Value, (String, String)>| {
+        let answer = answer.expect("stale clones answer");
+        let found: Vec<_> = answer["stale_clones"]
+            .as_array()
+            .expect("stale clones")
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        assert_eq!(found, rows, "{answer}");
+        assert_eq!(answer["count"], rows.len(), "{answer}");
+    };
+    let tool = "detect_stale_clones";
+    let mut inside = outside.clone();
+    inside.project_id = Some(OTHER_PROJECT.into());
+    stale(
+        &[OTHER_CLONE],
+        fixture.native(&inside, clones, tool, &json!({})).await,
+    );
+    stale(
+        &[],
+        fixture.native(&outside, clones, tool, &json!({})).await,
+    );
+
+    inside.project_id = Some(PROJECT.into());
+    assert_eq!(
+        fixture
+            .native(&inside, clones, "get_clone_stats", &json!({}))
+            .await,
+        Ok(json!({"project_id": PROJECT, "counts": {"active": 1}, "total": 1}))
+    );
+    Ok(())
+}
+
+/// A `#N` reference needs a project: Python answers its resolver's text and writes nothing
+/// (`storage/tasks/_read.py:29`, `storage/session_resolution.py:120-124`).
+#[tokio::test(flavor = "multi_thread")]
+async fn numbered_references_without_a_project_are_refused() -> Result<()> {
+    let fixture = Fixture::open(OWNER).await?;
+    let outside = outside_projects();
+    let rows = async || {
+        let worktree = fixture
+            .native(
+                &outside_projects(),
+                "gobby-worktrees",
+                "get_worktree",
+                &json!({"worktree_id": WORKTREE}),
+            )
+            .await;
+        let clone = fixture
+            .native(
+                &outside_projects(),
+                "gobby-clones",
+                "get_clone",
+                &json!({"clone_id": CLONE}),
+            )
+            .await;
+        (worktree, clone)
+    };
+    let before = rows().await;
+    assert!(before.0.is_ok() && before.1.is_ok(), "{before:?}");
+    let task = "Task #7 requires project_id for seq_num lookup";
+    let session = "Cannot resolve session #7: project context is required for #N lookups. \
+                   Pass a full UUID or ensure project context is set.";
+    for (server, tool, arguments, error) in [
+        (
+            "gobby-worktrees",
+            "get_worktree_by_task",
+            json!({"task_id": "#7"}),
+            task,
+        ),
+        (
+            "gobby-worktrees",
+            "link_task_to_worktree",
+            json!({"worktree_id": WORKTREE, "task_id": "#7"}),
+            task,
+        ),
+        (
+            "gobby-worktrees",
+            "claim_worktree",
+            json!({"worktree_id": WORKTREE, "session_id": "#7"}),
+            session,
+        ),
+        (
+            "gobby-worktrees",
+            "list_worktrees",
+            json!({"project_id": PROJECT, "agent_session_id": "#7"}),
+            session,
+        ),
+        (
+            "gobby-clones",
+            "get_clone_by_task",
+            json!({"task_id": "#7"}),
+            task,
+        ),
+        (
+            "gobby-clones",
+            "link_task_to_clone",
+            json!({"clone_id": CLONE, "task_id": "#7"}),
+            task,
+        ),
+    ] {
+        let actual = fixture.native(&outside, server, tool, &arguments).await;
+        assert_eq!(
+            actual,
+            Ok(json!({"success": false, "error": error})),
+            "{server}:{tool}"
+        );
+    }
+    assert_eq!(rows().await, before, "a refused reference writes nothing");
+    Ok(())
+}
+
+/// The hub guard sends a merge of another machine's row to its node before the tool asks for a
+/// project (`hub/remote_workspaces.py:318-326`), so the answer is the node's with and without
+/// one. A merge or push of this machine's row asks for the project first.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_row_reaches_its_node_before_a_project_is_asked_for() -> Result<()> {
+    let fixture = Fixture::open(OWNER).await?;
+    seed_other_rows(&fixture).await?;
+    let outside = outside_projects();
+    for (server, tool, remote, local, refusal) in [
+        (
+            "gobby-worktrees",
+            "merge_worktree",
+            json!({"worktree_id": REMOTE_WORKTREE}),
+            json!({"worktree_id": WORKTREE}),
+            NO_PROJECT,
+        ),
+        (
+            "gobby-clones",
+            "merge_clone",
+            json!({"clone_id": REMOTE_CLONE}),
+            json!({"clone_id": CLONE}),
+            NO_CLONE_REPOSITORY,
+        ),
+    ] {
+        let expected = fixture
+            .oracle(&api_key(OWNER), Some(SESSION), server, tool, &remote)
+            .await?;
+        let actual = fixture.native(&outside, server, tool, &remote).await;
+        assert_eq!(actual, expected, "{tool} of a remote row");
+        let refused = Ok(json!({"success": false, "error": refusal}));
+        assert_ne!(actual, refused, "{tool} of a remote row");
+        let actual = fixture.native(&outside, server, tool, &local).await;
+        assert_eq!(actual, refused, "{tool} of a local row");
+    }
+    Ok(())
+}
+
+/// A machine of another user, whose worktree ids no answer to the owner may name.
+const FOREIGN: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7a14";
+
+/// A delete by id prefix sees only the rows its caller may see: another user's rows neither
+/// hide the caller's row nor reach the answer. Rows of two projects stay ambiguous, as in
+/// Python (`storage/worktrees.py:226`). The caller's rows are on a machine without a live
+/// node, so no call deletes anything.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_by_prefix_sees_only_the_callers_rows() -> Result<()> {
+    const NOBODYS: &str = "7c3d1e90-5b2a-4f61-8d47-c";
+    const SHARED: &str = "7c3d1e90-5b2a-4f61-8d47-a";
+    const EVERY: &str = "7c3d1e90-5b2a-4f61-8d47";
+    const MINE: &str = "7c3d1e90-5b2a-4f61-8d47-a00000000003";
+    const MINE_ELSEWHERE: &str = "7c3d1e90-5b2a-4f61-8d47-b00000000001";
+
+    let fixture = Fixture::open(OWNER).await?;
+    seed_other_rows(&fixture).await?;
+    let url = fixture.database.url().to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let id = |text: &str| text.parse::<Uuid>();
+        let mut db = connect_readwrite_without_grant(&url)?;
+        db.execute(
+            "INSERT INTO machines(id, hostname, owner_user_id) VALUES ($1, 'mcp-caller-foreign', $2)",
+            &[&id(FOREIGN)?, &id(STRANGER)?],
+        )?;
+        for (worktree, project, machine) in [
+            ("7c3d1e90-5b2a-4f61-8d47-a00000000001", PROJECT, FOREIGN),
+            ("7c3d1e90-5b2a-4f61-8d47-a00000000002", PROJECT, FOREIGN),
+            (MINE, PROJECT, REMOTE),
+            (MINE_ELSEWHERE, OTHER_PROJECT, REMOTE),
+            ("7c3d1e90-5b2a-4f61-8d47-c00000000001", PROJECT, FOREIGN),
+            ("7c3d1e90-5b2a-4f61-8d47-c00000000002", PROJECT, FOREIGN),
+        ] {
+            db.execute(
+                "INSERT INTO worktrees(id, project_id, machine_id, branch_name, worktree_path) \
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    &id(worktree)?,
+                    &id(project)?,
+                    &id(machine)?,
+                    &worktree,
+                    &format!("/nonexistent/{worktree}"),
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .await??;
+
+    let in_project = context(
+        Some(ToolCaller::ApiKey {
+            user_id: OWNER.into(),
+        }),
+        Some(SESSION),
+        Some(PROJECT),
+    );
+    for (place, caller) in [
+        ("outside projects", outside_projects()),
+        ("in a project", in_project),
+    ] {
+        let delete = async |reference: &str| {
+            let arguments = json!({"worktree_id": reference});
+            fixture
+                .native(&caller, "gobby-worktrees", "delete_worktree", &arguments)
+                .await
+        };
+        let missing = format!("Worktree '{NOBODYS}' not found");
+        assert_eq!(
+            delete(NOBODYS).await,
+            Ok(json!({"success": false, "error": missing})),
+            "another user's rows, {place}"
+        );
+        assert_eq!(
+            delete(SHARED).await,
+            delete(MINE).await,
+            "the caller's one row, {place}"
+        );
+        let ambiguous = format!(
+            "Ambiguous worktree reference '{EVERY}' matches: {MINE}, {MINE_ELSEWHERE}. Pass the full worktree UUID to disambiguate."
+        );
+        assert_eq!(
+            delete(EVERY).await,
+            Ok(json!({"success": false, "error": ambiguous})),
+            "the caller's two rows, {place}"
+        );
     }
     Ok(())
 }

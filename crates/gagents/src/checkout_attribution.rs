@@ -35,6 +35,8 @@ struct Request<'a> {
     kind: Kind,
     action: Action,
     gate: Gate,
+    /// The project `#N` references resolve in.
+    project: Option<Uuid>,
     current_session: Option<Uuid>,
     reference: &'a str,
     target: Option<&'a str>,
@@ -42,7 +44,7 @@ struct Request<'a> {
 
 pub(crate) async fn mcp(
     context: &FamilyContext,
-    project: Uuid,
+    project: Option<Uuid>,
     caller: &Principal,
     current_session: Option<Uuid>,
     server: &str,
@@ -69,7 +71,8 @@ pub(crate) async fn mcp(
         },
         None => None,
     };
-    let (pool, gate) = match admit(context, project, caller) {
+    // Only a confined caller reads the gate's project, and it always has one.
+    let (pool, gate) = match admit(context, project.unwrap_or(Uuid::nil()), caller) {
         Ok(admitted) => admitted,
         Err(response) => return Some(response),
     };
@@ -77,6 +80,7 @@ pub(crate) async fn mcp(
         kind,
         action,
         gate,
+        project,
         current_session,
         reference,
         target,
@@ -93,15 +97,13 @@ async fn attribute(tx: &Transaction<'_>, request: Request<'_>) -> Result<Value, 
         kind,
         action,
         gate,
+        project,
         current_session,
         reference,
         target,
     } = request;
     let Gate {
-        project,
-        confined,
-        local,
-        ..
+        confined, local, ..
     } = gate;
     if let Some(refusal) = gate.machine(tx).await? {
         return Ok(refusal);
@@ -126,11 +128,17 @@ async fn attribute(tx: &Transaction<'_>, request: Request<'_>) -> Result<Value, 
     let session = match action {
         Action::Claim => {
             let session = match target {
-                Some(reference) => match resolve_session_ref(tx, reference, Some(project)).await? {
+                Some(reference) => match resolve_session_ref(tx, reference, project).await? {
                     SessionReference::Found(id) => id,
                     // Prefix resolution can find candidates outside the confined project.
                     _ if confined => return Ok(failure("Session not found")),
-                    outcome => return Ok(session_refusal(outcome, reference, project)),
+                    outcome => match project {
+                        Some(project) => return Ok(session_refusal(outcome, reference, project)),
+                        None => match outcome.or_python_error(reference, None) {
+                            Ok(id) => id,
+                            Err(error) => return Ok(failure(error)),
+                        },
+                    },
                 },
                 // Only clone claim omits the explicit target and it requires a session above.
                 None => match current_session {
@@ -158,7 +166,7 @@ async fn attribute(tx: &Transaction<'_>, request: Request<'_>) -> Result<Value, 
                 return Ok(failed());
             };
             let target_machine = target_row.try_get(0)?;
-            if confined && target_row.try_get::<_, Uuid>(1)? != project {
+            if confined && Some(target_row.try_get::<_, Uuid>(1)?) != project {
                 return Ok(failure("Session not found"));
             }
             if target_machine != local {
@@ -205,7 +213,11 @@ async fn attribute(tx: &Transaction<'_>, request: Request<'_>) -> Result<Value, 
                 )));
             }
             let reference = target.unwrap_or_default();
-            let task = match resolve_task(tx, reference, project, confined).await? {
+            let task = match project {
+                Some(project) => resolve_task(tx, reference, project, confined).await?,
+                None => crate::checkout_create::resolve(tx, reference, None).await?,
+            };
+            let task = match task {
                 Ok(task) => task,
                 Err(error) => return Ok(failure(error)),
             };
