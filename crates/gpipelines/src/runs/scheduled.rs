@@ -42,8 +42,7 @@ impl RunControl {
         external_id: String,
         link: LaunchLink,
     ) -> Result<ScheduledPipeline, RunStartError> {
-        self.run_lease()
-            .map_err(RunStartError::Storage)?
+        self.admit_mutation()?
             .scope(async move {
                 let mut prepared = self
                     .prepare_launch(RunRequest {
@@ -103,7 +102,7 @@ impl RunControl {
         error: &str,
     ) -> Result<(), DomainError> {
         let execution_id = run.execution_id;
-        self.run_lease()?
+        self.admit_mutation()?
             .scope(async {
                 let _turn = self.turn(execution_id).await;
                 self.store.check_run_lease()?;
