@@ -13,6 +13,8 @@ pub enum NightlyDreamError {
     Admission(#[from] DreamServiceError),
     #[error(transparent)]
     Store(#[from] DreamStoreError),
+    #[error("the nightly memory dream was stopped")]
+    Stopped,
     #[error("{0}")]
     Failed(String),
 }

@@ -957,3 +957,54 @@ fn an_active_dream_reconcile_cut_moves_only_a_native_selection() {
         assert_eq!(owners.native_owns(DREAM_RECONCILE), native, "{backend:?}");
     }
 }
+
+#[test]
+#[cfg(unix)]
+fn nightly_dream_cron_ownership_requires_native_cron_and_memory_http() -> anyhow::Result<()> {
+    use crate::cron_runtime::memory_dream::HANDLER;
+    use crate::mcp::registry_hook::ServeMemory;
+    use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
+
+    for (cron_backend, http_native, expected) in [
+        (RouteBackend::Proxy, true, false),
+        (RouteBackend::Native, false, false),
+        (RouteBackend::Native, true, true),
+    ] {
+        let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(
+            http_native,
+        )));
+        let mut extensions = Extensions::new();
+        extensions.insert(ServeMemory(memory));
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let ctx = FamilyContext::new(ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: None,
+            config,
+            home: Default::default(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        });
+        let entries = [
+            ActivationEntry::<()> {
+                family: memory,
+                backend: RouteBackend::Native,
+            },
+            ActivationEntry {
+                family: &gobby_cron::family::CRON,
+                backend: cron_backend,
+            },
+        ];
+        let owners = OwnerSnapshot::resolve(OWNER_TABLE, &entries, &ctx)?;
+        assert_eq!(
+            owners.native_cron_handlers().contains(&HANDLER),
+            expected,
+            "cron {cron_backend:?}, native Memory HTTP {http_native}"
+        );
+    }
+    Ok(())
+}

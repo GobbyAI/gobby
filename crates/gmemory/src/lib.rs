@@ -144,8 +144,11 @@ impl MemoryFamily {
         mcp::dream_tools::dispatch(binding, tool, context, arguments).await
     }
 
-    /// Run the nightly dream in its caller. Dropping the call ends the run.
-    pub async fn run_nightly_dream(&self) -> Result<String, dream::NightlyDreamError> {
+    /// Run the nightly dream and interrupt the admitted run when cron requests a stop.
+    pub async fn run_nightly_dream(
+        &self,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<String, dream::NightlyDreamError> {
         // Before this spawn's reconcile a run could join one that its dead owner left active.
         let service = self
             .dream_binding()
@@ -154,7 +157,7 @@ impl MemoryFamily {
             .ok_or_else(|| {
                 dream::NightlyDreamError::Failed(dream::service::UNAVAILABLE.to_owned())
             })?;
-        Arc::clone(service).run_nightly().await
+        Arc::clone(service).run_nightly(stop).await
     }
 
     /// The one gate for dream routes, tools and nightly runs: a bound service and this spawn's

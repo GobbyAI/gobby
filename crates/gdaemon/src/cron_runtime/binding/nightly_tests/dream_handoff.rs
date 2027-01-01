@@ -21,7 +21,6 @@ use gobby_memory::dream::{
     DreamStoreError, DreamSweepConfig, MemoryDreamService,
 };
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -40,14 +39,14 @@ impl FramePublisher for NoPublisher {
 struct PlannerPause {
     entered: Notify,
     release: Notify,
-    dropped: AtomicBool,
+    dropped: Notify,
 }
 
-struct SignalDrop<'a>(&'a AtomicBool);
+struct SignalDrop<'a>(&'a Notify);
 
 impl Drop for SignalDrop<'_> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.0.notify_one();
     }
 }
 
@@ -88,6 +87,15 @@ struct Owner {
 
 impl Owner {
     async fn start(fixture: &cron_fixture::TestDb, machine: Uuid, token: &str) -> Result<Self> {
+        Self::start_with_dream_job(fixture, machine, token, None).await
+    }
+
+    async fn start_with_dream_job(
+        fixture: &cron_fixture::TestDb,
+        machine: Uuid,
+        token: &str,
+        epoch: Option<ConfigEpoch>,
+    ) -> Result<Self> {
         let pool = Arc::new(Pool::build(
             fixture.url(),
             PoolSettings {
@@ -112,10 +120,11 @@ impl Owner {
         let mut extensions = Extensions::new();
         extensions.insert(registry.clone());
         extensions.insert(progress.clone());
-        let (config_publisher, config) = config_channel(ConfigEpoch {
+        let repair_job = epoch.is_some();
+        let (config_publisher, config) = config_channel(epoch.unwrap_or(ConfigEpoch {
             revision: 1,
             active_values: Arc::default(),
-        });
+        }));
         let context = FamilyContext::new(ContextParts {
             publisher: Arc::new(NoPublisher),
             backend: None,
@@ -170,6 +179,11 @@ impl Owner {
         )
         .with_authority(lease.subscribe())
         .with_native_handlers(vec![memory_dream::HANDLER], Some(Arc::new(handlers)));
+        let binding = if repair_job {
+            binding.with_dream_job(context.clone())
+        } else {
+            binding
+        };
         let cron = CronLease::new(
             Arc::new(binding),
             CronRuntime {
@@ -385,13 +399,9 @@ async fn the_next_lease_owner_resumes_the_nightly_dream() -> Result<()> {
     // The loss ends the run within the bound, and the old owner writes nothing more.
     let settle_by = tokio::time::Instant::now() + LEASE_LOSS_BOUND;
     first.lease.loss().publish_unverified();
-    tokio::time::timeout_at(settle_by, async {
-        while !first.pause.dropped.load(Ordering::Acquire) {
-            tokio::time::sleep(POLL).await;
-        }
-    })
-    .await
-    .context("the dream outlived the lease-loss bound")?;
+    tokio::time::timeout_at(settle_by, first.pause.dropped.notified())
+        .await
+        .context("the dream outlived the lease-loss bound")?;
     first.cron.stop(LEASE_LOSS_BOUND).await;
     assert!(
         tokio::time::Instant::now() < settle_by,
@@ -459,5 +469,308 @@ async fn the_next_lease_owner_resumes_the_nightly_dream() -> Result<()> {
     );
     assert_eq!(aggregates(&fixture, "completed").await?, [dream]);
     next.end().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_out_nightly_dream_resumes_without_restarting_the_daemon() -> Result<()> {
+    use gobby_cron::jobs::{Jobs, NewJob};
+    use gobby_cron::schedule::ScheduleType;
+
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated PostgreSQL hub required")?;
+    let machine = tests::machine(&fixture).await?;
+    seed(&fixture).await?;
+    let mut owner = Owner::start(&fixture, machine, &Uuid::new_v4().to_string()).await?;
+    owner.cron.recover().await?;
+    owner.reconcile_dreams().await?;
+
+    let mut action_config = owner
+        .job_config
+        .as_object()
+        .context("handler config")?
+        .clone();
+    action_config.insert("timeout_seconds".into(), 5.into());
+    let job = Jobs::create(
+        &owner.pool,
+        NewJob {
+            project_id: fixture.project,
+            name: "nightly timeout fixture".into(),
+            display_name: None,
+            description: None,
+            schedule_type: ScheduleType::Cron,
+            cron_expr: Some("0 2 * * *".into()),
+            interval_seconds: None,
+            run_at: None,
+            timezone: "UTC".into(),
+            action_type: ActionType::Handler,
+            action_config,
+            enabled: true,
+        },
+        Utc::now(),
+    )
+    .await?;
+    let job = job.id.parse()?;
+
+    let timed_out = owner.admit(fixture.project, job).await?;
+    owner.planner_entered(&fixture, timed_out).await?;
+    let active_dreams = aggregates(&fixture, "running").await?;
+    let [dream] = active_dreams[..] else {
+        anyhow::bail!("expected one active dream: {active_dreams:?}");
+    };
+    let timed_out = settled(&fixture, timed_out).await?;
+    assert_eq!(timed_out.status, RunStatus::Failed, "{timed_out:?}");
+    assert_eq!(aggregates(&fixture, "interrupted").await?, [dream]);
+    assert!(aggregates(&fixture, "running").await?.is_empty());
+
+    owner.pause.release.notify_one();
+    let resumed = owner.admit(fixture.project, job).await?;
+    assert_eq!(
+        settled(&fixture, resumed).await?.status,
+        RunStatus::Completed
+    );
+    assert_eq!(aggregates(&fixture, "completed").await?, [dream]);
+    owner.end().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
+    use gobby_cron::jobs::{Jobs, NewJob};
+    use gobby_cron::schedule::ScheduleType;
+
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated PostgreSQL hub required")?;
+    let machine = tests::machine(&fixture).await?;
+    let mut owner = Owner::start(&fixture, machine, &Uuid::new_v4().to_string()).await?;
+    let job = async |enabled, schedule, config: &Value| {
+        memory_dream::reconcile_job(&owner.pool, fixture.project, enabled, schedule, config).await
+    };
+    let read = async || {
+        fixture
+            .client
+            .query_opt(
+                "SELECT id, project_id, cron_expr, enabled, is_system, action_config, timezone,
+                        next_run_at FROM cron_jobs WHERE name = $1",
+                &[&memory_dream::JOB_NAME],
+            )
+            .await
+    };
+    let config = &owner.job_config;
+    let settings = DreamServiceConfig::default();
+    let max_runtime = settings
+        .sweep
+        .max_runtime
+        .context("bounded default sweep")?;
+    let expected_timeout =
+        max_runtime.as_secs_f64() + settings.sweep.work_unit_timeout.as_secs_f64() + 300.0;
+    assert_eq!(config["handler"], memory_dream::HANDLER);
+    assert_eq!(config["timeout_seconds"].as_f64(), Some(expected_timeout));
+    assert_eq!(config["restart_protected"], true);
+    job(false, "0 2 * * *", config).await?;
+    assert!(
+        read().await?.is_none(),
+        "disabled startup must not create a job"
+    );
+
+    job(true, "0 2 * * *", config).await?;
+    let created = read().await?.context("enabled startup creates the job")?;
+    let id: Uuid = created.get("id");
+    assert!(created.get::<_, bool>("enabled"));
+    assert!(created.get::<_, bool>("is_system"));
+    assert_eq!(created.get::<_, String>("cron_expr"), "0 2 * * *");
+    assert_eq!(created.get::<_, Value>("action_config"), *config);
+    let host_zone = std::env::var("TZ")
+        .ok()
+        .and_then(|zone| zone.trim().parse::<chrono_tz::Tz>().ok())
+        .or_else(|| {
+            let path = std::fs::canonicalize("/etc/localtime").ok()?;
+            let (_, zone) = path.to_str()?.rsplit_once("zoneinfo/")?;
+            zone.parse().ok()
+        })
+        .unwrap_or(chrono_tz::UTC);
+    assert_eq!(created.get::<_, String>("timezone"), host_zone.name());
+    assert!(
+        created
+            .get::<_, Option<chrono::DateTime<Utc>>>("next_run_at")
+            .is_some()
+    );
+
+    let stale_zone = if host_zone == chrono_tz::UTC {
+        "America/Chicago"
+    } else {
+        "UTC"
+    };
+    let definition = |project_id, timezone: &str, config: &Value| -> Result<NewJob> {
+        Ok(NewJob {
+            project_id,
+            name: memory_dream::JOB_NAME.into(),
+            display_name: None,
+            description: None,
+            schedule_type: ScheduleType::Cron,
+            cron_expr: Some("0 2 * * *".into()),
+            interval_seconds: None,
+            run_at: None,
+            timezone: timezone.into(),
+            action_type: ActionType::Handler,
+            action_config: config.as_object().context("handler config")?.clone(),
+            enabled: true,
+        })
+    };
+    Jobs::reconcile_system_definition(
+        &owner.pool,
+        definition(fixture.project, stale_zone, config)?,
+        Utc::now(),
+    )
+    .await?;
+    Jobs::park(&owner.pool, id, Utc::now()).await?;
+
+    let mut changed = config.clone();
+    changed["timeout_seconds"] = 701.into();
+    memory_dream::reconcile_job(
+        &owner.pool,
+        fixture.other_project,
+        true,
+        "15 3 * * *",
+        &changed,
+    )
+    .await?;
+    let repaired = read().await?.context("updated job")?;
+    assert_eq!(repaired.get::<_, Uuid>("id"), id);
+    assert_eq!(repaired.get::<_, Uuid>("project_id"), fixture.project);
+    assert!(repaired.get::<_, bool>("enabled"));
+    assert_eq!(repaired.get::<_, String>("cron_expr"), "15 3 * * *");
+    assert_eq!(repaired.get::<_, Value>("action_config"), changed);
+    assert_eq!(repaired.get::<_, String>("timezone"), host_zone.name());
+    assert!(
+        repaired
+            .get::<_, Option<chrono::DateTime<Utc>>>("next_run_at")
+            .is_none()
+    );
+
+    job(false, "15 3 * * *", &changed).await?;
+    assert!(
+        !read()
+            .await?
+            .context("disabled job exists")?
+            .get::<_, bool>("enabled")
+    );
+    job(true, "15 3 * * *", &changed).await?;
+    assert!(
+        !read()
+            .await?
+            .context("disabled job survives repair")?
+            .get::<_, bool>("enabled")
+    );
+    owner.end().await?;
+
+    let legacy_db = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated PostgreSQL hub required for the legacy row")?;
+    let machine = tests::machine(&legacy_db).await?;
+    let mut legacy = Owner::start(&legacy_db, machine, &Uuid::new_v4().to_string()).await?;
+    let existing = Jobs::create(
+        &legacy.pool,
+        definition(legacy_db.other_project, stale_zone, &legacy.job_config)?,
+        Utc::now(),
+    )
+    .await?;
+    assert!(!existing.is_system);
+    memory_dream::reconcile_job(
+        &legacy.pool,
+        legacy_db.project,
+        true,
+        "15 3 * * *",
+        &changed,
+    )
+    .await?;
+    let repaired = Jobs::get(&legacy_db.client, legacy_db.other_project, &existing.id)
+        .await?
+        .context("adopted legacy job remains under its original project")?;
+    assert!(repaired.is_system);
+    assert!(repaired.enabled);
+    assert!(repaired.next_run_at.is_some());
+    assert_eq!(repaired.timezone, host_zone.name());
+    legacy.end().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unusable_dream_settings_leave_the_job_untouched_and_other_cron_runs_recovered()
+-> Result<()> {
+    use gobby_cron::jobs::{Jobs, NewJob};
+    use gobby_cron::schedule::ScheduleType;
+    use serde_json::Map;
+
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated PostgreSQL hub required")?;
+    let machine = tests::machine(&fixture).await?;
+    let token = Uuid::new_v4().to_string();
+    let mut owner = Owner::start(&fixture, machine, &token).await?;
+    owner.cron.recover().await?;
+    memory_dream::reconcile_job(
+        &owner.pool,
+        fixture.project,
+        true,
+        "15 3 * * *",
+        &owner.job_config,
+    )
+    .await?;
+    let dream_row = async || {
+        fixture
+            .client
+            .query_one(
+                "SELECT to_jsonb(j) FROM cron_jobs AS j WHERE name = $1",
+                &[&memory_dream::JOB_NAME],
+            )
+            .await
+            .map(|row| row.get::<_, Value>(0))
+    };
+    let before = dream_row().await?;
+    let unrelated = Jobs::create(
+        &owner.pool,
+        NewJob {
+            project_id: fixture.project,
+            name: "unrelated cron recovery fixture".into(),
+            display_name: None,
+            description: None,
+            schedule_type: ScheduleType::Cron,
+            cron_expr: Some("0 4 * * *".into()),
+            interval_seconds: None,
+            run_at: None,
+            timezone: "UTC".into(),
+            action_type: ActionType::Handler,
+            action_config: Map::from_iter([("handler".into(), "fixture.unrelated".into())]),
+            enabled: true,
+        },
+        Utc::now(),
+    )
+    .await?;
+    let unrelated = unrelated.id.parse()?;
+    let invalid = ConfigEpoch {
+        revision: 2,
+        active_values: Arc::new(Map::from_iter([(
+            "memory.dream.schedule_cron".into(),
+            "invalid".into(),
+        )])),
+    };
+    for epoch in [invalid, ConfigEpoch::unpublished()] {
+        let run = owner.admit(fixture.project, unrelated).await?;
+        assert!(active(cron_run(&fixture, run).await?.status));
+        owner.end().await?;
+
+        owner = Owner::start_with_dream_job(&fixture, machine, &token, Some(epoch)).await?;
+        assert_eq!(owner.cron.recover().await?.interrupted, 1);
+        assert_eq!(
+            cron_run(&fixture, run).await?.status,
+            RunStatus::Interrupted
+        );
+        assert_eq!(dream_row().await?, before);
+        assert!(owner.context.degraded().contains("memory_dream_cron"));
+    }
+    owner.end().await?;
     Ok(())
 }
