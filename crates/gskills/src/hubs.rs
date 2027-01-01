@@ -1,5 +1,8 @@
 //! Dormant search aggregation for caller-supplied skill hubs.
 
+#[cfg(test)]
+mod client_parity;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::Future,
