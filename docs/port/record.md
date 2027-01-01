@@ -12506,5 +12506,14 @@ Owed before the sweep is active on Windows: its Windows tests, and either proof 
 The native installer holds its install folder and its staging folder open and checks that their names still lead to them. Python checks neither.
 
 - **Install folder:** the installer refuses a folder or path that an account other than the operator or root owns or can write.
-- **Staging folder:** the identity is checked after acquisition, right before the rename and after publication. A foreign folder is never kept as the installation: the previous one returns. Cleanup empties only the held folder.
+- **Staging folder:** the identity is checked after acquisition, right before the rename and after publication. A foreign folder is never kept as the installation: the previous one returns. Cleanup empties only the held folder and then removes its name. Another folder that takes the name after the last check stays, unless it is empty.
 - **Limit:** the patch, the manifest and the verification use paths between two of these checks. A swap out and back in that time goes unnoticed. Only root or a process under the operator's own account can do that, for example an unsandboxed agent CLI. Both can also change the installed tree afterwards.
+
+### #27705 Node and npm for the managed SRT install
+
+The native installer runs the Node and npm that the operator's `PATH` names, as Python does (`src/gobby/cli/install_setup_srt.py`, `_install_srt_runtime`). It finds them as Python's `shutil.which` does, relative `PATH` entries included. It refuses neither for its owner, permissions, access control list or links. npm can be a shell launcher and gets the operator's whole environment. The tarball pin, the lockfile checksum and `--ignore-scripts` stay.
+
+- **Shared-machine risk, as in Python:** an account that can change Node, npm or a folder above them can run code as the operator. The pins do not cover the tools themselves. The installer names the path in a warning and goes on. It warns about another owner, a world-writable path, a path writable by a group other than root or the macOS admin group, and an access control list that grants a write. Python gives no such warning.
+- **Limits of the warning:** it covers the tool and every folder and link on the way to it. It does not read the files inside npm's package. On Linux it does not read access control lists, and it also warns about a group-writable path in the operator's own private group, because the group number does not prove that the group has no other members.
+- **Environment risk, as in Python:** `NODE_OPTIONS` and `NODE_PATH` from the operator's shell can load code before npm starts. `--ignore-scripts` and the checksums do not cover that code. npm also sees any credentials in that environment.
+- **Interpreter:** the installer checks the version of the Node it finds on `PATH`, with the same environment as npm. An npm launcher finds its own Node, which can still be a different one.

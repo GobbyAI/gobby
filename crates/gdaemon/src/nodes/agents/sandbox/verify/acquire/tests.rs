@@ -77,6 +77,51 @@ fn staged_acquisition_publishes_a_verified_tree_and_replaces_broader_drift() -> 
     Ok(())
 }
 
+/// The test starts itself again so the installer reads a fixture `PATH`. No npm is on that path,
+/// so a failure to reuse the tree cannot reach a download.
+#[test]
+fn verified_tree_is_reused_with_a_group_writable_homebrew_node() -> Result<()> {
+    const CHILD_HOME: &str = "GOBBY_TEST_SRT_VERIFIED_HOME";
+    const NAME: &str = "nodes::agents::sandbox::verify::acquire::tests::verified_tree_is_reused_with_a_group_writable_homebrew_node";
+    if let Some(home) = std::env::var_os(CHILD_HOME) {
+        install_srt(Path::new(&home))?;
+        return Ok(());
+    }
+    let home = Home(tempfile::tempdir()?);
+    let root = install_root(home.0.path());
+    fs::create_dir_all(root.parent().context("install root has no parent")?)?;
+    let previous = root.with_file_name(format!(".{}.previous", SRT_RELEASE.version));
+    let held = held_directory::open(root.parent().context("install root has no parent")?)?;
+    let fixture = Path::new("/fixture/node");
+    stage_and_promote(&held, &root, &previous, fixture, stage_package)?;
+    let inode = fs::metadata(&root)?.ino();
+    let cellar = home.0.path().join("Cellar");
+    let bin = home.0.path().join("bin");
+    fs::create_dir(&cellar)?;
+    fs::create_dir(&bin)?;
+    let node = cellar.join("node");
+    fs::write(&node, "#!/bin/sh\nprintf 'v22.12.0\\n'\n")?;
+    fs::set_permissions(&node, fs::Permissions::from_mode(0o755))?;
+    std::os::unix::fs::symlink("../Cellar/node", bin.join("node"))?;
+    for directory in [&cellar, &bin] {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o775))?;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", NAME, "--nocapture"])
+        .env("PATH", &bin)
+        .env(CHILD_HOME, home.0.path())
+        .output()?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    assert_eq!(fs::metadata(&root)?.ino(), inode);
+    verify_tree(&root)?;
+    Ok(())
+}
+
 #[test]
 fn invalid_staging_leaves_the_previous_tree_untouched() -> Result<()> {
     let home = Home(tempfile::tempdir()?);
@@ -419,5 +464,38 @@ fn directory_swapped_in_during_publication_is_withdrawn() -> Result<()> {
     );
     assert!(!root.exists(), "an unverified tree stayed published");
     assert!(staging.path.join("sentinel").is_file());
+    Ok(())
+}
+
+/// npm may be a shell launcher that finds its Node.js through `PATH`.
+#[test]
+fn npm_runs_in_staging_with_the_operators_environment() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let held = held_directory::open(home.0.path())?;
+    let staging = Staging::create(&held, home.0.path())?;
+    let npm = staging.path.join("npm");
+    fs::write(
+        &npm,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" \"$PATH\" \"$NODE_OPTIONS\" \"$npm_config_registry\" > npm-ran\n",
+    )?;
+    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755))?;
+    let environment = [
+        ("PATH", "/usr/bin:/bin"),
+        ("NODE_OPTIONS", "--use-system-ca"),
+        ("npm_config_registry", "https://registry.example.test/"),
+    ]
+    .map(|(name, value)| (name.into(), value.into()))
+    .into();
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_npm(&staging, &npm, environment))?;
+
+    assert_eq!(
+        fs::read_to_string(staging.path.join("npm-ran"))?,
+        "ci --ignore-scripts --no-audit --no-fund --omit=dev\n/usr/bin:/bin\n--use-system-ca\n\
+         https://registry.example.test/\n"
+    );
     Ok(())
 }

@@ -71,47 +71,191 @@ fn broader_drift_falls_back_and_preserves_the_old_tree_on_failure() -> Result<()
     Ok(())
 }
 
-mod trust {
+mod toolchain {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    // The unsupported version stops every row before npm or a download can start.
     const NODE_PROBE: &str = r#"#!/bin/sh
 [ "$#" -eq 1 ] && [ "$1" = --version ] || exit 64
-: > "${0%/*}/node-probed"
-[ -z "${NODE_OPTIONS+x}${NODE_PATH+x}${npm_config_userconfig+x}" ] || exit 65
+printf '%s %s' "${NODE_OPTIONS-}" "${npm_config_userconfig-}" > "${0%/*}/node-probed"
 printf 'v21.0.0\n'
 "#;
+    const NODE: &str = "Cellar/node/21.0.0/bin/node";
+    const NODE_PROBED: &str = "Cellar/node/21.0.0/bin/node-probed";
+    const NPM_PACKAGE: &str = "lib/node_modules/npm";
 
     fn fixture_home() -> Result<tempfile::TempDir> {
-        // Keep lookup ancestors outside the shared sticky temporary directory.
+        // Keep the fixture outside the shared sticky temporary directory.
         Ok(tempfile::tempdir_in(std::env::current_dir()?)?)
     }
 
-    fn setup_node(home: &Path, mode: u32) -> Result<()> {
-        let bin = home.join("bin");
-        fs::create_dir(&bin)?;
-        let node = bin.join("node");
-        fs::write(&node, NODE_PROBE)?;
-        fs::set_permissions(&node, fs::Permissions::from_mode(mode))?;
+    fn set_mode(path: &Path, mode: u32) -> Result<()> {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
         Ok(())
     }
 
-    fn setup_linked_npm(home: &Path) -> Result<PathBuf> {
-        let package = home.join("lib/node_modules/npm");
-        fs::create_dir_all(package.join("bin"))?;
-        fs::create_dir(package.join("lib"))?;
+    /// Homebrew's layout: `bin` links node into `Cellar` and npm into `lib/node_modules`.
+    fn setup_toolchain(home: &Path) -> Result<()> {
+        for directory in [
+            "bin",
+            "lib",
+            "lib/node_modules",
+            "lib/node_modules/npm",
+            "lib/node_modules/npm/bin",
+            "Cellar",
+            "Cellar/node",
+            "Cellar/node/21.0.0",
+            "Cellar/node/21.0.0/bin",
+        ] {
+            let directory = home.join(directory);
+            fs::create_dir(&directory)?;
+            set_mode(&directory, 0o755)?;
+        }
+        let node = home.join(NODE);
+        fs::write(&node, NODE_PROBE)?;
+        set_mode(&node, 0o755)?;
+        let package = home.join(NPM_PACKAGE);
         fs::write(package.join("package.json"), r#"{"name":"npm"}"#)?;
-        fs::write(
-            package.join("bin/npm-cli.js"),
-            "#!/usr/bin/env node\nrequire('../lib/cli.js')\n",
-        )?;
-        let module = package.join("lib/cli.js");
-        fs::write(&module, "'use strict';\n")?;
+        let entry = package.join("bin/npm-cli.js");
+        fs::write(&entry, "#!/usr/bin/env node\nprocess.exit(64)\n")?;
+        set_mode(&entry, 0o755)?;
+        symlink("../Cellar/node/21.0.0/bin/node", home.join("bin/node"))?;
         symlink(
             "../lib/node_modules/npm/bin/npm-cli.js",
             home.join("bin/npm"),
         )?;
-        Ok(module)
+        Ok(())
+    }
+
+    /// The deliberate Node version failure comes after the npm lookup and right before staging.
+    fn assert_reaches_acquisition(home: &Path, command: &mut Command) -> Result<String> {
+        let output = command.output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("Node.js 22.12.0 or newer is required"),
+            "expected the deliberate version check failure, got {stderr}"
+        );
+        assert!(home.join(NODE_PROBED).is_file(), "{stderr}");
+        assert!(!runtime_root(home).exists());
+        Ok(stderr)
+    }
+
+    fn warns_about(stderr: &str, path: &Path) -> bool {
+        let path = path.display().to_string();
+        stderr
+            .lines()
+            .any(|line| line.starts_with("Warning: ") && line.contains(&path))
+    }
+
+    #[test]
+    fn group_writable_homebrew_layout_reaches_acquisition() -> Result<()> {
+        let home = fixture_home()?;
+        setup_toolchain(home.path())?;
+        for directory in ["bin", "lib", "Cellar"] {
+            set_mode(&home.path().join(directory), 0o775)?;
+        }
+
+        assert_reaches_acquisition(home.path(), &mut install_command(home.path()))?;
+        Ok(())
+    }
+
+    #[test]
+    fn npm_link_outside_its_package_root_reaches_acquisition() -> Result<()> {
+        let home = fixture_home()?;
+        setup_toolchain(home.path())?;
+        let shared = home.path().join("shared-module");
+        fs::create_dir(&shared)?;
+        symlink(&shared, home.path().join(NPM_PACKAGE).join("shared"))?;
+
+        assert_reaches_acquisition(home.path(), &mut install_command(home.path()))?;
+        Ok(())
+    }
+
+    #[test]
+    fn world_writable_tool_directory_warns_and_reaches_acquisition() -> Result<()> {
+        let home = fixture_home()?;
+        setup_toolchain(home.path())?;
+        let bin = home.path().join("bin");
+        set_mode(&bin, 0o777)?;
+
+        let stderr = assert_reaches_acquisition(home.path(), &mut install_command(home.path()))?;
+
+        assert!(warns_about(&stderr, &bin), "{stderr}");
+        Ok(())
+    }
+
+    #[test]
+    fn world_writable_npm_package_root_warns_and_reaches_acquisition() -> Result<()> {
+        let home = fixture_home()?;
+        setup_toolchain(home.path())?;
+        let package = home.path().join(NPM_PACKAGE);
+        set_mode(&package, 0o777)?;
+
+        let stderr = assert_reaches_acquisition(home.path(), &mut install_command(home.path()))?;
+
+        assert!(warns_about(&stderr, &package), "{stderr}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tool_directory_writable_through_an_acl_warns_and_reaches_acquisition() -> Result<()> {
+        let home = fixture_home()?;
+        setup_toolchain(home.path())?;
+        let bin = home.path().join("bin");
+        let status = Command::new("/bin/chmod")
+            .args(["+a", "everyone allow add_file,delete_child"])
+            .arg(&bin)
+            .status()?;
+        assert!(status.success());
+
+        let stderr = assert_reaches_acquisition(home.path(), &mut install_command(home.path()))?;
+
+        assert!(warns_about(&stderr, &bin), "{stderr}");
+        Ok(())
+    }
+
+    #[test]
+    fn private_toolchain_gives_no_warning_and_node_gets_the_operators_environment() -> Result<()> {
+        let home = fixture_home()?;
+        setup_toolchain(home.path())?;
+
+        let stderr = assert_reaches_acquisition(
+            home.path(),
+            install_command(home.path())
+                .env("NODE_OPTIONS", "--no-warnings")
+                .env("npm_config_userconfig", "/unused/npmrc"),
+        )?;
+
+        assert!(!warns_about(&stderr, home.path()), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(home.path().join(NODE_PROBED))?,
+            "--no-warnings /unused/npmrc"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn npm_shell_launcher_reaches_acquisition() -> Result<()> {
+        let home = fixture_home()?;
+        setup_toolchain(home.path())?;
+        let npm = home.path().join("bin/npm");
+        fs::remove_file(&npm)?;
+        fs::write(&npm, "#!/bin/sh\nexit 64\n")?;
+        set_mode(&npm, 0o755)?;
+
+        assert_reaches_acquisition(home.path(), &mut install_command(home.path()))?;
+        Ok(())
+    }
+
+    /// Put `script` in place of the link to Node, so the installer runs it from `bin`.
+    fn replace_node(home: &Path, script: &str) -> Result<()> {
+        let node = home.join("bin/node");
+        fs::remove_file(&node)?;
+        fs::write(&node, script)?;
+        set_mode(&node, 0o755)
     }
 
     fn assert_unprobed_refusal(home: &Path, reason: &str) -> Result<()> {
@@ -119,71 +263,11 @@ printf 'v21.0.0\n'
         let stderr = String::from_utf8(output.stderr)?;
         assert_eq!(output.status.code(), Some(1), "{stderr}");
         assert!(
-            !home.join("bin/node-probed").exists(),
-            "installer probed Node before denying the toolchain: {stderr}"
+            !home.join(NODE_PROBED).exists(),
+            "installer probed Node before the refusal: {stderr}"
         );
         assert!(stderr.contains(reason), "expected {reason}, got {stderr}");
         assert!(!runtime_root(home).exists());
-        Ok(())
-    }
-
-    #[test]
-    fn refuses_other_account_writable_node_before_invocation() -> Result<()> {
-        let home = fixture_home()?;
-        setup_node(home.path(), 0o722)?;
-        setup_linked_npm(home.path())?;
-        assert_unprobed_refusal(home.path(), "managed SRT Node.js executable is not trusted")
-    }
-
-    #[test]
-    fn refuses_npm_shell_launcher_before_node_invocation() -> Result<()> {
-        let home = fixture_home()?;
-        setup_node(home.path(), 0o700)?;
-        let npm = home.path().join("bin/npm");
-        fs::write(&npm, "#!/bin/sh\nexit 64\n")?;
-        fs::set_permissions(&npm, fs::Permissions::from_mode(0o700))?;
-        assert_unprobed_refusal(home.path(), "managed SRT npm entry point is not trusted")
-    }
-
-    #[test]
-    fn refuses_writable_bundled_npm_module_before_node_invocation() -> Result<()> {
-        let home = fixture_home()?;
-        setup_node(home.path(), 0o700)?;
-        let module = setup_linked_npm(home.path())?;
-        fs::set_permissions(module, fs::Permissions::from_mode(0o622))?;
-        assert_unprobed_refusal(home.path(), "managed SRT npm distribution is not trusted")
-    }
-
-    #[test]
-    fn refuses_writable_ancestor_lookup_root_before_node_invocation() -> Result<()> {
-        let home = fixture_home()?;
-        setup_node(home.path(), 0o700)?;
-        setup_linked_npm(home.path())?;
-        let lookup_root = home.path().join("node_modules");
-        fs::create_dir(&lookup_root)?;
-        fs::set_permissions(lookup_root, fs::Permissions::from_mode(0o722))?;
-        assert_unprobed_refusal(home.path(), "managed SRT npm distribution is not trusted")
-    }
-
-    #[test]
-    fn admits_trusted_linked_npm_and_probes_node_with_scrubbed_environment() -> Result<()> {
-        let home = fixture_home()?;
-        setup_node(home.path(), 0o700)?;
-        setup_linked_npm(home.path())?;
-
-        let output = install_command(home.path())
-            .env("NODE_OPTIONS", "--no-warnings")
-            .env("NODE_PATH", home.path().join("unused-node-modules"))
-            .env("npm_config_userconfig", home.path().join("unused-npmrc"))
-            .output()?;
-        let stderr = String::from_utf8(output.stderr)?;
-        assert_eq!(output.status.code(), Some(1), "{stderr}");
-        assert!(home.path().join("bin/node-probed").is_file());
-        assert!(
-            stderr.contains("Node.js 22.12.0 or newer is required"),
-            "expected the deliberate version check failure, got {stderr}"
-        );
-        assert!(!runtime_root(home.path()).exists());
         Ok(())
     }
 
@@ -196,8 +280,7 @@ printf 'v21.0.0\n'
     #[test]
     fn refuses_other_account_writable_install_parent_before_node_invocation() -> Result<()> {
         let home = fixture_home()?;
-        setup_node(home.path(), 0o700)?;
-        setup_linked_npm(home.path())?;
+        setup_toolchain(home.path())?;
         let parent = setup_install_parent(home.path())?;
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o777))?;
 
@@ -214,12 +297,11 @@ printf 'v21.0.0\n'
     #[test]
     fn install_parent_replaced_during_the_node_probe_is_refused() -> Result<()> {
         let home = fixture_home()?;
-        setup_node(home.path(), 0o700)?;
-        setup_linked_npm(home.path())?;
+        setup_toolchain(home.path())?;
         let parent = setup_install_parent(home.path())?;
         // The replacement is read-only, so an installer that accepts it fails before any download.
-        fs::write(
-            home.path().join("bin/node"),
+        replace_node(
+            home.path(),
             "#!/bin/sh\ncd \"${0%/*}/../tools\" || exit 64\n\
              /bin/mv srt moved && /bin/mkdir -m 500 srt || exit 65\n\
              printf 'v22.12.0\\n'\n",
@@ -241,8 +323,7 @@ printf 'v21.0.0\n'
     #[test]
     fn held_install_lock_is_refused_before_node_invocation() -> Result<()> {
         let home = fixture_home()?;
-        setup_node(home.path(), 0o700)?;
-        setup_linked_npm(home.path())?;
+        setup_toolchain(home.path())?;
         let parent = setup_install_parent(home.path())?;
         let lock = fs::File::create(parent.join(format!(".{SRT_VERSION}.lock")))?;
         lock.try_lock()?;
@@ -257,11 +338,10 @@ printf 'v21.0.0\n'
     fn node_probe_descendants_end_with_the_probe() -> Result<()> {
         for exit_code in [0, 70] {
             let home = fixture_home()?;
-            setup_node(home.path(), 0o700)?;
-            setup_linked_npm(home.path())?;
-            fs::write(
-                home.path().join("bin/node"),
-                format!(
+            setup_toolchain(home.path())?;
+            replace_node(
+                home.path(),
+                &format!(
                     "#!/bin/sh\n/bin/sleep 60 </dev/null >/dev/null 2>&1 &\n\
                      printf '%s' \"$!\" > \"${{0%/*}}/descendant.pid\"\n\
                      printf 'v21.0.0\\n'\nexit {exit_code}\n"
