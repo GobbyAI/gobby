@@ -14,6 +14,10 @@ pub(crate) const NORMALIZE_METADATA: &str = "CASE
     ELSE resume_metadata_json
 END";
 
+const NON_OBJECT_METADATA: &str = "jsonb_typeof(metadata) NOT IN ('null', 'object')";
+const UNREADABLE_METADATA: &str = "(jsonb_typeof(resume_metadata_json) = 'string'
+    AND NOT pg_input_is_valid(resume_metadata_json #>> '{}', 'jsonb'))";
+
 /// Durable prompt-failure effects, independent of the terminal's stop obligation.
 #[derive(Clone, Copy, Debug)]
 pub struct PromptFailureRecovery {
@@ -157,7 +161,23 @@ pub async fn run_workspace_held_in(
     tx: &Transaction<'_>,
     run_id: Uuid,
 ) -> Result<bool, RunReadError> {
-    let blocks = marker_blocks("true");
+    run_marker_blocks_in(tx, run_id, NON_OBJECT_METADATA).await
+}
+
+/// Session-end settlement accepts readable legacy metadata without a marker.
+pub(crate) async fn run_settlement_held_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<bool, RunReadError> {
+    run_marker_blocks_in(tx, run_id, UNREADABLE_METADATA).await
+}
+
+async fn run_marker_blocks_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    metadata_blocks: &str,
+) -> Result<bool, RunReadError> {
+    let blocks = marker_blocks(metadata_blocks, "true");
     let sql = format!("SELECT EXISTS (SELECT 1 FROM agent_runs r {blocks} AND r.id = $1)");
     Ok(tx.query_one(&sql, &[&run_id]).await?.get(0))
 }
@@ -169,7 +189,10 @@ pub async fn checkout_blocked_in(
     machine_id: Uuid,
     path: &str,
 ) -> Result<bool, TransactionError> {
-    let blocks = marker_blocks("marker -> 'terminal_stop_pending' = 'false'::jsonb");
+    let blocks = marker_blocks(
+        NON_OBJECT_METADATA,
+        "marker -> 'terminal_stop_pending' = 'false'::jsonb",
+    );
     // A run launched by path carries no checkout ID, so its session's path is read too.
     let sql = format!(
         "WITH checkout AS (
@@ -192,14 +215,14 @@ pub async fn checkout_blocked_in(
 }
 
 /// Join and filter the runs `r` whose marker blocks. A readable marker is ignored when it
-/// names another run, or when an operator released it and `released_when` holds. An
-/// unreadable marker or non-object resume metadata may conceal a hold, so it blocks.
-fn marker_blocks(released_when: &str) -> String {
+/// names another run, or when an operator released it and `released_when` holds.
+/// `metadata_blocks` selects which outer metadata shapes block the caller.
+fn marker_blocks(metadata_blocks: &str, released_when: &str) -> String {
     format!(
         "CROSS JOIN LATERAL (SELECT {NORMALIZE_METADATA} AS metadata) normalized
              CROSS JOIN LATERAL (SELECT metadata -> 'remote_stop' AS marker) decoded
              WHERE (
-                 jsonb_typeof(metadata) NOT IN ('null', 'object')
+                 {metadata_blocks}
                  OR (marker IS NOT NULL AND NOT COALESCE(CASE WHEN
                      jsonb_typeof(marker) = 'object'
                      AND jsonb_typeof(marker -> 'run_id') = 'string'
