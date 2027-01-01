@@ -14,7 +14,7 @@ use gobby_core::{
     child::{LookupMode, ProviderEnvironment, resolve_executable},
     durable_file::{FileLock, try_exclusive_lock},
     files_home::{
-        FilesHomeError,
+        Admitted, FilesHomeError,
         held_folder::{HeldFolder, PrivateHeldFolder},
     },
 };
@@ -35,6 +35,7 @@ const MAX_RECORD_BYTES: usize = 16 * 1024;
 const MANAGED_LOCK: &str = ".rtk-gobby-install.lock";
 const MANAGED_SIDECAR: &str = ".rtk-gobby-install.json";
 const STAGE_PREFIX: &str = ".rtk-gobby-stage-";
+const BACKUP_NAMES: [&str; 2] = ["old-executable", "old-ownership-record"];
 const RELEASE_BASE: &str = "https://github.com/rtk-ai/rtk/releases/download/v0.45.0";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const BREW_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -174,15 +175,77 @@ fn find_existing_rtk(
     home: &Path,
     env: &HashMap<OsString, OsString>,
     runner: &impl ProbeRunner,
-    _provision: bool,
+    provision: bool,
 ) -> Result<Option<RtkProbe>> {
-    Ok(rtk_candidates(env, home).into_iter().find_map(|candidate| {
+    let managed = managed_rtk_path(home);
+    let mut checked_managed = false;
+    for candidate in rtk_candidates(env, home) {
         let candidate = match candidate.strip_prefix("~") {
             Ok(tail) => home.join(tail),
             Err(_) => candidate,
         };
-        admitted_probe(runner, &candidate, home)
-    }))
+        let is_managed = candidate == managed
+            || (candidate.is_absolute()
+                && candidate.canonicalize().is_ok_and(|canonical| {
+                    managed.canonicalize().is_ok_and(|path| path == canonical)
+                }));
+        let probe = if is_managed {
+            if checked_managed {
+                continue;
+            }
+            checked_managed = true;
+            match probe_managed(home, &managed, runner, provision) {
+                Ok(probe) => probe,
+                Err(_) if !provision => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        } else {
+            admitted_probe(runner, &candidate, home)
+        };
+        if probe.is_some() {
+            return Ok(probe);
+        }
+    }
+    Ok(None)
+}
+
+fn probe_managed(
+    home: &Path,
+    target: &Path,
+    runner: &impl ProbeRunner,
+    provision: bool,
+) -> Result<Option<RtkProbe>> {
+    let Some(bin) = optional_file(managed_bin(home, false))? else {
+        return Ok(None);
+    };
+    let lock = lock_managed_install(&bin, provision)?;
+    let state = inspect_managed(&bin, target)?;
+    let executable = match &state {
+        ManagedInstall::Empty => return Ok(None),
+        ManagedInstall::Legacy(file) => file,
+        ManagedInstall::Owned { files, .. } if lock.is_some() => &files[0],
+        ManagedInstall::Owned { .. } => bail!("managed RTK installation lock is missing"),
+    };
+    let probe = admitted_probe(runner, target, home);
+    let current_bin = managed_bin(home, false)?;
+    ensure!(bin.same_directory(&current_bin)?, "RTK bin directory changed");
+    if lock.is_none() {
+        // An installer can create the persistent lock after the read-only lookup starts.
+        ensure!(
+            matches!(inspect_managed(&current_bin, target)?, ManagedInstall::Legacy(file)
+                if file.identity() == executable.identity())
+                && optional_file(current_bin.open_owned_admitted(OsStr::new(MANAGED_LOCK)))?
+                    .is_none(),
+            "RTK installation changed during legacy probe"
+        );
+    } else {
+        let name = target.file_name().context("RTK executable name is unavailable")?;
+        ensure!(
+            current_bin.open_owned_admitted(name)?.identity() == executable.identity(),
+            "RTK executable changed during probe"
+        );
+    }
+    Ok(probe)
 }
 
 fn admitted_probe(runner: &impl ProbeRunner, candidate: &Path, cwd: &Path) -> Option<RtkProbe> {
@@ -447,6 +510,65 @@ struct ManagedRecord {
     version: Option<String>,
 }
 
+enum ManagedInstall {
+    Empty,
+    Legacy(Admitted<File>),
+    Owned {
+        files: [Admitted<File>; 2],
+        hashes: [sha2::digest::Output<Sha256>; 2],
+    },
+}
+
+fn inspect_managed(bin: &HeldFolder, target: &Path) -> Result<ManagedInstall> {
+    let bin_path = target.parent().context("RTK executable has no parent directory")?;
+    let executable_name = target.file_name().context("RTK executable name is unavailable")?;
+    let sidecar = OsStr::new(MANAGED_SIDECAR);
+    for name in bin.names()? {
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(STAGE_PREFIX)) else {
+            continue;
+        };
+        if uuid::Uuid::try_parse(suffix).is_err() {
+            continue;
+        }
+        let entries = bin.private_folder(&name)?.names()?;
+        let contains = |name: &OsStr| entries.iter().any(|entry| entry == name);
+        if BACKUP_NAMES.iter().any(|backup| contains(OsStr::new(backup)))
+            || (contains(sidecar) && !contains(executable_name))
+        {
+            bail!(
+                "unfinished RTK publication has recovery files at {}",
+                bin_path.join(&name).display()
+            );
+        }
+    }
+
+    let binary = optional_file(bin.open_owned_admitted(executable_name))?;
+    let record = optional_file(bin.open_owned_admitted(sidecar))?;
+    match (binary, record) {
+        (None, None) => Ok(ManagedInstall::Empty),
+        (Some(binary), None) => Ok(ManagedInstall::Legacy(binary)),
+        (Some(binary), Some(record)) => {
+            let bytes = bounded_bytes(record.get(), MAX_RECORD_BYTES)?;
+            let metadata: ManagedRecord =
+                serde_json::from_slice(&bytes).context("invalid RTK ownership record")?;
+            ensure!(metadata.path == target, "RTK ownership record names another path");
+            let hash = bounded_digest(binary.get())?;
+            ensure!(
+                metadata.sha256 == format!("{hash:x}"),
+                "managed RTK executable has changed"
+            );
+            Ok(ManagedInstall::Owned {
+                files: [binary, record],
+                hashes: [hash, Sha256::digest(bytes)],
+            })
+        }
+        (None, Some(_)) => bail!(
+            "incomplete managed RTK installation was preserved at {}",
+            target.display()
+        ),
+    }
+}
+
 fn publish_rtk_release(
     home: &Path,
     executable: &[u8],
@@ -468,53 +590,13 @@ fn publish_rtk_release(
         .file_name()
         .context("RTK executable name is unavailable")?;
     let names = [executable_name, OsStr::new(MANAGED_SIDECAR)];
-    let backups = [
-        OsStr::new("old-executable"),
-        OsStr::new("old-ownership-record"),
-    ];
+    let backups = BACKUP_NAMES.map(OsStr::new);
     let bin = managed_bin(home, true)?;
-    let _lock = lock_managed_install(&bin)?;
-    for name in bin.names()? {
-        let Some(suffix) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(STAGE_PREFIX))
-        else {
-            continue;
-        };
-        if uuid::Uuid::try_parse(suffix).is_ok()
-            && bin
-                .private_folder(&name)?
-                .names()?
-                .iter()
-                .any(|entry| backups.contains(&entry.as_os_str()))
-        {
-            bail!(
-                "unfinished RTK publication has recovery files at {}",
-                bin_path.join(&name).display()
-            );
-        }
-    }
-
-    let previous = names.map(|name| bin.open_owned_admitted(name));
-    let [previous_binary, previous_record] = previous.map(optional_file);
-    let previous = match (previous_binary?, previous_record?) {
-        (None, None) => None,
-        (Some(binary), Some(record)) => {
-            let bytes = bounded_bytes(record.get(), MAX_RECORD_BYTES)?;
-            let metadata: ManagedRecord =
-                serde_json::from_slice(&bytes).context("invalid RTK ownership record")?;
-            ensure!(
-                metadata.path == target,
-                "RTK ownership record names another path"
-            );
-            let hash = bounded_digest(binary.get())?;
-            ensure!(
-                metadata.sha256 == format!("{hash:x}"),
-                "managed RTK executable has changed"
-            );
-            Some(([binary, record], [hash, Sha256::digest(bytes)]))
-        }
-        _ => bail!(
+    let _lock = lock_managed_install(&bin, true)?.context("RTK installation lock is missing")?;
+    let previous = match inspect_managed(&bin, &target)? {
+        ManagedInstall::Empty => None,
+        ManagedInstall::Owned { files, hashes } => Some((files, hashes)),
+        ManagedInstall::Legacy(_) => bail!(
             "incomplete managed RTK installation was preserved at {}",
             target.display()
         ),
@@ -693,7 +775,7 @@ fn optional_file<T>(opened: Result<T, FilesHomeError>) -> Result<Option<T>> {
     }
 }
 
-fn managed_bin(home: &Path, create: bool) -> Result<HeldFolder> {
+fn managed_bin(home: &Path, create: bool) -> Result<HeldFolder, FilesHomeError> {
     let mut folder = HeldFolder::hold(home)?;
     for name in [OsStr::new(".gobby"), OsStr::new("bin")] {
         folder = match folder.owned_folder(name) {
@@ -702,7 +784,7 @@ fn managed_bin(home: &Path, create: bool) -> Result<HeldFolder> {
                     Ok(_) => folder.sync()?,
                     Err(FilesHomeError::Io(error))
                         if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error.into()),
+                    Err(error) => return Err(error),
                 }
                 folder.owned_folder(name)?
             }
@@ -712,20 +794,32 @@ fn managed_bin(home: &Path, create: bool) -> Result<HeldFolder> {
     Ok(folder)
 }
 
-fn lock_managed_install(bin: &HeldFolder) -> Result<FileLock> {
+fn lock_managed_install(bin: &HeldFolder, create: bool) -> Result<Option<FileLock>> {
     let name = OsStr::new(MANAGED_LOCK);
-    let file = match bin.create(name) {
-        Ok(file) => file,
-        Err(FilesHomeError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
-            bin.open_owned_admitted(name)?.get().try_clone()?
+    let existing = || -> Result<Option<File>> {
+        optional_file(bin.open_owned_admitted(name))?
+            .map(|file| file.get().try_clone().map_err(Into::into))
+            .transpose()
+    };
+    let file = if create {
+        match bin.create(name) {
+            Ok(file) => Some(file),
+            Err(FilesHomeError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Some(existing()?.context("RTK installation lock disappeared")?)
+            }
+            Err(error) => return Err(error.into()),
         }
-        Err(error) => return Err(error.into()),
+    } else {
+        existing()?
+    };
+    let Some(file) = file else {
+        return Ok(None);
     };
     ensure!(
         try_exclusive_lock(&file)?,
         "another RTK installation operation is active"
     );
-    Ok(FileLock::from_locked(file))
+    Ok(Some(FileLock::from_locked(file)))
 }
 
 fn revalidate_stage(

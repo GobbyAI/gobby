@@ -137,13 +137,28 @@ fn managed_install_probes_staged_bytes_and_publishes_the_pair() -> anyhow::Resul
         record["sha256"],
         format!("{:x}", Sha256::digest(b"fixture executable"))
     );
-    let calls = runner.calls.borrow();
-    assert_eq!(calls.len(), 2);
-    assert!(
-        calls
-            .iter()
-            .all(|path| path != &target && path.is_absolute())
-    );
+    {
+        let calls = runner.calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .all(|path| path != &target && path.is_absolute())
+        );
+    }
+    let bin = super::managed_bin(&home, false)?;
+    let lock = super::lock_managed_install(&bin, false)?.expect("published installer lock");
+    let env = Default::default();
+    assert!(super::find_existing_rtk(&home, &env, &runner, false)?.is_none());
+    let error = super::find_existing_rtk(&home, &env, &runner, true).unwrap_err();
+    assert!(error.to_string().contains("another RTK installation"));
+    assert_eq!(runner.calls.borrow().len(), 2);
+    drop(lock);
+    for provision in [false, true] {
+        let probe = super::find_existing_rtk(&home, &env, &runner, provision)?
+            .expect("the published managed executable is compatible");
+        assert_eq!(probe.path, target);
+    }
     Ok(())
 }
 
@@ -225,6 +240,10 @@ fn parked_owned_files_are_preserved_when_both_public_names_are_absent() -> anyho
     let runner = StagedProbe {
         calls: Default::default(),
     };
+    let env = Default::default();
+    assert!(super::find_existing_rtk(&home, &env, &runner, false)?.is_none());
+    let error = super::find_existing_rtk(&home, &env, &runner, true).unwrap_err();
+    assert!(error.to_string().contains(&stage_name));
     let error = super::publish_rtk_release(&home, b"fixture executable", &runner).unwrap_err();
     assert!(error.to_string().contains(&stage_name));
     let stage_path = home.join(".gobby/bin").join(stage_name);
