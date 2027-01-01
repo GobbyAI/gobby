@@ -92,8 +92,7 @@ impl WakeReplay {
         }
     }
 
-    // The production binding is added with the native chat wake port.
-    #[cfg(test)]
+    /// Recheck web-chat wakes too. Only a native chat start may ask for this.
     pub(crate) fn with_web_chat_recheck(mut self, config: Arc<ConfigEpochPublisher>) -> Self {
         self.include_web_chat = true;
         self.retry_config = Some(config);
