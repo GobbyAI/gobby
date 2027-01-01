@@ -19,6 +19,7 @@ from gobby.mcp_proxy.models import (
     MCPServerConfig,
     ToolProxyErrorCode,
 )
+from gobby.mcp_proxy.native_external import NativeExternalUnavailable
 from gobby.mcp_proxy.services.output_repair import maybe_repair_output
 from gobby.mcp_proxy.services.result_handling import build_after_tool_event
 from gobby.mcp_proxy.services.server_resolution import (
@@ -309,12 +310,17 @@ async def _call_tool_impl(
     prepared_arguments, error = service._prepare_arguments(arguments)
     if error is not None:
         input_schema: dict[str, Any] | None = None
-        try:
-            schema_result = await service.get_tool_schema(server_name, tool_name)
-            if schema_result.get("success"):
-                input_schema = schema_result.get("tool", {}).get("inputSchema", {})
-        except Exception as schema_error:
-            logger.debug("Could not fetch schema for argument preparation error: %s", schema_error)
+        if service._native_external_owner is None or (
+            service._internal_manager and service._internal_manager.is_internal(server_name)
+        ):
+            try:
+                schema_result = await service.get_tool_schema(server_name, tool_name)
+                if schema_result.get("success"):
+                    input_schema = schema_result.get("tool", {}).get("inputSchema", {})
+            except Exception as schema_error:
+                logger.debug(
+                    "Could not fetch schema for argument preparation error: %s", schema_error
+                )
         result = await asyncio.to_thread(
             build_invalid_arguments_response,
             server_name=server_name,
@@ -528,22 +534,50 @@ async def _call_tool_impl(
                 arguments,
             )
 
+    native_external = not internal and service._native_external_owner is not None
     should_check_schema = service._validate_arguments
     connect_failure: MCPConnectFailed | None = None
     if should_check_schema:
         validation_schema_result: dict[str, Any] | None = None
+        native_schema_error = None
+        schema_caller = {"session_id": effective_session_id} if native_external else {}
         try:
             # Pinned to the dispatched definition: the name may select another one by now.
             validation_schema_result = await service.get_tool_schema(
-                server_name, tool_name, project_id=project_id, server_id=dispatch_id
+                server_name,
+                tool_name,
+                project_id=project_id,
+                server_id=dispatch_id,
+                **schema_caller,
             )
         except Exception as schema_error:
+            if native_external:
+                native_schema_error = str(schema_error)
             # The lookup resolves the dispatch's own definition, so its connect attempts
             # are this call's; the dispatch answers their failure rather than connecting
             # again against the breaker.
             connect_failure = _connect_failure_cause(schema_error)
             if connect_failure is None:
                 logger.debug("Could not fetch schema for pre-validation: %s", schema_error)
+        if native_external and not (validation_schema_result or {}).get("success"):
+            failure = (validation_schema_result or {}).get("error")
+            return _CallToolOutcome(
+                {
+                    "success": False,
+                    "error": native_schema_error
+                    or failure
+                    or "Native external MCP schema unavailable",
+                    "error_code": (validation_schema_result or {}).get("error_code")
+                    or ToolProxyErrorCode.CONNECTION_ERROR.value,
+                    "server_name": server_name,
+                    "tool_name": tool_name,
+                },
+                ProxyOutcomeClass.EXECUTED,
+                effective_session_id,
+                server_name,
+                tool_name,
+                arguments,
+            )
         if validation_schema_result and validation_schema_result.get("success"):
             input_schema = validation_schema_result.get("tool", {}).get("inputSchema", {})
             if input_schema:
@@ -652,14 +686,15 @@ async def _execute_tool_dispatch(
         connect_failure=connect_failure,
         registry=registry,
     )
-    result = await maybe_repair_output(
-        service=service,
-        server_name=server_name,
-        tool_name=tool_name,
-        result=result,
-        project_id=project_id,
-        dispatch_id=dispatch_id,
-    )
+    if dispatch_id is None or service._native_external_owner is None:
+        result = await maybe_repair_output(
+            service=service,
+            server_name=server_name,
+            tool_name=tool_name,
+            result=result,
+            project_id=project_id,
+            dispatch_id=dispatch_id,
+        )
     if emit_after_workflow:
         try:
             await service._apply_after_tool_workflow(
@@ -777,15 +812,29 @@ async def _execute_tool(
                     success=success,
                 )
 
-        call_kwargs: dict[str, Any] = {"session_id": effective_session_id}
-        if timeout is not None:
-            call_kwargs["timeout"] = timeout
-        if connect_failure is not None:
-            call_kwargs["connect_failure"] = connect_failure
-        manager_id = dispatch_id or server_name
-        result = await service._mcp_manager.call_tool(
-            manager_id, tool_name=tool_name, arguments=arguments, **call_kwargs
-        )
+        owner = service._native_external_owner
+        if owner is not None:
+            if dispatch_id is None or project_id is None:
+                raise NativeExternalUnavailable("Native external MCP call has no server scope")
+            result = await owner.call_tool(
+                server_id=dispatch_id,
+                server_name=server_name,
+                tool_name=tool_name,
+                session_id=effective_session_id,
+                project_id=project_id,
+                arguments=arguments,
+                timeout=timeout,
+            )
+        else:
+            call_kwargs: dict[str, Any] = {"session_id": effective_session_id}
+            if timeout is not None:
+                call_kwargs["timeout"] = timeout
+            if connect_failure is not None:
+                call_kwargs["connect_failure"] = connect_failure
+            manager_id = dispatch_id or server_name
+            result = await service._mcp_manager.call_tool(
+                manager_id, tool_name=tool_name, arguments=arguments, **call_kwargs
+            )
         payload = result.model_dump(mode="json") if isinstance(result, CallToolResult) else result
         cleaned, counts = clean_untrusted_value(payload)
         log_invisible_counts(counts, "third-party MCP")
@@ -815,7 +864,12 @@ async def _execute_tool(
             error_message, counts = strip_invisible_unicode(error_message)
             log_invisible_counts(counts, "third-party MCP error")
         # A connect failure is a connection error by type, whatever its label reads as.
-        is_argument_error = connect_failed is None and service._is_argument_error(error_message)
+        native_unavailable = isinstance(e, NativeExternalUnavailable)
+        is_argument_error = (
+            connect_failed is None
+            and not native_unavailable
+            and service._is_argument_error(error_message)
+        )
         log_failure = logger.debug if is_argument_error else logger.warning
         log_failure("Tool call failed: %s/%s: %s", server_name, tool_name, error_message)
 
@@ -824,7 +878,7 @@ async def _execute_tool(
             "error": error_message,
             "error_code": (
                 ToolProxyErrorCode.CONNECTION_ERROR.value
-                if connect_failed is not None
+                if connect_failed is not None or native_unavailable
                 else service._classify_error(error_message, e)
             ),
             "server_name": server_name,
@@ -851,7 +905,7 @@ async def _execute_tool(
                 hint="Review the schema for the accepted arguments.",
             )
 
-        if service._fallback_resolver:
+        if service._fallback_resolver and (is_internal or service._native_external_owner is None):
             try:
                 # The caller's resolved project scopes the search; an ambient project
                 # could name servers and tools the caller cannot see.

@@ -149,12 +149,13 @@ where
 
 /// Serve with native external MCP ownership for an isolated harness. The daemon CLI cannot select
 /// this entry point; the daemon itself always uses the default pool policy. `native_tools` are
-/// compiled Native.
+/// compiled Native. `leg_free_ws` opts into the socket fixture without a Python counterpart.
 #[cfg(any(unix, windows))]
 pub fn run_form_with_native_external_mcp<P, F>(
     form: StartForm,
     native_tools: &[ToolKey],
     config: crate::mcp_client::PoolConfig,
+    leg_free_ws: bool,
     probes: F,
 ) -> Result<ServeExit>
 where
@@ -168,7 +169,10 @@ where
         native_tools,
         probes,
         None,
-        Some(start::ServeFixture::NativeExternalMcp(config)),
+        Some(start::ServeFixture::NativeExternalMcp {
+            config,
+            leg_free_ws,
+        }),
     )
 }
 

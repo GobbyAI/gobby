@@ -104,13 +104,17 @@ pub(crate) async fn call_for_hook_session(
                 code: HOOK_NO_CALLER,
             });
         }
-        // The daemon holds no schema that strips the hook's own facts, so only what the rule
-        // wrote is sent.
-        if let Some(rule_arguments) = proxy.and_then(|proxy| proxy.rule_arguments) {
-            args = rule_arguments.clone();
-        }
+        let rule_arguments = proxy.and_then(|proxy| proxy.rule_arguments);
         let timeout = proxy.and_then(|proxy| proxy.timeout);
-        return external_call::call(external, scope, (&routed, tool), args, timeout).await;
+        return external_call::call_rule(
+            external,
+            scope,
+            (&routed, tool),
+            args,
+            rule_arguments,
+            timeout,
+        )
+        .await;
     }
     let caller = scope.authority().tool_caller();
     let mut bound = BoundDispatch::mint(&scope, caller, Outbound::NativeOnly);

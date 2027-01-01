@@ -74,38 +74,43 @@ fn admitted_management_router(state: &FrontDoorState) -> Router {
 }
 
 #[test]
-fn recorded_management_rows_are_selectable_and_default_to_proxy() -> Result<()> {
-    let (state, selected) = selected_management()?;
+fn recorded_management_rows_default_to_native_and_can_be_proxied() -> Result<()> {
+    let (state, _) = selected_management()?;
     let default = RouteTable::new(FAMILIES, &BTreeMap::new(), &state);
+    let proxied = RouteTable::new(
+        FAMILIES,
+        &BTreeMap::from([(MANAGEMENT.into(), RouteBackend::Proxy)]),
+        &state,
+    );
     for fixture in [LIST, ADD_HTTP, UPDATE, PATCH, IMPORT, REMOVE] {
         let fixture: Value = serde_json::from_str(fixture)?;
         let request = &fixture["request"];
         let method = Method::from_bytes(request["method"].as_str().unwrap().as_bytes())?;
         let path = request["path"].as_str().unwrap();
         assert_eq!(
-            selected.claim_owner(&method, path, false),
+            default.claim_owner(&method, path, false),
             Some(MANAGEMENT),
             "{method} {path}"
         );
         assert_ne!(
-            default.claim_owner(&method, path, false),
+            proxied.claim_owner(&method, path, false),
             Some(MANAGEMENT),
-            "{method} {path} must stay on the default path"
+            "{method} {path} must stay on the explicitly proxied path"
         );
     }
     assert_ne!(
-        selected.claim_owner(&Method::POST, "/api/mcp/tools/call", false),
+        default.claim_owner(&Method::POST, "/api/mcp/tools/call", false),
         Some(MANAGEMENT)
     );
     assert_ne!(
-        selected.claim_owner(&Method::GET, "/api/mcp/servers/unowned/deeper", false),
+        default.claim_owner(&Method::GET, "/api/mcp/servers/unowned/deeper", false),
         Some(MANAGEMENT)
     );
     let family = FAMILIES
         .iter()
         .find(|family| family.name() == MANAGEMENT)
         .context("MCP registry route family is missing")?;
-    assert_eq!(family.default_backend(), RouteBackend::Proxy);
+    assert_eq!(family.default_backend(), RouteBackend::Native);
     Ok(())
 }
 

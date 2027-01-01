@@ -223,6 +223,19 @@ pub struct BackendSupervisor {
 }
 
 impl BackendSupervisor {
+    pub(crate) fn set_native_external_mcp_address(
+        &mut self,
+        address: Option<std::net::SocketAddr>,
+    ) {
+        self.config.environment.insert(
+            "GOBBY_NATIVE_EXTERNAL_MCP_ADDR".into(),
+            address
+                .map(|address| address.to_string())
+                .unwrap_or_default()
+                .into(),
+        );
+    }
+
     pub fn new(lease: ActiveDaemonLease, pid_claim: PidFileClaim, config: BackendConfig) -> Self {
         Self::with_lease(Some(Arc::new(NamedLock::new(lease))), pid_claim, config)
     }

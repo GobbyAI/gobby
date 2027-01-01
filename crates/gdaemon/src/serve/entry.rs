@@ -66,11 +66,12 @@ pub(super) const CLOSE_AND_LANDING_TOOLS: [(&str, &str); 9] = [
     ("gobby-tasks-ops", "land_commit"),
 ];
 
-/// The individually reviewed Tasks MCP tools selected by production serve.
+/// The individually reviewed MCP tools selected by production serve.
 #[cfg(any(unix, windows))]
 static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<Vec<ToolKey>> =
     std::sync::LazyLock::new(|| {
         [
+            ("gobby-agents", "evaluate_spawn"),
             ("gobby-hub", "list_cross_project_tasks"),
             ("gobby-tasks-ops", "find_file_overlaps"),
             ("gobby-tasks-ops", "get_affected_files"),
@@ -86,6 +87,7 @@ static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<Vec<ToolKey>> =
             ("gobby-tasks", "list_tasks"),
             ("gobby-tasks", "search_tasks"),
             ("gobby-tasks", "suggest_next_task"),
+            ("gobby-workflows", "evaluate_agent"),
         ]
         .into_iter()
         .chain(TASK_WRITE_TOOLS)
@@ -272,6 +274,21 @@ mod tests {
 
     use super::PRODUCTION_NATIVE_TOOLS;
     use crate::front_door::registry::{FAMILIES, activation_plan};
+
+    #[test]
+    fn production_selects_both_native_evaluation_tools() {
+        for (server, tool) in [
+            ("gobby-workflows", "evaluate_agent"),
+            ("gobby-agents", "evaluate_spawn"),
+        ] {
+            assert!(
+                PRODUCTION_NATIVE_TOOLS
+                    .iter()
+                    .any(|key| key.server == server && key.tool == tool),
+                "{server}:{tool} must use the native evaluation path"
+            );
+        }
+    }
 
     #[test]
     fn production_selects_all_reviewed_task_reads() {
