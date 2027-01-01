@@ -214,6 +214,22 @@ fn case_groups(manifest: &Path) -> BTreeMap<String, Vec<(String, PathBuf)>> {
 
 #[cfg(unix)]
 fn replay_mount(native_mount: bool) -> usize {
+    let groups = case_groups(&v3_manifest()).into_iter().map(|(group, cases)| {
+        let options = HarnessOptions {
+            native_mount,
+            configure: Some(Box::new(move |context| seed_startup(context, &group))),
+            ..HarnessOptions::default()
+        };
+        (options, cases)
+    });
+    replay_groups(groups, &[])
+}
+
+#[cfg(unix)]
+fn replay_groups(
+    groups: impl IntoIterator<Item = (HarnessOptions, Vec<(String, PathBuf)>)>,
+    native_tools: &[&str],
+) -> usize {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let python = gobby_test_support::full_daemon::checkout_python(&repo);
     let base_database = std::env::var("DATABASE_URL").expect("the isolated test hub URL");
@@ -223,13 +239,9 @@ fn replay_mount(native_mount: bool) -> usize {
     let scratch = tempfile::tempdir().expect("a replay scratch directory");
     let mut differences = Vec::new();
     let mut compared = 0;
-    for (group, cases) in case_groups(&v3_manifest()) {
+    for (options, cases) in groups {
         let expected: BTreeSet<_> = cases.iter().map(|(name, _)| name.as_str()).collect();
-        let daemon = GatewayHarness::start(HarnessOptions {
-            native_mount,
-            configure: Some(Box::new(move |context| seed_startup(context, &group))),
-            ..HarnessOptions::default()
-        });
+        let daemon = GatewayHarness::start_with_native_tools(options, native_tools);
         let (url, ws_port, home, project, pid) = daemon.replay_target();
         let output = recorder(&python, &repo, &home, daemon.database_url(), REPLAY)
             .env("DATABASE_URL", &base_database)
@@ -279,6 +291,55 @@ fn replay_mount(native_mount: bool) -> usize {
         "gateway replay differences: {differences:#?}"
     );
     compared
+}
+
+#[cfg(unix)]
+#[test]
+fn recorded_session_tools_replay_on_the_native_mount() {
+    let suffixes = [
+        "commits_time_bounds",
+        "feedback_operator",
+        "get_current_session_unknown",
+        "get_session_unknown",
+        "list_sessions_unknown_parameter",
+        "mark_loop_complete_unknown",
+        "messages",
+        "messages_unknown",
+        "register",
+        "register_unknown_parent",
+        "release_hold",
+        "release_hold_no_caller",
+        "restore_transcript_no_archive",
+        "restore_transcript_unknown",
+        "search_messages",
+        "search_messages_bad_cursor",
+        "session_stats",
+        "session_stats_unknown_parameter",
+        "transcript_status_unknown",
+        "usage_breakdown",
+        "usage_breakdown_unknown_parameter",
+    ];
+    let corpus = v3_manifest();
+    let mut tools = BTreeSet::new();
+    let cases = suffixes
+        .into_iter()
+        .map(|suffix| {
+            let name = format!("sessions_mcp_{suffix}");
+            let path = corpus.with_file_name(format!("{name}.json"));
+            let case: Value = serde_json::from_slice(&fs::read(&path).expect("read the recording"))
+                .expect("the recording is JSON");
+            assert_eq!(case["invocation"]["server"], "gobby-sessions");
+            let tool = case["invocation"]["tool"].as_str().expect("recorded tool");
+            tools.insert(format!("gobby-sessions:{tool}"));
+            (name, path)
+        })
+        .collect();
+    let tools: Vec<_> = tools.iter().map(String::as_str).collect();
+    let options = HarnessOptions {
+        native_mount: true,
+        ..HarnessOptions::default()
+    };
+    assert_eq!(replay_groups([(options, cases)], &tools), suffixes.len());
 }
 
 #[test]
