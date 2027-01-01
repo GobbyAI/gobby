@@ -116,9 +116,28 @@ pull)
     exit 0
     ;;
 volume)
-    if [ "$2" = ls ]; then exec /bin/ls "$FIXTURE_ROOT/volumes"; fi
     name=$(last "$@")
-    if [ "$2" = create ]; then mkdir -p "$FIXTURE_ROOT/volumes/$name"; fi
+    if [ "$2" = ls ]; then
+        case "$name" in
+        label=*) ;;
+        *) exec /bin/ls "$FIXTURE_ROOT/volumes" ;;
+        esac
+        for file in "$FIXTURE_ROOT/labels"/*; do
+            [ -f "$file" ] || continue
+            [ "label=$(cat "$file")" = "$name" ] && printf '%s\n' "${file##*/}"
+        done
+        exit 0
+    fi
+    if [ "$2" = create ]; then
+        if [ -f "$FIXTURE_ROOT/competes" ] && [ "$(cat "$FIXTURE_ROOT/competes")" = "$name" ]; then
+            mkdir "$FIXTURE_ROOT/volumes/$name"
+            printf 'foreign\n' > "$FIXTURE_ROOT/volumes/$name/data"
+        fi
+        # An existing volume is no error, and it keeps the labels that it has.
+        if mkdir "$FIXTURE_ROOT/volumes/$name" 2>/dev/null && [ "$3" = --label ]; then
+            printf '%s\n' "$4" > "$FIXTURE_ROOT/labels/$name"
+        fi
+    fi
     [ -d "$FIXTURE_ROOT/volumes/$name" ] || exit 1
     printf '%s\n' "$name"
     exit 0
@@ -226,6 +245,17 @@ if [ -f "$FIXTURE_ROOT/intrudes" ] && [ "$(cat "$FIXTURE_ROOT/intrudes")" = "$vo
     printf 'other/app %s\n' "$volume" > "$FIXTURE_ROOT/containers/intruder"
     : > "$FIXTURE_ROOT/running/intruder"
 fi
+if [ -f "$FIXTURE_ROOT/replaced" ] && [ "$(cat "$FIXTURE_ROOT/replaced")" = "$volume" ]; then
+    # Somebody removes the volume after this script and creates another one of that name.
+    /bin/rm "$FIXTURE_ROOT/replaced"
+    /bin/sh -c "$script" fixture "$@"
+    code=$?
+    /bin/mv "$FIXTURE_ROOT/volumes/$volume" "$FIXTURE_ROOT/removed"
+    /bin/rm -f "$FIXTURE_ROOT/labels/$volume"
+    /bin/mkdir "$FIXTURE_ROOT/volumes/$volume"
+    printf 'foreign\n' > "$FIXTURE_ROOT/volumes/$volume/data"
+    exit "$code"
+fi
 exec /bin/sh -c "$script" fixture "$@"
 "#;
 
@@ -286,6 +316,7 @@ impl Machine {
         let docker = machine.docker();
         for directory in [
             "volumes",
+            "labels",
             "containers",
             "running",
             "helpers",
@@ -829,6 +860,55 @@ fn an_archived_compose_file_names_only_new_or_own_volumes() -> anyhow::Result<()
     assert_eq!(tree(&machine.volume(FALKORDB))?, before);
     assert!(!machine.volume("installed_falkordb").exists());
     Ok(())
+}
+
+/// Somebody else gets the archived name of the graph volume in the way that `fault` names. That
+/// volume stays as it is, and only `runs` containers ever mounted the name.
+fn a_volume_of_somebody_else_is_left_alone(fault: &str, runs: usize) -> anyhow::Result<()> {
+    let machine = Machine::new()?;
+    let (archive, _) = older_archive(&machine)?;
+    let compose = machine.home.join("services/docker-compose.yml");
+    let installed = fs::read_to_string(&compose)?.replace("fixture_", "installed_");
+    machine.compose(&installed)?;
+    for volume in [FALKORDB, QDRANT] {
+        fs::remove_dir_all(machine.volume(volume))?;
+    }
+    fs::remove_file(machine.docker().join("calls"))?;
+    machine.fault(fault, FALKORDB)?;
+
+    let output = machine.unpack(&archive)?;
+    let shown = text(&output);
+    assert_eq!(output.status.code(), Some(4), "{shown}");
+    assert!(
+        shown.contains(&format!("Warning: Failed to import {FALKORDB}")),
+        "{shown}"
+    );
+    assert_eq!(
+        tree(&machine.volume(FALKORDB))?,
+        [(PathBuf::from("data"), Some(b"foreign\n".to_vec()))]
+    );
+    let calls = machine.calls()?;
+    let mount = format!("src={FALKORDB},");
+    let mounted = calls
+        .lines()
+        .filter(|call| call.starts_with("run ") && call.contains(&mount));
+    assert_eq!(mounted.count(), runs, "{calls}");
+    assert_eq!(
+        fs::read(machine.volume(QDRANT).join("data"))?,
+        b"qdrant data\n"
+    );
+    assert_eq!(machine.running()?, 2);
+    Ok(())
+}
+
+#[test]
+fn a_volume_that_somebody_else_creates_first_is_left_alone() -> anyhow::Result<()> {
+    a_volume_of_somebody_else_is_left_alone("competes", 0)
+}
+
+#[test]
+fn a_volume_that_is_replaced_before_the_swap_is_left_alone() -> anyhow::Result<()> {
+    a_volume_of_somebody_else_is_left_alone("replaced", 1)
 }
 
 #[test]
