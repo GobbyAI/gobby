@@ -120,11 +120,11 @@ fn offline_catalog(program: &OperatorProgram) {
 async fn catalog_lists_project_definitions_when_the_daemon_is_unreachable() {
     let program = OperatorProgram::new();
     offline_catalog(&program);
-    let socket = tokio::net::TcpSocket::new_v4().expect("create fixture socket");
-    socket
-        .bind("127.0.0.1:0".parse().expect("loopback address"))
-        .expect("reserve fixture port without listening");
-    let address = format!("http://{}", socket.local_addr().expect("bound address"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve a fixture port");
+    let address = format!("http://{}", listener.local_addr().expect("bound address"));
+    drop(listener);
     let output = program
         .run(
             &address,
