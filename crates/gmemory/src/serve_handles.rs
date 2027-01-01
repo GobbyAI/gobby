@@ -1,4 +1,4 @@
-//! The daemon handles memory reads, looked up under the keys serve registers them with.
+//! Daemon services used by Memory, looked up by the types serve registers them with.
 //!
 //! Serve stores each handle by the type it inserts: the shared generation service with
 //! `insert_shared(Arc<TextGenerationService>)` and the serving slot with
@@ -17,6 +17,15 @@ pub struct GraphGeneration(pub Arc<TextGenerationService>);
 pub fn graph_generation(context: &FamilyContext) -> Option<Arc<TextGenerationService>> {
     context
         .extension::<GraphGeneration>()
+        .map(|generation| Arc::clone(&generation.0))
+}
+
+/// The restricted generation service used by the dream planner.
+pub struct DreamGeneration(pub Arc<TextGenerationService>);
+
+pub(crate) fn dream_generation(context: &FamilyContext) -> Option<Arc<TextGenerationService>> {
+    context
+        .extension::<DreamGeneration>()
         .map(|generation| Arc::clone(&generation.0))
 }
 

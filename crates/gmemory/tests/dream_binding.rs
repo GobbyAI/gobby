@@ -31,6 +31,7 @@ use gobby_memory::dream::{
     Admission, DreamPlanner, DreamPlannerRequest, DreamRunRequest, DreamServiceConfig,
     MemoryDreamService, ServiceDreamPlanner, current_truth_digest,
 };
+use gobby_memory::serve_handles::DreamGeneration;
 use gobby_runtime::{config::ActiveState, secrets::SecretError};
 use gobby_test_support::{
     database::start_migrated_run_database,
@@ -154,7 +155,7 @@ impl Fixture {
         let state = AiState::new(snapshot, Arc::new(NoSecrets), host);
         let mut extensions = Extensions::new();
         extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
-        extensions.insert_shared(Arc::new(TextGenerationService::new(state)));
+        extensions.insert(DreamGeneration(Arc::new(TextGenerationService::new(state))));
         let (settings, config) = config_channel(epoch(1, dream));
         let context = FamilyContext::new(ContextParts {
             publisher: Arc::new(NoPublisher),

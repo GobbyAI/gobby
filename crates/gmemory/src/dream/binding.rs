@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use super::{DreamPlanner, DreamPlannerRequest, DreamServiceConfig};
 use crate::serve_handles;
 
-/// Plans dream pages through the daemon's shared text-generation service.
+/// Plans dream pages through the daemon's restricted dream-generation service.
 pub struct ServiceDreamPlanner {
     context: FamilyContext,
 }
@@ -24,7 +24,7 @@ impl ServiceDreamPlanner {
 
 impl DreamPlanner for ServiceDreamPlanner {
     async fn generate(&self, request: DreamPlannerRequest) -> Result<Value, String> {
-        let service = serve_handles::text_generation(&self.context)
+        let service = serve_handles::dream_generation(&self.context)
             .ok_or("the text generation service is unavailable")?;
         let schema = JSONSchema::options()
             .with_draft(Draft::Draft7)
