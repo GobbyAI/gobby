@@ -12471,6 +12471,7 @@ Josh, December 29 at 8:23 PM Central, Telegram `d2f6974e`:
 - The native prompt renders verification commands and one copy of the collected source as untrusted repository context. Python also repeats the source under additional research. Native project commands take precedence over daemon defaults. Native renders string-valued commands, while Python stringifies other truthy project values. Expansion executes neither source text nor verification commands.
 - The native model path requires a valid stored checkout pin. A run lacking one settles before provider access. The default route remains Python pending the separate PLANS activation task.
 - The synthetic Python prompt probe used task `Improve widget`, tracked-equivalent `src/widget.rs` and `tests/test_widget.py`, a related in-checkout symlink, and different project and default verification commands. Python selected the source and both related files, repeated them under additional research, and rendered only the project command. The native served row checks the same source and regular related test at the provider stub, the same command precedence, and one `unreadable` omission without the symlink name or target contents in the model input or trace.
+- **Accepted limit (#27731):** when the commit reply of a failed expansion run or of a stale sweep is lost, the run can be stored as failed while its waiters are not told. Python has the same gap, by source reading and not by a test.
 
 ### Spawned terminal composer wakes (#27592)
 

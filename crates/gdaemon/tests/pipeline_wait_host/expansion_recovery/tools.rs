@@ -55,7 +55,7 @@ const NO_SESSION: &str = "No session context available. Ensure session_id is set
 const LIMIT: Duration = Duration::from_secs(10);
 
 /// Lets every close pass.
-struct Allowing;
+pub(super) struct Allowing;
 
 impl ClosureEvaluator for Allowing {
     fn evaluate<'a>(
@@ -898,6 +898,130 @@ fn a_task_that_leaves_the_project_before_the_write_gets_no_run() -> Result<()> {
         fixture
             .query("SELECT 1 FROM completion_subscribers", &[])
             .is_empty()
+    );
+    Ok(())
+}
+
+/// Starts an expansion of `#1` beside `fixture`'s open transaction and returns once a
+/// statement waits for a lock that transaction holds.
+fn start_behind(
+    fixture: &Fixture,
+    tools: Tools,
+) -> Result<tokio::task::JoinHandle<std::result::Result<Value, ToolError>>> {
+    let blocker: i32 = fixture.query("SELECT pg_backend_pid()", &[])[0].get(0);
+    let registry = tools.registry;
+    let start = fixture.spawn(async move {
+        registry
+            .call(
+                OPS_SERVER,
+                START,
+                context(Some(FIRST), PROJECT),
+                json!({"task_id": "#1", "plan_file": PLAN_PATH}),
+            )
+            .await
+    });
+
+    let blocked = fixture.run(async {
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                let waiting: bool = tools
+                    .pool
+                    .transaction(None, async |tx| {
+                        tx.query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                             WHERE $1 = ANY(pg_blocking_pids(pid))) AS waiting",
+                            &[&blocker],
+                        )
+                        .await?
+                        .try_get(0)
+                        .map_err(gobby_core::postgres_pool::TransactionError::from)
+                    })
+                    .await?;
+                if waiting {
+                    return Ok::<_, gobby_core::postgres_pool::TransactionError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    });
+    if !matches!(blocked, Ok(Ok(()))) {
+        fixture.sql("ROLLBACK");
+        anyhow::bail!("start never waited for the held lock: {blocked:?}");
+    }
+    Ok(start)
+}
+
+#[test]
+fn stale_sweep_checks_the_parent_again_under_its_lock() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    let id = run(&fixture, "running", 60, false);
+    let before = row(&fixture, id);
+    let tools = Tools::new(&fixture)?;
+
+    // Admission still reads the old project, because the move is not committed yet.
+    fixture.sql("BEGIN");
+    fixture.query(
+        "UPDATE tasks SET project_id = $1 WHERE id = $2",
+        &[&OTHER_PROJECT, &ROOT],
+    );
+    let start = start_behind(&fixture, tools)?;
+    fixture.sql("COMMIT");
+
+    let answer = fixture.run(start)?.expect("the tool answers");
+    assert_eq!(
+        row(&fixture, id),
+        before,
+        "stale sweep wrote after the parent left the admitted project"
+    );
+    assert_eq!(answer["error"], "Expansion task not found", "{answer}");
+    assert_eq!(fixture.query("SELECT id FROM expansion_runs", &[]).len(), 1);
+    assert!(
+        fixture
+            .query("SELECT 1 FROM completion_subscribers", &[])
+            .is_empty()
+    );
+    Ok(())
+}
+
+/// Apply locks the parent before the run, so the sweep must too. The start itself still passes.
+#[test]
+fn stale_sweep_locks_the_parent_before_the_run_and_the_start_is_accepted() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    let id = run(&fixture, "running", 60, false);
+    let tools = Tools::new(&fixture)?;
+
+    fixture.sql("BEGIN");
+    fixture.query(
+        "SELECT id FROM expansion_runs WHERE id = $1 FOR UPDATE",
+        &[&id],
+    );
+    let start = start_behind(&fixture, tools)?;
+    let unlocked = fixture.query(
+        "SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED",
+        &[&ROOT],
+    );
+    fixture.sql("COMMIT");
+
+    let answer = fixture.run(start)?.expect("the tool answers");
+    assert!(
+        unlocked.is_empty(),
+        "the sweep waited for the run without holding its parent"
+    );
+    assert_eq!(answer["reused"], false, "{answer}");
+    assert_ne!(run_id(&answer), id);
+    let swept = fixture.query(
+        "SELECT status, error FROM expansion_runs WHERE id = $1",
+        &[&id],
+    );
+    assert_eq!(swept[0].get::<_, String>(0), "failed");
+    assert_eq!(
+        swept[0].get::<_, String>(1),
+        "Expansion run exceeded stale timeout (30m)"
     );
     Ok(())
 }
