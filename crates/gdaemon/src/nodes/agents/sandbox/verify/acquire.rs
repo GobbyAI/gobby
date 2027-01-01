@@ -49,7 +49,7 @@ pub(crate) fn install_srt(home: &Path) -> Result<(), SandboxError> {
 
 fn install_locked(root: &Path) -> Result<()> {
     let previous = root.with_file_name(format!(".{}.previous", SRT_RELEASE.version));
-    let search = std::env::var_os("PATH").unwrap_or_default();
+    let search = std::env::var_os("PATH").unwrap_or_else(|| toolchain::DEFAULT_PATH.into());
     let mut checked = HashSet::new();
     let node = toolchain::find_tool(&search, "node")
         .context("Node.js is required to install Gobby's managed SRT runtime")?;

@@ -4,29 +4,38 @@
 //! refusal: on a shared machine, whoever can change these tools can run code as the operator.
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+/// Where Python's `shutil.which` looks when `PATH` is unset.
+#[cfg(target_os = "macos")]
+pub(super) const DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+#[cfg(not(target_os = "macos"))]
+pub(super) const DEFAULT_PATH: &str = "/bin:/usr/bin";
+
 const MAX_LINKS: usize = 40;
 #[cfg(target_os = "macos")]
 const MACOS_ADMIN_GROUP: u32 = 80;
 
-/// The first executable called `name` in an absolute `PATH` directory.
+/// The first `name` on `search` that the operator can execute, as Python's `shutil.which` finds
+/// it: relative entries count, and an empty `search` finds nothing.
 pub(super) fn find_tool(search: &OsStr, name: &str) -> Option<PathBuf> {
+    if search.is_empty() {
+        return None;
+    }
     std::env::split_paths(search)
-        .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join(name))
         .find(|candidate| {
-            fs::metadata(candidate)
-                .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+            fs::metadata(candidate).is_ok_and(|metadata| !metadata.is_dir())
+                && rustix::fs::access(candidate, rustix::fs::Access::EXEC_OK).is_ok()
         })
 }
 
-/// Warn once per path when an account other than the operator or root can change `tool`, a link
-/// it goes through, or a folder above either.
+/// Warn once per path when an account other than the operator or root can change `tool`, or any
+/// folder or link on the way to it.
 pub(super) fn warn_if_shared(tool: &Path, checked: &mut HashSet<PathBuf>) {
     for warning in shared_write_warnings(tool, checked) {
         crate::logging::raw_stderr(&warning);
@@ -37,34 +46,53 @@ fn shared_write_warnings(tool: &Path, checked: &mut HashSet<PathBuf>) -> Vec<Str
     // SAFETY: geteuid has no arguments or caller obligations.
     let operator = unsafe { libc::geteuid() };
     let mut warnings = Vec::new();
-    let mut hop = tool.to_path_buf();
-    for _ in 0..MAX_LINKS {
-        let (Some(folder), Some(name)) = (hop.parent(), hop.file_name()) else {
-            break;
-        };
-        let folder = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-        let entry = folder.join(name);
-        for path in entry.ancestors() {
-            if !checked.insert(path.to_path_buf()) {
-                continue;
-            }
-            let reason = match other_writer(path, operator) {
-                Ok(None) => continue,
-                Ok(Some(reason)) => reason.to_owned(),
-                Err(error) => format!("its permissions could not be read ({error})"),
-            };
-            warnings.push(format!(
-                "Warning: {}: {reason}. An account that can change it can run code as you. \
-                 The installation continues.",
-                path.display()
-            ));
+    // Walk as the kernel does, one part at a time: resolving a whole path first would skip the
+    // folders that hold its links.
+    let tool = std::path::absolute(tool).unwrap_or_else(|_| tool.to_path_buf());
+    let mut pending = parts_last_first(&tool);
+    let mut reached = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = pending.pop() {
+        if part == "." {
+            continue;
         }
-        match fs::read_link(&entry) {
-            Ok(target) => hop = folder.join(target),
-            Err(_) => break,
+        if part == ".." {
+            reached.pop();
+            continue;
+        }
+        reached.push(part);
+        if checked.insert(reached.clone()) {
+            warnings.extend(shared_write_warning(&reached, operator));
+        }
+        if let Ok(target) = fs::read_link(&reached) {
+            links += 1;
+            if links > MAX_LINKS {
+                break;
+            }
+            reached.pop();
+            pending.extend(parts_last_first(&target));
         }
     }
     warnings
+}
+
+fn parts_last_first(path: &Path) -> Vec<OsString> {
+    path.components()
+        .rev()
+        .map(|part| part.as_os_str().to_owned())
+        .collect()
+}
+
+fn shared_write_warning(path: &Path, operator: u32) -> Option<String> {
+    let reason = match other_writer(path, operator) {
+        Ok(reason) => reason?.to_owned(),
+        Err(error) => format!("its permissions could not be read ({error})"),
+    };
+    Some(format!(
+        "Warning: {}: {reason}. An account that can change it can run code as you. \
+         The installation continues.",
+        path.display()
+    ))
 }
 
 /// Why an account other than `operator` or root can change `path`.
@@ -100,7 +128,7 @@ fn mode_writer(owner: u32, group: u32, mode: u32, operator: u32) -> Option<&'sta
         Some("another account owns it")
     } else if mode & 0o002 != 0 {
         Some("every account can write to it")
-    } else if mode & 0o020 != 0 && !is_administrator_group(group, operator) {
+    } else if mode & 0o020 != 0 && !is_administrator_group(group) {
         Some("the accounts in its group can write to it")
     } else {
         None
@@ -110,14 +138,15 @@ fn mode_writer(owner: u32, group: u32, mode: u32, operator: u32) -> Option<&'sta
 /// Homebrew's folders are writable by the macOS admin group, whose members can already act as
 /// root.
 #[cfg(target_os = "macos")]
-fn is_administrator_group(group: u32, _operator: u32) -> bool {
+fn is_administrator_group(group: u32) -> bool {
     group == 0 || group == MACOS_ADMIN_GROUP
 }
 
-/// Linux distributions give each account a private group with the account's own number.
+/// A group with the operator's own number is no exception: its number does not prove that it has
+/// no other members.
 #[cfg(not(target_os = "macos"))]
-fn is_administrator_group(group: u32, operator: u32) -> bool {
-    group == 0 || group == operator
+fn is_administrator_group(group: u32) -> bool {
+    group == 0
 }
 
 #[cfg(target_os = "macos")]

@@ -12379,9 +12379,9 @@ The guard refuses a symlinked source `.gobby` or `project.json`, an unsafe lock 
 
 ### #27705 Node and npm for the managed SRT install
 
-The native installer runs the Node and npm that the operator's `PATH` names, as Python does (`src/gobby/cli/install_setup_srt.py`, `_install_srt_runtime`). It refuses neither for its owner, permissions, access control list or links. npm can be a shell launcher and gets the operator's whole environment. The tarball pin, the lockfile checksum and `--ignore-scripts` stay.
+The native installer runs the Node and npm that the operator's `PATH` names, as Python does (`src/gobby/cli/install_setup_srt.py`, `_install_srt_runtime`). It finds them as Python's `shutil.which` does, relative `PATH` entries included. It refuses neither for its owner, permissions, access control list or links. npm can be a shell launcher and gets the operator's whole environment. The tarball pin, the lockfile checksum and `--ignore-scripts` stay.
 
 - **Shared-machine risk, as in Python:** an account that can change Node, npm or a folder above them can run code as the operator. The pins do not cover the tools themselves. The installer names the path in a warning and goes on. It warns about another owner, a world-writable path, a path writable by a group other than root or the macOS admin group, and an access control list that grants a write. Python gives no such warning.
-- **Limits of the warning:** it covers the tool, the links to it and the folders above them. It does not read the files inside npm's package. On Linux it does not read access control lists.
+- **Limits of the warning:** it covers the tool and every folder and link on the way to it. It does not read the files inside npm's package. On Linux it does not read access control lists, and it also warns about a group-writable path in the operator's own private group, because the group number does not prove that the group has no other members.
 - **Environment risk, as in Python:** `NODE_OPTIONS` and `NODE_PATH` from the operator's shell can load code before npm starts. `--ignore-scripts` and the checksums do not cover that code. npm also sees any credentials in that environment.
 - **Interpreter:** the installer checks the version of the Node it finds on `PATH`, with the same environment as npm. An npm launcher finds its own Node, which can still be a different one.
