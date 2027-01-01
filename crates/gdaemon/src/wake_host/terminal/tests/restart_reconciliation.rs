@@ -784,7 +784,10 @@ async fn a_fence_shows_its_latest_reason_and_a_repeat_writes_nothing() -> Result
         .get()
         .await?
         .execute(
-            "UPDATE terminals SET state = 'orphaned' WHERE id = $1",
+            "UPDATE terminals SET state = 'orphaned', host_epoch = 'fixture',
+                 locator = jsonb_build_object('host_terminal_id', spawn_key),
+                 locator_key = 'native:fixture:' || spawn_key
+             WHERE id = $1",
             &[&terminal],
         )
         .await?;
@@ -888,6 +891,75 @@ async fn a_surviving_run_keeps_only_a_dispatch_lease_of_its_own() -> Result<()> 
         let state = run_state(&rig, run).await?;
         assert_eq!(state.status, "running", "{case}");
         assert_eq!(state.fenced(), !own, "{case}");
+    }
+    Ok(())
+}
+
+/// Python writes nothing for a live run whose task another run has leased.
+#[tokio::test]
+async fn a_foreign_dispatch_lease_leaves_the_run_as_it_is() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let rival = Uuid::new_v4();
+    for (seq, fenced) in [(1, true), (2, false)] {
+        let (run, _) = terminal_run(&rig, "live", fenced).await?;
+        let task = lease(&rig, run, seq, Some((rival, "spawn_agent"))).await?;
+        let before = run_state(&rig, run).await?;
+        // Only a startup pass considers a run without a fence.
+        let selected = [run];
+        reconcile_runs(&rig, fenced.then_some(&selected[..]), &[]).await?;
+        assert_eq!(run_state(&rig, run).await?, before, "fenced: {fenced}");
+        assert_eq!(
+            stored_lease(&rig, task).await?,
+            json!([rival, "fixture-holder", "spawn_agent", false])
+        );
+    }
+    Ok(())
+}
+
+/// Python does not check this. A terminal without an owner proves nothing for one run
+/// while another live run names it too.
+#[tokio::test]
+async fn a_terminal_without_an_owner_that_two_live_runs_name_restores_neither() -> Result<()> {
+    let rig = fenced_rig().await?;
+    for (seq, status) in [(1, "pending"), (2, "running")] {
+        let (run, terminal) = terminal_run(&rig, "live", true).await?;
+        disown(&rig, terminal).await?;
+        let task = lease(&rig, run, seq, Some((run, "spawn_agent"))).await?;
+        let (rival, _) = terminal_run(&rig, "live", true).await?;
+        rig.hub
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE agent_runs SET terminal_id = $2, status = $3, child_session_id =
+                   (SELECT session_id FROM terminals WHERE id = $2) WHERE id = $1",
+                &[&rival, &terminal, &status],
+            )
+            .await?;
+        reconcile_runs(&rig, Some(&[run, rival]), &[]).await?;
+        for run in [run, rival] {
+            assert!(run_state(&rig, run).await?.fenced(), "rival {status}");
+        }
+        assert_eq!(
+            stored_lease(&rig, task).await?,
+            json!([run, "fixture-holder", "spawn_agent", false]),
+            "rival {status}"
+        );
+
+        rig.hub
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE agent_runs SET status = 'completed', completed_at = now() WHERE id = $1",
+                &[&rival],
+            )
+            .await?;
+        reconcile_runs(&rig, Some(&[run]), &[]).await?;
+        assert!(
+            !run_state(&rig, run).await?.fenced(),
+            "a finished rival still counts"
+        );
     }
     Ok(())
 }

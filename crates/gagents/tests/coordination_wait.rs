@@ -1119,11 +1119,13 @@ mod delivery_worker {
             pool.get()
                 .await?
                 .batch_execute(
-                    "CREATE FUNCTION fixture_refuse_deadline() RETURNS trigger LANGUAGE plpgsql
+                    "RESET ROLE;
+                     CREATE FUNCTION fixture_refuse_deadline() RETURNS trigger LANGUAGE plpgsql
                        AS $$ BEGIN RAISE EXCEPTION 'fixture refuses the deadline'; END $$;
                      CREATE TRIGGER fixture_refuse_deadline
                        BEFORE UPDATE OF expires_at ON coordination_waits
-                       FOR EACH ROW EXECUTE FUNCTION fixture_refuse_deadline()",
+                       FOR EACH ROW EXECUTE FUNCTION fixture_refuse_deadline();
+                     SET ROLE gobby_daemon_runtime",
                 )
                 .await?;
             let (attempts, mut effects) = mpsc::channel::<CoordinationDelivery>(8);
