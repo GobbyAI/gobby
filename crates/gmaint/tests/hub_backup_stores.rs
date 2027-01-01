@@ -977,7 +977,7 @@ async fn redis_error_reply_never_copies_or_echoes_credentials() {
 [ "$REDISCLI_AUTH" = 'fixture; redis secret !' ] || exit 54
 printf '%s\n' "$REDISCLI_AUTH" >&2
 case "$2" in
-INFO) printf 'rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n' ;;
+INFO) printf 'run_id:fixture\r\nrdb_saves:10\r\nrdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n' ;;
 LASTSAVE) printf '20\n' ;;
 TIME) printf '21\n100000\n' ;;
 BGSAVE) printf 'ERR Background save already in progress %s\n' "$REDISCLI_AUTH" ;;
