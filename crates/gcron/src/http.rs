@@ -390,7 +390,7 @@ async fn dispatch_with_pool(
                 .get("limit")
                 .map_or(Ok(20), |raw| raw.parse::<i64>())
                 .map_err(|_| detail(Status::BAD_REQUEST, "Limit must be an integer"))?;
-            let runs = Runs::list_for_operator(&db, stored_id(&job.project_id)?, id, limit)
+            let runs = Runs::list_recent(&db, Some(stored_id(&job.project_id)?), id, limit)
                 .await
                 .map_err(domain)?;
             let mut reply = job_reply(&db, job).await?;

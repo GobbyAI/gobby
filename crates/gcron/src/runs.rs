@@ -181,14 +181,14 @@ impl Runs {
             .transpose()
     }
 
-    pub(crate) async fn list_for_operator(
+    pub(crate) async fn list_recent(
         db: &Client,
-        project_id: Uuid,
+        project_id: Option<Uuid>,
         job_id: Uuid,
         limit: i64,
     ) -> Result<Vec<CronRun>, DomainError> {
         let query = format!(
-            "{SCOPED_HISTORY} AND r.cron_job_id = $2 ORDER BY r.created_at DESC, r.id DESC LIMIT $3"
+            "{SCOPED_HISTORY} AND r.cron_job_id = $2 ORDER BY r.triggered_at DESC, r.id DESC LIMIT $3"
         );
         db.query(&query, &[&project_id, &job_id, &limit])
             .await

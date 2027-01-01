@@ -51,8 +51,7 @@ impl ToolFamily for CronTools {
                 self.tool("run_cron_job", "Run a cron job immediately.", job, &["job_id"]),
                 self.tool("list_cron_runs", "List run history for a cron job.", json!({
                     "job_id": {"type": "string"},
-                    "limit": {"type": "integer", "default": 20},
-                    "cursor": {"type": "string"}
+                    "limit": {"type": "integer", "default": 20}
                 }), &["job_id"]).read_only(true),
             ],
         )

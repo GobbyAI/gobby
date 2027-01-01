@@ -430,5 +430,18 @@ fn serial_db_production_registry_registers_the_eight_python_cron_tools() {
                 "update_cron_job",
             ]),
         );
+        let jobs = registry.tool("gobby-cron", "list_cron_jobs").unwrap();
+        let job_fields = jobs.input_schema()["properties"].as_object().unwrap();
+        assert_eq!(job_fields.keys().map(String::as_str).collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["project_id", "enabled", "limit", "cursor"]));
+        assert_eq!(job_fields["limit"]["default"], 50);
+        assert_eq!(job_fields["limit"]["minimum"], 1);
+        assert_eq!(job_fields["limit"]["maximum"], 200);
+        let history = registry.tool("gobby-cron", "list_cron_runs").unwrap();
+        let history_fields = history.input_schema()["properties"].as_object().unwrap();
+        assert_eq!(history_fields.keys().map(String::as_str).collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["job_id", "limit"]));
+        assert_eq!(history_fields["limit"]["default"], 20);
+        assert_eq!(history.input_schema()["required"], json!(["job_id"]));
     });
 }

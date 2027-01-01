@@ -109,6 +109,9 @@ pub async fn call_admitted(
             "Cron tool requires a project",
         ));
     }
+    if tool == "list_cron_runs" {
+        return list_recent_runs(db, project, arguments).await;
+    }
     let runtime = Runtime {
         manual: family.manual(),
         files: family.files(),
@@ -272,16 +275,14 @@ async fn dispatch(
             Ok(json!({"success": true, "run": run}))
         }
         "list_cron_runs" => {
-            let Some(project) = project else {
-                return Ok(json!({"success": true, "count": 0, "runs": [], "next_cursor": null}));
-            };
+            let project = project.ok_or_else(job_missing)?;
             let cursor = optional::<String>(args, "cursor")?;
             let client = db.get().await.map_err(DomainError::internal)?;
             let page = Runs::list(
                 &client,
                 project,
                 job_id(args)?,
-                optional(args, "limit")?.or(Some(20)),
+                optional(args, "limit")?,
                 cursor.as_deref(),
             )
             .await?;
@@ -333,7 +334,6 @@ async fn dispatch_project(
                 | "toggle_cron_job"
                 | "delete_cron_job"
                 | "run_cron_job"
-                | "list_cron_runs"
         )
     {
         return Ok(bound);
@@ -347,6 +347,29 @@ async fn dispatch_project(
     row.map(|row| row.try_get(0))
         .transpose()
         .map_err(DomainError::internal)
+}
+
+async fn list_recent_runs(
+    db: &Pool,
+    project: Option<Uuid>,
+    arguments: &Value,
+) -> Result<Value, DomainError> {
+    let args = arguments
+        .as_object()
+        .ok_or_else(|| DomainError::new(Class::Validation, "Invalid cron arguments"))?;
+    let selector = optional::<String>(args, "job_id")?
+        .ok_or_else(|| DomainError::new(Class::Validation, "Missing cron field job_id"))?;
+    let limit = optional::<i64>(args, "limit")?.unwrap_or(20);
+    let Ok(job) = Uuid::parse_str(&selector) else {
+        return Ok(json!({"success": true, "runs": [], "count": 0}));
+    };
+    let client = db.get().await.map_err(DomainError::internal)?;
+    let runs: Vec<_> = Runs::list_recent(&client, project, job, limit)
+        .await?
+        .iter()
+        .map(CronRun::to_brief)
+        .collect();
+    Ok(json!({"success": true, "count": runs.len(), "runs": runs}))
 }
 
 fn effective_caller(caller: &Caller) -> &Caller {
