@@ -202,9 +202,24 @@ exec)
                 printf x > "$FIXTURE_ROOT/query-started"
                 /bin/sleep 3
             fi
-            printf '1\n'
+            if [ -f "$FIXTURE_ROOT/missing-node-count" ]; then
+                case " $* " in
+                    *' --json '*) printf '[["count(n)"],[],["Cached execution: 0"]]\n' ;;
+                    *) printf '1\ncount(n)\nCached execution: 0\n' ;;
+                esac
+            else
+                case " $* " in
+                    *' --json '*) printf '[["count(n)"],[[1]],["Cached execution: 0"]]\n' ;;
+                    *) printf '1\ncount(n)\n3\n1\nCached execution: 0\nGraph version: 1\n' ;;
+                esac
+            fi
             ;;
-        *' RETURN count(r)'*) printf '2\n' ;;
+        *' RETURN count(r)'*)
+            case " $* " in
+                *' --json '*) printf '[["count(r)"],[[2]],["Cached execution: 0"]]\n' ;;
+                *) printf '1\ncount(r)\n3\n2\nCached execution: 0\nGraph version: 1\n' ;;
+            esac
+            ;;
         *) exit 94 ;;
     esac
     ;;
@@ -508,6 +523,23 @@ fn qdrant(fixture: &Fixture, points: u64, digest: &str) -> HubBackupManifest {
             b"synthetic snapshot",
         )],
     )
+}
+
+#[tokio::test]
+async fn falkordb_restore_rejects_missing_count_row() {
+    let fixture = Fixture::new("owned", None);
+    fs::write(fixture.state.path().join("missing-node-count"), []).unwrap();
+
+    let error = fixture
+        .verify("falkordb", &falkor(&fixture, 1))
+        .await
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("invalid scratch FalkorDB graph count")
+    );
 }
 
 #[tokio::test]
