@@ -1,12 +1,13 @@
 //! Operator entry point for acquiring a fresh or damaged SRT installation.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use gobby_daemon::nodes::agents::sandbox::runtime::SRT_VERSION;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Duration;
 
 fn runtime_root(home: &Path) -> PathBuf {
     home.join("tools/srt").join(SRT_VERSION)
@@ -339,28 +340,30 @@ printf 'v21.0.0\n'
         for exit_code in [0, 70] {
             let home = fixture_home()?;
             setup_toolchain(home.path())?;
+            // The probe and its descendant hold the pipe's write end, so it closes when both end.
+            let pipe = home.path().join("bin/descendant.pipe");
+            assert!(Command::new("mkfifo").arg(&pipe).status()?.success());
             replace_node(
                 home.path(),
                 &format!(
-                    "#!/bin/sh\n/bin/sleep 60 </dev/null >/dev/null 2>&1 &\n\
-                     printf '%s' \"$!\" > \"${{0%/*}}/descendant.pid\"\n\
+                    "#!/bin/sh\nexec 3>\"${{0%/*}}/descendant.pipe\"\n\
+                     /bin/sleep 60 </dev/null >/dev/null 2>&1 &\n\
+                     printf '%s' \"$!\" >&3\n\
                      printf 'v21.0.0\\n'\nexit {exit_code}\n"
                 ),
             )?;
+            let (closed, pipe_closed) = mpsc::channel();
+            std::thread::spawn(move || closed.send(fs::read_to_string(pipe)));
 
             let output = install_command(home.path()).output()?;
 
             assert_eq!(output.status.code(), Some(1));
-            let pid: i32 = fs::read_to_string(home.path().join("bin/descendant.pid"))?.parse()?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            // SAFETY: signal 0 only checks whether the process exists.
-            while unsafe { libc::kill(pid, 0) } == 0 {
-                assert!(
-                    Instant::now() < deadline,
-                    "descendant {pid} outlived a probe that exited {exit_code}"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            let pid = pipe_closed
+                .recv_timeout(Duration::from_secs(5))
+                .with_context(|| {
+                    format!("a descendant outlived a probe that exited {exit_code}")
+                })??;
+            assert!(!pid.is_empty(), "the probe started no descendant");
         }
         Ok(())
     }
