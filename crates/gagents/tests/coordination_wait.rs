@@ -1071,16 +1071,79 @@ mod delivery_worker {
                     .await?;
 
                 waits.cancel(&offline.id, WAITER).await?;
+                // A reconnect is no start: this deadline ran out under a running worker.
+                let lapsed = waits
+                    .register(request(WaitCondition::Key("lapsed-offline")))
+                    .await?;
+                lapse(pool, &lapsed.id).await?;
                 release.notify_one();
-                let recovered = receive(
-                    &mut effects,
-                    "reconnect did not recover the offline completion",
-                )
-                .await?;
-                assert_eq!(recovered.wait.id, offline.id);
+                let recovered = [
+                    receive(&mut effects, "reconnect recovered no completion").await?,
+                    receive(&mut effects, "reconnect recovered one completion only").await?,
+                ]
+                .map(|delivery| (delivery.wait.id, delivery.wait.outcome));
+                assert!(
+                    recovered.contains(&(offline.id, WaitOutcome::Cancelled))
+                        && recovered.contains(&(lapsed.id, WaitOutcome::Timeout)),
+                    "{recovered:?}"
+                );
                 assert_ne!(listener_pid(&observer).await?, before);
                 Ok(())
             })
+            .await
+        })
+    }
+
+    async fn lapse(pool: &Pool, wait: &str) -> Result<()> {
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE coordination_waits
+                 SET expires_at = clock_timestamp() - interval '5 minutes' WHERE id = $1",
+                &[&wait],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Python logs the failure and starts its delivery.
+    #[test]
+    fn a_start_that_cannot_renew_lapsed_deadlines_still_delivers() -> Result<()> {
+        with_db(async |pool| {
+            let waits = CoordinationWaits(pool);
+            let finished = completed(&waits, "before-start").await?;
+            let lapsed = waits
+                .register(request(WaitCondition::Key("lapsed")))
+                .await?;
+            lapse(pool, &lapsed.id).await?;
+            pool.get()
+                .await?
+                .batch_execute(
+                    "CREATE FUNCTION fixture_refuse_deadline() RETURNS trigger LANGUAGE plpgsql
+                       AS $$ BEGIN RAISE EXCEPTION 'fixture refuses the deadline'; END $$;
+                     CREATE TRIGGER fixture_refuse_deadline
+                       BEFORE UPDATE OF expires_at ON coordination_waits
+                       FOR EACH ROW EXECUTE FUNCTION fixture_refuse_deadline()",
+                )
+                .await?;
+            let (attempts, mut effects) = mpsc::channel::<CoordinationDelivery>(8);
+            exercise_worker(
+                pool,
+                move |delivery| ready(attempts.try_send(delivery).is_ok()),
+                async {
+                    let delivered = [
+                        receive(&mut effects, "the worker delivered nothing").await?,
+                        receive(&mut effects, "the worker delivered one wait only").await?,
+                    ]
+                    .map(|delivery| (delivery.wait.id, delivery.wait.outcome));
+                    assert!(
+                        delivered.contains(&(finished, WaitOutcome::Cancelled))
+                            && delivered.contains(&(lapsed.id, WaitOutcome::Timeout)),
+                        "{delivered:?}"
+                    );
+                    Ok(())
+                },
+            )
             .await
         })
     }
