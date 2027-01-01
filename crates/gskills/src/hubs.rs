@@ -1,7 +1,13 @@
 //! Dormant search aggregation for caller-supplied skill hubs.
 
+pub mod claude_plugins;
+pub mod clawdhub;
 #[cfg(test)]
 mod client_parity;
+pub mod github_collection;
+pub mod github_topic;
+pub mod skillsmp;
+mod support;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
