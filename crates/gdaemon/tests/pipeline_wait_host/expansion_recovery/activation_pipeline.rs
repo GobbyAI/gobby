@@ -1,5 +1,7 @@
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::mcp::{LauncherScope, ToolRegistry};
 use gobby_daemon::expansion_runtime::tools::candidate_fragments;
+use gobby_daemon::hook_fact_reads::HookFactReads;
 use gobby_daemon::mcp::cancel::{CallEntry, Registry};
 use gobby_daemon::mcp::intercept::NativeTools;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
@@ -10,7 +12,10 @@ use gobby_pipelines::executor::{
 };
 use gobby_pipelines::{model, render::StepRenderer};
 use gobby_tasks::mcp::{OPS_SERVER, compose, expansion_candidate_fragments};
+use gobby_tasks::write::claims::{Claim, ClaimMode, ClaimPath, claim_task};
 use gobby_templates::decode_definition_yaml;
+use gobby_workflows::engine::{FactReads, PathOwners};
+use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
 use gobby_workflows::templates::Templates;
 
 use super::super::tools::Allowing;
@@ -133,6 +138,91 @@ fn expansion_annotation_grants_no_plan_access_outside_the_registered_checkout() 
             .is_empty()
     );
     assert_eq!(fs::read_to_string(plan)?, ORIGINAL);
+    Ok(())
+}
+
+struct LocalOnly;
+
+impl NodeCheckoutBackend for LocalOnly {
+    fn read(&mut self, _: Uuid, _: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        panic!("the fixture checkouts are local")
+    }
+}
+
+/// Every path of the checkout at `root` that a session other than `SECOND` holds.
+fn held_paths(fixture: &Fixture, root: &Path) -> Result<PathOwners> {
+    let reads = HookFactReads::new(
+        pool(fixture),
+        EpochScope::Local,
+        PROJECT,
+        SECOND,
+        Some(MACHINE),
+        std::time::Instant::now() + Duration::from_secs(10),
+        || LocalOnly,
+    );
+    let root = root.to_str().context("fixture checkout path")?;
+    Ok(fixture.run(reads.live_path_owners(root, &SECOND.to_string(), None))?)
+}
+
+#[test]
+fn claiming_an_expanded_task_grants_no_ownership_outside_the_registered_checkout() -> Result<()> {
+    const DECLARED: &str = "src/widget.rs";
+    let fixture = fixture();
+    let (checkout, outside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let outside = outside.path().canonicalize()?;
+    fs::create_dir(outside.join(".gobby"))?;
+    init_sources(&outside)?;
+    let declared = outside.join(DECLARED);
+    let declared = declared.to_str().context("fixture declared path")?;
+    let child = apply_model_pipeline(&fixture, checkout.path(), declared)?;
+    let annotations = fixture.query(
+        "SELECT file_path, annotation_source FROM task_affected_files WHERE task_id = $1",
+        &[&child],
+    );
+    assert_eq!(annotations.len(), 1);
+    assert_eq!(annotations[0].get::<_, String>(0), declared);
+    assert_eq!(annotations[0].get::<_, String>(1), "expansion");
+
+    let claimed = fixture.run(claim_task(
+        &pool(&fixture),
+        &Claim {
+            task_id: &child.to_string(),
+            session_id: &FIRST.to_string(),
+            mode: ClaimMode::Guarded,
+            path: ClaimPath::Agent,
+            handed: false,
+        },
+    ))?;
+    assert_eq!(claimed["claimed_by_session_id"], FIRST.to_string());
+    let variables: Value = fixture.query(
+        "SELECT variables FROM session_variables WHERE session_id = $1",
+        &[&FIRST],
+    )[0]
+    .get(0);
+    assert!(
+        variables["claimed_tasks"].get(child.to_string()).is_some(),
+        "{variables}"
+    );
+    assert!(!variables.to_string().contains(DECLARED), "{variables}");
+    for root in [&outside, &checkout.path().canonicalize()?] {
+        assert_eq!(held_paths(&fixture, root)?, PathOwners::new());
+    }
+
+    // The reader does report the same path once the claimant has an edit recorded there.
+    let root = outside.to_str().context("fixture checkout path")?;
+    let edit = json!({
+        "session_dirty_files": [DECLARED],
+        "session_dirty_file_checkouts": {root: [DECLARED]},
+    });
+    let changed = fixture.query(
+        "UPDATE session_variables SET variables = variables || $2
+         WHERE session_id = $1 RETURNING session_id",
+        &[&FIRST, &edit],
+    );
+    assert_eq!(changed.len(), 1);
+    let held = held_paths(&fixture, &outside)?;
+    assert_eq!(held.keys().collect::<Vec<_>>(), [DECLARED]);
+    assert_eq!(held[DECLARED][0].owner_session_id, FIRST.to_string());
     Ok(())
 }
 
