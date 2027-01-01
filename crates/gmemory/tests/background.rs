@@ -889,7 +889,11 @@ async fn reconcile_job_matches_python() {
         .iter()
         .map(|(collection, _)| collection.as_str())
         .collect();
-    assert_eq!(destinations, ["memories", "memories", "memories_successor"]);
+    assert_eq!(
+        destinations,
+        ["memories", "memories_successor"],
+        "after retarget, refill writes only to the serving collection"
+    );
     assert_eq!(successor_writes[0], writes[0]);
     assert_eq!(
         *vectors.scrolls.lock().expect("scroll request recorder"),

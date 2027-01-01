@@ -11,7 +11,9 @@ use gobby_agents::capture::{
 };
 use gobby_agents::effects::EffectFailure;
 use gobby_agents::init_timeout::{UninitializedRun, stop_uninitialized_run};
+use gobby_agents::retry::{TerminationRetry, retry_termination, termination_candidates};
 use gobby_agents::runs::RunStatus;
+use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
 use gobby_core::route_family::BoxFut;
 
 use super::*;
@@ -775,6 +777,79 @@ fn a_superseded_run_whose_intent_was_rewritten_keeps_the_rewritten_intent() {
 }
 
 #[test]
+fn a_terminal_of_another_owner_is_not_stopped_for_an_init_timeout() {
+    fixture(async |pool| {
+        let terminal = seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let client = pool.get().await.expect("change connection");
+        client
+            .execute(
+                "UPDATE terminals SET agent_run_id = NULL WHERE id = $1",
+                &[&terminal],
+            )
+            .await
+            .expect("unbind the terminal");
+        let pane = Pane::live();
+
+        let outcome = stop(pool, &pane, &run).await;
+
+        assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+        assert!(pane.calls().is_empty(), "{:?}", pane.calls());
+        assert_eq!(intent(pool, run_id(1)).await, (None, false));
+        assert_eq!(status(pool, run_id(1)).await, "running");
+    });
+}
+
+/// Another writer's intent takes the run over. Before the stop is sent nothing is stopped, and
+/// after it the run is not ended with this stop's reason. The other intent stays either way.
+#[test]
+fn a_rival_intent_during_an_init_timeout_stop_takes_the_run_over() {
+    fixture(async |pool| {
+        for n in [1, 2] {
+            seed_with_terminal(pool, run_id(n), "live").await;
+        }
+        let rival = |run: Uuid| {
+            format!(
+                "UPDATE agent_runs
+                   SET pending_terminal_action = 'cancel',
+                       pending_terminal_reason = 'synthetic rival reason',
+                       termination_requested_at = termination_requested_at + interval '1 second'
+                 WHERE id = '{run}'"
+            )
+        };
+        let first = selection_of(pool, run_id(1)).await;
+        let second = selection_of(pool, run_id(2)).await;
+        let captured = Pane::meanwhile("capture", pool, rival(run_id(1)));
+        let stopped = Pane::queuing("stop", pool, rival(run_id(2)));
+
+        let before = stop(pool, &captured, &first).await;
+        let after = stop(pool, &stopped, &second).await;
+        let landed = stopped.landed().await;
+
+        assert!(matches!(before, Ok(None)), "{before:?}");
+        assert_eq!(captured.effects(), ["capture"]);
+        assert!(
+            matches!(
+                after,
+                Ok(Some(EndedRun {
+                    status: RunStatus::Running,
+                    ended_here: false,
+                    effect: StopEffect::Killed,
+                }))
+            ),
+            "{after:?}"
+        );
+        assert_eq!(landed, 1);
+        for run in [run_id(1), run_id(2)] {
+            let (action, reason, _) = stored_intent(pool, run).await;
+            assert_eq!(action.as_deref(), Some("cancel"));
+            assert_eq!(reason.as_deref(), Some("synthetic rival reason"));
+            assert_eq!(status(pool, run).await, "running");
+        }
+    });
+}
+
+#[test]
 fn a_capture_conflict_on_the_same_run_is_reported_as_a_conflict_and_keeps_the_intent() {
     fixture(async |pool| {
         seed_with_terminal(pool, run_id(1), "live").await;
@@ -838,6 +913,93 @@ fn an_init_timeout_stop_binds_every_host_call_to_the_attempt_it_requalified() {
             matches!(ended, Ok(Some(ended)) if ended == killed()),
             "{ended:?}"
         );
+    });
+}
+
+/// Refuses every hand-off: a withdrawn intent has none.
+struct NoDelivery;
+
+impl CompletionDelivery for NoDelivery {
+    fn deliver_completion(
+        &self,
+        handoff: CompletionHandoff,
+    ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
+        panic!("a replacement's completion was handed off: {handoff:?}");
+    }
+}
+
+/// The intent of a stop that was cut short is for the attempt that never initialized.
+#[test]
+fn a_retry_of_a_cut_short_init_timeout_stop_leaves_a_replacement() {
+    fixture(async |pool| {
+        let terminal = seed_with_terminal(pool, run_id(1), "live").await;
+        set_attempt(pool, terminal, 3).await;
+        let run = selection_of(pool, run_id(1)).await;
+        let cut_short = stop(pool, &Pane::failing_to_stop(), &run).await;
+        let kept = intent(pool, run_id(1)).await;
+        set_attempt(pool, terminal, 4).await;
+        let candidates = termination_candidates(pool, MACHINE, 10)
+            .await
+            .expect("read candidates");
+        let pane = Pane::live();
+
+        let retried = retry_termination(
+            pool,
+            &pane,
+            &NoDelivery,
+            ignore_transitions(),
+            &TerminationRetry {
+                candidate: &candidates[0],
+                counters: [0, 0],
+                close_details: None,
+                sandbox_violations: None,
+                held_terminals: &[],
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(cut_short, Err(StopFailure::Stop(_))),
+            "{cut_short:?}"
+        );
+        assert_eq!(kept, (Some("fail".to_owned()), true));
+        assert!(matches!(retried, Ok(None)), "{retried:?}");
+        assert!(pane.calls().is_empty(), "{:?}", pane.calls());
+        assert_eq!(intent(pool, run_id(1)).await, (None, false));
+        assert_eq!(status(pool, run_id(1)).await, "running");
+        assert_eq!(terminal_state(pool, terminal).await, "live");
+    });
+}
+
+/// The ending is bound to the attempt that was stopped, not to one that takes its place.
+#[test]
+fn an_attempt_that_appears_during_an_init_timeout_stop_is_not_ended() {
+    fixture(async |pool| {
+        let terminal = seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let respawn = format!(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1
+             WHERE id = '{terminal}'"
+        );
+        let pane = Pane::meanwhile("stop", pool, respawn);
+
+        let outcome = stop(pool, &pane, &run).await;
+
+        assert!(
+            matches!(
+                outcome,
+                Ok(Some(EndedRun {
+                    status: RunStatus::Running,
+                    ended_here: false,
+                    effect: StopEffect::Killed,
+                }))
+            ),
+            "{outcome:?}"
+        );
+        assert!(pane.refused().is_empty(), "{:?}", pane.refused());
+        assert_eq!(intent(pool, run_id(1)).await, (None, false));
+        assert_eq!(status(pool, run_id(1)).await, "running");
+        assert_eq!(terminal_state(pool, terminal).await, "live");
     });
 }
 

@@ -1,10 +1,11 @@
 //! Rule-driven memory surfacing: Python's `surface_memories` (memory_surface.py:107-176).
 //!
-//! A session bearer surfaces for its own session. An API key surfaces for an explicitly named
-//! session, using that session's stored project. Every refusal, unresolvable session and fault
-//! answers the empty index before any search runs or any surfaced statistic moves. A fault is
-//! logged by its class alone. Only a known trigger is logged or echoed. Arguments outside the
-//! descriptor's types are refused.
+//! Verified callers surface for an explicitly named session, using that session's stored project.
+//! Managed agents can name sessions within their verified project.
+//! A daemon-owned pipeline step can name only its run session within its run project.
+//! Unresolvable sessions, refusals and faults return an empty index before any search or
+//! surfaced statistic changes. A fault is logged by its class alone. Only a known trigger is
+//! logged or echoed. Arguments outside the descriptor's types are refused.
 
 use std::{
     sync::LazyLock,
@@ -17,11 +18,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{
-    review_record::{Failure, calling_session},
-    review_tools::error,
-    scope::ToolScope,
-};
+use super::{review_tools::error, scope::ToolScope};
 use crate::{
     search::{Search, search_with_metadata},
     store::{MemoryStore, StoreError},
@@ -117,25 +114,20 @@ async fn surface(
     if !fall_back && py_strip(&query).is_empty() {
         return Ok(None);
     }
-    let Ok(scope) = ToolScope::of(context) else {
+    let Ok(scope) = ToolScope::of_with_run(context) else {
         return Ok(None);
     };
 
     let resolving = Instant::now();
-    let session = match context.caller {
-        Some(ToolCaller::Session { .. }) => {
-            match calling_session(store, &scope, Some(session)).await {
-                Ok(session) => session,
-                Err(Failure::Message(_)) => None,
-                Err(Failure::Store(fault)) => return Err(class(&fault)),
-            }
-        }
-        Some(ToolCaller::ApiKey { .. }) => {
-            resolve_operator_session(store, session, context.project_id.as_deref())
-                .await
-                .map_err(|fault| class(&fault))?
-        }
-        _ => None,
+    let session = if scope.session_exact {
+        Uuid::parse_str(session)
+            .ok()
+            .filter(|named| Some(*named) == scope.session_id)
+    } else {
+        let project = scope.current_project.map(|id| id.to_string());
+        resolve_named_session(store, session, project.as_deref())
+            .await
+            .map_err(|fault| class(&fault))?
     };
     let Some(session) = session else {
         return Ok(None);
@@ -147,6 +139,15 @@ async fn surface(
     let Some((Some(project), last_assistant)) = row else {
         return Ok(None);
     };
+    let project_bound =
+        scope.session_exact || matches!(context.caller.as_ref(), Some(ToolCaller::Agent { .. }));
+    if project_bound
+        && scope
+            .current_project
+            .is_none_or(|id| id.to_string() != project)
+    {
+        return Ok(None);
+    }
 
     if fall_back {
         query = last_assistant
@@ -204,7 +205,7 @@ async fn surface(
     })))
 }
 
-async fn resolve_operator_session(
+async fn resolve_named_session(
     store: &MemoryStore,
     reference: &str,
     project: Option<&str>,

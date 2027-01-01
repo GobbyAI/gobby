@@ -14,6 +14,7 @@ use super::super::super::live_message;
 use super::super::decision::seed_step;
 use super::super::sweep::hook_delivery;
 use super::*;
+use crate::hook_inbox_drain::BARRIER_BUDGET;
 use crate::lifecycle::worker_exchange::ExchangeDriver;
 use crate::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
 use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
@@ -25,6 +26,9 @@ const NO_ACTIVITY: &str = "Agent completed with no activity";
 const WHOLE_BUDGET: f64 = 5.0;
 /// For the rows that check only the outcome: a loaded host can need over 2 s to record it.
 const OUTCOME_RESERVE: f64 = 4.0;
+/// For the row whose count must finish after a cut flush. Less a reserve of 3 s it ends the waits
+/// after 5 s, so a loaded host has time to count and a flush that ignores that end still takes it all.
+const COUNTED_BUDGET: Duration = Duration::from_secs(8);
 
 /// Which waits of the end never finish.
 #[derive(Clone, Copy, Default)]
@@ -76,7 +80,12 @@ async fn queued_lifetime(
     bind_replay_pane(fixture).await?;
     let (handles, processor, driver) = lifetime_parts(fixture, hangs, reserve).await?;
     let hold = hangs.count.then_some(Hold::Count);
-    let lifetime = dead_replay_lifetime(fixture, hold, handles, processor)?;
+    let budget = match (hangs.flush, hangs.count) {
+        (true, false) => COUNTED_BUDGET,
+        (false, false) => REPLAY_GUARD,
+        _ => BARRIER_BUDGET,
+    };
+    let lifetime = dead_replay_lifetime(fixture, hold, handles, processor, budget)?;
     Ok((lifetime, driver))
 }
 

@@ -279,9 +279,33 @@ pub async fn rollback_owned(
     attempt: PlacementAttempt,
     captured: &Terminal,
 ) -> Result<Option<PlacementRemoval>, PlacementError> {
-    let Some((tab, None)) = lock_owned_pane(tx, attempt, captured).await? else {
-        return Ok(None);
-    };
+    match lock_owned_pane(tx, attempt, captured).await? {
+        Some((tab, None)) => remove_exited(tx, attempt, captured, tab).await,
+        _ => Ok(None),
+    }
+}
+
+/// Like `rollback_owned`, for a start that failed after its pane was bound: the
+/// pane may also be bound, but only to this attempt's own terminal.
+pub async fn rollback_failed_start(
+    tx: &Transaction<'_>,
+    attempt: PlacementAttempt,
+    captured: &Terminal,
+) -> Result<Option<PlacementRemoval>, PlacementError> {
+    match lock_owned_pane(tx, attempt, captured).await? {
+        Some((tab, binding)) if binding.is_none_or(|bound| bound == attempt.terminal_id) => {
+            remove_exited(tx, attempt, captured, tab).await
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn remove_exited(
+    tx: &Transaction<'_>,
+    attempt: PlacementAttempt,
+    captured: &Terminal,
+    tab: model::Tab,
+) -> Result<Option<PlacementRemoval>, PlacementError> {
     if !matches_attempt(tx, attempt, captured, State::Exited).await? {
         return Ok(None);
     }

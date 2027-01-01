@@ -21,9 +21,11 @@ use crate::mcp::compat_client::{CallReq, CompatClient, DecidedPair};
 pub(crate) const DEFAULT_CREDENTIAL_TTL: i64 = 30;
 pub(crate) const HOOK_NO_CALLER: &str = "hook_no_caller";
 
+#[derive(Clone, Copy)]
 pub(crate) struct HookProxyCall<'a> {
     pub agent: Option<&'a AgentClaims>,
-    pub credential_ttl: i64,
+    /// `None` keeps the call inside the daemon: it is never sent to the compatibility endpoint.
+    pub credential_ttl: Option<i64>,
     pub rule_arguments: Option<&'a Map<String, Value>>,
     pub timeout: Option<Duration>,
 }
@@ -33,20 +35,21 @@ impl Default for HookProxyCall<'_> {
     fn default() -> Self {
         Self {
             agent: None,
-            credential_ttl: DEFAULT_CREDENTIAL_TTL,
+            credential_ttl: Some(DEFAULT_CREDENTIAL_TTL),
             rule_arguments: None,
             timeout: None,
         }
     }
 }
 
-enum Owner {
+pub(super) enum Owner {
     Session,
     Run(String),
     Managed(String),
 }
 
-async fn live_owner(
+/// Who owns the bound row now, or `None` when it is not live or not the verified agent's.
+pub(super) async fn live_owner(
     db: &Pool,
     session: &SessionBinding,
     agent: Option<&AgentClaims>,
@@ -114,9 +117,10 @@ pub(super) async fn call(
     if !session.agent_matches {
         return Err(no_caller);
     }
-    if !(1..=60).contains(&options.credential_ttl) {
-        return Err(InProcessDispatchError::NoOutboundForm);
-    }
+    let credential_ttl = options
+        .credential_ttl
+        .filter(|ttl| (1..=60).contains(ttl))
+        .ok_or(InProcessDispatchError::NoOutboundForm)?;
     let home = client
         .capability_home()
         .ok_or(InProcessDispatchError::NoOutboundForm)?
@@ -165,7 +169,7 @@ pub(super) async fn call(
             &key,
             (&machine_id, &session_id, &project_id),
             subject,
-            options.credential_ttl,
+            credential_ttl,
         )
         .map_err(|_| InProcessDispatchError::NoOutboundForm)?;
         header(&format!("Bearer {token}"))?

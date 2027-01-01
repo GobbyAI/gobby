@@ -10,7 +10,9 @@ use crate::capture::{
     end_bound_run, stop_recorded,
 };
 use crate::runs::RunReadError;
-use crate::termination::{Admitted, IntentOutcome, release_intent, store_intent, superseded};
+use crate::termination::{
+    Admitted, IntentOutcome, bind_intent, release_intent, store_intent, superseded,
+};
 
 /// Identity observed by a monitor before it acts on a run.
 pub struct MonitorBinding {
@@ -38,13 +40,7 @@ pub async fn end_monitor_run(
             let IntentOutcome::Recorded(state) = store_intent(tx, intent).await? else {
                 return Ok(None);
             };
-            let requested_at: Option<SystemTime> = tx
-                .query_one(
-                    "SELECT termination_requested_at FROM agent_runs WHERE id = $1",
-                    &[&run_id],
-                )
-                .await?
-                .get(0);
+            let requested_at = bind_intent(tx, run_id).await?;
             Ok::<_, RunReadError>(Some((state, requested_at)))
         })
         .await
@@ -73,7 +69,7 @@ pub async fn end_monitor_run(
     .await
     {
         Err(StopFailure::OtherAttempt) => {
-            release_intent(pool, intent, requested_at, None)
+            release_intent(pool, intent, &admitted, Some(requested_at), false)
                 .await
                 .map_err(StopFailure::Storage)?;
             return Ok(None);
@@ -83,7 +79,7 @@ pub async fn end_monitor_run(
                 .await
                 .map_err(StopFailure::Storage)? =>
         {
-            release_intent(pool, intent, requested_at, None)
+            release_intent(pool, intent, &admitted, Some(requested_at), false)
                 .await
                 .map_err(StopFailure::Storage)?;
             return Ok(None);
@@ -104,7 +100,7 @@ pub async fn end_monitor_run(
     )
     .await?;
     if !ended.ended_here {
-        release_intent(pool, intent, requested_at, Some(&admitted))
+        release_intent(pool, intent, &admitted, Some(requested_at), true)
             .await
             .map_err(StopFailure::Ending)?;
     }

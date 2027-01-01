@@ -21,6 +21,111 @@ async fn intend(world: &World<'_>, run: Uuid, action: Option<&str>) {
     .await;
 }
 
+/// Whether the sweep stored the intent or found one that names no attempt, the first attempt it
+/// tries to stop is the only one the intent is for.
+#[test]
+fn a_cut_short_stop_leaves_a_replacement() {
+    fixture(async |world| {
+        let own = world.run(1, expired()).await;
+        let found = world.run(2, healthy()).await;
+        let mut panes = Vec::new();
+        for run in [own, found] {
+            let pane = Pane::new(Presence::Here).refusing_to_stop();
+            panes.push(world.terminal(run, pane).await);
+        }
+        intend(world, found, Some("cancel")).await;
+        let mut sweep = UnhealthySweep::default();
+
+        world.pass(&mut sweep).await;
+        world.pass(&mut sweep).await;
+        let tried = [panes[0].stops(), panes[1].stops()];
+        let kept = [
+            world.stored(own).await.action,
+            world.stored(found).await.action,
+        ];
+        // The replacement has no timeout left to exceed, so only the stored intent could end it.
+        execute(
+            world.pool,
+            &format!(
+                "UPDATE terminals SET attempt_generation = attempt_generation + 1
+                 WHERE id IN ('{}', '{}');
+                 UPDATE agent_runs SET timeout_seconds = NULL WHERE id = '{own}'",
+                terminal_of(own),
+                terminal_of(found)
+            ),
+        )
+        .await;
+        for pane in &panes {
+            pane.refuse_stop(false);
+        }
+        let replaced = world.pass(&mut sweep).await;
+        let later = world.pass(&mut sweep).await;
+
+        assert_eq!(tried, [2, 1]);
+        assert_eq!(
+            kept,
+            [Some("timeout".to_owned()), Some("cancel".to_owned())]
+        );
+        assert!(replaced.ended.is_empty() && later.ended.is_empty());
+        assert_eq!([panes[0].stops(), panes[1].stops()], tried);
+        for run in [own, found] {
+            let stored = world.stored(run).await;
+            assert_eq!((stored.status.as_str(), stored.action), ("running", None));
+            assert_eq!(world.terminal_state(run).await, "live");
+        }
+    });
+}
+
+/// The sweep asks the host nothing about a terminal that is not proven to be the run's own, so
+/// one that becomes its own meanwhile adds no output to the run. One that leaves the run while
+/// it is captured is not stopped.
+#[test]
+fn a_terminal_of_another_owner_is_not_stopped() {
+    fixture(async |world| {
+        let own = world.run(1, expired()).await;
+        let found = world.run(2, healthy()).await;
+        let lost = world.run(3, expired()).await;
+        let owned_by = |run: Uuid, owner: &str| {
+            let terminal = terminal_of(run);
+            format!("UPDATE terminals SET agent_run_id = {owner} WHERE id = '{terminal}'")
+        };
+        let gained = Pane::new(Presence::Here).meanwhile(owned_by(own, &format!("'{own}'")));
+        let taken = Pane::new(Presence::Here).meanwhile(owned_by(lost, "NULL"));
+        let panes = [
+            world.terminal(own, gained).await,
+            world.terminal(found, Pane::new(Presence::Here)).await,
+            world.terminal(lost, taken).await,
+        ];
+        for run in [own, found] {
+            execute(world.pool, &owned_by(run, "NULL")).await;
+        }
+        intend(world, found, Some("cancel")).await;
+        let mut sweep = UnhealthySweep::default();
+
+        let first = world.pass(&mut sweep).await;
+        let second = world.pass(&mut sweep).await;
+
+        assert!(first.ended.is_empty() && second.ended.is_empty());
+        assert_eq!(
+            panes.map(|pane| pane.effects()),
+            [vec![], vec![], vec!["capture"]]
+        );
+        let mut left = Vec::new();
+        for run in [own, found, lost] {
+            let stored = world.stored(run).await;
+            left.push((stored.status, stored.action));
+        }
+        assert_eq!(
+            left,
+            [
+                ("running".to_owned(), None),
+                ("running".to_owned(), Some("cancel".to_owned())),
+                ("running".to_owned(), None)
+            ]
+        );
+    });
+}
+
 #[test]
 fn a_stored_intent_is_left_for_one_pass_and_then_carried_out() {
     fixture(async |world| {

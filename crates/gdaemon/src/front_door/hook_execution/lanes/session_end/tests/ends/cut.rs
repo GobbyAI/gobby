@@ -64,6 +64,9 @@ const ENVELOPE: &str = "n-1767225600000-cut-end";
 const HORIZON: i64 = 1_767_225_660_000;
 /// A hang guard, far above what any step here takes.
 const PROMPT: Duration = Duration::from_secs(10);
+/// How long a replay may take where its time is not under test, so a loaded host does not cut an
+/// end the row expects to settle. `waits` tests the product's `BARRIER_BUDGET`.
+const REPLAY_GUARD: Duration = Duration::from_secs(60);
 
 /// Where a held end stops.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -260,7 +263,8 @@ impl Lifetime {
         handles: LaneHandles,
         processor: Option<Arc<Processor>>,
     ) -> anyhow::Result<Self> {
-        Self::over_extensions(fixture, hold, handles, processor, Extensions::new())
+        let extensions = Extensions::new();
+        Self::over_extensions(fixture, hold, handles, processor, extensions, REPLAY_GUARD)
     }
 
     fn over_extensions(
@@ -269,6 +273,7 @@ impl Lifetime {
         handles: LaneHandles,
         processor: Option<Arc<Processor>>,
         extensions: Extensions,
+        budget: Duration,
     ) -> anyhow::Result<Self> {
         let (pool, home) = (&fixture.pool, &fixture.homes.home);
         let stop = handles.stop.clone();
@@ -301,7 +306,7 @@ impl Lifetime {
             Arc::new(SessionAdmission::default()),
             inbox(fixture),
             slot,
-            crate::hook_inbox_drain::BARRIER_BUDGET,
+            budget,
         );
         let dispatch = AdmittedDispatch::new(Arc::clone(pool), home.clone(), Arc::new(replay));
         let drain = HubInboxDrain::new(
@@ -2432,7 +2437,7 @@ fn with_terminal_proof(
     hold: Option<Hold>,
 ) -> anyhow::Result<Lifetime> {
     let extensions = terminal_proof_extensions(presence, progress);
-    Lifetime::over_extensions(fixture, hold, handles, None, extensions)
+    Lifetime::over_extensions(fixture, hold, handles, None, extensions, REPLAY_GUARD)
 }
 
 #[cfg(unix)]
@@ -2507,6 +2512,7 @@ fn dead_replay_lifetime(
     hold: Option<Hold>,
     handles: LaneHandles,
     processor: Option<Arc<Processor>>,
+    budget: Duration,
 ) -> anyhow::Result<Lifetime> {
     #[cfg(unix)]
     {
@@ -2516,12 +2522,12 @@ fn dead_replay_lifetime(
         progress.mark_recovery_ready();
         let extensions = terminal_proof_extensions(Presence::Absent, progress);
         let mut lifetime =
-            Lifetime::over_extensions(fixture, hold, handles, processor, extensions)?;
+            Lifetime::over_extensions(fixture, hold, handles, processor, extensions, budget)?;
         lifetime.replay_worker = Some(worker);
         Ok(lifetime)
     }
     #[cfg(not(unix))]
-    Lifetime::over(fixture, hold, handles, processor)
+    Lifetime::over_extensions(fixture, hold, handles, processor, Extensions::new(), budget)
 }
 
 fn dead_replay(fixture: &Fixture, hold: Option<Hold>) -> anyhow::Result<Lifetime> {
@@ -2530,6 +2536,7 @@ fn dead_replay(fixture: &Fixture, hold: Option<Hold>) -> anyhow::Result<Lifetime
         hold,
         handles(Arc::clone(&fixture.pool), &fixture.homes),
         None,
+        REPLAY_GUARD,
     )
 }
 
@@ -2976,6 +2983,7 @@ fn an_end_cut_before_its_status_write_is_replayed_once_by_the_next_drain() -> an
             Some(Hold::FirstStep),
             handles(Arc::clone(&fixture.pool), &fixture.homes),
             None,
+            REPLAY_GUARD,
         )?;
         let (pass, held) = tokio::join!(first.pass(), async {
             tokio::time::timeout(PROMPT, first.end.reached.notified())
@@ -2998,6 +3006,7 @@ fn an_end_cut_before_its_status_write_is_replayed_once_by_the_next_drain() -> an
             None,
             handles(Arc::clone(&fixture.pool), &fixture.homes),
             None,
+            REPLAY_GUARD,
         )?;
         assert_eq!(next.pass().await?, (1, 0), "the next drain settles it");
         assert!(!queued.exists());

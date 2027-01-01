@@ -380,6 +380,14 @@ pub async fn admit(
                 Stage::None,
             )),
         },
+        #[cfg(unix)]
+        "checkout.read" => answered(
+            crate::nodes::checkout_read::dispatch(agents, &context.home, frame)
+                .await
+                .unwrap_or_else(|code| {
+                    reply_err(&request_id, code, "checkout read refused", Stage::None)
+                }),
+        ),
         _ => answered(reply_err(
             &request_id,
             "unknown_command",
