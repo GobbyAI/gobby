@@ -7,7 +7,7 @@ use gobby_agents::runs::restart::{park_run_in, revoke_parked_run};
 use gobby_core::bootstrap::RunMode;
 use gobby_core::family::lifecycle::{HookError, SpawnKind};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
-use gobby_core::postgres_pool::TransactionError;
+use gobby_core::postgres_pool::{PooledClient, TransactionError};
 use gobby_core::recovery_step::{
     BarrierOutcome, BarrierProvenance, DrainFields, NativeRecoveryStep, RecoveryProgress,
     RecoveryRegistry, RecoverySlot, Registration, StepInput, StepOutput, StepTiming,
@@ -510,25 +510,8 @@ async fn observe_parked_run_revocation(
         Ok(revoke_parked_run(&rig.hub.pool, LOCAL, run).await?)
     };
     let client = rig.hub.pool.get().await?;
-    let role: String = client
-        .query_one(
-            "SELECT role_name::text FROM gobby_agent_auth.issue_principal(
-                 $1, 'agent_run', (SELECT child_session_id FROM agent_runs WHERE id = $1),
-                 $1, $2, statement_timestamp() + interval '10 minutes', $3
-             )",
-            &[&run, &LOCAL, &Uuid::new_v4().to_string()],
-        )
-        .await?
-        .get(0);
-    let can_login = async || -> Result<bool> {
-        Ok(client
-            .query_one(
-                "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname::text = $1 AND rolcanlogin)",
-                &[&role],
-            )
-            .await?
-            .get(0))
-    };
+    let role = issue_login(&client, run).await?;
+    let can_login = async || can_login(&client, &role).await;
     let outcome = async {
         let before = can_login().await?;
         if !owned {
@@ -580,14 +563,43 @@ async fn observe_parked_run_revocation(
         })
     }
     .await;
-    // The isolated database is dropped by the fixture, but login roles are cluster-wide.
+    drop_login(&client, run).await?;
+    outcome
+}
+
+/// Issues `run` a managed database role and returns its name.
+async fn issue_login(client: &PooledClient, run: Uuid) -> Result<String> {
+    Ok(client
+        .query_one(
+            "SELECT role_name::text FROM gobby_agent_auth.issue_principal(
+                 $1, 'agent_run', (SELECT child_session_id FROM agent_runs WHERE id = $1),
+                 $1, $2, statement_timestamp() + interval '10 minutes', $3
+             )",
+            &[&run, &LOCAL, &Uuid::new_v4().to_string()],
+        )
+        .await?
+        .try_get(0)?)
+}
+
+async fn can_login(client: &PooledClient, role: &str) -> Result<bool> {
+    Ok(client
+        .query_one(
+            "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname::text = $1 AND rolcanlogin)",
+            &[&role],
+        )
+        .await?
+        .try_get(0)?)
+}
+
+/// The isolated database is dropped by the fixture, but login roles are cluster-wide.
+async fn drop_login(client: &PooledClient, run: Uuid) -> Result<()> {
     client
         .query_one(
             "SELECT gobby_agent_auth.revoke_principal($1, NULL)",
             &[&run],
         )
         .await?;
-    outcome
+    Ok(())
 }
 
 #[tokio::test]
@@ -961,6 +973,152 @@ async fn a_terminal_without_an_owner_that_two_live_runs_name_restores_neither() 
             "a finished rival still counts"
         );
     }
+    Ok(())
+}
+
+/// Lets `rival` name `terminal` in `status`, without owning it.
+async fn name_terminal(
+    client: &PooledClient,
+    rival: Uuid,
+    terminal: Uuid,
+    status: &str,
+) -> Result<()> {
+    client
+        .execute(
+            "UPDATE agent_runs SET terminal_id = $2, status = $3 WHERE id = $1",
+            &[&rival, &terminal, &status],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn finish(client: &PooledClient, run: Uuid) -> Result<()> {
+    client
+        .execute(
+            "UPDATE agent_runs SET status = 'success', completed_at = now() WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    Ok(())
+}
+
+/// A parked run with a login that is still live, on an exited terminal without an owner.
+async fn parked_without_owner(rig: &Rig) -> Result<(Uuid, Uuid, String)> {
+    let (run, terminal) = terminal_run(rig, "exited", true).await?;
+    disown(rig, terminal).await?;
+    let client = rig.hub.pool.get().await?;
+    let role = issue_login(&client, run).await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET status = 'cancelled', terminal_reason = 'daemon_stop',
+                 completed_at = now() WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    Ok((run, terminal, role))
+}
+
+#[tokio::test]
+async fn an_exited_terminal_without_an_owner_parks_no_run_while_another_names_it() -> Result<()> {
+    let rig = fenced_rig().await?;
+    for status in ["queued", "pending", "running"] {
+        let (run, terminal) = terminal_run(&rig, "exited", false).await?;
+        disown(&rig, terminal).await?;
+        let (rival, _) = terminal_run(&rig, "live", false).await?;
+        let client = rig.hub.pool.get().await?;
+        name_terminal(&client, rival, terminal, status).await?;
+        reconcile_runs(&rig, None, &[rival]).await?;
+        let kept = run_state(&rig, run).await?;
+        assert_eq!(kept.status, "running", "rival {status}");
+        assert!(kept.fenced(), "rival {status}");
+        assert_eq!(
+            kept.blocked(),
+            Some("terminal_ownership_mismatch"),
+            "rival {status}"
+        );
+
+        finish(&client, rival).await?;
+        reconcile_runs(&rig, Some(&[run]), &[]).await?;
+        assert_eq!(
+            run_state(&rig, run).await?.status,
+            "cancelled",
+            "rival {status}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_parked_run_keeps_its_credential_while_another_run_names_its_ownerless_terminal()
+-> Result<()> {
+    let rig = fenced_rig().await?;
+    for status in ["queued", "pending", "running"] {
+        let (rival, _) = terminal_run(&rig, "live", false).await?;
+        let (run, terminal, role) = parked_without_owner(&rig).await?;
+        let client = rig.hub.pool.get().await?;
+        let observed = async {
+            name_terminal(&client, rival, terminal, status).await?;
+            revoke_parked_run(&rig.hub.pool, LOCAL, run).await?;
+            let shared = can_login(&client, &role).await?;
+            finish(&client, rival).await?;
+            revoke_parked_run(&rig.hub.pool, LOCAL, run).await?;
+            Ok::<_, anyhow::Error>((shared, can_login(&client, &role).await?))
+        }
+        .await;
+        drop_login(&client, run).await?;
+        assert_eq!(observed?, (true, false), "rival {status}");
+    }
+    Ok(())
+}
+
+/// The reference is written before the revocation starts and committed while it runs.
+#[tokio::test]
+async fn a_revocation_waits_for_an_uncommitted_reference_to_its_ownerless_terminal() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (rival, _) = terminal_run(&rig, "live", false).await?;
+    let (run, terminal, role) = parked_without_owner(&rig).await?;
+    let client = rig.hub.pool.get().await?;
+    let observed = async {
+        client.batch_execute("BEGIN").await?;
+        name_terminal(&client, rival, terminal, "running").await?;
+        let commit_once_blocked = async {
+            let blocked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let waiting: bool = client
+                        .query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks
+                             WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                            &[],
+                        )
+                        .await?
+                        .try_get(0)?;
+                    if waiting {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            })
+            .await;
+            client.batch_execute("COMMIT").await?;
+            match blocked {
+                Ok(polled) => polled.map(|()| true),
+                Err(_elapsed) => Ok(false),
+            }
+        };
+        let (revoked, waited) = tokio::join!(
+            revoke_parked_run(&rig.hub.pool, LOCAL, run),
+            commit_once_blocked
+        );
+        revoked?;
+        Ok::<_, anyhow::Error>((waited?, can_login(&client, &role).await?))
+    }
+    .await;
+    drop_login(&client, run).await?;
+    let (waited, kept) = observed?;
+    assert!(waited, "the revocation did not wait for the reference");
+    assert!(
+        kept,
+        "the login was revoked although another live run names the terminal"
+    );
     Ok(())
 }
 
