@@ -1589,6 +1589,28 @@ pub fn seed_recorded_stdio_server(context: &SeedContext<'_>, name: &str) -> Resu
     run_recorded_seed(context, RECORDED_STDIO_SCRIPT, name)
 }
 
+/// Sends provider hooks to Python, with Memory beside them: native Memory needs native hooks.
+/// For a `configure` step.
+pub fn route_hooks_to_python(context: &SeedContext<'_>) -> Result<(), String> {
+    run_recorded_seed(context, HOOKS_TO_PYTHON_SCRIPT, "proxy")
+}
+
+const HOOKS_TO_PYTHON_SCRIPT: &str = r#"
+import os
+import sys
+from pathlib import Path
+
+from gobby.config.bootstrap_io import update_bootstrap_yaml
+
+
+def route(data):
+    routes = data.setdefault("front_door", {}).setdefault("routes", {})
+    routes["hooks"] = routes["memory"] = sys.argv[1]
+
+
+update_bootstrap_yaml(Path(os.environ["GOBBY_HOME"]) / "bootstrap.yaml", route)
+"#;
+
 fn run_recorded_seed(
     context: &SeedContext<'_>,
     script: &str,

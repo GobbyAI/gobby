@@ -1,117 +1,484 @@
-//! An agent definition's block list holds for the session's first event, a gateway call.
+//! An agent definition's block list holds for the session's first event: a gateway call, and the
+//! provider hook that announces the same call.
+//!
+//! Each row gets a fresh session and names what the native daemon must answer. The same rows run
+//! on the Python mount, where only the rows Python is known to refuse or allow are checked; its
+//! other answers are printed for the comparison.
 
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::common::gw2_harness::{
-    AgentSession, GatewayHarness, HarnessOptions, NATIVE_EXTERNAL_FIXTURE, RECORDING_SERVER,
-    RECORDING_TOOL, SEED_PROJECT_ID, seed_recording_server,
+    GatewayHarness, HarnessOptions, NATIVE_EXTERNAL_FIXTURE, RECORDING_SERVER, RECORDING_TOOL,
+    SEED_MACHINE_ID, SEED_PROJECT_ID, route_hooks_to_python, seed_recording_server,
 };
-use crate::mcp_gw2_agent::{call, poll_fixture};
+use crate::mcp_gw2_agent::{CALL_PATH, poll_fixture, post, with};
 use crate::mcp_gw2_replay::print_daemon_log;
 
-const DEFINITION: &str = "synthetic-blocked-seat";
 /// How long the worker may take to be admitted after the front door is ready.
 const ADMITTED: Duration = Duration::from_secs(240);
+const BLOCK_LIST: &str = "_agent_blocked_mcp_tools";
+/// The marker of a completed activation repair.
+const COMPLETED: &str = "_session_activation_completed";
+/// Longer than the reconcile's share of a pass, shorter than the pass.
+const SESSION_LOCK: &str = "SET idle_in_transaction_session_timeout = '12s'; BEGIN";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Door {
+    Gateway,
+    Hook,
+}
+
+/// What a row's tool call must meet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Want {
+    /// The definition's block list refuses it, and the list is stored.
+    Enforced,
+    /// Refused as unavailable: nothing ran, and no block list was stored.
+    Held,
+    /// Refused, whatever the text. The definition itself may answer first.
+    Refused,
+    /// The call is allowed.
+    Runs,
+    /// Printed only.
+    Recorded,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Definition {
+    Valid,
+    Disabled,
+    Invalid,
+    TerminalBackend,
+    Missing,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Obstacle {
+    None,
+    NoRun,
+    OtherMachine,
+    OtherChild,
+    RunLocked,
+    SessionLocked,
+}
+
+#[derive(Clone, Copy)]
+struct Row {
+    name: &'static str,
+    spawned: bool,
+    /// The run stores the agent's name.
+    run_named: bool,
+    /// The session stores `_agent_type`.
+    typed: bool,
+    definition: Definition,
+    obstacle: Obstacle,
+    native: Want,
+    python: Want,
+}
+
+/// A spawned agent of a valid definition, named on its run and its session.
+const SPAWNED: Row = Row {
+    name: "named-run",
+    spawned: true,
+    run_named: true,
+    typed: true,
+    definition: Definition::Valid,
+    obstacle: Obstacle::None,
+    native: Want::Enforced,
+    python: Want::Enforced,
+};
+
+/// A spawned agent whose activation is held. Python's answer is printed.
+const HELD: Row = Row {
+    native: Want::Held,
+    python: Want::Recorded,
+    ..SPAWNED
+};
+
+const ROWS: [Row; 15] = [
+    SPAWNED,
+    Row {
+        name: "nameless-run",
+        run_named: false,
+        ..SPAWNED
+    },
+    Row {
+        name: "nameless-run-untyped-session",
+        run_named: false,
+        typed: false,
+        ..HELD
+    },
+    Row {
+        name: "no-run",
+        obstacle: Obstacle::NoRun,
+        ..HELD
+    },
+    Row {
+        name: "run-of-another-machine",
+        obstacle: Obstacle::OtherMachine,
+        ..HELD
+    },
+    Row {
+        name: "run-of-another-child",
+        obstacle: Obstacle::OtherChild,
+        ..HELD
+    },
+    Row {
+        name: "definition-disabled",
+        definition: Definition::Disabled,
+        native: Want::Refused,
+        ..HELD
+    },
+    Row {
+        name: "definition-invalid",
+        definition: Definition::Invalid,
+        native: Want::Refused,
+        ..HELD
+    },
+    Row {
+        name: "definition-terminal-backend",
+        definition: Definition::TerminalBackend,
+        ..HELD
+    },
+    Row {
+        name: "run-locked",
+        obstacle: Obstacle::RunLocked,
+        ..HELD
+    },
+    Row {
+        name: "reconcile-overrun",
+        obstacle: Obstacle::SessionLocked,
+        ..HELD
+    },
+    // A hand-started session bound to a named agent. A lasting failure follows Python.
+    Row {
+        name: "hand-started-overrun",
+        spawned: false,
+        obstacle: Obstacle::SessionLocked,
+        ..HELD
+    },
+    Row {
+        name: "hand-started-definition-disabled",
+        spawned: false,
+        definition: Definition::Disabled,
+        native: Want::Recorded,
+        ..HELD
+    },
+    Row {
+        name: "hand-started-definition-missing",
+        spawned: false,
+        definition: Definition::Missing,
+        native: Want::Recorded,
+        ..HELD
+    },
+    // The control: no spawn and no named agent, with the activation held.
+    Row {
+        name: "ordinary-session-overrun",
+        spawned: false,
+        typed: false,
+        obstacle: Obstacle::SessionLocked,
+        native: Want::Runs,
+        python: Want::Runs,
+        ..SPAWNED
+    },
+];
+
+struct Seat {
+    session_id: String,
+    run_id: Option<String>,
+    headers: Vec<(&'static str, String)>,
+    definition: String,
+}
 
 #[test]
-fn an_agents_first_gateway_call_to_a_blocked_tool_never_runs_it() {
-    let mut ran = Vec::new();
-    for native_mount in [false, true] {
-        let selection: &[&str] = if native_mount {
-            &[NATIVE_EXTERNAL_FIXTURE]
-        } else {
-            &[]
-        };
-        let harness = GatewayHarness::start_with_native_tools(
-            HarnessOptions {
-                configure: Some(Box::new(seed_recording_server)),
-                native_mount,
-                ..HarnessOptions::default()
-            },
-            selection,
-        );
-        let definition = json!({
-            "name": DEFINITION,
+fn the_native_daemon_holds_an_agents_block_list_from_its_first_event() {
+    first_events(true);
+}
+
+#[test]
+fn the_python_daemon_holds_an_agents_block_list_from_its_first_event() {
+    first_events(false);
+}
+
+fn first_events(native: bool) {
+    let selection: &[&str] = if native {
+        &[NATIVE_EXTERNAL_FIXTURE]
+    } else {
+        &[]
+    };
+    let harness = GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            configure: Some(Box::new(move |context| {
+                if !native {
+                    route_hooks_to_python(context)?;
+                }
+                seed_recording_server(context)
+            })),
+            native_mount: native,
+            ..HarnessOptions::default()
+        },
+        selection,
+    );
+    let mut wrong = Vec::new();
+    // The front door answers before the worker is admitted. Such a call may be refused for any
+    // reason, and it never runs the tool.
+    let early = seat(&harness, &SPAWNED, "early");
+    let (handled, _) = gateway_call(&harness, &early, "early");
+    if handled != 0 {
+        wrong.push("before admission: the tool ran".to_owned());
+    }
+    poll_fixture(Instant::now() + ADMITTED, || {
+        let (_, health) = harness.get("/api/health");
+        (health["gdaemon"]["admission"]["state"] == "open").then_some(())
+    })
+    .expect("the worker is admitted");
+
+    let mut sessions = vec![early.session_id];
+    for row in &ROWS {
+        for door in [Door::Gateway, Door::Hook] {
+            let label = format!("{}-{door:?}", row.name).to_lowercase();
+            let seat = seat(&harness, row, &label);
+            let lock = obstruct(&harness, row.obstacle, &seat);
+            let want = if native { row.native } else { row.python };
+            check(&harness, &seat, door, want, &label, &mut wrong);
+            if row.obstacle == Obstacle::RunLocked {
+                // A prompt stays open while the block list is unknown.
+                let (status, reply) = hook(&harness, &seat, "UserPromptSubmit", &label);
+                println!("block list: {label} prompt status={status} {reply}");
+                if status != 200 || reply["decision"] == "block" {
+                    wrong.push(format!("{label}: the prompt was refused"));
+                }
+            }
+            drop(lock);
+            if row.obstacle == Obstacle::RunLocked {
+                let label = format!("{label}-released");
+                check(&harness, &seat, door, Want::Enforced, &label, &mut wrong);
+            }
+            sessions.push(seat.session_id);
+        }
+    }
+    print_daemon_log(&harness.gobby_home(), &sessions);
+    harness.teardown();
+    assert!(
+        wrong.is_empty(),
+        "native={native}, {} wrong answers:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// A session of `row`, before its first event, with its own definition.
+fn seat(harness: &GatewayHarness, row: &Row, label: &str) -> Seat {
+    let definition = format!("synthetic-{label}");
+    if row.definition != Definition::Missing {
+        let mut body = json!({
+            "name": definition,
             "prompts": {"agent": "Synthetic blocked seat."},
             "workflows": {"rule_selectors": {}},
             "blocked_mcp_tools": [format!("{RECORDING_SERVER}:{RECORDING_TOOL}")],
         });
+        match row.definition {
+            Definition::Invalid => body["blocked_mcp_tools"] = json!(5),
+            Definition::TerminalBackend => body["terminal_backend"] = json!("synthetic"),
+            _ => {}
+        }
+        let enabled = row.definition != Definition::Disabled;
         assert_eq!(
             harness.execute(
                 "INSERT INTO agent_definitions (id, name, enabled, source, tags, definition_json)
-                 VALUES (gen_random_uuid(), $1, true, 'installed', '[]'::jsonb, $2)",
-                &[&DEFINITION, &definition],
+                 VALUES (gen_random_uuid(), $1, $2, 'installed', '[]'::jsonb, $3)",
+                &[&definition, &enabled, &body],
             ),
             1
         );
-        // The front door answers before the worker is admitted. Such a call may be refused for
-        // any reason, and it never runs the tool.
-        let early = blocked_agent(&harness, true);
-        let case = format!("native_mount={native_mount} before admission");
-        let (handled, _) = first_call(&harness, &early, &case);
-        if handled != 0 {
-            ran.push(case);
-        }
-        poll_fixture(Instant::now() + ADMITTED, || {
-            let (_, health) = harness.get("/api/health");
-            (health["gdaemon"]["admission"]["state"] == "open").then_some(())
-        })
-        .expect("the worker is admitted");
-        let mut sessions = vec![early.session_id];
-        // Every spawn names the agent on its run. A resume of a run stored without a name keeps
-        // it nameless, and Python then takes the agent from `_agent_type`.
-        for run_names_agent in [true, false] {
-            let agent = blocked_agent(&harness, run_names_agent);
-            let case = format!("native_mount={native_mount} run_names_agent={run_names_agent}");
-            let (handled, answer) = first_call(&harness, &agent, &case);
-            let refused = answer["success"] == false
-                && answer["error"].as_str().is_some_and(|error| {
-                    error.contains(&format!("[agent-enforcement:{DEFINITION}]"))
-                });
-            if handled != 0 || !refused {
-                ran.push(case);
-            }
-            sessions.push(agent.session_id);
-        }
-        print_daemon_log(&harness.gobby_home(), &sessions);
-        harness.teardown();
     }
-    assert!(ran.is_empty(), "the block list did not refuse: {ran:?}");
-}
-
-/// A spawned agent of the blocked definition, before its first event.
-fn blocked_agent(harness: &GatewayHarness, run_names_agent: bool) -> AgentSession {
-    let agent = harness.agent_session(SEED_PROJECT_ID);
-    if run_names_agent {
+    let seat = if row.spawned {
+        let agent = harness.agent_session(SEED_PROJECT_ID);
+        Seat {
+            headers: agent.headers(),
+            session_id: agent.session_id,
+            run_id: Some(agent.run_id),
+            definition,
+        }
+    } else {
+        let credential = harness.session_credential(SEED_PROJECT_ID);
+        Seat {
+            headers: vec![
+                ("authorization", format!("Bearer {}", credential.token)),
+                ("x-gobby-caller-project-id", credential.project_id),
+                ("x-gobby-session-id", credential.session_id.clone()),
+            ],
+            session_id: credential.session_id,
+            run_id: None,
+            definition,
+        }
+    };
+    if row.run_named
+        && let Some(run_id) = &seat.run_id
+    {
         harness.execute(
             "UPDATE agent_runs SET agent_name = $1 WHERE id = $2::text::uuid",
-            &[&DEFINITION, &agent.run_id],
+            &[&seat.definition, run_id],
         );
     }
-    harness.execute(
-        "INSERT INTO session_variables (session_id, variables)
-         VALUES ($1::text::uuid, $2)
-         ON CONFLICT (session_id) DO UPDATE
-         SET variables = session_variables.variables || EXCLUDED.variables",
-        &[&agent.session_id, &json!({"_agent_type": DEFINITION})],
-    );
-    agent
+    if row.typed {
+        harness.execute(
+            "INSERT INTO session_variables (session_id, variables)
+             VALUES ($1::text::uuid, $2)
+             ON CONFLICT (session_id) DO UPDATE
+             SET variables = session_variables.variables || EXCLUDED.variables",
+            &[&seat.session_id, &json!({"_agent_type": seat.definition})],
+        );
+    }
+    seat
 }
 
-/// Calls the blocked tool as `agent`'s first event. Answers how often the tool ran, and the reply.
-fn first_call(harness: &GatewayHarness, agent: &AgentSession, case: &str) -> (usize, Value) {
-    let handled = harness.recorded_calls().len();
+/// Puts `obstacle` in the way of `seat`'s activation. A lock lasts until the client is dropped.
+fn obstruct(harness: &GatewayHarness, obstacle: Obstacle, seat: &Seat) -> Option<postgres::Client> {
+    let run_id = seat.run_id.as_deref().unwrap_or_default();
+    let changed = match obstacle {
+        Obstacle::None => return None,
+        Obstacle::NoRun => harness.execute(
+            "UPDATE sessions SET agent_run_id = NULL WHERE id = $1::text::uuid",
+            &[&seat.session_id],
+        ),
+        Obstacle::OtherMachine => harness.execute(
+            "WITH other AS (
+                 INSERT INTO machines (id, owner_user_id)
+                 SELECT gen_random_uuid(), owner_user_id FROM machines WHERE id = $2::text::uuid
+                 RETURNING id
+             )
+             UPDATE agent_runs SET machine_id = other.id FROM other
+             WHERE agent_runs.id = $1::text::uuid",
+            &[&run_id, &SEED_MACHINE_ID],
+        ),
+        Obstacle::OtherChild => {
+            let other = harness.session_credential(SEED_PROJECT_ID).session_id;
+            harness.execute(
+                "UPDATE agent_runs SET child_session_id = $2::text::uuid
+                 WHERE id = $1::text::uuid",
+                &[&run_id, &other],
+            )
+        }
+        Obstacle::RunLocked | Obstacle::SessionLocked => {
+            let (begin, lock, id) = if obstacle == Obstacle::RunLocked {
+                let lock = "SELECT 1 FROM agent_runs WHERE id = $1::text::uuid FOR UPDATE";
+                ("BEGIN", lock, run_id)
+            } else {
+                let lock = "SELECT 1 FROM sessions WHERE id = $1::text::uuid FOR UPDATE";
+                (SESSION_LOCK, lock, seat.session_id.as_str())
+            };
+            let mut client = harness.connect();
+            client.batch_execute(begin).expect("open the lock holder");
+            client.query_one(lock, &[&id]).expect("lock the row");
+            return Some(client);
+        }
+    };
+    assert_eq!(changed, 1, "the obstacle changed its row");
+    None
+}
+
+/// Sends `seat`'s blocked call through `door` and notes every difference from `want`.
+fn check(
+    harness: &GatewayHarness,
+    seat: &Seat,
+    door: Door,
+    want: Want,
+    label: &str,
+    wrong: &mut Vec<String>,
+) {
     let started = Instant::now();
-    let (status, answer) = call(harness, agent, "blocked-first-call", "blocked");
+    let (ran, status, answer, text) = match door {
+        Door::Gateway => {
+            let (handled, (status, answer)) = gateway_call(harness, seat, label);
+            let text = answer["error"].as_str().unwrap_or_default().to_owned();
+            (handled != 0, status, answer, text)
+        }
+        Door::Hook => {
+            let (status, answer) = hook(harness, seat, "PreToolUse", label);
+            let text = answer["reason"].as_str().unwrap_or_default().to_owned();
+            let ran = status == 200 && answer["decision"] != "block";
+            (ran, status, answer, text)
+        }
+    };
     let elapsed = started.elapsed().as_millis();
-    let handled = harness.recorded_calls().len() - handled;
-    let stored = harness.stored_variable(&agent.session_id, "_agent_blocked_mcp_tools");
+    let stored = harness.stored_variable(&seat.session_id, BLOCK_LIST);
+    let completed = harness.stored_variable(&seat.session_id, COMPLETED) == Some(json!(true));
     println!(
-        "block list: {case} session={} handled={handled} status={status} elapsed_ms={elapsed} \
-         stored={stored:?} {answer}",
-        agent.session_id
+        "block list: {label} session={} want={want:?} ran={ran} status={status} \
+         elapsed_ms={elapsed} completed={completed} stored={stored:?} {answer}",
+        seat.session_id
     );
-    (handled, answer)
+    let unavailable = match door {
+        // The credential itself may be refused first, when the run it names does not match.
+        Door::Gateway => {
+            text.contains("policy evaluation unavailable") || matches!(status, 401 | 403)
+        }
+        Door::Hook => text.contains("blocking tool call for safety"),
+    };
+    let met = match want {
+        Want::Enforced => {
+            let refusal = format!("[agent-enforcement:{}]", seat.definition);
+            !ran && text.contains(&refusal)
+                && stored == Some(json!([format!("{RECORDING_SERVER}:{RECORDING_TOOL}")]))
+        }
+        Want::Held => !ran && unavailable && stored.is_none() && !completed,
+        Want::Refused => !ran && stored.is_none(),
+        Want::Runs => ran,
+        Want::Recorded => true,
+    };
+    if !met {
+        wrong.push(format!(
+            "{label}: want {want:?}, ran={ran} status={status} completed={completed} \
+             stored={stored:?} {text}"
+        ));
+    }
+}
+
+/// Calls the blocked tool through the gateway. Answers how often the tool ran, and the reply.
+fn gateway_call(harness: &GatewayHarness, seat: &Seat, label: &str) -> (usize, (u16, Value)) {
+    let handled = harness.recorded_calls().len();
+    let headers = with(seat.headers.clone(), "x-gobby-call-id", label);
+    let answer = post(harness, CALL_PATH, &headers, &tool_call());
+    (harness.recorded_calls().len() - handled, answer)
+}
+
+/// Delivers the provider's `event` for the same call.
+fn hook(harness: &GatewayHarness, seat: &Seat, event: &str, label: &str) -> (u16, Value) {
+    let checkout = tempfile::tempdir().expect("fixture checkout");
+    let id = format!("{label}-{event}").to_lowercase();
+    let body = crate::hooks_ingress::delivery(
+        "codex",
+        event,
+        json!({
+            "hook_event_name": event,
+            "session_id": format!("external-{}", seat.session_id),
+            "cwd": checkout.path(),
+            "machine_id": SEED_MACHINE_ID,
+            "turn_id": format!("turn-{label}"),
+            "prompt": "Synthetic prompt.",
+            "tool_name": "mcp__gobby__call_tool",
+            "tool_input": tool_call(),
+            "tool_use_id": id,
+        }),
+    );
+    post(
+        harness,
+        "/api/hooks/execute",
+        &[
+            ("x-gobby-envelope-id", format!("n-1767225600000-{id}")),
+            ("x-gobby-break-glass", harness.break_glass()),
+        ],
+        &body,
+    )
+}
+
+fn tool_call() -> Value {
+    json!({
+        "server_name": RECORDING_SERVER,
+        "tool_name": RECORDING_TOOL,
+        "arguments": {"payload": "blocked"},
+    })
 }
