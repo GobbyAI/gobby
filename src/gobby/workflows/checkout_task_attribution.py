@@ -8,6 +8,9 @@ from gobby.utils.machine_id import require_machine_id
 from gobby.utils.uuid_validation import parse_uuid_reference
 from gobby.workflows.task_claim_state import active_task_id_for_edit, task_selected_at
 
+# Each distinct checkout map once; a call's ``checkout_tasks`` names its entry.
+CHECKOUT_MAPS_VARIABLE = "task_tool_checkout_maps"
+
 
 def registered_checkout_owners(db: HubDatabase, project_id: str) -> dict[str, str | None]:
     """Map this project's isolated checkouts on this machine to their owning task."""
@@ -59,6 +62,15 @@ def checkout_task_selections(
     return selections
 
 
+def checkout_map(variables: dict[str, Any], call: dict[str, Any]) -> dict[str, Any] | None:
+    """A call's frozen checkout decisions, held inline or by reference to a shared map."""
+    selections = call.get("checkout_tasks")
+    if isinstance(selections, str):
+        maps = variables.get(CHECKOUT_MAPS_VARIABLE)
+        selections = maps.get(selections) if isinstance(maps, dict) else None
+    return selections if isinstance(selections, dict) else None
+
+
 def checkout_task_at_start(
     variables: dict[str, Any], checkout_root: str | None, started_at: float | None
 ) -> str | None:
@@ -66,15 +78,16 @@ def checkout_task_at_start(
     if started_at is not None and checkout_root is not None:
         root = os.path.realpath(checkout_root)
         calls = variables.get("task_tool_bindings", {})
-        snapshots = [*calls.values(), variables.get("task_tool_turn")]
-        matches = {
-            call["checkout_tasks"][root]
-            for call in snapshots
-            if isinstance(call, dict)
-            and call.get("started_at") == started_at
-            and isinstance(call.get("checkout_tasks"), dict)
-            and root in call["checkout_tasks"]
-        }
+        matches: set[str | None] = set()
+        for call in [*calls.values(), variables.get("task_tool_turn")]:
+            if not isinstance(call, dict) or call.get("started_at") != started_at:
+                continue
+            selections = checkout_map(variables, call)
+            if selections is not None and root in selections:
+                matches.add(selections[root])
+            elif selections is None and isinstance(call.get("checkout_tasks"), str):
+                # The decision existed and is lost, so no task can prove this edit.
+                matches.add(None)
         if matches:
             target = next(iter(matches)) if len(matches) == 1 else None
             return target if target in variables.get("claimed_tasks", {}) else None
