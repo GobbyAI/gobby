@@ -65,6 +65,12 @@ pub(super) struct ObjectWitness {
     object: ObjectStamp,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ObjectCheck {
+    Metadata,
+    Contents,
+}
+
 impl ObjectWitness {
     fn new(name: ObjectName, fanout: &File, object: &File) -> io::Result<Self> {
         Ok(Self {
@@ -80,6 +86,7 @@ pub(super) fn verify_import_custody(
     held: &HeldCheckoutGit,
     common: &Path,
     protected: &dyn Fn(&Path) -> bool,
+    check: ObjectCheck,
 ) -> io::Result<()> {
     if !imported.still_names_store(held) {
         return Err(invalid());
@@ -89,6 +96,7 @@ pub(super) fn verify_import_custody(
     if !protected(&path) {
         return Err(invalid());
     }
+    let mut remaining = MAX_IMPORT_BYTES;
     for witness in &imported.objects {
         let name = &witness.name;
         let fanout_path = path.join(&name.fanout);
@@ -102,6 +110,31 @@ pub(super) fn verify_import_custody(
         {
             return Err(invalid());
         }
+        if check == ObjectCheck::Contents {
+            let compressed = read_open_object(&object)?;
+            let decoded = decode(name, &compressed)?;
+            remaining = remaining
+                .checked_sub(compressed.len() + decoded.len())
+                .ok_or_else(invalid)?;
+            require_entry(&fanout, name.suffix.as_ref(), &object)?;
+            require_entry(directory, name.fanout.as_ref(), &fanout)?;
+            if ObjectStamp::read(&object)? != witness.object {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn resample_fixture_witnesses(
+    imported: &mut ImportedCheckpointObjects,
+) -> io::Result<()> {
+    for witness in &mut imported.objects {
+        let name = &witness.name;
+        let fanout = open_directory(&imported.object_directory, &name.fanout)?;
+        let object = open_entry(&fanout, name.suffix.as_ref())?;
+        witness.object = ObjectStamp::read(&object)?;
     }
     Ok(())
 }
@@ -174,12 +207,17 @@ fn import_objects(
     }
     let private = open_directory(&stage, "objects")?;
     let names = collect_names(&private, checkout.oid_hex_len)?;
+    let mut remaining = MAX_IMPORT_BYTES;
     if names.binary_search(&expected).is_err() {
         let fanout = open_directory(&object_directory, &expected.fanout)?;
         let (file, bytes) = read_object(&fanout, &expected.suffix)?;
-        if !decode(&expected, &bytes)?.starts_with(b"commit ") {
+        let decoded = decode(&expected, &bytes)?;
+        if !decoded.starts_with(b"commit ") {
             return Err(invalid());
         }
+        remaining = remaining
+            .checked_sub(bytes.len() + decoded.len())
+            .ok_or_else(invalid)?;
         require_entry(&fanout, expected.suffix.as_ref(), &file)?;
         require_entry(&object_directory, expected.fanout.as_ref(), &fanout)?;
         counts
@@ -187,7 +225,6 @@ fn import_objects(
             .push(ObjectWitness::new(expected.clone(), &fanout, &file)?);
     }
 
-    let mut remaining = MAX_IMPORT_BYTES;
     for name in names {
         let source_fanout = open_directory(&private, &name.fanout)?;
         let (_, bytes) = read_object(&source_fanout, &name.suffix)?;
@@ -290,16 +327,21 @@ fn collect_names(objects: &File, id_length: usize) -> io::Result<Vec<ObjectName>
 
 fn read_object(directory: &File, name: &str) -> io::Result<(File, Vec<u8>)> {
     let file = open_entry(directory, name.as_ref())?;
+    let data = read_open_object(&file)?;
+    Ok((file, data))
+}
+
+fn read_open_object(file: &File) -> io::Result<Vec<u8>> {
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_OBJECT_BYTES {
         return Err(invalid());
     }
     let mut data = Vec::new();
-    (&file).take(MAX_OBJECT_BYTES + 1).read_to_end(&mut data)?;
+    file.take(MAX_OBJECT_BYTES + 1).read_to_end(&mut data)?;
     if data.len() as u64 != metadata.len() {
         return Err(invalid());
     }
-    Ok((file, data))
+    Ok(data)
 }
 
 fn decode(name: &ObjectName, compressed: &[u8]) -> io::Result<Vec<u8>> {

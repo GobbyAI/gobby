@@ -10,7 +10,9 @@ use gix_lock::{File as RefLock, acquire::Fail};
 use rustix::fs::{AtFlags, Dir, Mode, linkat, mkdirat, statat};
 use uuid::Uuid;
 
-use super::object_import::{open_directory, open_entry, require_entry, verify_import_custody};
+use super::object_import::{
+    ObjectCheck, open_directory, open_entry, require_entry, verify_import_custody,
+};
 use super::{CheckpointView, HeldCheckoutGit, ImportedCheckpointObjects, Unavailable};
 use crate::git_checkout::snapshot::{LINE_CAP, REF_COUNT_CAP, valid_loose_ref};
 
@@ -136,7 +138,13 @@ impl CheckpointView {
             require_protected(path, protected)?;
         }
 
-        verify_import_custody(imported, held, common_path, protected)?;
+        verify_import_custody(
+            imported,
+            held,
+            common_path,
+            protected,
+            ObjectCheck::Metadata,
+        )?;
         let _packed_lock = RefLock::acquire_to_update_resource(&packed, Fail::Immediately, None)
             .map_err(|_| CheckpointRefError::Unavailable)?;
         let directory = open_ref_directory(common_path, &common, parent, true, protected)?
@@ -162,10 +170,16 @@ impl CheckpointView {
         require_protected(staged.path(), protected)?;
         writeln!(staged, "{}", imported.checkpoint().as_str())?;
         staged.as_file().sync_all()?;
+        verify_import_custody(
+            imported,
+            held,
+            common_path,
+            protected,
+            ObjectCheck::Contents,
+        )?;
         self.checkout
             .confirm()
             .map_err(|_| CheckpointRefError::Unavailable)?;
-        verify_import_custody(imported, held, common_path, protected)?;
         require_entry(&common, parent.as_os_str(), &directory)?;
         let staged_name = staged.path().file_name().ok_or_else(unavailable)?;
         require_entry(&common, staged_name, staged.as_file())?;
@@ -179,7 +193,15 @@ impl CheckpointView {
             .and_then(|_| directory.sync_all())
             .and_then(|_| common.sync_all())
             .and_then(|_| require_entry(&common, parent.as_os_str(), &directory))
-            .and_then(|_| verify_import_custody(imported, held, common_path, protected))
+            .and_then(|_| {
+                verify_import_custody(
+                    imported,
+                    held,
+                    common_path,
+                    protected,
+                    ObjectCheck::Metadata,
+                )
+            })
             .map_err(|_| CheckpointRefError::CommitUncertain)?;
         self.checkout
             .confirm()

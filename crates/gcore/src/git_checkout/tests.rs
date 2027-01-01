@@ -177,7 +177,7 @@ async fn checkpoint_refs_refuse_changed_imported_objects() -> anyhow::Result<()>
     let fixture = Fixture::new()?;
     let root = &fixture.worktree;
     let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
-    let imported = view.import_loose_objects(&held, &checkpoint)?;
+    let mut imported = view.import_loose_objects(&held, &checkpoint)?;
     let reference = CheckpointRef::new(Uuid::new_v4(), NonZeroU64::MIN);
     let changed = fixture.source.join(".git/objects").join(&paths[0]);
     fs::set_permissions(&changed, fs::Permissions::from_mode(0o600))?;
@@ -185,6 +185,14 @@ async fn checkpoint_refs_refuse_changed_imported_objects() -> anyhow::Result<()>
     assert!(imported.still_names_store(&held));
     let protected = |path: &Path| fixture.protected_metadata_fixture(path);
 
+    assert_eq!(
+        view.create_checkpoint_ref(&held, &imported, &reference, &protected),
+        Err(CheckpointRefError::Unavailable)
+    );
+    assert!(git(root, &["show-ref", "--verify", reference.as_str()]).is_err());
+
+    // Give the fixture current metadata so the next refusal depends on byte verification.
+    imported.resample_fixture_witnesses()?;
     assert_eq!(
         view.create_checkpoint_ref(&held, &imported, &reference, &protected),
         Err(CheckpointRefError::Unavailable)

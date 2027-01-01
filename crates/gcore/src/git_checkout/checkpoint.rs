@@ -66,6 +66,11 @@ impl ImportedCheckpointObjects {
                 object_import::same_directory(&current, &self.object_directory)
             })
     }
+
+    #[cfg(test)]
+    pub(super) fn resample_fixture_witnesses(&mut self) -> std::io::Result<()> {
+        object_import::resample_fixture_witnesses(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
