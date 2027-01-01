@@ -459,16 +459,20 @@ async fn cancel(
     let id = id.to_owned();
     let origin = tokio::task::try_id();
     tokio::spawn(async move {
-        admission.scope(async {
-            // The run control reads any project's run. An execution never changes its project.
-            if store.get_execution(execution).await?.is_none() {
-                return Err(DomainError::new(
-                    DomainErrorClass::Missing,
-                    format!("Execution '{id}' not found"),
-                ));
-            }
-            control.cancel_bound(execution, owner.as_deref(), origin).await
-        }).await
+        admission
+            .scope(async {
+                // The run control reads any project's run. An execution never changes its project.
+                if store.get_execution(execution).await?.is_none() {
+                    return Err(DomainError::new(
+                        DomainErrorClass::Missing,
+                        format!("Execution '{id}' not found"),
+                    ));
+                }
+                control
+                    .cancel_bound(execution, owner.as_deref(), origin)
+                    .await
+            })
+            .await
     })
     .await
     .map_err(mutation_task_error)?
@@ -549,16 +553,22 @@ async fn decision(
             Ok(())
         };
         if approve {
-            let approved = admission.scope(async {
-                check.await?;
-                control.approve_bound(&token, Some(&decider), launcher).await
-            }).await?;
+            let approved = admission
+                .scope(async {
+                    check.await?;
+                    control
+                        .approve_bound(&token, Some(&decider), launcher)
+                        .await
+                })
+                .await?;
             control.wait_for_approval(approved).await
         } else {
-            admission.scope(async {
-                check.await?;
-                control.reject_bound(&token, &decider).await
-            }).await
+            admission
+                .scope(async {
+                    check.await?;
+                    control.reject_bound(&token, &decider).await
+                })
+                .await
         }
     })
     .await

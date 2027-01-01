@@ -223,6 +223,9 @@ pub struct BackendSupervisor {
 }
 
 impl BackendSupervisor {
+    #[cfg(test)]
+    pub(crate) fn bind_pipeline(&mut self, _: Arc<gobby_pipelines::runs::RunControl>) {}
+
     pub fn new(lease: ActiveDaemonLease, pid_claim: PidFileClaim, config: BackendConfig) -> Self {
         Self::with_lease(Some(Arc::new(NamedLock::new(lease))), pid_claim, config)
     }

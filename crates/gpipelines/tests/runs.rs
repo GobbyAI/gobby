@@ -796,7 +796,9 @@ fn two_cancels_at_once_settle_and_sweep_once() {
         })
     };
     let (rig, id) = held_by(&fx, host, stuck_until(slow_stop));
-    rig.sessions.closed_is_inactive.store(true, Ordering::SeqCst);
+    rig.sessions
+        .closed_is_inactive
+        .store(true, Ordering::SeqCst);
     let [first, second] = fx.run(async {
         let first = tokio::spawn({
             let control = rig.control.clone();
@@ -1472,11 +1474,17 @@ fn cancel_reports_unknown_child_ownership_and_keeps_cleanup_retryable() {
         refusal: "machine_not_found",
     };
     let lose = owner.lost.clone();
-    let (rig, id) = held_by(&fx, local(), stuck_until(Arc::new(move || {
-        lose.store(true, Ordering::SeqCst);
-    })));
+    let (rig, id) = held_by(
+        &fx,
+        local(),
+        stuck_until(Arc::new(move || {
+            lose.store(true, Ordering::SeqCst);
+        })),
+    );
 
-    let reply = fx.run(rig.control.cancel(id, Some(&owner))).expect("cancel reply");
+    let reply = fx
+        .run(rig.control.cancel(id, Some(&owner)))
+        .expect("cancel reply");
     assert_eq!(reply["status"], "cancelled", "{reply}");
     assert_eq!(reply["agents_ownership_unknown"], 1, "{reply}");
     assert_eq!(reply["session_left_open"], true, "{reply}");
@@ -1495,11 +1503,17 @@ fn cancel_rechecks_the_pipeline_session_owner_before_close() {
     let host = local();
     host.agents.lock().unwrap().clear();
     let lose = owner.lost.clone();
-    let (rig, id) = held_by(&fx, host, stuck_until(Arc::new(move || {
-        lose.store(true, Ordering::SeqCst);
-    })));
+    let (rig, id) = held_by(
+        &fx,
+        host,
+        stuck_until(Arc::new(move || {
+            lose.store(true, Ordering::SeqCst);
+        })),
+    );
 
-    let reply = fx.run(rig.control.cancel(id, Some(&owner))).expect("cancel reply");
+    let reply = fx
+        .run(rig.control.cancel(id, Some(&owner)))
+        .expect("cancel reply");
     assert_eq!(reply["status"], "cancelled", "{reply}");
     assert_eq!(reply["session_left_open"], true, "{reply}");
     assert!(rig.sessions.closed().is_empty());
