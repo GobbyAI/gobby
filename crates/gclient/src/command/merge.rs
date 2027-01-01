@@ -2,12 +2,12 @@ use std::fmt::Write;
 use std::time::Duration;
 
 use reqwest::Method;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use super::CommandError;
 use super::click::{Click, ValueOption};
-use super::operator::{OperatorClient, OperatorOutput, escape_terminal_text};
+use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
 use super::operator_dispatch::OperatorContext;
+use super::CommandError;
 
 const GROUP: Click<'static> = Click {
     command: "merge",
