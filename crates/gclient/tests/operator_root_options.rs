@@ -268,7 +268,10 @@ fn root_config_reaches_status_lease_and_agents() {
     for command in ["status", "lease"] {
         let (exit, stdout, stderr) = gobby.run(&["--config", "real.yaml", command, "--help"]);
         assert_eq!((exit, stderr.as_str()), (0, ""), "{command}: {stderr}");
-        assert!(stdout.starts_with(&format!("Usage: gobby {command} ")), "{stdout}");
+        assert!(
+            stdout.starts_with(&format!("Usage: gobby {command} ")),
+            "{stdout}"
+        );
     }
     let (exit, stdout, stderr) = gobby.run(&["--config", "real.yaml", "agents"]);
     assert_eq!((exit, stdout.as_str()), (2, ""), "{stderr}");
