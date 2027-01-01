@@ -4,6 +4,42 @@ use std::collections::HashSet;
 
 const MAX_PARENT_DEPTH: usize = 32;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ThreadTarget<'a> {
+    Root,
+    Descendant(&'a str),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TurnOutcome {
+    Idle,
+    NotLoaded,
+    Interrupted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QuiesceError {
+    AuthorityRefused,
+}
+
+trait QuiesceEffects {
+    fn descendants(&mut self) -> impl Future<Output = Result<Vec<String>, QuiesceError>> + Send;
+
+    fn interrupt_if_active(
+        &mut self,
+        target: ThreadTarget<'_>,
+    ) -> impl Future<Output = Result<TurnOutcome, QuiesceError>> + Send;
+
+    fn clean_background(
+        &mut self,
+        target: ThreadTarget<'_>,
+    ) -> impl Future<Output = Result<(), QuiesceError>> + Send;
+}
+
+async fn quiesce_tree(_effects: &mut impl QuiesceEffects) -> Result<(), QuiesceError> {
+    Err(QuiesceError::AuthorityRefused)
+}
+
 async fn prove_descendant(
     root: &str,
     target: &str,
@@ -96,3 +132,6 @@ mod tests {
         assert_eq!(visited, [TARGET, PARENT], "stop at the cycle");
     }
 }
+
+#[cfg(test)]
+mod tree_tests;
