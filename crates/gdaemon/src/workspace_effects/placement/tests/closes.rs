@@ -1,7 +1,8 @@
 //! The three closes as both surfaces serve them: replies, refusals, published events and the
 //! terminals they kill follow `src/gobby/terminals/workspace_ops.py`.
 
-use std::sync::atomic::{AtomicBool, Ordering}; use std::sync::{Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, Weak};
 
 use gobby_terminals::control::Snapshot;
 use gobby_terminals::frames::RenderEncoding;
@@ -95,7 +96,10 @@ impl TerminalEffects for KillHost {
                     .await
                     .map_err(|error| error.to_string())?;
             }
-            if self.fails && self.unconfirmed.load(Ordering::Relaxed) { return Ok(false); } if self.fails {
+            if self.fails && self.unconfirmed.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            if self.fails {
                 return Err("fixture host refused".into());
             }
             Ok(true)
@@ -112,7 +116,8 @@ async fn desk(fails: bool, during: Option<String>) -> Result<(Desk, Arc<KillHost
         lease: OnceLock::new(),
         kills: Mutex::default(),
         during: Mutex::new(during),
-        fails, unconfirmed: AtomicBool::default(),
+        fails,
+        unconfirmed: AtomicBool::default(),
     });
     let desk = Desk::with_host(fixture, host.clone(), |_| BroadcastBroker::default()).await?;
     host.lease
