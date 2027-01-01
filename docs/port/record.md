@@ -11520,6 +11520,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 - **Known limits of transcript replies across a restart (#27264).**
   1. A turn that a completion confirmed and that began before its chat was attached can get other message ids after a restart. At worst one message arrives twice.
   2. When a target's session cannot be read while the daemon restores its targets, that is not tried again before the next restart or attachment. The replies wait until then, and none goes to a wrong chat.
+  3. While the start of a session's attachment cannot be read, that session's transcript pass fails and moves nothing, so its usage and activity also wait. The next pass asks again, and one warning is logged for several failures in a row. Registration does not ask, and a hook still ends in time.
 <!-- gport:end found:COMMS-2 -->
 
 ### MCP-FLIP
@@ -11929,14 +11930,13 @@ deadline expiry, or lease loss prevents dispatch. The #27418 launch hold applies
 ### #27702 Transcript replies that meet a full worker queue
 
 - The mirror calls of one transcript read share one wait for free places in the worker's queue: `python_worker.place_wait_ms`, 1000 by default, 0 to 4000 allowed, read when a host is built. The maximum stays below the 5 seconds after which a session-end flush and a turn completion end. A call that finds the wait used up still tries once. The deadline for the worker's answer is separate and unchanged.
-- A reply whose send and hold both failed to reach the worker is kept in memory. The next read holds it again, in transcript order and before the ledger retry that sends it. While something is kept, later replies of the session wait behind it.
-- A hold that the worker itself answers with a failure is dropped with a warning, as before. Warnings name the message key or the session and the failure class, and no text.
+- A reply whose send and hold both failed to reach the mirror's owner is kept in memory. The next read tries it again, in transcript order and after the ledger retry. Until it reaches the owner, later replies of the session wait behind it.
+- **The one exception to the order (#27264):** a reply that the owner answers with a failure of its own is kept too, but later replies pass it, so it may arrive after them. One bad reply therefore does not block a chat.
+- A kept reply ends at the retention limit of sent messages, whatever the reason, with one warning (#27264). This replaces the earlier rule that a reply whose hold fails at the owner is dropped at once. A refused block is still passed. Warnings name the message key or the session and the failure class, and no text.
+- **After a restart (#27264):** the saved position never passes a kept reply, so the reader starts before it and tries it again. This ends the temporary limit of #27702, by which a restart lost it.
 - **Difference from Python:** Python writes a hold in its own process, so a full queue cannot refuse it.
 - **Limits:**
-  - Temporary, until #27264 writes the hold natively without the worker: when a busy or missing worker refuses a hold and the daemon restarts before a later read has held the reply, the linked chat misses it. The transcript stays complete. Both readers start after the end of the file at a restart (`src/gobby/sessions/processor_lifecycle.py:114`, `Progress::open` in `crates/gsessions/src/processor_transcripts.rs`), so nothing already written is mirrored again.
-  - A replaced or ended registration drops them, and so does a lost lease.
-  - A reply is dropped when the session's attachment position is now different and not 0. A new chat attached at 0 cannot be told from a restarted worker, so it can receive a reply kept for the chat before it.
-  - The kept text has no size limit while no worker answers.
+  - The kept text has no size limit while no owner answers.
 
 ### #27486 A hidden system prompt ends the mirrored turn
 

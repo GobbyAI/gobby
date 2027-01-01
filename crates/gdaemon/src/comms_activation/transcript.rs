@@ -5,9 +5,10 @@ use std::time::Duration;
 use chrono::{TimeDelta, Utc};
 use gobby_comms::adapter::{OutboundMessage, TranscriptSendError};
 use gobby_comms::attachments::{
-    ConversationBindings, TELEGRAM_AGENT_TARGETS, TranscriptBinding, TranscriptBindingGuard,
+    AttachmentStart, ConversationBindings, TranscriptBinding, TranscriptBindingGuard,
+    stored_target_names,
 };
-use gobby_comms::model::{CommsMessage, Direction};
+use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::outbound::{rate_limits, transcript as ledger};
 use gobby_comms::rate_limiter::TokenBucketRateLimiter;
 use gobby_comms::retention::RETENTION_DAYS;
@@ -120,7 +121,13 @@ impl NativeTranscriptMirror {
             }
         }
         let Some(binding) = self.resolve_binding(&gate, session).await? else {
-            return self.require_no_pending_chat(session).await;
+            // Without any chat the reply is done. For one that is not restored yet it waits, and
+            // the later replies wait behind it.
+            return if self.pending_channels(session).await?.is_empty() {
+                Ok(())
+            } else {
+                Err(MirrorError::SeamUnavailable)
+            };
         };
         let row = match existing {
             Some(row) => row,
@@ -211,24 +218,33 @@ impl NativeTranscriptMirror {
         gate.resolve(session).await.map_err(storage)
     }
 
-    /// Fails, so that the reply waits, while an enabled channel's stored target names the
-    /// session but no chat of it is in memory: its target is not restored yet.
-    async fn require_no_pending_chat(&self, session: Uuid) -> Result<(), MirrorError> {
+    /// The enabled channels whose stored target names the session while no chat of it is in
+    /// memory: its target is not restored yet.
+    async fn pending_channels(&self, session: Uuid) -> Result<Vec<ChannelConfig>, MirrorError> {
         let mut holders = self.bindings.raw_bindings().into_iter();
         if holders.any(|holder| holder.session_id == session) {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let channels = store::list_channels(&self.pool, true)
+        let mut channels = store::list_channels(&self.pool, true)
             .await
             .map_err(storage)?;
-        let named = channels
-            .iter()
-            .filter(|channel| channel.channel_type == "telegram")
-            .filter_map(|channel| channel.config_json.get(TELEGRAM_AGENT_TARGETS)?.as_object())
-            .flat_map(Map::values)
-            .filter_map(|target| target.as_str()?.parse::<Uuid>().ok())
-            .any(|target| target == session);
-        if named { Err(unavailable()) } else { Ok(()) }
+        channels.retain(|channel| stored_target_names(channel, session));
+        Ok(channels)
+    }
+
+    /// The start of a chat that is not restored yet, from its stored target, so that a channel
+    /// that never comes up holds up no transcript pass. The first look spares every other
+    /// session the gate; only what is read under the gate counts.
+    async fn stored_start(&self, session: Uuid) -> Result<Option<AttachmentStart>, MirrorError> {
+        if self.pending_channels(session).await?.is_empty() {
+            return Ok(None);
+        }
+        let gate = self.bindings.transcript_gate().await;
+        if let Some(start) = self.bindings.attachment_start(session) {
+            return Ok(Some(start));
+        }
+        let channels = self.pending_channels(session).await?;
+        gate.stored_start(&channels, session).await.map_err(storage)
     }
 
     async fn retire_other_routes(
@@ -460,18 +476,18 @@ impl TranscriptMirror for NativeTranscriptMirror {
         &'a self,
         session_id: &'a str,
     ) -> Effect<'a, Option<MirrorStart>> {
-        Box::pin(async move {
+        Box::pin(self.fence().scope(async move {
             let session = session_id.parse().map_err(|_| unavailable())?;
-            let Some(start) = self.bindings.attachment_start(session) else {
-                self.require_no_pending_chat(session).await?;
-                return Ok(None);
+            let start = match self.bindings.attachment_start(session) {
+                Some(start) => Some(start),
+                None => self.stored_start(session).await?,
             };
-            Ok(Some(MirrorStart {
+            Ok(start.map(|start| MirrorStart {
                 offset: start.offset,
                 expired: start.expired,
                 kept_for: TimeDelta::days(RETENTION_DAYS),
             }))
-        })
+        }))
     }
 
     fn kept_for(&self) -> Option<TimeDelta> {

@@ -748,15 +748,7 @@ impl Inner {
             self.cache_dir.clone(),
             source.to_owned(),
         );
-        // Read before the file, so an attachment made in between is seen by the first pass.
-        let start = match self.host.transcript_mirror() {
-            Some(mirror) => {
-                let session = session_id.to_string();
-                let answer = mirror.transcript_mirror_start_offset(&session).await;
-                Some((answer, self.host.wall_clock()))
-            }
-            None => None,
-        };
+        let mirrored = self.host.transcript_mirror().is_some();
         let open_fence = fence.cloned();
         let progress = blocking(move || {
             check_generation(open_fence.as_ref())?;
@@ -766,7 +758,7 @@ impl Inner {
                 &cache_dir,
                 &open_source,
                 session_id,
-                start,
+                mirrored,
                 require_readable,
             ))
         })

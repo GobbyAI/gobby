@@ -63,7 +63,10 @@ mod scoped_list;
 mod start;
 mod transcript;
 
-pub use start::{AttachmentStart, TELEGRAM_AGENT_TARGET_STARTS, TranscriptPoint};
+pub use start::{
+    AttachmentStart, StartUnavailable, TELEGRAM_AGENT_TARGET_STARTS, TranscriptPoint,
+    stored_target_names,
+};
 pub use transcript::{TranscriptBinding, TranscriptBindingGuard};
 pub mod tools;
 

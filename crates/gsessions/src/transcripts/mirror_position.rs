@@ -73,19 +73,15 @@ pub(crate) fn discard(path: &Path, cache_dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Where a new registration starts to hand over text: the end of the file without a known
-/// attachment. The flag asks for one warning, because an attached chat may miss replies
-/// written while no processor ran.
+/// Where a new registration of an attached session starts to hand over text. The flag asks for
+/// one warning, because the chat may miss replies written while no processor ran.
 pub(crate) fn floor(
-    start: Option<MirrorStart>,
+    start: MirrorStart,
     position: Option<MirrorPosition>,
     metadata: &Metadata,
     now: DateTime<Utc>,
 ) -> (u64, bool) {
     let size = metadata.len();
-    let Some(start) = start else {
-        return (size, false);
-    };
     if start.offset > size {
         return (size, true);
     }

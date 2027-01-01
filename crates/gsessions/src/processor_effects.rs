@@ -10,10 +10,10 @@
 //! `tts_feed_failures_total`, with ids and the failure class only.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::Metadata;
 
 use chrono::{DateTime, Utc};
 use gobby_core::admission::py_strip;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::telemetry::Telemetry;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -21,7 +21,6 @@ use uuid::Uuid;
 use crate::processor::{ProcessorEvent, ProcessorHost};
 use crate::processor_transcripts::{Progress, Registration};
 use crate::transcript_mirror::{MirrorError, MirrorStart, TranscriptMirror};
-use crate::transcripts::mirror_position::{self, MirrorPosition};
 use crate::transcripts::protocol::TranscriptRecord;
 use crate::transcripts::render::RenderedMessage;
 
@@ -63,16 +62,28 @@ pub(crate) struct Eligibility {
     lines: HashMap<usize, u64>,
     /// Completed replies not handed over in full, oldest first.
     waiting: Vec<Reply>,
+    /// The last try did not reach the mirror's owner with a waiting reply. Until the next try
+    /// the replies after it wait too, so the chat gets them in order.
+    owner_away: bool,
+}
+
+/// What became of a waiting reply.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handover {
+    Done,
+    /// The owner answered, so the reply waits for its own sake and later ones may pass it.
+    Kept,
+    Unreached,
 }
 
 /// What is known about the session's attachment to a chat.
 #[derive(Default)]
 pub(crate) struct Attachment {
-    /// The last read of the start succeeded. Without it nothing is sent and no position saved.
+    /// The start was read for this file. Before that no position is saved.
     pub(crate) known: bool,
     pub(crate) start: Option<MirrorStart>,
-    /// The saved position and the file of a registration that could not read the start.
-    pub(crate) unsettled: Option<(Option<MirrorPosition>, Metadata)>,
+    /// The last read of the start failed.
+    pub(crate) failing: bool,
     /// The transcript's size at registration.
     pub(crate) history_end: u64,
     /// Since when the saved position could not move, at registration.
@@ -89,28 +100,30 @@ pub(crate) struct Published {
 /// Runs before a pass reads (sessions/processor_transcripts.py:174-200). Retries the
 /// session's held deliveries and waiting replies, then, once after a restore, drops a
 /// restored open assistant group whose delivery row already exists. A failed lookup keeps
-/// the group.
-pub(crate) async fn before_read(host: &dyn ProcessorHost, registration: &Registration) {
+/// the group. Fails only when replies wait and the attachment's start cannot be read.
+pub(crate) async fn before_read(
+    host: &dyn ProcessorHost,
+    registration: &Registration,
+) -> Result<(), DomainError> {
     let Some(mirror) = host.transcript_mirror() else {
-        return;
+        return Ok(());
     };
-    registration.waits.reset();
     let calls = recover_deliveries(host, mirror, registration);
-    registration.waits.scope(calls).await;
+    registration.waits.scope(calls).await
 }
 
 async fn recover_deliveries(
     host: &dyn ProcessorHost,
     mirror: &dyn TranscriptMirror,
     registration: &Registration,
-) {
+) -> Result<(), DomainError> {
     let session_id = registration.session_id;
     let session = session_id.to_string();
     if let Err(error) = mirror.retry_transcript_deliveries(&session).await {
         let class = error.class();
         tracing::warn!(%session_id, class, "Transcript delivery recovery failed");
     }
-    retry_waiting(host, mirror, registration).await;
+    retry_waiting(host, mirror, registration).await?;
     let restored = {
         let progress = registration.progress();
         progress.restored_render.then(|| {
@@ -122,7 +135,7 @@ async fn recover_deliveries(
         })
     };
     let Some(restored) = restored else {
-        return;
+        return Ok(());
     };
     let delivered = match restored {
         Some(id) => match mirror.get_transcript_delivery(&session, &id).await {
@@ -140,42 +153,53 @@ async fn recover_deliveries(
         progress.render.discard_current();
     }
     progress.restored_render = false;
+    Ok(())
 }
 
-/// Reads the attachment's start and raises the floor to it when that is later
-/// (sessions/processor_transcripts.py:325-334). After a failed read the pass goes on:
-/// completed replies wait, and the next good answer decides about them.
-pub(crate) async fn refresh_floor(host: &dyn ProcessorHost, registration: &Registration) {
+/// Asks the mirror where the session's attachment starts. Without an answer the pass fails
+/// before it moves anything, and the next pass asks again. Only the first of several failures is
+/// logged.
+pub(crate) async fn read_start(
+    host: &dyn ProcessorHost,
+    registration: &Registration,
+) -> Result<Option<MirrorStart>, DomainError> {
     let Some(mirror) = host.transcript_mirror() else {
-        return;
+        return Ok(None);
     };
     let session_id = registration.session_id;
     let session = session_id.to_string();
     let read = mirror.transcript_mirror_start_offset(&session);
     let answer = registration.waits.scope(read).await;
+    let failed_before = {
+        let mut progress = registration.progress();
+        std::mem::replace(&mut progress.attachment.failing, answer.is_err())
+    };
+    answer.map_err(|error| {
+        if !failed_before {
+            let class = error.class();
+            tracing::warn!(%session_id, class, "Transcript mirror start unavailable");
+        }
+        DomainError::new(
+            DomainErrorClass::Unavailable,
+            "transcript mirror start unavailable",
+        )
+    })
+}
+
+/// Reads the attachment's start and raises the floor to it when that is later
+/// (sessions/processor_transcripts.py:325-334).
+pub(crate) async fn refresh_floor(
+    host: &dyn ProcessorHost,
+    registration: &Registration,
+) -> Result<(), DomainError> {
+    if host.transcript_mirror().is_none() {
+        return Ok(());
+    }
+    let start = read_start(host, registration).await?;
     let mut progress = registration.progress();
     let state = &mut *progress;
-    let start = match answer {
-        Ok(start) => start,
-        Err(error) => {
-            if state.attachment.known {
-                let class = error.class();
-                tracing::warn!(%session_id, class, "Transcript mirror start unavailable");
-            }
-            state.attachment.known = false;
-            return;
-        }
-    };
     state.attachment.known = true;
     state.attachment.start = start;
-    if let Some((position, metadata)) = state.attachment.unsettled.take() {
-        let now = host.wall_clock();
-        let (floor, cut) = mirror_position::floor(start, position, &metadata, now);
-        state.mirror_start_offset = floor;
-        if cut {
-            warn_cut(session_id);
-        }
-    }
     if let Some(start) = start
         && start.offset > state.mirror_start_offset
     {
@@ -190,10 +214,9 @@ pub(crate) async fn refresh_floor(host: &dyn ProcessorHost, registration: &Regis
         reply.admit(floor);
         !reply.texts.is_empty()
     });
-}
-
-pub(crate) fn warn_cut(session_id: Uuid) {
-    tracing::warn!(%session_id, "Transcript mirror continues at the end of the transcript");
+    // With nothing left to wait behind, a later reply may go out.
+    state.mirror_eligibility.owner_away &= !state.mirror_eligibility.waiting.is_empty();
+    Ok(())
 }
 
 /// Remembers where each assistant record starts. `starts` holds where each line of the batch
@@ -267,10 +290,11 @@ pub(crate) async fn publish(
         if let Some(mirror) = mirror {
             let queued = {
                 let progress = registration.progress();
-                let reply = progress.mirror_eligibility.waiting.get(at);
-                reply.is_some_and(|reply| reply.turn == message.id)
+                let state = &progress.mirror_eligibility;
+                let reply = state.waiting.get(at);
+                !state.owner_away && reply.is_some_and(|reply| reply.turn == message.id)
             };
-            if queued && !hand_over_at(mirror, registration, at, true).await {
+            if queued && hand_over_at(mirror, registration, at, true).await != Handover::Done {
                 at += 1;
             }
         }
@@ -300,47 +324,41 @@ fn enqueue(
     first
 }
 
-/// Hands over the waiting reply at `at` and removes it once nothing of it is left; answers
-/// whether it did. The reply stays in the list meanwhile, so a dropped pass loses nothing: a
-/// repeated delivery has the same id.
+/// Hands over the waiting reply at `at` and removes it once nothing of it is left. The reply
+/// stays in the list meanwhile, so a dropped pass loses nothing: a repeated delivery has the
+/// same id.
 async fn hand_over_at(
     mirror: &dyn TranscriptMirror,
     registration: &Registration,
     at: usize,
     first: bool,
-) -> bool {
+) -> Handover {
     let (mut reply, floor) = {
         let progress = registration.progress();
         let Some(reply) = progress.mirror_eligibility.waiting.get(at) else {
-            return false;
+            return Handover::Kept;
         };
-        if !progress.attachment.known {
-            return false;
-        }
         (reply.clone(), progress.mirror_start_offset)
     };
     reply.admit(floor);
     let session = registration.session_id.to_string();
     let calls = hand_over(mirror, &session, &mut reply, first);
-    let done = registration.waits.scope(calls).await;
+    let handover = registration.waits.scope(calls).await;
     let mut progress = registration.progress();
-    let waiting = &mut progress.mirror_eligibility.waiting;
-    if done {
-        waiting.remove(at);
+    let state = &mut progress.mirror_eligibility;
+    if handover == Handover::Done {
+        state.waiting.remove(at);
     } else {
-        waiting[at] = reply;
+        state.waiting[at] = reply;
     }
-    done
+    state.owner_away |= handover == Handover::Unreached;
+    handover
 }
 
 /// Takes a completed assistant group's texts. Consumes the group's eligibility.
 fn take_reply(progress: &mut Progress, message: &RenderedMessage, now: DateTime<Utc>) -> Reply {
+    let floor = progress.mirror_start_offset;
     let attachment = &progress.attachment;
-    // While the floor is unsettled the reply keeps its true places; `refresh_floor` cuts it.
-    let floor = match attachment.unsettled {
-        Some(_) => 0,
-        None => progress.mirror_start_offset,
-    };
     let (history_end, held_since) = (attachment.history_end, attachment.held_since);
     let state = &mut progress.mirror_eligibility;
     let whole = state.ids.remove(&message.id);
@@ -378,21 +396,22 @@ fn take_reply(progress: &mut Progress, message: &RenderedMessage, now: DateTime<
 }
 
 /// Tries every waiting reply again. One that waited for as long as sent messages are kept is
-/// given up: after that, nothing proves that the replies after it were sent.
+/// given up: after that, nothing proves that the replies after it were sent. The first one that
+/// does not reach the owner ends the try, so the replies after it stay behind it.
 async fn retry_waiting(
     host: &dyn ProcessorHost,
     mirror: &dyn TranscriptMirror,
     registration: &Registration,
-) {
-    if registration
-        .progress()
-        .mirror_eligibility
-        .waiting
-        .is_empty()
-    {
-        return;
+) -> Result<(), DomainError> {
+    let nothing_waits = {
+        let mut progress = registration.progress();
+        progress.mirror_eligibility.owner_away = false;
+        progress.mirror_eligibility.waiting.is_empty()
+    };
+    if nothing_waits {
+        return Ok(());
     }
-    refresh_floor(host, registration).await;
+    refresh_floor(host, registration).await?;
     let (session_id, now) = (registration.session_id, host.wall_clock());
     let left = {
         let mut progress = registration.progress();
@@ -411,23 +430,27 @@ async fn retry_waiting(
     };
     let mut at = 0;
     for _ in 0..left {
-        if !hand_over_at(mirror, registration, at, false).await {
-            at += 1;
+        match hand_over_at(mirror, registration, at, false).await {
+            Handover::Done => {}
+            Handover::Kept => at += 1,
+            Handover::Unreached => break,
         }
     }
+    Ok(())
 }
 
 /// Hands over what is left of a reply, block by block. The last block keeps the turn's id, so
 /// its delivery row marks the whole turn. The first failed block and every later one are held.
 /// A refused block is passed, and the reply waits from the first one that cannot be held. Only
-/// the `first` try logs failures. Answers whether nothing is left.
+/// the `first` try logs failures.
 async fn hand_over(
     mirror: &dyn TranscriptMirror,
     session: &str,
     reply: &mut Reply,
     first: bool,
-) -> bool {
+) -> Handover {
     let turn = reply.turn.clone();
+    let mut handover = Handover::Done;
     let mut failed = None;
     while let Some((_, text)) = reply.texts.get(reply.next) {
         let index = reply.next;
@@ -457,6 +480,11 @@ async fn hand_over(
                 tracing::warn!(%key, class, "Holding transcript block failed");
             }
             if !refused {
+                handover = if error.is_unreached() {
+                    Handover::Unreached
+                } else {
+                    Handover::Kept
+                };
                 break;
             }
         }
@@ -466,7 +494,7 @@ async fn hand_over(
         let class = error.class();
         tracing::warn!(message_id = %turn, class, "Transcript mirror failed");
     }
-    reply.next >= reply.texts.len()
+    handover
 }
 
 /// The speech feed, whose failure is ignored, then the broadcast.

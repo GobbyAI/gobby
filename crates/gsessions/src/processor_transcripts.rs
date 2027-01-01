@@ -23,7 +23,7 @@ use crate::processor_usage::{
 };
 use crate::reported_usage::collect_runs;
 use crate::tail_cursor::latest_lifecycle_interrupt;
-use crate::transcript_mirror::{MirrorError, MirrorStart, PassWaits};
+use crate::transcript_mirror::{MirrorStart, PassWaits};
 use crate::transcript_processing::has_tokens;
 use crate::transcripts::index::file_identity;
 use crate::transcripts::index_sidecar::{
@@ -42,9 +42,6 @@ use crate::usage_ledger::ReportedRun;
 /// The bytes after which a pass stops, so a long catch-up yields between passes. A
 /// single longer line is still read whole.
 const CATCHUP_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
-
-/// What the mirror answers when it is asked for the start of a session's attachment.
-type StartAnswer = Result<Option<MirrorStart>, MirrorError>;
 
 /// The file a registration last read: its identity and modification time.
 #[derive(Clone, Copy)]
@@ -81,6 +78,8 @@ pub(crate) struct Completion {
 #[derive(Default)]
 pub(crate) struct Progress {
     file_state: Option<FileState>,
+    /// The first pass of a new registration still has to settle where the mirror begins.
+    unsettled: bool,
     pub(crate) mirror_start_offset: u64,
     pub(crate) mirror_eligibility: Eligibility,
     pub(crate) attachment: Attachment,
@@ -122,16 +121,15 @@ impl Progress {
 
     /// The progress of a new registration, resumed from the persisted index when it still
     /// describes the file. Reads the file, so its caller has checked ownership. A file
-    /// outside `roots` counts as missing. `start` is the mirror's answer and its time, `None`
-    /// without a mirror. The index is used only when nothing before its end is left to mirror; else
-    /// reading starts over, and the mirror begins at the floor.
+    /// outside `roots` counts as missing. With a mirror (`mirrored`) the first pass settles
+    /// where the mirror begins, so a registration waits for no owner.
     pub(crate) fn open(
         path: &Path,
         roots: &[PathBuf],
         cache_dir: &Path,
         source: &str,
         session_id: Uuid,
-        start: Option<(StartAnswer, DateTime<Utc>)>,
+        mirrored: bool,
         require_readable: bool,
     ) -> Option<Self> {
         let primary = ConfinedPrimary::new(path.to_path_buf(), roots).ok()?;
@@ -142,52 +140,53 @@ impl Progress {
         };
         let mut progress = Self::starting_at(metadata.len());
         progress.file_state = Some(FileState::of(&metadata));
-        let mirrored_to = progress.open_mirror(path, cache_dir, session_id, start, &metadata);
+        if mirrored {
+            let position = mirror_position::load(path, cache_dir)
+                .ok()
+                .flatten()
+                .filter(|position| position.describes(&metadata));
+            progress.unsettled = true;
+            progress.saved_position = position;
+            progress.attachment.held_since = position.and_then(|position| position.held_since);
+        } else {
+            let _ = mirror_position::discard(path, cache_dir);
+        }
         let format = cli_format(source);
         if let Ok(Some(resume)) =
             load_resume_point(primary.file(), cache_dir, format, &session_id.to_string())
-            && resume.offset <= mirrored_to
         {
             progress.resume(resume);
         }
         Some(progress)
     }
 
-    /// Sets where the mirror begins. Answers the offset before which nothing is left to mirror.
-    fn open_mirror(
+    /// Sets where the mirror begins, which without an attachment is the transcript's size at
+    /// registration. The index stays in use only when nothing before its end is left to mirror;
+    /// else reading starts over. Answers whether an attached chat may miss replies.
+    fn settle(
         &mut self,
-        path: &Path,
-        cache_dir: &Path,
-        session_id: Uuid,
-        start: Option<(StartAnswer, DateTime<Utc>)>,
+        start: Option<MirrorStart>,
         metadata: &Metadata,
-    ) -> u64 {
-        let Some((start, now)) = start else {
-            let _ = mirror_position::discard(path, cache_dir);
-            return u64::MAX;
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.unsettled = false;
+        self.attachment.known = true;
+        self.attachment.start = start;
+        let Some(start) = start else {
+            return false;
         };
-        let position = mirror_position::load(path, cache_dir)
-            .ok()
-            .flatten()
-            .filter(|position| position.describes(metadata));
-        self.saved_position = position;
-        self.attachment.held_since = position.and_then(|position| position.held_since);
-        match start {
-            Ok(start) => {
-                let (floor, cut) = mirror_position::floor(start, position, metadata, now);
-                if cut {
-                    processor_effects::warn_cut(session_id);
-                }
-                self.mirror_start_offset = floor;
-                self.attachment.known = true;
-                self.attachment.start = start;
-                floor
-            }
-            Err(_) => {
-                self.attachment.unsettled = Some((position, metadata.clone()));
-                position.map_or(0, |position| position.offset)
-            }
+        let (floor, cut) = mirror_position::floor(start, self.saved_position, metadata, now);
+        self.mirror_start_offset = floor;
+        if self.offset.is_some_and(|offset| offset > floor) {
+            self.offset = None;
+            self.message_index = None;
+            self.parser_state = None;
+            self.restored_render = false;
+            self.render = RenderState::default();
+            self.stats = None;
+            self.droid_total_read = false;
         }
+        cut
     }
 
     fn resume(&mut self, resume: ResumePoint) {
@@ -267,6 +266,11 @@ pub(crate) async fn run_pass(
     at_eof: bool,
     fence: Option<&FenceCapture>,
 ) -> Result<PassOutcome, DomainError> {
+    registration.waits.reset();
+    let unsettled = registration.progress().unsettled;
+    if unsettled && !settle_start(host, registration, fence).await? {
+        return Ok(PassOutcome::IDLE);
+    }
     let (file_state, offset) = {
         let progress = registration.progress();
         (progress.file_state, progress.offset.unwrap_or(0))
@@ -284,7 +288,7 @@ pub(crate) async fn run_pass(
         return Ok(PassOutcome::IDLE);
     };
     check_generation(fence)?;
-    processor_effects::before_read(host, registration).await;
+    processor_effects::before_read(host, registration).await?;
     let session_id = registration.session_id;
     let format = cli_format(&registration.source);
     let (ledger, now) = (host.ledger(), host.wall_clock());
@@ -391,7 +395,7 @@ pub(crate) async fn run_pass(
         (parsed, batch.metadata, batch.starts, primary)
     })
     .await?;
-    processor_effects::refresh_floor(host, registration).await;
+    processor_effects::refresh_floor(host, registration).await?;
     if let Some(ledger) = &ledger
         && format == CliFormat::Claude
     {
@@ -479,6 +483,38 @@ pub(crate) async fn run_pass(
         caught_up,
         completed_turn,
     })
+}
+
+/// Settles where the mirror of a new registration begins. The file is looked at after the
+/// answer, so an attachment made since the registration lies inside it. False leaves an
+/// unreadable transcript to a later pass.
+async fn settle_start(
+    host: &dyn ProcessorHost,
+    registration: &Registration,
+    fence: Option<&FenceCapture>,
+) -> Result<bool, DomainError> {
+    check_generation(fence)?;
+    let start = processor_effects::read_start(host, registration).await?;
+    let (path, roots) = (registration.path.clone(), host.transcript_roots());
+    let read_fence = fence.cloned();
+    let metadata = blocking(move || {
+        check_generation(read_fence.as_ref())?;
+        let primary = ConfinedPrimary::new(path, &roots).ok();
+        Ok::<_, DomainError>(
+            primary.and_then(|primary| primary.file().open().ok()?.metadata().ok()),
+        )
+    });
+    let Some(metadata) = metadata.await?? else {
+        return Ok(false);
+    };
+    let cut = registration
+        .progress()
+        .settle(start, &metadata, host.wall_clock());
+    if cut {
+        let session_id = registration.session_id;
+        tracing::warn!(%session_id, "Transcript mirror continues at the end of the transcript");
+    }
+    Ok(true)
 }
 
 /// Saves how far a transcript read up to `end` was mirrored, then its index. The index never

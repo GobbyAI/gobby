@@ -4874,18 +4874,27 @@ async fn a_refused_reply_is_passed() {
 /// they were sent. A reply that is still stuck then is given up before anything is replayed.
 #[tokio::test]
 async fn a_reply_stuck_for_the_whole_retention_time_is_given_up() {
-    for restart in [false, true] {
+    let failed = || MirrorError::Failed("hold failure".into());
+    for (restart, answer, passed) in [
+        (false, failed(), true),
+        (true, failed(), true),
+        // The chat's channel never comes up, so the reply after it waits as well.
+        (false, MirrorError::SeamUnavailable, false),
+        (true, MirrorError::SeamUnavailable, false),
+    ] {
         let fixture = MirrorFixture::attached(&reply("history"));
-        fixture.stick("stuck", MirrorError::Failed("hold failure".into()));
+        fixture.stick("stuck", answer);
         let mut processor = fixture.register().await;
         fixture.append(&reply("stuck"));
         fixture.append(&reply("later"));
-        assert!(fixture.poll(&processor).await.contains(&sent("later")));
+        let calls = fixture.poll(&processor).await;
+        assert_eq!(calls.contains(&sent("later")), passed);
 
         let later = |days| *fixture.host.clock_ahead.lock().unwrap() = Some(TimeDelta::days(days));
         later(29);
         let calls = fixture.poll(&processor).await;
         assert!(calls.contains(&sent("stuck")), "it is tried until then");
+        assert!(!calls.contains(&sent("later")), "sent before or waiting");
         later(30);
         fixture.expire_start();
         if restart {
