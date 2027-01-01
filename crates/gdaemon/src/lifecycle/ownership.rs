@@ -118,7 +118,9 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
     },
     #[cfg(unix)]
     OwnerRow {
-        keys: &[OwnerKey::CronHandler(crate::cron_runtime::memory_dream::HANDLER)],
+        keys: &[OwnerKey::CronHandler(
+            crate::cron_runtime::memory_dream::HANDLER,
+        )],
         family: "cron",
         cut: |ctx| dream_reconcile_cut(ctx) && crate::cron_runtime::scheduler_cut(ctx),
     },

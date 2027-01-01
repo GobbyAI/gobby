@@ -75,7 +75,10 @@ pub(super) async fn reconcile_job(
     action_config: &Value,
 ) -> Result<()> {
     let action_config = if enabled {
-        action_config.as_object().context("nightly dream action config")?.clone()
+        action_config
+            .as_object()
+            .context("nightly dream action config")?
+            .clone()
     } else {
         Default::default()
     };

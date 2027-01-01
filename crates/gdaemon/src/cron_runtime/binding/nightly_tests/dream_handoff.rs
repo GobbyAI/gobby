@@ -545,10 +545,12 @@ async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
     };
     let config = &owner.job_config;
     let settings = DreamServiceConfig::default();
-    let max_runtime = settings.sweep.max_runtime.context("bounded default sweep")?;
-    let expected_timeout = max_runtime.as_secs_f64()
-        + settings.sweep.work_unit_timeout.as_secs_f64()
-        + 300.0;
+    let max_runtime = settings
+        .sweep
+        .max_runtime
+        .context("bounded default sweep")?;
+    let expected_timeout =
+        max_runtime.as_secs_f64() + settings.sweep.work_unit_timeout.as_secs_f64() + 300.0;
     assert_eq!(config["handler"], memory_dream::HANDLER);
     assert_eq!(config["timeout_seconds"].as_f64(), Some(expected_timeout));
     assert_eq!(config["restart_protected"], true);
@@ -575,9 +577,17 @@ async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
         })
         .unwrap_or(chrono_tz::UTC);
     assert_eq!(created.get::<_, String>("timezone"), host_zone.name());
-    assert!(created.get::<_, Option<chrono::DateTime<Utc>>>("next_run_at").is_some());
+    assert!(
+        created
+            .get::<_, Option<chrono::DateTime<Utc>>>("next_run_at")
+            .is_some()
+    );
 
-    let stale_zone = if host_zone == chrono_tz::UTC { "America/Chicago" } else { "UTC" };
+    let stale_zone = if host_zone == chrono_tz::UTC {
+        "America/Chicago"
+    } else {
+        "UTC"
+    };
     let definition = |project_id, timezone: &str| -> Result<NewJob> {
         Ok(NewJob {
             project_id,
@@ -604,8 +614,14 @@ async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
 
     let mut changed = config.clone();
     changed["timeout_seconds"] = 701.into();
-    memory_dream::reconcile_job(&owner.pool, fixture.other_project, true, "15 3 * * *", &changed)
-        .await?;
+    memory_dream::reconcile_job(
+        &owner.pool,
+        fixture.other_project,
+        true,
+        "15 3 * * *",
+        &changed,
+    )
+    .await?;
     let repaired = read().await?.context("updated job")?;
     assert_eq!(repaired.get::<_, Uuid>("id"), id);
     assert_eq!(repaired.get::<_, Uuid>("project_id"), fixture.project);
@@ -613,7 +629,11 @@ async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
     assert_eq!(repaired.get::<_, String>("cron_expr"), "15 3 * * *");
     assert_eq!(repaired.get::<_, Value>("action_config"), changed);
     assert_eq!(repaired.get::<_, String>("timezone"), host_zone.name());
-    assert!(repaired.get::<_, Option<chrono::DateTime<Utc>>>("next_run_at").is_none());
+    assert!(
+        repaired
+            .get::<_, Option<chrono::DateTime<Utc>>>("next_run_at")
+            .is_none()
+    );
 
     job(false, "15 3 * * *", &changed).await?;
     assert!(
@@ -643,11 +663,21 @@ async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
     )
     .await?;
     assert!(!existing.is_system);
-    memory_dream::reconcile_job(&legacy.pool, legacy_db.project, true, "15 3 * * *", &changed)
-        .await?;
-    let repaired = Jobs::get(&legacy_db.client, legacy_db.other_project, existing.id.parse()?)
-        .await?
-        .context("adopted legacy job remains under its original project")?;
+    memory_dream::reconcile_job(
+        &legacy.pool,
+        legacy_db.project,
+        true,
+        "15 3 * * *",
+        &changed,
+    )
+    .await?;
+    let repaired = Jobs::get(
+        &legacy_db.client,
+        legacy_db.other_project,
+        existing.id.parse()?,
+    )
+    .await?
+    .context("adopted legacy job remains under its original project")?;
     assert!(repaired.is_system);
     assert!(repaired.enabled);
     assert!(repaired.next_run_at.is_some());

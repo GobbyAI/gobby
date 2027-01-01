@@ -347,7 +347,10 @@ impl CronLease {
             self.require_authority()?;
             self.authority
                 .clone()
-                .scope(super::memory_dream::reconcile_at_start(&self.binding.pool, context))
+                .scope(super::memory_dream::reconcile_at_start(
+                    &self.binding.pool,
+                    context,
+                ))
                 .await?;
         }
         let mut tries = Tries::new("cron recovery", None);
@@ -571,7 +574,12 @@ impl CronLease {
                 Some(callback) if name == super::memory_dream::HANDLER => {
                     self.authority
                         .clone()
-                        .scope(super::production::run_handler(callback, claim, settings, stop.clone()))
+                        .scope(super::production::run_handler(
+                            callback,
+                            claim,
+                            settings,
+                            stop.clone(),
+                        ))
                         .await
                 }
                 Some(callback) => {

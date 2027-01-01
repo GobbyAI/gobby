@@ -349,9 +349,12 @@ impl Jobs {
                 return Ok(());
             }
             if !existing.is_system {
-                tx.execute("UPDATE cron_jobs SET is_system = TRUE WHERE id = $1", &[&id])
-                    .await
-                    .map_err(storage_error)?;
+                tx.execute(
+                    "UPDATE cron_jobs SET is_system = TRUE WHERE id = $1",
+                    &[&id],
+                )
+                .await
+                .map_err(storage_error)?;
             }
             let fields = definition_changes(&existing, &desired, now);
             if !fields.is_empty() {
