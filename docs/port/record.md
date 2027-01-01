@@ -12376,3 +12376,12 @@ Follow-up: #27597.
 Native worktree creation, including the worktree hook, and local clone creation use the D63 metadata guard. The admitted source project ID and the copy come from one bounded read of committed bytes. The source guard is released before the destination write.
 
 The guard refuses a symlinked source `.gobby` or `project.json`, an unsafe lock sidecar, and pending or unsafe recovery. Python reads the source file directly (`src/gobby/utils/project_context.py:448–456`), follows readable links, and treats a dangling `project.json` link as absent. Native worktree and clone creation use their existing rollback paths when the guard refuses.
+
+### #27705 Node and npm for the managed SRT install
+
+The native installer runs the Node and npm that the operator's `PATH` names, as Python does (`src/gobby/cli/install_setup_srt.py`, `_install_srt_runtime`). It refuses neither for its owner, permissions, access control list or links. npm can be a shell launcher and gets the operator's whole environment. The tarball pin, the lockfile checksum and `--ignore-scripts` stay.
+
+- **Shared-machine risk, as in Python:** an account that can change Node, npm or a folder above them can run code as the operator. The pins do not cover the tools themselves. The installer names the path in a warning and goes on. It warns about another owner, a world-writable path, a path writable by a group other than root or the macOS admin group, and an access control list that grants a write. Python gives no such warning.
+- **Limits of the warning:** it covers the tool, the links to it and the folders above them. It does not read the files inside npm's package. On Linux it does not read access control lists.
+- **Environment risk, as in Python:** `NODE_OPTIONS` and `NODE_PATH` from the operator's shell can load code before npm starts. `--ignore-scripts` and the checksums do not cover that code. npm also sees any credentials in that environment.
+- **Interpreter:** the installer checks the version of the Node it finds on `PATH`, with the same environment as npm. An npm launcher finds its own Node, which can still be a different one.

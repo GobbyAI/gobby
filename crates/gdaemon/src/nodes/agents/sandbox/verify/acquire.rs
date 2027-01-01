@@ -1,7 +1,7 @@
 //! Acquire and publish the pinned SRT runtime under the shared install lock.
 
 mod patch;
-mod trust;
+mod toolchain;
 
 use anyhow::{Context, Result, bail, ensure};
 use gobby_core::child::{
@@ -9,7 +9,7 @@ use gobby_core::child::{
     RunOutcome, RunSpec, run, run_blocking,
 };
 use serde_json::{Value, json};
-use std::ffi::OsStr;
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -50,9 +50,11 @@ pub(crate) fn install_srt(home: &Path) -> Result<(), SandboxError> {
 fn install_locked(root: &Path) -> Result<()> {
     let previous = root.with_file_name(format!(".{}.previous", SRT_RELEASE.version));
     let search = std::env::var_os("PATH").unwrap_or_default();
-    let node = trust::find_absolute_tool(&search, "node")
+    let mut checked = HashSet::new();
+    let node = toolchain::find_tool(&search, "node")
         .context("Node.js is required to install Gobby's managed SRT runtime")?;
-    let node = trust::admit_node(&node)?;
+    toolchain::warn_if_shared(&node, &mut checked);
+    let node = fs::canonicalize(&node).context("resolve the Node.js executable")?;
     let verified = fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir())
         && verify_tree(root).is_ok();
     if verified {
@@ -67,21 +69,29 @@ fn install_locked(root: &Path) -> Result<()> {
         return remove_tree(&previous).context("clean the previous managed SRT installation");
     }
 
-    let npm = trust::find_absolute_tool(&search, "npm")
+    let npm = toolchain::find_tool(&search, "npm")
         .context("npm is required to install Gobby's managed SRT runtime")?;
-    let npm = trust::admit_npm(&npm)?;
+    toolchain::warn_if_shared(&npm, &mut checked);
+    let npm = fs::canonicalize(&npm).context("resolve the npm executable")?;
     probe_node(&node)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     stage_and_promote(root, &previous, &node, |staging| {
-        runtime.block_on(acquire_package(staging, &node, &npm))
+        runtime.block_on(acquire_package(staging, &npm))
     })
 }
 
 fn probe_node(node: &Path) -> Result<(), SandboxError> {
     let spec = RunSpec {
-        child: ChildSpec::new(node, "/").args(["--version"]),
+        // The environment npm gets, so a version-manager shim selects the same Node.
+        child: ChildSpec::new(node, "/").args(["--version"]).env(
+            std::env::vars_os().collect(),
+            EnvPolicy::Inherit {
+                remove: &[],
+                overlay: ProviderEnvironment::new(),
+            },
+        ),
         stdin: None,
         stdout: Capture::Head(NODE_VERSION_OUTPUT_LIMIT),
         stderr: Capture::Head(0),
@@ -237,32 +247,27 @@ fn remove_tree(path: &Path) -> io::Result<()> {
     }
 }
 
-async fn acquire_package(staging: &Path, node: &Path, npm: &Path) -> Result<()> {
+async fn acquire_package(staging: &Path, npm: &Path) -> Result<()> {
     fs::write(staging.join(TARBALL), download_tarball().await?)?;
-    let home = tempfile::Builder::new()
-        .prefix(".npm-")
-        .tempdir_in(staging)?;
-    let environment = ProviderEnvironment::from([
-        ("HOME".into(), home.path().as_os_str().to_owned()),
-        ("TMPDIR".into(), home.path().as_os_str().to_owned()),
-    ]);
-    let child = ChildSpec::new(node, staging)
+    run_npm(staging, npm, std::env::vars_os().collect()).await
+}
+
+/// Run npm with the operator's whole `environment`, as Python does. `NODE_OPTIONS`, `NODE_PATH`
+/// and npm's own settings in it take effect.
+async fn run_npm(staging: &Path, npm: &Path, environment: ProviderEnvironment) -> Result<()> {
+    let child = ChildSpec::new(npm, staging)
         .args([
-            OsStr::new("--no-global-search-paths"),
-            npm.as_os_str(),
-            OsStr::new("ci"),
-            OsStr::new("--ignore-scripts"),
-            OsStr::new("--no-audit"),
-            OsStr::new("--no-fund"),
-            OsStr::new("--omit=dev"),
-            OsStr::new("--userconfig=/dev/null"),
-            OsStr::new("--globalconfig=/dev/null"),
+            "ci",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+            "--omit=dev",
         ])
         .env(
-            ProviderEnvironment::new(),
-            EnvPolicy::Clear {
-                allow: &[],
-                overlay: environment,
+            environment,
+            EnvPolicy::Inherit {
+                remove: &[],
+                overlay: ProviderEnvironment::new(),
             },
         );
     let spec = RunSpec {
@@ -283,7 +288,7 @@ async fn acquire_package(staging: &Path, node: &Path, npm: &Path) -> Result<()> 
             code: 0,
             capture,
             cleanup: Cleanup::Confirmed,
-        } if capture.io.is_none() => home.close().context("clean managed SRT npm home"),
+        } if capture.io.is_none() => Ok(()),
         RunOutcome::TimedOut { .. } => bail!("npm timed out installing managed SRT"),
         RunOutcome::Exited { code, .. } if code != 0 => {
             bail!("npm failed to install managed SRT (exit code {code})")

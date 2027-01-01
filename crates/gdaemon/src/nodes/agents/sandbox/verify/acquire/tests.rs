@@ -175,3 +175,34 @@ fn rollback_preserves_a_newly_occupied_destination_and_the_backup() -> Result<()
     );
     Ok(())
 }
+
+/// npm may be a shell launcher that finds its Node.js through `PATH`.
+#[test]
+fn npm_runs_in_staging_with_the_operators_environment() -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let npm = staging.path().join("npm");
+    fs::write(
+        &npm,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" \"$PATH\" \"$NODE_OPTIONS\" \"$npm_config_registry\" > npm-ran\n",
+    )?;
+    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755))?;
+    let environment = [
+        ("PATH", "/usr/bin:/bin"),
+        ("NODE_OPTIONS", "--use-system-ca"),
+        ("npm_config_registry", "https://registry.example.test/"),
+    ]
+    .map(|(name, value)| (name.into(), value.into()))
+    .into();
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_npm(staging.path(), &npm, environment))?;
+
+    assert_eq!(
+        fs::read_to_string(staging.path().join("npm-ran"))?,
+        "ci --ignore-scripts --no-audit --no-fund --omit=dev\n/usr/bin:/bin\n--use-system-ca\n\
+         https://registry.example.test/\n"
+    );
+    Ok(())
+}
