@@ -418,6 +418,11 @@ async fn a_slow_platform_holds_up_neither_the_start_nor_the_end() -> Result<()> 
         .notify_one();
     sleep(QUIET).await;
     assert!(!daemon.is_active(), "a late connect was published");
+    assert!(
+        !probe.has("ready") || probe.has("disconnect"),
+        "a late connection stays open: {:?}",
+        probe.log()
+    );
     assert!(daemon.refuses_sends().await?, "a late start took sends");
     Ok(())
 }

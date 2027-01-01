@@ -1245,6 +1245,8 @@ struct TelegramRequests {
     lose_next_send_ack: bool,
     refuse_sends: bool,
     refuse_edits: bool,
+    /// The next send is answered only after this.
+    hold_next_send: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct TelegramLoopback {
@@ -1303,8 +1305,17 @@ async fn telegram_request(
     } else {
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     };
+    let held = {
+        let mut requests = requests.lock().unwrap();
+        requests.calls.push((name.into(), body));
+        (name == "sendMessage")
+            .then(|| requests.hold_next_send.take())
+            .flatten()
+    };
+    if let Some(release) = held {
+        release.notified().await;
+    }
     let mut requests = requests.lock().unwrap();
-    requests.calls.push((name.into(), body));
     if name == "sendMessage" {
         if std::mem::take(&mut requests.lose_next_send_ack) {
             return axum::http::StatusCode::OK.into_response();
