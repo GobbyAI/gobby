@@ -601,6 +601,12 @@ async fn memory_finds_the_handles_serve_registers() {
     let found = gobby_memory::serve_handles::text_generation(&context)
         .expect("memory finds serve's generation service");
     assert!(Arc::ptr_eq(&service, &found));
+    let graph = gobby_memory::serve_handles::graph_generation(&context)
+        .expect("memory finds serve's graph extraction service");
+    assert!(
+        !Arc::ptr_eq(&service, &graph),
+        "the general service starts no program, so graph extraction has its own"
+    );
     let slot = gobby_memory::serve_handles::serving_slot(&context)
         .expect("memory finds serve's serving slot");
     assert!(Arc::ptr_eq(&consumer.slot(), &slot));

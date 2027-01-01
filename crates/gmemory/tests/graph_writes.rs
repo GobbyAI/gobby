@@ -388,8 +388,8 @@ impl Fixture {
         let mut values = generation_config();
         let mut extensions = Extensions::new();
         let state = ai_state(&values, Arc::clone(&generator));
-        extensions.insert_shared(Arc::new(gobby_ai::llm::TextGenerationService::new(
-            Arc::clone(&state),
+        extensions.insert(gobby_memory::serve_handles::GraphGeneration(Arc::new(
+            gobby_ai::llm::TextGenerationService::new(Arc::clone(&state)),
         )));
         extensions.insert(state);
         extensions.insert(MaintenanceCoordination::default());
