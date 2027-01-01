@@ -29,7 +29,8 @@ use crate::git_child::{run_git_in_held_directory, run_git_in_held_directory_capp
 pub use changes::ChangedPath;
 pub use checkpoint::{
     CheckpointCommit, CheckpointRef, CheckpointRefError, CheckpointTree, CheckpointView,
-    ImportedCheckpointObjects, ObjectImportError, ObjectImportFailure,
+    ImportedCheckpointObjects, ObjectImportError, ObjectImportFailure, TerminalBranchError,
+    TerminalBranchUpdate,
 };
 pub use snapshot::HeldCheckoutGit;
 

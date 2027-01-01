@@ -12,8 +12,10 @@ use super::{
 
 mod object_import;
 mod refs;
+mod terminal_branch;
 
 pub use refs::{CheckpointRef, CheckpointRefError};
+pub use terminal_branch::{TerminalBranchError, TerminalBranchUpdate};
 
 const STATUS_CAP: u64 = 16 * 1024 * 1024;
 const OBJECT_ID_CAP: u64 = 4 * 1024;

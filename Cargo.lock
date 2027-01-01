@@ -3380,6 +3380,7 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "gix-lock",
+ "gix-validate",
  "gobby-test-support",
  "hmac 0.13.0",
  "httpdate",

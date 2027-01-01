@@ -100,7 +100,7 @@ impl CheckpointView {
         let packed = common_path.join("packed-refs");
         require_protected(&packed, protected).map_err(|_| Unavailable)?;
         let prefix = format!("{prefix}/");
-        held.visit_packed_refs(oid_len, |name| {
+        held.visit_packed_refs(oid_len, |name, _| {
             if let Some(number) = name
                 .strip_prefix(prefix.as_bytes())
                 .and_then(numeric_suffix)
@@ -153,7 +153,7 @@ impl CheckpointView {
                 .map_err(|_| CheckpointRefError::Unavailable)?;
 
         let mut exists_in_pack = false;
-        held.visit_packed_refs(self.checkout.oid_hex_len, |name| {
+        held.visit_packed_refs(self.checkout.oid_hex_len, |name, _| {
             exists_in_pack |= name == reference.as_str().as_bytes();
         })?;
         match statat(&directory, filename, AtFlags::SYMLINK_NOFOLLOW) {
@@ -207,7 +207,7 @@ impl CheckpointView {
             .map_err(|_| CheckpointRefError::CommitUncertain)
     }
 
-    fn protected_common<'a>(
+    pub(super) fn protected_common<'a>(
         &self,
         held: &'a HeldCheckoutGit,
         protected: &dyn Fn(&Path) -> bool,
@@ -217,12 +217,7 @@ impl CheckpointView {
         }
         self.checkout.confirm().map_err(|_| unavailable())?;
         let (path, directory) = held.open_common_directory()?;
-        for ancestor in path.ancestors() {
-            require_protected(ancestor, protected)?;
-            if !fs::symlink_metadata(ancestor)?.is_dir() {
-                return Err(unavailable());
-            }
-        }
+        require_protected_directory(path, protected)?;
         Ok((path, directory))
     }
 }
@@ -242,14 +237,27 @@ fn numeric_suffix(name: &[u8]) -> Option<u64> {
         .filter(|&value| value > 0)
 }
 
-fn require_protected(path: &Path, protected: &dyn Fn(&Path) -> bool) -> io::Result<()> {
+pub(super) fn require_protected_directory(
+    path: &Path,
+    protected: &dyn Fn(&Path) -> bool,
+) -> io::Result<()> {
+    for ancestor in path.ancestors() {
+        require_protected(ancestor, protected)?;
+        if !fs::symlink_metadata(ancestor)?.is_dir() {
+            return Err(unavailable());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn require_protected(path: &Path, protected: &dyn Fn(&Path) -> bool) -> io::Result<()> {
     if !protected(path) {
         return Err(unavailable());
     }
     Ok(())
 }
 
-fn open_ref_directory(
+pub(super) fn open_ref_directory(
     common_path: &Path,
     common: &File,
     relative: &Path,
