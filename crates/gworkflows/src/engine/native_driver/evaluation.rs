@@ -140,6 +140,7 @@ impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
                 &mut self.checkout,
                 LoopScope {
                     mode,
+                    event: Some(self.event),
                     aggregate_blocks: self.aggregate_blocks,
                     session_queries: self
                         .session_queries
