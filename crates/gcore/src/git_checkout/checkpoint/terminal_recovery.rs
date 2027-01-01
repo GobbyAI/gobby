@@ -1,7 +1,7 @@
 //! Durable preparation for terminal checkpoint publication.
 
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -210,10 +210,7 @@ struct Journal {
 impl Journal {
     fn confirm(&self, own: &File) -> io::Result<()> {
         require_entry(own, OsStr::new(JOURNAL), &self.directory)?;
-        let metadata = self.directory.metadata()?;
-        if metadata.uid() != self.owner || metadata.mode() & 0o7777 != 0o700 {
-            return Err(unavailable());
-        }
+        require_owner_only(&self.directory, self.owner, 0o700)?;
         Ok(())
     }
 
@@ -224,21 +221,19 @@ impl Journal {
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?);
+        require_owner_only(&file, self.owner, 0o600)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         require_entry(&self.directory, OsStr::new(name), &file)?;
+        require_owner_only(&file, self.owner, 0o600)?;
         Ok(SavedFile::new(IndexStamp::read(&file)?, bytes))
     }
 
     fn read(&self, name: &str, cap: u64) -> io::Result<(Vec<u8>, IndexStamp)> {
         let file = open_entry(&self.directory, OsStr::new(name))?;
         let stamp = IndexStamp::read(&file)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.len() > cap
-            || metadata.uid() != self.owner
-            || metadata.mode() & 0o7777 != 0o600
-        {
+        let metadata = require_owner_only(&file, self.owner, 0o600)?;
+        if !metadata.is_file() || metadata.len() > cap {
             return Err(unavailable());
         }
         let mut bytes = Vec::new();
@@ -248,6 +243,7 @@ impl Journal {
         }
         file.sync_all()?;
         require_entry(&self.directory, OsStr::new(name), &file)?;
+        require_owner_only(&file, self.owner, 0o600)?;
         Ok((bytes, stamp))
     }
 
@@ -258,6 +254,18 @@ impl Journal {
         }
         Ok(())
     }
+}
+
+fn require_owner_only(file: &File, owner: u32, mode: u32) -> io::Result<Metadata> {
+    let metadata = file.metadata()?;
+    if metadata.uid() != owner || metadata.mode() & 0o7777 != mode {
+        return Err(unavailable());
+    }
+    #[cfg(target_os = "macos")]
+    if crate::held_directory::has_extended_acl(file)? {
+        return Err(unavailable());
+    }
+    Ok(metadata)
 }
 
 fn open_journal(path: &Path, own: &File, protected: &dyn Fn(&Path) -> bool) -> io::Result<Journal> {
