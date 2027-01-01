@@ -800,7 +800,8 @@ async fn heartbeat_replays_the_python_execution_claim_and_count_results() -> Res
 }
 
 #[tokio::test]
-async fn heartbeat_preserves_an_execution_whose_owner_becomes_live_before_the_write() -> Result<()> {
+async fn heartbeat_preserves_an_execution_whose_owner_becomes_live_before_the_write() -> Result<()>
+{
     let fixture = Fixture::open().await?;
     fixture.seed_claim_owners().await?;
     let mut client = fixture.pool.get().await?;
