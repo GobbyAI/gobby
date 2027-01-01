@@ -148,3 +148,117 @@ async fn turn_list_requests_newest_full_turns_and_proves_the_exact_client_id() {
     assert!(!turns[0].has_client_user_message("user-item"));
     client.stop().await.unwrap();
 }
+
+async fn quiesce_exchange<T: std::fmt::Debug>(
+    peer: &mut Peer,
+    request: impl std::future::Future<Output = Result<T, CodexThreadActionError>>,
+    method: &str,
+    params: Value,
+    reply: Value,
+) -> Result<T, CodexThreadActionError> {
+    tokio::pin!(request);
+    tokio::select! {
+        () = exchange(peer, method, params, reply) => {},
+        result = &mut request => panic!("{method} returned without the expected RPC: {result:?}"),
+    }
+    timeout(WAIT, request).await.expect("quiesce RPC reply")
+}
+
+#[tokio::test]
+async fn quiesce_lists_only_spawned_descendants_of_the_named_root() {
+    let mut daemon = Daemon::start();
+    let (client, mut peer) = attached_for_thread_actions(&mut daemon).await;
+    let page = quiesce_exchange(
+        &mut peer,
+        client.list_spawned_descendants(THREAD, Some("page-one"), 20),
+        "thread/list",
+        json!({"ancestorThreadId": THREAD, "cursor": "page-one", "limit": 20}),
+        json!({
+            "data": [{"id": "fixture-child", "ephemeral": false}],
+            "nextCursor": "page-two"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page,
+        (
+            vec!["fixture-child".to_owned()],
+            Some("page-two".to_owned())
+        )
+    );
+
+    let missing_cursor = quiesce_exchange(
+        &mut peer,
+        client.list_spawned_descendants(THREAD, None, 20),
+        "thread/list",
+        json!({"ancestorThreadId": THREAD, "limit": 20}),
+        json!({"data": []}),
+    )
+    .await;
+    assert!(matches!(
+        missing_cursor,
+        Err(CodexThreadActionError::InvalidReply)
+    ));
+    client.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn quiesce_reads_parent_only_for_the_exact_stored_thread() {
+    let mut daemon = Daemon::start();
+    let (client, mut peer) = attached_for_thread_actions(&mut daemon).await;
+    let params = json!({"threadId": "fixture-child", "includeTurns": false});
+    let parent = quiesce_exchange(
+        &mut peer,
+        client.read_spawn_parent("fixture-child"),
+        "thread/read",
+        params.clone(),
+        json!({"thread": {"id": "fixture-child", "ephemeral": false, "parentThreadId": THREAD}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(parent.as_deref(), Some(THREAD));
+
+    let mismatched = quiesce_exchange(
+        &mut peer,
+        client.read_spawn_parent("fixture-child"),
+        "thread/read",
+        params,
+        json!({"thread": {"id": "different-child", "ephemeral": false, "parentThreadId": THREAD}}),
+    )
+    .await;
+    assert!(matches!(
+        mismatched,
+        Err(CodexThreadActionError::InvalidReply)
+    ));
+    client.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn quiesce_cleans_background_terminals_only_for_the_named_thread() {
+    let mut daemon = Daemon::start();
+    let (client, mut peer) = attached_for_thread_actions(&mut daemon).await;
+    quiesce_exchange(
+        &mut peer,
+        client.clean_background_terminals(THREAD),
+        "thread/backgroundTerminals/clean",
+        json!({"threadId": THREAD}),
+        json!({}),
+    )
+    .await
+    .unwrap();
+
+    let malformed = quiesce_exchange(
+        &mut peer,
+        client.clean_background_terminals(THREAD),
+        "thread/backgroundTerminals/clean",
+        json!({"threadId": THREAD}),
+        json!(false),
+    )
+    .await;
+    assert!(matches!(
+        malformed,
+        Err(CodexThreadActionError::InvalidReply)
+    ));
+    client.stop().await.unwrap();
+}
