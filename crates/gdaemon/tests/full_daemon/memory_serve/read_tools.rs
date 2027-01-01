@@ -377,15 +377,18 @@ fn native_graph_search_without_project_returns_only_global_entities() -> Result<
     const GLOBAL_KEY: &str = "g:10:__global__|n:15:archive commons";
     let runtime = tokio::runtime::Runtime::new()?;
     let project = Uuid::parse_str(SEED_PROJECT_ID)?;
+    let memory = Uuid::new_v4().to_string();
     let mut graph = ReadGraph::seed(project, Uuid::new_v4())?;
     graph.client.query(
         "CREATE (e:_Entity:Concept {entity_key: $key, name: 'Archive Commons',
             project_id: $project, is_global: true, entity_type: 'concept',
-            created_at: timestamp(), updated_at: timestamp()})",
+            created_at: timestamp(), updated_at: timestamp()})
+            -[:MENTIONED_IN]->(:Memory {memory_id: $memory})",
         Some(
             [
                 ("key".to_owned(), json!(GLOBAL_KEY).to_string()),
                 ("project".to_owned(), json!(GLOBAL_PROJECT_ID).to_string()),
+                ("memory".to_owned(), json!(memory).to_string()),
             ]
             .into_iter()
             .collect(),
@@ -407,6 +410,8 @@ fn native_graph_search_without_project_returns_only_global_entities() -> Result<
                 .map_err(|error| error.to_string())
         }
     });
+    // Search shows a global entity only through a current global memory that mentions it.
+    super::seed_backup_memory(&daemon, &memory, SEED_PROJECT_ID, true);
     let headers = [("authorization", format!("Bearer {}", daemon.operator_key()))];
     let reply = native_read(&daemon, &headers, GRAPH, json!({"query": "Archive"}));
     assert_graph_keys(&reply, &[GLOBAL_KEY])?;
