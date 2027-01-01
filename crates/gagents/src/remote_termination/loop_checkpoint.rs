@@ -100,6 +100,18 @@ fn count_status_entries(status: &[u8]) -> Result<u64> {
     Ok(count)
 }
 
+#[cfg(unix)]
+async fn checkpoint_held_agent_work(
+    _pool: &Pool,
+    _held: &gobby_core::git_checkout::HeldCheckoutGit,
+    _protected: &(dyn Fn(&Path) -> bool + Sync),
+    _task_id: Uuid,
+    _session_id: Option<Uuid>,
+    _run_id: Uuid,
+) -> Result<Option<LoopCheckpoint>> {
+    Ok(None)
+}
+
 /// Checkpoint a run with a task and dirty files in its authorized checkout root.
 /// The caller logs any error and proceeds with termination.
 pub async fn checkpoint_agent_work(

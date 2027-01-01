@@ -268,9 +268,11 @@ async fn checkpoints_same_size_edit_at_index_timestamp() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn serial_db_checkpoint_agent_work_stores_the_git_ref_and_skips_missing_inputs() -> Result<()> {
     use gobby_core::{
+        git_checkout::HeldCheckoutGit,
         postgres::connect_readwrite_without_grant,
         postgres_pool::PoolSettings,
         schema::{SchemaRunner, schema_identity},
@@ -305,10 +307,18 @@ fn serial_db_checkpoint_agent_work_stores_the_git_ref_and_skips_missing_inputs()
         },
     )?;
     let repo = tempfile::tempdir()?;
-    let cwd = repo.path();
+    let canonical = repo.path().canonicalize()?;
+    let cwd = canonical.as_path();
     init_repo(cwd);
     let parent = commit_file(cwd);
+    fs::write(cwd.join("tracked"), "staged\n")?;
+    git(cwd, &["add", "tracked"]);
     fs::write(cwd.join("tracked"), "changed\n")?;
+    let index = cwd.join(".git/index");
+    let before = fs::read(&index)?;
+    let held = HeldCheckoutGit::open(cwd, File::open(cwd)?)?;
+    let git_dir = cwd.join(".git");
+    let protected = |path: &Path| path.starts_with(&git_dir);
 
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -343,10 +353,15 @@ fn serial_db_checkpoint_agent_work_stores_the_git_ref_and_skips_missing_inputs()
             // A retained Git ref with no row must survive the next allocation.
             let retained = format!("refs/gobby/ckpt/{TASK}/2");
             git(cwd, &["update-ref", &retained, &parent]);
-            let checkpoint = checkpoint_agent_work(&pool, Some(cwd), Some(TASK), Some(SESSION), RUN)
+            let checkpoint = checkpoint_held_agent_work(&pool, &held, &protected, TASK, Some(SESSION), RUN)
                 .await?
-                .expect("dirty checkout yields a stored checkpoint");
+                .expect("dirty held checkout yields a stored checkpoint");
             let commit_sha = git(cwd, &["rev-parse", &checkpoint.ref_name]).trim_end().to_owned();
+            assert_eq!(git(cwd, &["show", "-s", "--format=%an <%ae>", &checkpoint.ref_name]), "Checkpoint Fixture <fixture@example.invalid>\n");
+            assert_eq!(git(cwd, &["show", &format!("{}:tracked", checkpoint.ref_name)]), "changed\n");
+            assert_eq!(fs::read(&index)?, before);
+            assert_eq!(git(cwd, &["show", ":tracked"]), "staged\n");
+            assert_eq!(git(cwd, &["rev-parse", "HEAD"]).trim_end(), parent);
             let same_commit = CheckpointCommit {
                 commit_sha: commit_sha.clone(), parent_sha: parent.clone(),
                 files_changed: 1, message: MESSAGE.to_owned(),
@@ -360,13 +375,24 @@ fn serial_db_checkpoint_agent_work_stores_the_git_ref_and_skips_missing_inputs()
             assert_eq!(repeated_refs, [format!("refs/gobby/ckpt/{TASK}/4"), format!("refs/gobby/ckpt/{TASK}/5")]);
             let missing_session = Some(Uuid::from_u128(8));
             assert!(persist_checkpoint(&pool, cwd, TASK, missing_session, RUN, &same_commit).await.is_err());
+            let denied_lock = git_dir.join(format!("refs/gobby/ckpt/{TASK}/6.lock"));
+            let encountered_denial = std::sync::atomic::AtomicBool::new(false);
+            let deny_publication = |path: &Path| {
+                if path == denied_lock {
+                    encountered_denial.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                }
+                protected(path)
+            };
+            assert!(checkpoint_held_agent_work(&pool, &held, &deny_publication, TASK, Some(SESSION), RUN).await.is_err());
+            assert!(encountered_denial.load(std::sync::atomic::Ordering::Relaxed));
             assert_eq!(git(cwd, &["for-each-ref", "--format=%(refname)", &format!("refs/gobby/ckpt/{TASK}/6")]), "");
             let rows = client.query(
                 "SELECT session_id, ref_name, commit_sha, parent_sha, files_changed, message FROM checkpoints
                  WHERE task_id = $1 AND run_id = $2 ORDER BY ref_name",
                 &[&TASK, &RUN],
             ).await?;
-            assert_eq!(rows.len(), 4, "one historical row and three new rows for the same commit");
+            assert_eq!(rows.len(), 4, "ref publication refusal rolls back its pending row");
             assert_eq!(checkpoint.ref_name, format!("refs/gobby/ckpt/{TASK}/3"));
             assert_eq!(checkpoint.files_changed, 1);
             assert_eq!(git(cwd, &["rev-parse", &retained]).trim_end(), parent);
