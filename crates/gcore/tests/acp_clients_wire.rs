@@ -20,3 +20,6 @@ mod provider_contracts;
 mod supervision;
 #[path = "acp_clients_wire/terminal.rs"]
 mod terminal;
+
+#[path = "acp_clients_wire/agy_receipts.rs"]
+mod agy_receipts;

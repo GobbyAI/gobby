@@ -338,7 +338,6 @@ impl HostPorts for Fake {
                 source_session_id: None,
                 history: history.unwrap_or(LaunchHistory::None),
                 system_prompt_override: None,
-                agy_hook_proof: None,
             })
         })
     }

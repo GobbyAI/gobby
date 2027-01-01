@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// Largest accepted stdout frame, excluding its newline.
-const MAX_FRAME: usize = 16 * 1024 * 1024;
+use crate::agy_tools::ACP_FRAME_BYTES as MAX_FRAME;
 const STDERR_CHUNK: usize = 4096;
 pub(super) const STDERR_RING: usize = 64 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(15);

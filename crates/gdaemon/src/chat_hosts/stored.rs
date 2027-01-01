@@ -310,7 +310,6 @@ impl HostPorts for StoredPorts {
                 source_session_id: None,
                 history,
                 system_prompt_override: None,
-                agy_hook_proof: None,
             })
         })
     }

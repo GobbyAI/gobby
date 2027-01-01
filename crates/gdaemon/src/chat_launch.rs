@@ -18,6 +18,32 @@ use crate::node_commands::Sandbox;
 const HISTORY_PAGE_SIZE: i64 = 512;
 const SANDBOX_UNAVAILABLE: &str = "Chat sandbox policy is unavailable";
 
+/// Build the guarded ACP host from the published configuration. Registration is separate.
+#[cfg(unix)]
+pub async fn configure_agy_acp(
+    mut config: gobby_chat::hosts::AcpProviderConfig,
+    guard: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+    epoch: &ConfigEpoch,
+) -> Result<gobby_chat::hosts::ConfiguredAcpHost, String> {
+    const KEY: &str = "hooks.agy_acp_guard_timeout_ms";
+    let deadline = match epoch.active_values.get(KEY) {
+        Some(value) => value.as_u64(),
+        None => exact_key_default(KEY).and_then(Value::as_u64),
+    }
+    .map(std::time::Duration::from_millis)
+    .ok_or_else(|| "AGY guard deadline is unavailable".to_owned())?;
+    let executable = config.executable.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::nodes::agents::agy_gate::ensure_agy_binary(&executable, &cwd)
+    })
+    .await
+    .map_err(|_| "AGY version check failed".to_owned())??;
+    config.name = "agy".into();
+    config.args = vec!["acp".into()];
+    gobby_chat::hosts::ConfiguredAcpHost::new_agy(config, guard, deadline)
+}
+
 /// The published daemon-owned policy and its Python-compatible web-chat identity.
 pub(crate) fn web_chat_sandbox(epoch: &ConfigEpoch) -> Result<SandboxSnapshot, &'static str> {
     if epoch.revision == 0 {

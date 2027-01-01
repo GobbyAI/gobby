@@ -12543,6 +12543,54 @@ Native worktree creation, including the worktree hook, and local clone creation 
 
 The guard refuses a symlinked source `.gobby` or `project.json`, an unsafe lock sidecar, and pending or unsafe recovery. Python reads the source file directly (`src/gobby/utils/project_context.py:448–456`), follows readable links, and treats a dangling `project.json` link as absent. Native worktree and clone creation use their existing rollback paths when the guard refuses.
 
+### Native AGY chat over ACP (#27437)
+
+The dormant AGY chat host now shares Grok's supervised ACP client, prompt and
+permission transport. The retired host used Python's print-mode arguments and
+launch probe. AGY keeps its 1.1.18 floor, workspace directory, sandbox policy,
+optional unsandboxed launch, model and effort selection, disabled slash commands,
+and session identity on load. The ACP process uses session selection methods and
+a private hook registration. The transport drops Python's print-mode arguments
+and implicit permission flag because AGY ACP must hold calls for the client.
+Terminal AGY retains its existing hook registration and transport.
+
+AGY's first `in_progress` frame and pending frame can arrive before the vendor
+asks. They carry no authorization. The managed wildcard pre-tool hook returns
+`force_ask` only after registering a matching launch-scoped receipt, then the
+ACP client evaluates Gobby policy once on the request. The web lifecycle owns
+these decisions for AGY chat and the guard supplies only the receipt. A missing response,
+invalid response or inner deadline returns `deny` before AGY's outer deadline.
+`hooks.agy_acp_guard_timeout_ms` defaults to 30 seconds and can be reduced to
+preserve at least 15 seconds for an explicit denial. Gobby enforces its own plan
+mode because AGY's mode does not block an explicitly allowed edit. AGY
+interruption stops the supervised tree before reattaching because the ACP
+cancel notification alone does not prove the command ended.
+
+An ACP permission response selects an option. A policy rewrite therefore
+rejects the original shell request and exposes the proposed command for a fresh
+request. A reply of `Retry rewritten command` opts in to guidance on the next
+prompt in the same session. Any other prompt or retirement drops it. The new
+tool request receives its own policy decision. Grok likewise
+refuses replaced parameters over ACP. The managed guard lives in launch-scoped
+settings. The installed settings and approval store are outside this change.
+
+Activation remains gated by #27469. Killing or skipping the outer AGY handler
+can bypass the ACP question itself. The other native chat hosts use protocol
+permission or client-execution paths for their gates. Later observation and
+process teardown can detect an unauthorized AGY result and contain further
+activity. They cannot establish that the first tool was stopped. The live record
+covers neither directory listing or search nor a rewritten shell command. It
+also needs explicit shell and MCP allow/deny outcomes, child-prefix binding,
+managed registration precedence, and cancellation of an already-running command.
+
+Terminal hook comparison at this pin used source inspection. Installed AGY
+`PreToolUse` retains the shared `ghook` dispatcher and its vendor-shaped JSON
+response. In its skip branch AGY emits `decision: allow`. The other hook
+sources use `continue: true` there, with the outputless Codex interrupt
+exception. Spawned-agent connection failures take the shared daemon-down path
+where applicable. The managed chat guard uses its separate receipt deadline
+and explicit `deny` response before the vendor hook times out.
+
 ### #27659 Memory projection during embedding
 
 - Python holds the per-memory lock and project writer admission during embedding. Native reconciliation and repair check project admission, release it, and compute the embedding without holding a pool connection. A purge already in progress can still refuse embedding.
