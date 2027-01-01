@@ -490,6 +490,27 @@ mod tests {
     }
 
     #[test]
+    fn codex_update_reapplies_after_an_outside_config_edit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "# original\n")?;
+        let mut write_outside_edit = true;
+
+        super::update_text(&path, |text| {
+            if std::mem::take(&mut write_outside_edit) {
+                fs::write(&path, "# outside edit\n")?;
+            }
+            Ok(format!("{text}trusted = true\n"))
+        })?;
+
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            "# outside edit\ntrusted = true\n"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rewritten_config_keeps_its_private_mode() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let existing = dir.path().join("claude.json");

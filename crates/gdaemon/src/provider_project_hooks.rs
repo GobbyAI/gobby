@@ -389,3 +389,39 @@ fn read_shell_word(input: &str) -> Option<String> {
 #[cfg(test)]
 #[path = "provider_project_hooks/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "provider_project_hooks/codex_trust_tests.rs"]
+mod codex_trust_tests;
+
+#[cfg(test)]
+fn install_codex_worktree_hooks(
+    project: &Path,
+    bin_dir: &Path,
+    home: &Path,
+) -> Result<Vec<PathBuf>, InstallError> {
+    let (written, trust) = prepare_codex_worktree_trust(project, bin_dir, home)?;
+    trust.publish()?;
+    Ok(written)
+}
+
+#[cfg(test)]
+struct PendingCodexTrust;
+
+#[cfg(test)]
+impl PendingCodexTrust {
+    fn publish(self) -> Result<(), InstallError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn prepare_codex_worktree_trust(
+    project: &Path,
+    bin_dir: &Path,
+    _home: &Path,
+) -> Result<(Vec<PathBuf>, PendingCodexTrust), InstallError> {
+    let written =
+        install_project_hooks_from_embedded(project, "codex", bin_dir, std::iter::empty())?;
+    Ok((written, PendingCodexTrust))
+}
