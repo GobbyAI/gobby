@@ -544,6 +544,7 @@ where
         });
         extensions.insert(diagnostics.clone());
         extensions.insert(crate::native_pools::ActiveLeasePool::default());
+        extensions.insert(crate::cron_runtime::operator_service(path.clone()));
         let cron_owner = Arc::new(std::sync::OnceLock::new());
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
