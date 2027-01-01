@@ -590,10 +590,10 @@ pub async fn rollback_prepared(pool: &Pool, relaunch: Relaunch) -> Result<Rollba
         let left: Vec<Uuid> = tx
             .query(
                 &format!(
-                    "SELECT DISTINCT managed_execution_id FROM {auth}.managed_binding_states($1)
-                     WHERE agent_run_id = $2 ORDER BY 1"
+                    "SELECT DISTINCT managed_execution_id
+                     FROM {auth}.unrevoked_run_bindings($1) ORDER BY 1"
                 ),
-                &[&prepared.machine, &successor],
+                &[&successor],
             )
             .await?
             .iter()
@@ -689,7 +689,6 @@ struct LockedRun {
     terminal_reason: Option<String>,
     child_session: Option<Uuid>,
     task: Option<Uuid>,
-    machine: Uuid,
     metadata: Value,
 }
 
@@ -712,7 +711,7 @@ impl LockedRun {
 
 async fn lock_run(tx: &Transaction<'_>, run: Uuid) -> Result<Option<LockedRun>, TransactionError> {
     let sql = format!(
-        "SELECT status, terminal_reason, child_session_id, task_id, machine_id, {}
+        "SELECT status, terminal_reason, child_session_id, task_id, {}
          FROM agent_runs WHERE id = $1 FOR UPDATE",
         metadata_sql()
     );
@@ -721,8 +720,7 @@ async fn lock_run(tx: &Transaction<'_>, run: Uuid) -> Result<Option<LockedRun>, 
         terminal_reason: row.get(1),
         child_session: row.get(2),
         task: row.get(3),
-        machine: row.get(4),
-        metadata: row.get(5),
+        metadata: row.get(4),
     }))
 }
 

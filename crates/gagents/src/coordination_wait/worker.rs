@@ -73,6 +73,15 @@ pub async fn run_until<F, Fut>(
         timers: Timers::default(),
     };
     let mut shutdown = pin!(shutdown);
+    let rearmed = tokio::select! {
+        biased;
+        () = &mut shutdown => return,
+        rearmed = worker.waits.rearm_lapsed(machine) => rearmed,
+    };
+    if let Err(error) = rearmed {
+        // Delivery still starts. The lapsed waits then time out.
+        tracing::warn!(target: "gobby.agents", %error, "Failed to re-arm lapsed coordination waits");
+    }
     let mut reconnect = false;
     loop {
         let mut subscription = pin!(subscribe(pool, machine, reconnect));
