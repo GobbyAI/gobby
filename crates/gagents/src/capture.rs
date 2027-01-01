@@ -327,6 +327,10 @@ pub(crate) async fn stop_recorded_guarded(
         }
         captured = Some(output.text);
     }
+    terminal
+        .quiesce(bound)
+        .await
+        .map_err(|failure| StopFailure::Stop(Some(failure)))?;
     let Some(admitted) = admitted else {
         let effect = stop_if_present(terminal, bound).await?;
         return Ok((StoppedTerminal { effect, captured }, true));
