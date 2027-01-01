@@ -32,7 +32,19 @@ impl ThreadEvents {
         }
     }
 
-    fn notify(&mut self, _method: &str, _params: &Value) {}
+    fn notify(&mut self, method: &str, params: &Value) {
+        let Some(thread) = params.get("threadId").and_then(Value::as_str) else {
+            return;
+        };
+        match method {
+            "thread/closed" => self.notify_closed(thread),
+            "thread/status/changed" => {
+                let status = params.pointer("/status/type").and_then(Value::as_str);
+                self.notify_status(thread, status == Some("notLoaded"));
+            }
+            _ => {}
+        }
+    }
 
     fn notify_closed(&mut self, thread: &str) {
         self.notify_status(thread, true);

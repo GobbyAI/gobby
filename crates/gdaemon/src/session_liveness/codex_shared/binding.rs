@@ -418,6 +418,50 @@ async fn current_processes(
         && is_running(seat.tui)
 }
 
+/// Every bound seat of `machine`, grouped by its stored worker. Binding facts only: the
+/// worker and thread state stay unknown until a reader observes them.
+pub(super) async fn bound_seats(
+    pool: &Pool,
+    machine: Uuid,
+) -> anyhow::Result<Vec<(Seat, Vec<CodexThreadSeatSnapshot>)>> {
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            "SELECT s.id, h.host_pid, h.host_create_time
+             FROM codex_thread_hosts h
+             JOIN sessions s ON s.external_id = h.external_id AND s.machine_id = $1::text::uuid
+             WHERE h.machine_id = $1 AND s.source = 'codex' AND s.status = ANY($2::text[])
+             ORDER BY h.host_pid, h.host_create_time, s.id",
+            &[&machine.to_string(), &&TERMINAL_OWNER_STATUSES[..]],
+        )
+        .await?;
+    let mut bound: Vec<(Seat, Vec<CodexThreadSeatSnapshot>)> = Vec::new();
+    for row in rows {
+        let Ok(pid) = u32::try_from(row.try_get::<_, i32>(1)?) else {
+            continue;
+        };
+        let worker = Seat {
+            pid,
+            create_time: row.try_get(2)?,
+        };
+        let key = SeatKey {
+            machine,
+            session: row.try_get(0)?,
+        };
+        let no_connection = CodexConnectionGeneration(Uuid::nil());
+        let Some(mut seat) = current_binding(pool, key, worker, no_connection).await? else {
+            continue;
+        };
+        seat.worker = CodexWorkerEvidence::Unknown;
+        match bound.last_mut() {
+            Some((last, seats)) if *last == worker => seats.push(seat),
+            _ => bound.push((worker, vec![seat])),
+        }
+    }
+    Ok(bound)
+}
+
 async fn current_binding(
     pool: &Pool,
     key: SeatKey,
