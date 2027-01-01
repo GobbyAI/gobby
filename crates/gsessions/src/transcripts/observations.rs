@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use gobby_core::json::{CANONICAL, Json, dumps};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -23,7 +23,8 @@ const SENSITIVE_PARTS: [&str; 6] = [
     "token",
 ];
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TranscriptObservation {
     pub source: String,
     pub kind: String,

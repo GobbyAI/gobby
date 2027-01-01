@@ -1,11 +1,12 @@
 use gobby_core::admission::py_strip;
 use gobby_core::casefold::casefold;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::render::render_transcript;
 use super::{parser::CliFormat, protocol::TranscriptRecord, render::RenderedMessage};
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SearchMatch {
     pub session_id: String,
     pub message: RenderedMessage,

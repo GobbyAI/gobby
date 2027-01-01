@@ -14,7 +14,7 @@ use serde_json::value::RawValue;
 use checkout_read::{CheckoutReadCommand, CheckoutReadResult};
 
 /// The contract version every frame and node body carries as `v`.
-pub const CONTRACT_VERSION: u64 = 5;
+pub const CONTRACT_VERSION: u64 = 7;
 
 pub(crate) const LIST_LIMIT: usize = 1000;
 const EVENT_LIMIT: usize = 100;
@@ -59,6 +59,7 @@ pub(crate) mod checkout_read;
 mod frame_dispatch;
 pub mod mcp;
 pub mod skills;
+pub mod transcript;
 mod workspace;
 pub mod workspace_actions;
 pub mod workspace_bind;
@@ -499,6 +500,13 @@ pub enum CommandFrame {
     SkillsLocal(SkillsLocalCommand),
     SkillsCancel(SkillsCancelCommand),
     WorkspaceBind(WorkspaceBindCommand),
+    TranscriptRead(transcript::ReadCommand),
+    TranscriptWindow(transcript::WindowCommand),
+    TranscriptSearch(transcript::SearchCommand),
+    TranscriptStatus(transcript::StatusCommand),
+    TranscriptRestore(transcript::RestoreCommand),
+    TranscriptCompactBoundary(transcript::CompactBoundaryCommand),
+    TranscriptProcess(transcript::ProcessCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -550,6 +558,13 @@ pub enum ReplyResult {
     SkillsLocal(SkillsLocalResult),
     SkillsCancel(SkillsCancelResult),
     WorkspaceBind(WorkspaceBindResult),
+    TranscriptRead(transcript::ReadResult),
+    TranscriptWindow(transcript::TranscriptWindowResult),
+    TranscriptSearch(transcript::SearchResult),
+    TranscriptStatus(transcript::StatusResult),
+    TranscriptRestore(transcript::RestoreResult),
+    TranscriptCompactBoundary(transcript::CompactBoundaryResult),
+    TranscriptProcess(transcript::ProcessResult),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
