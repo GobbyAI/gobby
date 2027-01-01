@@ -155,16 +155,31 @@ impl RuleDriver for LendingDriver {
                 session,
                 source: input.event.source,
             };
+            // Before the row is read: a turn that ended leaves nothing pending, also when its
+            // row cannot be read or the pass is refused.
+            if matches!(
+                event_kind,
+                HookEventType::SessionEnd | HookEventType::AfterAgent | HookEventType::Stop
+            ) && !input.event.agy_turn_continues()
+            {
+                self.pending.clear(scope);
+            }
             let Some(row) = self.session(scope, input.deadline).await else {
                 return self
                     .driver
                     .evaluate_delivery(input, host_paths, None, budget)
                     .await;
             };
-            let pending = match (event_kind, direct) {
-                (HookEventType::BeforeTool, false) => Some(input.event.data.clone()),
-                (HookEventType::AfterTool, false) => {
-                    self.pending.complete(scope, &input.event.data);
+            let flagged = |flag| input.event.metadata.get(flag) == Some(&Value::Bool(true));
+            let pending = match event_kind {
+                HookEventType::BeforeTool
+                    if !direct && !flagged("_mcp_proxy_duplicate_before_tool") =>
+                {
+                    Some(input.event.data.clone())
+                }
+                // The gateway's own after pass leaves the call to the provider's after-tool.
+                HookEventType::AfterTool if !flagged("_mcp_proxy_direct_after_tool") => {
+                    self.pending.complete(scope, input.event);
                     // The gateway already completed the step for this call: the provider's
                     // own after-tool is its duplicate (result_handling.py's consume).
                     if self
@@ -176,13 +191,6 @@ impl RuleDriver for LendingDriver {
                             .metadata
                             .insert("_mcp_proxy_duplicate_after_tool".to_owned(), json!(true));
                     }
-                    None
-                }
-                (
-                    HookEventType::SessionEnd | HookEventType::AfterAgent | HookEventType::Stop,
-                    false,
-                ) if !input.event.agy_turn_continues() => {
-                    self.pending.clear(scope);
                     None
                 }
                 _ => None,
@@ -263,14 +271,19 @@ impl RuleDriver for LendingDriver {
                 .await?;
             if let Some(pending) = pending
                 && outcome.response.decision == HookDecision::Allow
-                && outcome.response.modified_input.is_none()
             {
-                let agent_id = ["agent_id", "subagent_id"]
-                    .into_iter()
-                    .filter_map(|field| pending.get(field).and_then(Value::as_str))
-                    .map(str::trim)
-                    .find(|id| !id.is_empty());
-                self.pending.remember(scope, &pending, agent_id);
+                // A mark makes the gateway skip the step's before handlers, so only a call the
+                // hook allowed with these very arguments may set one. Python marks every call.
+                if outcome.response.modified_input.is_none() {
+                    let agent_id = ["agent_id", "subagent_id"]
+                        .into_iter()
+                        .filter_map(|field| pending.get(field).and_then(Value::as_str))
+                        .map(str::trim)
+                        .find(|id| !id.is_empty());
+                    self.pending.remember(scope, &pending, agent_id);
+                } else {
+                    self.pending.remember_rewritten(scope, &pending);
+                }
             }
             Ok(outcome)
         })

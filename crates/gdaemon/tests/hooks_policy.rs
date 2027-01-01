@@ -81,8 +81,7 @@ use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
 #[cfg(unix)]
 use gobby_daemon::front_door::hook_runtime::path_host::{HubPathFacts, path_host};
 use gobby_daemon::front_door::hook_runtime::policy::{
-    PendingToolContexts, PolicySeams, RegisteredTools, UnboundActivation, adapter_execution,
-    rule_pass, status_sink,
+    PolicySeams, RegisteredTools, UnboundActivation, adapter_execution, rule_pass, status_sink,
 };
 use gobby_daemon::front_door::hook_runtime::proxy_hooks::native_proxy_hooks;
 use gobby_daemon::front_door::internal_call::VerifiedCredential;
@@ -114,7 +113,6 @@ use gobby_workflows::engine::hub_enforcement::{RunTermination, ToolRegistrations
 use gobby_workflows::engine::lifecycle::{ProxyContext, ProxyHooks, ProxyResult};
 use gobby_workflows::engine::pass::{DeferredProxyHook, HelperContext, HelperHost};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::SessionSource;
 #[cfg(unix)]
 use gobby_workflows::normalize::PROVIDER_USER_DIRECTORIES;
 #[cfg(unix)]
@@ -122,7 +120,6 @@ use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::sync::{Notify, watch};
-use uuid::Uuid;
 
 use crate::hook_execution::{
     Checkouts, Delivery, EXTERNAL, HUB, Hub, Logs, PROJECT, SESSION, admitted, lane_handles, uuid,
@@ -1604,23 +1601,8 @@ fn seams_with_config(hub: &Hub, config: watch::Receiver<ConfigEpoch>) -> PolicyS
         registrations: Arc::new(NoRegistrations),
         helpers: Arc::new(NoHelpers),
         runs: Arc::new(NoRuns),
-        pending_tool_contexts: Arc::new(NotPending),
         activation: Arc::new(UnboundActivation),
         inline_tools: NativeToolsSlot::default(),
-    }
-}
-
-/// No hook holds a pending tool context.
-struct NotPending;
-
-impl PendingToolContexts for NotPending {
-    fn has_pending<'a>(
-        &'a self,
-        _: SessionSource,
-        _: Uuid,
-        _: &'a Map<String, Value>,
-    ) -> BoxFut<'a, Result<bool, DriverError>> {
-        Box::pin(async { Ok(false) })
     }
 }
 

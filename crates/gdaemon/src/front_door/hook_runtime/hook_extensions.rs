@@ -35,9 +35,7 @@ use super::command_effects::command_host;
 use super::gateway_slot::GatewaySlot;
 use super::observer_host::ObserverHost;
 use super::path_host::HubPathFacts;
-use super::policy::{
-    PolicySeams, RunTerminationSlot, UnboundPendingContexts, rule_pass_with_commands,
-};
+use super::policy::{PolicySeams, RunTerminationSlot, rule_pass_with_commands};
 use super::proxy_hooks::native_proxy_hooks;
 use crate::codex_thread_credential::ThreadCredentialDoor;
 use crate::hook_activation_reconcile::hub::{HubActivationInputs, hub_session_activation};
@@ -313,7 +311,6 @@ pub(crate) async fn hook_extensions_for_backend(
             registrations: Arc::new(tools),
             helpers: Arc::new(RuleHelpers::new()),
             runs: Arc::new(runs),
-            pending_tool_contexts: Arc::new(UnboundPendingContexts),
             activation,
         },
         commands,
