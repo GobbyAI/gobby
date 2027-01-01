@@ -31,8 +31,6 @@ use crate::task_checkout_probe::GitCheckoutProbe;
 
 mod landed_index;
 
-use landed_index::WorkerLandedIndex;
-
 struct LocalOwnership {
     pool: Arc<Pool>,
     machine: Uuid,
@@ -166,7 +164,7 @@ pub(crate) fn production_fragments(
         git,
         config,
         evaluator,
-        Arc::new(WorkerLandedIndex(worker)),
+        landed_index::bind(None, worker),
         Some(publisher),
     ));
     tools

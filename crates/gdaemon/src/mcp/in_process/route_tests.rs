@@ -35,7 +35,7 @@ use crate::mcp::in_process::{
 };
 use crate::mcp::intercept::{self, Interception};
 use crate::mcp::registry_hook::{
-    NativeToolsSlot, ServeDeps, fill_native_tools, production_registry,
+    NativeToolsSlot, ServeDeps, bind_tool_ai, fill_native_tools, production_registry,
 };
 use crate::mcp::resolve::{AliasTable, PROXY_NAMESPACE};
 use crate::mcp::runtime::{self, NativeRuntime};
@@ -686,6 +686,14 @@ fn decision_mcp_result(reply: &str) -> Value {
 async fn configured_decision_replay(
     response_delay: Duration,
 ) -> (Gateway, Arc<DecisionReplay>, Value) {
+    let (ai, host, recording) = configured_decision_state(response_delay);
+    let gateway = Gateway::with_decisions(Arc::new(Scoping), Some(ai)).await;
+    (gateway, host, recording)
+}
+
+fn configured_decision_state(
+    response_delay: Duration,
+) -> (Arc<AiState>, Arc<DecisionReplay>, Value) {
     let recording = decision_capture(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/contracts/v3/catalog_ai_decisions_noul.json"
@@ -730,9 +738,48 @@ async fn configured_decision_replay(
         response: group["loopback_fakes"]["decision"]["replies"][0]["body"].clone(),
         response_delay,
     });
-    let ai = decision_replay_state(Some(config), &host);
-    let gateway = Gateway::with_decisions(Arc::new(Scoping), Some(ai)).await;
-    (gateway, host, recording)
+    (decision_replay_state(Some(config), &host), host, recording)
+}
+
+/// Serve composes the registry before the AI family starts, so the production tool refuses
+/// until startup binds the AI state and then answers from it.
+#[tokio::test]
+async fn production_decisions_answer_once_startup_binds_the_ai_state() {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut ServeDeps {
+        composer_release: None,
+        pool: Arc::new(failing_pool()),
+        services: &mut services,
+        #[cfg(unix)]
+        worker_ops: crate::lifecycle::worker_ops::WorkerOps::new(watch::channel(None).1),
+    })
+    .expect("compose the production registry");
+    let (ai, host, recording) = configured_decision_state(Duration::ZERO);
+    let evaluate = || {
+        registry.call(
+            DecisionsFamily::SERVER,
+            DecisionsFamily::EVALUATE,
+            ToolContext::default(),
+            recording["invocation"]["arguments"].clone(),
+        )
+    };
+    let unconfigured = decision_capture(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/v3/catalog_ai_decisions_unconfigured.json"
+    )));
+    assert_eq!(
+        evaluate().await.expect("the answer before startup"),
+        unconfigured["response"]
+    );
+    assert!(host.requests.lock().expect("observed requests").is_empty());
+
+    services.insert(ai);
+    bind_tool_ai(&context(services, None, None));
+    assert_eq!(
+        evaluate().await.expect("the answer after startup"),
+        recording["response"]["result"]
+    );
+    assert_eq!(host.requests.lock().expect("observed requests").len(), 1);
 }
 
 #[tokio::test]

@@ -34,6 +34,9 @@ use tokio::sync::mpsc;
 
 use super::stub_backend;
 
+#[path = "sessions_family/reads.rs"]
+mod reads;
+
 const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts/v3");
 const API_KEY: &str = "Bearer gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hP";
 const USER: &str = "32000000-0000-4000-8000-000000000003";
@@ -437,6 +440,11 @@ fn with_sessions_hub_options(
             } else {
                 None
             };
+            extensions.insert(gobby_daemon::front_door::sessions::read_services(
+                &pool,
+                MACHINE.parse()?,
+                Arc::new(gobby_chat::resume_read::ChatResumeReader::new(None)),
+            ));
             state.context = match publisher {
                 Some(publisher) => {
                     context_with_publisher(home.path(), Arc::clone(&pool), extensions, publisher)
@@ -1137,6 +1145,12 @@ async fn routes_match_session_admission_for_unbound_credentials() {
         "post_sessions_session_id_stop",
         "get_sessions_session_id_stop",
         "delete_sessions_session_id_stop",
+        "get_sessions_usage",
+        "get_sessions_session_id",
+        "get_sessions_session_id_changes",
+        "get_sessions_session_id_changes_diff",
+        "post_sessions_find_current",
+        "post_sessions_find_by_terminal_context",
     ];
     let credentials = [
         ("none", None),
@@ -1152,6 +1166,16 @@ async fn routes_match_session_admission_for_unbound_credentials() {
         for (variant, credential) in credentials {
             let name = format!("sessions_http_admission_{route}_{variant}");
             let mut case = recording(&name);
+            if case["response"]["status"] == 200 && route != "get_sessions_session_id_stop" {
+                // Admitted, then refused: this door has no session store.
+                assert_eq!(variant, "managed_cookie", "{name}");
+                assert_eq!(
+                    elected_request(&door, &case, credential).await,
+                    (503, json!({"detail": "Session manager not available"})),
+                    "{name}"
+                );
+                continue;
+            }
             if case["response"]["status"] == 200 {
                 // Python still answers a confined browser's GET of the stop signal.
                 assert_eq!(
@@ -1202,6 +1226,26 @@ async fn routes_match_session_admission_for_unbound_credentials() {
     .await;
     assert_eq!(json!(status), wrong["response"]["status"]);
     assert_eq!(body, wrong["response"]["body"]);
+
+    // The session list, HEAD and a GET of a POST-only literal path stay with Python.
+    for (method, path) in [
+        ("GET", "/api/sessions"),
+        ("HEAD", "/api/sessions/usage"),
+        ("GET", "/api/sessions/register"),
+        ("GET", "/api/sessions/find_current"),
+        ("GET", "/api/sessions/find_by_terminal_context"),
+        ("GET", "/api/sessions/restore-transcripts"),
+    ] {
+        let case = json!({
+            "request": {"method": method, "path": path, "headers": {}, "body": null}
+        });
+        let (status, _) = elected_request(&door, &case, Some(("authorization", API_KEY))).await;
+        assert_eq!(status, 418, "{method} {path}");
+        let relayed = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(relayed.len(), 1, "{method} {path}");
+        assert_eq!(relayed[0].method, method);
+        assert_eq!(relayed[0].target, path);
+    }
 
     let retired = json!({
         "request": {"method": "POST", "path": "/api/sessions/statusline", "headers": {}, "body": {}}

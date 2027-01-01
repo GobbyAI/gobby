@@ -387,6 +387,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-metrics".to_owned(),
         METRICS_TOOLS.map(str::to_owned).to_vec(),
     ));
+    expected.push(("gobby-decisions".to_owned(), vec!["evaluate".to_owned()]));
     #[cfg(unix)]
     expected.push((
         "gobby-merge".to_owned(),
@@ -546,6 +547,25 @@ fn metrics_tools_keep_the_recorded_schema_and_default_route() -> anyhow::Result<
         assert_eq!(routing.backend("gobby-metrics", name), Backend::Proxy);
     }
     Ok(())
+}
+
+/// The fixture is Python's own `evaluate` descriptor, dumped from its registry.
+#[test]
+fn the_production_registry_lists_the_python_decisions_descriptor_on_proxy() {
+    let expected: Value = serde_json::from_str(include_str!("fixtures/decisions_evaluate.json"))
+        .expect("the Python descriptor");
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
+    let tool = registry
+        .tool("gobby-decisions", "evaluate")
+        .expect("registered decisions tool");
+    assert_eq!(Some(tool.description()), expected["description"].as_str());
+    assert_eq!(tool.input_schema(), &expected["inputSchema"]);
+    assert!(tool.read_only());
+    assert_eq!(
+        BackendTable::compiled_default(&registry).backend("gobby-decisions", "evaluate"),
+        Backend::Proxy
+    );
 }
 
 #[test]
