@@ -410,6 +410,8 @@ impl RunTerminalPort {
             .ok()?;
         Some(match row {
             None => Read::Missing,
+            // The run names a terminal; only the terminal's own row says whose it is.
+            Some(row) if row.agent_run_id != Some(self.run_id) => Read::OtherAttempt,
             Some(row)
                 if bound
                     .is_some_and(|bound| bound.attempt_generation != row.attempt_generation) =>

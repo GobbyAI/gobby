@@ -85,6 +85,9 @@ mod v1b_install_srt;
 mod v1b_sync;
 
 #[cfg(unix)]
+mod build_sweep_verb;
+
+#[cfg(unix)]
 #[path = "v1b_provider_hooks.rs"]
 mod v1b_provider_hooks;
 

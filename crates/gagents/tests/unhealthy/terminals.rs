@@ -577,6 +577,53 @@ fn a_run_that_changes_before_it_is_locked_is_not_stopped() {
     });
 }
 
+/// A stored intent can name the attempt it is for. The sweep carries it out on that attempt, and
+/// withdraws it from a later one, which is healthy.
+#[test]
+fn a_stored_intent_is_carried_out_only_on_the_attempt_it_names() {
+    fixture(async |world| {
+        let [same, replaced] = [1, 2].map(run_id);
+        let mut panes = Vec::new();
+        for n in [1, 2] {
+            let run = world.run(n, healthy()).await;
+            panes.push(world.terminal(run, Pane::new(Presence::Here)).await);
+            let intent = format!(
+                "UPDATE agent_runs AS run
+                 SET pending_terminal_action = 'fail',
+                     pending_terminal_reason = 'synthetic refusal',
+                     termination_requested_at = to_timestamp(99),
+                     resume_metadata_json = jsonb_build_object(
+                         'terminal_intent_attempt', jsonb_build_object(
+                             'requested_at', EXTRACT(EPOCH FROM to_timestamp(99)),
+                             'started_at', EXTRACT(EPOCH FROM run.started_at),
+                             'terminal_id', terminal.id,
+                             'attempt_generation', terminal.attempt_generation))
+                 FROM terminals AS terminal
+                 WHERE terminal.id = run.terminal_id AND run.id = '{run}'"
+            );
+            execute(world.pool, &intent).await;
+        }
+        let respawn = format!(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
+            terminal_of(replaced)
+        );
+        execute(world.pool, &respawn).await;
+
+        // The sweep leaves an intent it sees for the first time to its own writer.
+        let mut sweep = UnhealthySweep::default();
+        let first = world.pass(&mut sweep).await;
+        let second = world.pass(&mut sweep).await;
+
+        assert!(first.ended.is_empty(), "{:?}", first.ended);
+        assert_eq!(second.ended, vec![same]);
+        assert_eq!(world.status(same).await, "error");
+        let left = world.stored(replaced).await;
+        assert_eq!((left.status.as_str(), left.action), ("running", None));
+        assert_eq!(panes[0].stops(), 1);
+        assert!(panes[1].effects().is_empty(), "{:?}", panes[1].effects());
+    });
+}
+
 /// The child session names the process and its counters, so another child is another run.
 #[test]
 fn a_run_whose_child_changes_before_it_is_locked_is_not_stopped() {

@@ -1904,6 +1904,23 @@ every such request receives HTTP 503 with body
 `{"error":"Daemon is shutting down","code":"shutdown_in_progress"}`. Ordinary Native handling
 and credential checks resume when the replacement opens.
 
+#### Build sweep removal checks
+
+The December 31, 2026 coordinator ruling for #27690 keeps Python's Cargo target scope,
+quiet windows, lock checks, inventory and descriptor-relative removal. The native one-shot
+checks current registration, activity and process use before removing each eligible cache tree,
+executable or workspace target. It skips and reports targets that are in use or whose eligibility
+cannot be verified. Git and lsof probes have both output and time limits.
+
+As with Python, a checkout, workspace session or process can start using a target after the
+last check and before removal finishes. Cargo locks exclude their participants. The remaining
+window can lead to lost rebuildable output, an interrupted build or a failed later executable
+launch. Python checks ownership and quiet age before cache removal and tests executable age
+before unlinking in `src/gobby/agents/build_sweep.py:148–175,247–298`. Its workspace sweep
+locks profiles and checks process use, then confirms authority, rechecks inventory and Git,
+and removes entries through pinned descriptors in `src/gobby/agents/build_sweep.py:594–713,716–772`.
+The native switch requires separate approval.
+
 ## Rulings from memory
 
 <!-- gport:kept memory-rulings -->
@@ -4290,6 +4307,8 @@ after the cut. The task-detail case reuses the existing browser recording.
 #### Debt not to port
 
 <!-- gport:kept debt:AG-4 -->
+- **Checkout lock lifetime (#27408).** On macOS, the native launcher’s lock inheritance held both checkout locks through abrupt owner death for direct Git and for a Git mutator launched through a shell after the intermediate Git exited. The mutator committed the expected ref and the successor acquired both locks after exit. With inheritance disabled, the successor acquired both locks before the descendant committed. This evidence covers the tested Git launch paths. Activation also requires evidence for supported platforms and enabled helper paths, the grouped Proxy drain (#26004), and exclusion of external Git writers.
+  The removed Rust diagnostics re-executed the daemon test suite, whose macOS `fd_hygiene` initializer closes inherited descriptors above standard error before tests run. The shell’s `/dev/fd` path comparison also reported a different device ID for a live descriptor. The original diagnostic log has SHA-256 `e880ad7b6f6b97580fe56ff6d4858ee0dcceee52f990504e50fbc92a1a85c8ae`.
 - **Native worktree landing and push (#27406).** Native landing restores its `.gobby` recovery stash by exact object ID, retains the entry, and reports `stash_sha` with cleanup guidance. Python restores the exact object and deletes by reflog position, which can remove a concurrent writer’s entry if the position moves. Native landing and push disable repository Git hooks, including the local file receiver’s reference transaction hooks. Explicit push uses an isolated Git configuration and the validated destination, and reports an unsettled outcome when the captured lease is lost during publication.
   Before activation, private HTTPS pushes need a credential source reviewed by the security reviewer. The isolated Git configuration disables credential helpers and `.netrc` lookup. If a daemon SIGKILL leaves an orphaned `config.lock` in the Git common directory during a tracking-ref update, remove the lock only after confirming that no Git writer owns it.
   Before enabling native `merge_worktree`, `push_branch`, or `merge_clone`, prove that a surviving Git mutator retains every applicable checkout mutation lock across abrupt daemon death and that its successor acquires those locks after the descendant exits. The worktree repository mutex is process-local, and the Python checkout mutex is local to its event loop. Activation also requires the grouped Proxy drain and exclusive mutation gate (#26004), including exclusion of external Git writers.
@@ -4436,6 +4455,9 @@ after the cut. The task-detail case reuses the existing browser recording.
   - Owed (caller): Python's shutdown waits for this ending (`shielded_terminal_delivery` in src/gobby/agents/terminal_delivery.py). The binding's ending runs in its own task, which nothing joins at shutdown. When the intent was stored first, the retry of an interrupted stop finishes the run at the next start. A run without a terminal stores no intent, so it is ended only by a later refusal or the watchdog.
   - The binding logs one error line when an ending fails, with the run id and a fixed failure kind only, where Python logs at src/gobby/workflows/engine/enforcement_checks.py:313-318.
 - Known difference (run termination binding): Python hands off whenever the run is terminal afterwards, also when another writer ended it. The binding hands off only an ending it stored; the other writer hands off its own.
+- Known difference (run termination binding, #27238; source: Josh's directive 9, accepted by gobby#23322 in messages `c9354b8d` and `bf742ed9`): every stop intent the native blocked-run ending, self-end, spawned clear, init-timeout stop, init-timeout process intent, requested stop, retry pass and unhealthy sweep store names the terminal attempt it is for, in `resume_metadata_json` under `terminal_intent_attempt`. What was not known when the intent was stored, such as the terminal of a run that had none yet, is filled in by the first retry or sweep that carries the intent out. When the named attempt was replaced, the native retry pass and unhealthy sweep withdraw the intent and leave the replacement running. Python's `reconcile_pending_terminations` ends whatever attempt the run is on by then. The retry pass, the sweep and the init-timeout stop also leave a run alone whose terminal row names another run, no run or another machine (security hold of gobby#23514, message `1c599861`); Python stops that terminal and ends the run. The sweep does not ask the host about such a terminal either, and the daemon's terminal port answers `OtherAttempt` for a row of another run. No launch path creates such a row. Python inserts a terminal only in `create_pending` (src/gobby/storage/terminals.py:232), which every agent launch calls with the run's own id and machine (src/gobby/agents/spawn_executor_runtime.py:166-168, src/gobby/agents/spawn_placed.py:210-212, src/gobby/hub/remote_spawn.py:345-347). No Python caller sets `retry_terminal_id`, the one way to reuse a row (src/gobby/agents/spawn_executor_runtime.py:99); the native launches set it to the row they stored for the same run (crates/gdaemon/src/agent_spawn/dispatch.rs:325, relaunch.rs:550). The native launches store a new row with the run's own id and machine (`pending_terminal`, crates/gdaemon/src/agent_spawn/admission.rs:419 and relaunch.rs:407). No later statement changes a terminal's run or machine, except that deleting the run empties its id. If such a run exists after all, an operator ends it. The key stays on ended runs. Metadata that an older release stored as text is read as Python's `normalize_resume_metadata` reads it, and anything that is no object is replaced when the key is written. `terminate_run` and `end_structured_run` still store an intent that names no attempt and stop the terminal unbound. Neither has a production caller. Activation condition (gobby#23514, message `4fb1c487`): both bind the attempt before they store an intent or stop a terminal, with tests proven on a fixed commit, before either gets one.
+  - Activation condition: the binding goes live only once Python neither writes nor carries out stop intents. Python keeps the first request time when it overwrites an intent (`src/gobby/storage/agents/_termination.py:49`), so its stop written over a native intent would look like the old one after a relaunch and be withdrawn. Python's `reconcile_pending_terminations` (`src/gobby/agents/lifecycle_reconciliation.py:65`) does not read the key, so it could still end a replacement.
+  - Activation condition: a blocked run on another machine answers an error until the sender from #27620 is bound; Python cancels it through its node.
 - Known limitation (run termination binding): a repeat call after the ending reads the host's facts before it sees the settled run row, so a failed facts read answers SeamUnavailable for a run that has already ended.
 - Owed by AG-2 (task 26002), for RULE-1B (#26216): binding the stored definition reader into the native rule driver. The reader is `gobby_daemon::hook_definition_reads::hook_definition_reads` (crates/gdaemon/src/hook_definition_reads.rs, car db72695f10). It answers the driver's `AgentDefinitions` port (`session_definition`, `named_definition`) from the definition rows; TPL owns those rows and their writes. HOOK-3 bound it into `rule_pass` in car e8c3ed8fea32 (red d3cb46d63338, green 24fe78303025). The port stays inert until `rule_pass` has a production caller, before RULE-1B activates. Binding owner: HOOK-3 (task 26029), as its own pair after its car lands.
 - Known difference (stored definition reads): a session read logs nothing for an invalid stored body, where Python's `session_agent_definition` warns; both answer no definition. The session path takes its project, role and row in three reads without a shared snapshot, as Python does.
@@ -12078,6 +12100,39 @@ Native related-memory lookup uses the verified session or agent project for conf
 - A failed or declined collection keeps the refusal. The time the collection takes is subtracted from the launch limit. A model that changes between the check and the admission refuses the launch.
 - A provider without an authoritative catalog launches as before, unless another spawn provider serves the model; then the launch is refused, as in Python.
 
+### #26001 A resumed seat follows Python's recorded cases
+
+Replaying Python's recorded spawn cases against `crates/gdaemon/src/agent_spawn` found six places where the native spawn differed. All six now follow Python (gobby#23332, 2026-12-30):
+
+- **Machine:** a resume goes to the machine that owns the seat, whatever `machine` says. An unknown machine is refused with `machine_not_found`, one of another owner with `machine_not_owned`. Native used the caller's machine.
+- **Other definition:** a resume under another agent definition is allowed when that enabled definition holds the capability `accept_resume_retype`. Native read a field that no definition has and always refused.
+- **Task and claim choice:** a resume without `task_id` keeps the open task and the claim choice of the seat's last run. Native kept neither.
+- **Refusal fields:** a refused task answers with `skipped` and `task_id`, a reached project cap with `cap_reached`. On the way to another machine, task, cap and resume refusals also carry `error_code` and `stage`; local ones carry only the error.
+- **Own task still held:** a resumed seat that still holds its task is accepted. Native refused it as claimed by another session.
+- **Stored claim choice:** a launch stores `claim` in its resume metadata, so the next resume can read it. Native never stored it.
+
+The native refusals for a task claimed by another session and for a spawn already in progress keep their own shape.
+
+### #26001 Spawns on another machine against Python's recorded cases
+
+`tests/contracts/agents_launch/cases/remote_spawn.json` compared with `crates/gdaemon/src/agent_spawn` (gobby#23322, 2026-12-30):
+
+- **Now as in Python:** on the way to another machine, the depth limit is refused with `spawn_refused` and an unusable generation endpoint with `invalid_model`, both with `stage` `none`. A launch the node refused names its `run_id`. Local refusals carry only the error.
+- **Difference from Python, depth:** the caller's and the reporting parent's depth are both checked, and both answer with the one code `spawn_refused`.
+- **Difference from Python, partial delivery:** a launch delivered in part answers `spawn_in_doubt` with the error `node_reply_lost` and no stage, the same as a lost reply. Python's error is `node_timeout` with the stage `partial`.
+- **Difference from Python, rows:** the session, run, terminal and lease of a launch are written in one transaction. Python's cases of a terminal row or a lease that fails after the others cannot leave rows behind.
+- **Difference from Python, offline node:** a node without a live channel is refused with `node_offline` before any row exists, so the answer has no `run_id`. Python writes the rows first and settles them.
+- **Condition before Python goes:** the native launch still refuses Droid. That is a temporary gap; the capture of #27325 is the source for the port.
+
+### #26001 Failed starts and external write roots
+
+- **Difference from Python, failed launch:** Python stores and answers the full text of a refused launch and of a failed preparation. Rust stores and answers a refusal without the prompt or secrets, up to 1,024 characters. For a failed preparation it gives only the reason code; the detail, without secrets, is in the daemon log.
+- **Difference from Python, placed answer:** a placed spawn answers after its launch, as in Python. The answer has no code index warning and no `deferred_base_sync`, and `base_commit_sha` is null for a clone.
+- **Difference from Python, pane lost after the launch:** when the reserved pane is gone before the started terminal is bound to it, Rust answers `spawn_in_doubt` with the run ID. The recovery sweep, which runs every five seconds, then ends the run with `error` and stops its terminal. Python answers `placement_error`. No row covers a lost pane; `recovery_stops_a_live_process_when_its_terminal_cannot_be_finalized` covers the same recovery after a lost launch reply.
+- **Failed start:** when the first prompt fails after the workspace pane was bound to the run's terminal, the pane is removed with the exited terminal, as in Python. A pane bound to another terminal stays.
+- **Activation condition of #26041:** native removes such a pane without publishing the change to open workspace clients. Python publishes it. Before native spawn goes live, the removal must be published after the commit at all three places: the failed relaunch (`agent_spawn/relaunch.rs`), the stopped or failed start (`agent_spawn/retirement.rs`) and the settled launch (`agent_spawn/settle.rs`).
+- **External write roots:** the node refuses a requested root that contains a protected folder or lies inside one, as `external_write_grants.py` does. The native hub names the requested roots in `external_write_roots`; the operator's configured paths meet only the policy compiler. Python's hub does not name them, so its spawns keep the previous check of every path until Python goes. Protected are Gobby's own credential and runtime folders, the user's credential folders such as `~/.ssh`, and the credential paths the hub names.
+
 ### #26001 Native launches run on generation endpoints
 
 - `prepare_launch` (`crates/gai/src/llm/endpoint_prepare.rs`) ports `resolve_spawn_generation_endpoint`. The run row stores the resolved model. The resume metadata keeps the selector, so a relaunch selects the endpoint again.
@@ -12095,6 +12150,7 @@ Native related-memory lookup uses the verified session or agent project for conf
 - **Launch under way:** a fresh launch or a relaunch keeps the endpoint address and key it has read, also when the endpoint is changed, disabled or given a new key meanwhile.
 - **Difference from Python, admission:** a launch is refused when its selected model, or the address or key text of its definition, changes while it is admitted.
 - **Activation condition:** native spawn does not go live before Codex reaches the hub's Ollama and LM Studio from another machine, and before `auto` with a loopback address is answered by the machine the agent runs on. Both are built; they still have to land.
+- **Activation condition of #26041:** a daemon without `hub: true` must start its own agents. The native spawn host used to start only on a hub, so a standalone daemon would have refused every launch. It now starts there too, with no connected nodes, and answers a run for another machine with `node_offline`, as Python does.
 
 ### #26001 Names that start with `GOBBY_` belong to Gobby
 

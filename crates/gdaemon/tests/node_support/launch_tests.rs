@@ -1020,6 +1020,33 @@ fn codex_prunes_stale_projects_only_when_trust_is_pending() -> Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn spawn_refuses_a_root_inside_the_hubs_credentials_before_accepting() -> Result<()> {
+    let mut case = LaunchFixture::build(false).await?;
+    let credentials = case.tree.path("home").join("synthetic-authority");
+    let child = credentials.join("nested");
+    fs::create_dir_all(&child)?;
+    case.payload.run_id = "run-hub-credentials".into();
+    case.payload.credential_authority_roots = vec![credentials.display().to_string()];
+    case.payload.sandbox.extra_write_paths = vec![child.display().to_string()];
+    case.payload.external_write_roots = Some(vec![child.display().to_string()]);
+    let frame = json!({
+        "type": "command",
+        "v": CONTRACT_VERSION,
+        "request_id": "spawn-hub-credentials",
+        "command": "agent.spawn",
+        "payload": case.payload,
+    });
+    let reply = commands::dispatch(case.agents.clone(), Arc::new(case.context), frame).await;
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["error"]["code"], "invalid_write_grant", "{reply}");
+    assert_eq!(reply["error"]["stage"], "none", "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("protected root"), "{reply}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn spawn_refuses_an_unresolvable_external_root_before_accepting() -> Result<()> {
     let mut case = LaunchFixture::build(false).await?;
     let missing = case.tree.path("home").join("absent-root");
@@ -1048,6 +1075,52 @@ async fn spawn_refuses_an_unresolvable_external_root_before_accepting() -> Resul
     assert!(!persisted.runs.contains_key("run-missing-root"));
     let requests = case.host.requests();
     assert!(requests.iter().all(|request| request["method"] != "spawn"));
+    Ok(())
+}
+
+/// The strict rule for a requested root does not cover what the operator configured.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_configured_path_starts_where_the_same_requested_root_is_refused() -> Result<()> {
+    let mut case = LaunchFixture::build(false).await?;
+    let inside = case.tree.path("gobby_home").join("gcode-runtime/nested");
+    fs::create_dir_all(&inside)?;
+    let missing = case.tree.path("home").join("absent-root");
+    let configured = [&inside, &missing].map(|path| path.display().to_string());
+    let sandbox = &mut case.payload.sandbox;
+    sandbox.extra_write_paths.extend(configured.clone());
+    case.payload.external_write_roots = Some(Vec::new());
+    case.launch().await?;
+    let requests = case.host.requests();
+    assert!(requests.iter().any(|request| request["method"] == "spawn"));
+
+    let context = Arc::new(case.context);
+    let [inside, missing] = configured;
+    for (requested, refusal) in [
+        (Some(inside), Some("protected root")),
+        (Some(missing), Some("cannot resolve")),
+        (None, None),
+    ] {
+        let run = uuid::Uuid::new_v4().to_string();
+        let mut payload = case.payload.clone();
+        payload.run_id = run.clone();
+        payload.terminal_id = uuid::Uuid::new_v4().to_string();
+        payload.external_write_roots = Some(requested.into_iter().collect());
+        let frame = json!({
+            "type": "command",
+            "v": CONTRACT_VERSION,
+            "request_id": run,
+            "command": "agent.spawn",
+            "payload": payload,
+        });
+        let reply = commands::dispatch(case.agents.clone(), context.clone(), frame).await;
+        assert_eq!(reply["ok"], refusal.is_none(), "{reply}");
+        if let Some(refusal) = refusal {
+            assert_eq!(reply["error"]["code"], "invalid_write_grant", "{reply}");
+            let message = reply["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains(refusal), "{reply}");
+        }
+    }
     Ok(())
 }
 
@@ -1625,6 +1698,41 @@ async fn a_launch_without_an_endpoint_masks_its_keys_for_the_provider() -> Resul
             "injectHosts": ["api.anthropic.com", "*.anthropic.com"],
         }])
     );
+    Ok(())
+}
+
+/// `local-droid-not-on-path` and `local-unknown-provider` of the recorded launch cases.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_missing_or_unknown_provider_program_starts_nothing() -> Result<()> {
+    for (installed, detail) in [
+        (false, "synthetic-cli executable not found in PATH"),
+        (true, "no provider command for `synthetic-cli`"),
+    ] {
+        let mut fixture = LaunchFixture::new().await?;
+        fixture.payload.provider = "synthetic-cli".into();
+        if installed {
+            executable(&fixture.tree.path("bin").join("synthetic-cli"), "exit 0")?;
+        }
+        let failure = launch_with(
+            &fixture.agents,
+            &fixture.context,
+            &fixture.payload.run_id,
+            &fixture.payload,
+            &fixture.tree.path("workspace"),
+        )
+        .await
+        .expect_err("a provider without a program or a command must refuse");
+        assert_eq!(failure.reason, ExitReason::PrepareFailed);
+        assert!(failure.detail.contains(detail), "{}", failure.detail);
+        assert!(
+            !fixture
+                .host
+                .requests()
+                .iter()
+                .any(|request| request["method"] == "spawn")
+        );
+    }
     Ok(())
 }
 

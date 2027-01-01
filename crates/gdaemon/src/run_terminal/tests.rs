@@ -770,6 +770,33 @@ async fn another_attempt_is_left_alone() -> Result<()> {
     Ok(())
 }
 
+/// A row that is not of the run the port was made for is `OtherAttempt` for all three, whether
+/// or not the caller names an attempt, with no host call and no signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_of_another_owner_is_left_alone() -> Result<()> {
+    let hub = hub().await?;
+    let bound = live_row(&hub.pool, fixture_process()).await?;
+    hub.pool
+        .get()
+        .await?
+        .batch_execute(&format!(
+            "UPDATE terminals SET agent_run_id = NULL WHERE id = '{TERMINAL}'"
+        ))
+        .await?;
+    let groups = Arc::new(FakeGroups::alive(Some(TABLE_BORN)));
+    let host = Arc::new(FakeHost::new());
+    let terminal = port(&hub.pool, &host, faked(&groups));
+
+    for bound in [Some(&bound), None] {
+        assert_eq!(terminal.present(bound).await, Ok(Held::OtherAttempt));
+        assert_eq!(terminal.capture(bound).await, Ok(Held::OtherAttempt));
+        assert_eq!(terminal.stop(bound, DEADLINE).await, Ok(Held::OtherAttempt));
+    }
+    assert_eq!(host.opens(), 0);
+    assert_eq!(groups.signals(), Vec::new());
+    Ok(())
+}
+
 /// Row 5: a silent host and a recorded group proven dead: absent, and the stop is
 /// `Confirmed` with no signal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
