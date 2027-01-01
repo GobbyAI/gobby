@@ -8,6 +8,9 @@ use gobby_core::child::{
 use gobby_pipelines::executor::{BoxFuture, CommandRunner, ExecOutcome, ExecRequest};
 use gobby_pipelines::render::filter_env;
 
+// Keep the start of each stream while the child runner drains the remainder.
+const MAX_EXEC_STREAM_BYTES: usize = 64 * 1024;
+
 /// Runs an exec step in an owned child group with an explicit filtered environment.
 pub struct PipelineCommandRunner {
     environment: ProviderEnvironment,
@@ -56,8 +59,8 @@ impl CommandRunner for PipelineCommandRunner {
             let run = RunSpec {
                 child,
                 stdin: None,
-                stdout: Capture::Uncapped,
-                stderr: Capture::Uncapped,
+                stdout: Capture::Head(MAX_EXEC_STREAM_BYTES),
+                stderr: Capture::Head(MAX_EXEC_STREAM_BYTES),
                 leader_exit: LeaderExit::AwaitEof,
             };
             match child::run(run, deadline, CancelSignal::new()).await {
