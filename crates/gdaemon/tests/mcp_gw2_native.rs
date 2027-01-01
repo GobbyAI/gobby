@@ -1855,13 +1855,19 @@ fn worker_owned_tools_are_called_with_native_external_enabled() {
             "expected one worker dispatch for {server}:{tool}: {hits:?}"
         );
     }
-    let (_, unknown) = post(
+    let before_unknown = stored_state(&harness);
+    let (status, unknown) = post(
         &harness,
         CALL_PATH,
         &agent.headers(),
-        &json!({"server_name": "fixture-unknown", "tool_name": WORKER_ONLY_TOOL, "arguments": {}}),
+        &json!({"server_name": "corpus-unknown", "tool_name": "echo", "arguments": {"text": "hello"}}),
     );
-    assert_eq!(unknown["error_code"], "SERVER_NOT_FOUND", "{unknown}");
+    assert_eq!(status, 200);
+    assert_eq!(
+        unknown,
+        json!({"success": false, "error": "Unknown MCP server: 'corpus-unknown'"})
+    );
+    assert_eq!(stored_state(&harness), before_unknown);
     harness.teardown();
 }
 
@@ -1879,8 +1885,12 @@ fn worker_inventory_preserves_scoped_native_external_dispatch() {
     let foreign = harness.agent_session(OTHER_PROJECT);
     let before = mark(&harness);
     let external_calls = harness.recorded_calls().len();
-    let (_, refused) = call_recording(&harness, &foreign, "foreign", "must not dispatch");
-    assert_eq!(refused["error_code"], "SERVER_NOT_FOUND", "{refused}");
+    let (status, refused) = call_recording(&harness, &foreign, "foreign", "must not dispatch");
+    assert_eq!(status, 200);
+    assert_eq!(
+        refused,
+        json!({"success": false, "error": format!("Unknown MCP server: '{EXTERNAL_SERVER}'")})
+    );
     assert_eq!(harness.recorded_calls().len(), external_calls);
     assert_completed(
         &call_recording(&harness, &agent, "owned", "external control"),

@@ -845,6 +845,21 @@ async fn dispatch_call(
     if tombstoned(ready.cancel, scope, call_id) {
         return cancelled(&rest.server, &rest.tool);
     }
+    // The REST route checks its visible server scope before dispatch checks its own scope.
+    if external && !per_tool && rest.server_id.is_none() {
+        let Ok(project) = call_payload::project_uuid(context.project_id.as_deref()) else {
+            return Outcome::ContextUnavailable(state.backend_unavailable());
+        };
+        let resolved = super::resolve::resolve_external(ready.pool, project, &rest.server).await;
+        if tombstoned(ready.cancel, scope, call_id) {
+            return cancelled(&rest.server, &rest.tool);
+        }
+        match resolved {
+            Ok(Some(_)) => {}
+            Ok(None) => return Outcome::Answer(rest_shapes::unknown_server_reply(&rest.server)),
+            Err(_) => return Outcome::ContextUnavailable(state.backend_unavailable()),
+        }
+    }
     let entry = CallEntry::new(
         Arc::clone(ready.tools),
         Arc::clone(ready.cancel),

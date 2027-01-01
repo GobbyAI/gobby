@@ -268,7 +268,7 @@ fn read_argument_object(text: &str) -> Option<ArgumentObject> {
         .then_some(ArgumentObject::Relay)
 }
 
-fn project_uuid(project: Option<&str>) -> Result<Uuid> {
+pub(super) fn project_uuid(project: Option<&str>) -> Result<Uuid> {
     project
         .context("REST caller context has no project")?
         .parse()
