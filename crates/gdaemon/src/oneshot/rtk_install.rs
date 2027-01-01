@@ -11,13 +11,12 @@ use anyhow::{Context, Result, bail, ensure};
 use flate2::read::{DeflateDecoder, MultiGzDecoder};
 use gobby_core::{
     activation,
-    child::{
-        ProviderEnvironment,
-        env::{LookupMode, resolve_executable},
-    },
+    child::{LookupMode, ProviderEnvironment, resolve_executable},
     durable_file::{FileLock, try_exclusive_lock},
-    files_home::{FilesHomeError, HeldFolder, PrivateHeldFolder},
-    logging::raw_stderr,
+    files_home::{
+        FilesHomeError,
+        held_folder::{HeldFolder, PrivateHeldFolder},
+    },
 };
 use gobby_ingress::integrations::rtk::{
     DEFAULT_PROBE_TIMEOUT, PROBE_OUTPUT_LIMIT, ProbeRunner, RtkProbe, managed_rtk_path, probe_rtk,
@@ -29,6 +28,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Caller, content_sync};
 use crate::front_door::hook_runtime::proxy_hooks::ChildProbeRunner;
+use crate::logging::raw_stderr;
 
 const MAX_RELEASE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECORD_BYTES: usize = 16 * 1024;
