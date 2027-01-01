@@ -141,6 +141,7 @@ const INHERITED_IDENTITY: [&str; 8] = [
 ];
 
 fn main() -> Result<()> {
+    gobby_daemon::panic_line::install();
     if let Some(code) = gobby_core::child::dispatch_watchdog() {
         std::process::exit(code);
     }

@@ -2,6 +2,8 @@
 //! run through the chat runtime. Python: `ChatSessionCommsBackend` in
 //! `src/gobby/communications/chat_backend.py`.
 
+#[path = "chat_turn/lifetime.rs"]
+mod lifetime;
 #[path = "chat_turn/native_channels.rs"]
 mod native_channels;
 
@@ -19,6 +21,7 @@ use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_chat::ws_turn::{
     TurnChunk, TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnRequest, TurnSession,
 };
+use gobby_comms::adapter::ChannelAdapter;
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::responder::{CommunicationsResponder, ResponderBackend, ResponderContext};
 use gobby_core::admission::Caller;
@@ -805,6 +808,15 @@ async fn composed_with_speech(
     name: &str,
     speech: Option<Arc<dyn TelegramReplySpeech>>,
 ) -> Result<(Native, Arc<Host>, ChannelConfig, Arc<ChatRuntime>)> {
+    composed_over(name, speech, []).await
+}
+
+/// With `adapters` for the channels that are not Telegram's, in the order of their connects.
+async fn composed_over(
+    name: &str,
+    speech: Option<Arc<dyn TelegramReplySpeech>>,
+    adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
+) -> Result<(Native, Arc<Host>, ChannelConfig, Arc<ChatRuntime>)> {
     let host = Arc::new(Host::default());
     let runtime = Arc::new(
         ChatRuntime::with_config_host(host.clone())
@@ -817,7 +829,7 @@ async fn composed_with_speech(
         telegram_reply_speech: speech,
         ..Default::default()
     };
-    let native = chatting_with_inputs(inputs, []).await?;
+    let native = chatting_with_inputs(inputs, adapters).await?;
     let _ = host.pool.set(native.rig.pool.clone());
     let mut channel = telegram_channel(name, native.project);
     let group = json!({"allow_from": ["4200", "4999"], "require_mention": true});

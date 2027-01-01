@@ -24,7 +24,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::outbound::{NativeSend, NativeSendParts, Outgoing, Unsent};
+use super::outbound::{NativeSend, NativeSendParts, Outgoing, STOPPING, Sends, Unsent};
 
 const TELEGRAM: &str = "telegram";
 
@@ -51,6 +51,8 @@ pub(super) async fn session_facts(
         machine_id: parts.machine_id,
         view: Arc::clone(&parts.channels),
         pinned: None,
+        // It only reads here.
+        sends: Sends::default(),
     });
     let attached = match session {
         Some(session) => binding_result(
@@ -103,6 +105,7 @@ impl TelegramComms {
                 machine_id,
                 view,
                 pinned: None,
+                sends: sender.sends(),
             }),
             locks,
             context,
@@ -298,6 +301,8 @@ struct TelegramPublisher {
     machine_id: Uuid,
     view: Arc<dyn ActiveChannels>,
     pinned: Option<ActiveChannel>,
+    /// The sender's calls: an edit ends with them.
+    sends: Sends,
 }
 
 impl TelegramPublisher {
@@ -348,7 +353,13 @@ impl DecisionPublisher for TelegramPublisher {
             if !self.current(&active) {
                 return Err(EditError::ChannelNotFound(id));
             }
-            active.adapter.edit_stored(edit).await
+            let live = self
+                .sends
+                .accept(Uuid::new_v4())
+                .map_err(|_| EditError::NotApplied(STOPPING.to_owned()))?;
+            live.run(active.adapter.edit_stored(edit))
+                .await
+                .unwrap_or_else(|_| Err(EditError::Other(STOPPING.to_owned())))
         })
     }
 }

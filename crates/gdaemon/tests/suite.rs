@@ -606,6 +606,10 @@ mod pane_detection_corpus;
 #[path = "pane_detection_warnings.rs"]
 mod pane_detection_warnings;
 
+#[cfg(unix)]
+#[path = "panic_line.rs"]
+mod panic_line;
+
 #[path = "pid_file_golden.rs"]
 mod pid_file_golden;
 
