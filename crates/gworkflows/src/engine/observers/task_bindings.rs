@@ -28,11 +28,20 @@ mod tests;
 const BINDINGS: &str = "task_tool_bindings";
 const SELECTIONS: &str = "task_selection_history";
 const TURN: &str = "task_tool_turn";
+/// Each distinct checkout map once, by content key; a binding's `checkout_tasks` is that key.
+const CHECKOUT_MAPS: &str = "task_tool_checkout_maps";
 /// git_operation_ownership.py:26 `OPERATIONS_VARIABLE`.
 const OPERATIONS: &str = "git_operation_ownership";
 const SNAPSHOTS: [&str; 2] = ["claimed_shell_snapshots", "worktree_shell_calls"];
-/// The keys `clear_pending` declares, in its order (task_tool_bindings.py:422-431).
-const KEYS: [&str; 5] = [BINDINGS, TURN, OPERATIONS, SNAPSHOTS[0], SNAPSHOTS[1]];
+/// The keys `clear_pending` declares, in the order of task_tool_bindings.py.
+const KEYS: [&str; 6] = [
+    BINDINGS,
+    TURN,
+    CHECKOUT_MAPS,
+    OPERATIONS,
+    SNAPSHOTS[0],
+    SNAPSHOTS[1],
+];
 const NATIVE_FAILURE_KEYS: [&str; 5] =
     [BINDINGS, SNAPSHOTS[0], SNAPSHOTS[1], OPERATIONS, SELECTIONS];
 
@@ -418,7 +427,39 @@ fn clear_pending(
             variables.remove(TURN);
         }
     }
+    retired |= drop_unused_checkout_maps(variables);
     Ok(changed || retired)
+}
+
+/// Drop each shared checkout map that no binding and no turn refers to. Returns whether one went.
+fn drop_unused_checkout_maps(variables: &mut Map<String, Value>) -> bool {
+    let used: HashSet<String> = variables
+        .get(BINDINGS)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(Map::values)
+        .chain(variables.get(TURN))
+        .filter_map(|call| call.get("checkout_tasks")?.as_str())
+        .map(str::to_owned)
+        .collect();
+    let Some(Value::Object(maps)) = variables.get_mut(CHECKOUT_MAPS) else {
+        return false;
+    };
+    let held = maps.len();
+    maps.retain(|key, _| used.contains(key));
+    maps.len() != held
+}
+
+/// A binding's or turn's frozen checkout decisions, held inline or by reference to a shared map.
+/// A reference whose map is gone answers nothing.
+pub fn checkout_map<'a>(
+    variables: &'a Map<String, Value>,
+    call: &'a Value,
+) -> Option<&'a Map<String, Value>> {
+    match call.get("checkout_tasks")? {
+        Value::String(key) => variables.get(CHECKOUT_MAPS)?.get(key)?.as_object(),
+        inline => inline.as_object(),
+    }
 }
 
 /// Whether a completed call's entry still waits for its queued hook to credit the call's files. One

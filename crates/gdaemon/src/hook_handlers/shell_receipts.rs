@@ -16,6 +16,7 @@ use gobby_core::{
 };
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::{
+    engine::observers::task_bindings::checkout_map,
     event::HookEvent,
     evidence::receipt::{BackgroundReceipt, background_receipt},
     normalize::{literal_formatter_workdir, literal_shell_workdir},
@@ -603,7 +604,7 @@ fn binding(
         }
     };
     let started_at = call.get("started_at")?.as_f64()?;
-    let task = call.get("checkout_tasks")?.get(root)?;
+    let task = checkout_map(variables.as_object()?, call)?.get(root)?;
     let attributable = task.as_str().is_some_and(|task| {
         variables
             .get("claimed_tasks")

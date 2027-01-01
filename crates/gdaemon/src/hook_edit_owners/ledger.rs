@@ -9,6 +9,7 @@ use gobby_sessions::execution_chain::{
     FUNCTIONS_EXEC_NAMES, WAIT_NAMES, WRITE_STDIN_NAMES, extract_direct_write_stdin_session_id,
     extract_functions_write_stdin_session_id, extract_wait_cell_id,
 };
+use gobby_workflows::engine::observers::task_bindings::checkout_map;
 use gobby_workflows::event::{HookEvent, SessionSource};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
@@ -352,9 +353,7 @@ pub(super) fn tool_start(variables: &Map<String, Value>, event: &HookEvent) -> O
     if let Some(call) = matching_binding(variables, event) {
         if let Some(task) = call.get("task_id").and_then(Value::as_str)
             && !is_claimed(variables, task)
-            && !call
-                .get("checkout_tasks")
-                .and_then(Value::as_object)
+            && !checkout_map(variables, call)
                 .into_iter()
                 .flatten()
                 .filter_map(|(_, task)| task.as_str())
@@ -388,8 +387,11 @@ pub(crate) fn checkout_task<'a>(
         .chain(variables.get(TURN));
     let selected = snapshots
         .filter(|call| call.get("started_at").and_then(Value::as_f64) == Some(started))
-        .filter_map(|call| call.get("checkout_tasks")?.get(root))
-        .map(Value::as_str)
+        .filter_map(|call| match checkout_map(variables, call) {
+            Some(map) => map.get(root).map(Value::as_str),
+            // The decision existed and is lost, so no task can prove this edit.
+            None => call.get("checkout_tasks")?.is_string().then_some(None),
+        })
         .collect::<BTreeSet<_>>();
     let task = if selected.is_empty() {
         variables
