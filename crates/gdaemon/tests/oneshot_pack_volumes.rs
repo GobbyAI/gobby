@@ -228,7 +228,7 @@ inspect | container)
         exit 0
     fi
     if [ ! -f "$FIXTURE_ROOT/containers/$id" ]; then
-        printf 'Error: No such container: %s\n' "$id" >&2
+        printf 'Error response from daemon: No such container: %s\n' "$id" >&2
         exit 1
     fi
     read -r service volume < "$FIXTURE_ROOT/containers/$id"

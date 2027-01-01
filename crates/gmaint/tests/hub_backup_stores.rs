@@ -238,7 +238,7 @@ inspect)
         printf '%s\n' "$name"
         exit 0
     fi
-    printf 'Error: No such container: %s\n' "$name" >&2
+    printf 'Error response from daemon: No such container: %s\n' "$name" >&2
     exit 1
     ;;
 *) exit 60 ;;
@@ -1417,12 +1417,11 @@ async fn volume_cancel_removes_its_container_and_staging() {
     })
     .await
     .unwrap();
-    assert!(
-        result
-            .expect_err("cancellation must fail capture")
-            .to_string()
-            .contains("interrupt")
-    );
+    let error = result
+        .expect_err("cancellation must fail capture")
+        .to_string();
+    assert!(error.contains("interrupt"), "{error}");
+    assert!(!error.contains("could not"), "{error}");
     let name = fake.calls("started");
     let argv = fake.calls("docker-argv");
     assert_eq!(argv.matches("<rm>\n<-f>").count(), 1);
