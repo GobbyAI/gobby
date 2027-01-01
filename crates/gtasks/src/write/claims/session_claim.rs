@@ -91,8 +91,25 @@ pub(crate) async fn claim_for_session(
 /// unchanged pre-claim edits (`claim_task`, src/gobby/storage/tasks/_transitions.py:142-234).
 ///
 /// Unlike [`claim_for_session`] it takes no claim lock and asks nothing of the claimant's
-/// status or project, as in Python. Closure and ownership are judged before the edits.
+/// status or project, as in Python. Closure and ownership are judged before the edits. Python
+/// reads those under its lock; here edits that change while they are read are read once more,
+/// and a second change refuses the claim.
 pub(crate) async fn claim_over_http(
+    pool: &Pool,
+    task_id: &str,
+    claimant: Uuid,
+    force: bool,
+    probe: Option<&dyn CheckoutProbe>,
+) -> Result<Value, WriteError> {
+    match try_claim_over_http(pool, task_id, claimant, force, probe).await {
+        Err(WriteError::PendingEditsChanged) => {
+            try_claim_over_http(pool, task_id, claimant, force, probe).await
+        }
+        answer => answer,
+    }
+}
+
+async fn try_claim_over_http(
     pool: &Pool,
     task_id: &str,
     claimant: Uuid,
