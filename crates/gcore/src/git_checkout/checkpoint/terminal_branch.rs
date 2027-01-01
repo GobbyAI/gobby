@@ -99,17 +99,7 @@ impl CheckpointView {
         };
         let _destination_lock = lock_ref(&destination, protected)?;
 
-        let matches = match read_ref(&directory, name)? {
-            Some(bytes) => {
-                let tip = line(&bytes)?;
-                if !is_hex(tip, oid_len) {
-                    return Err(TerminalBranchError::Unavailable);
-                }
-                tip == update.expected.as_str().as_bytes()
-            }
-            None => packed_tip_matches(held, oid_len, update)?,
-        };
-        if !matches {
+        if !terminal_tip_matches(held, &directory, name, oid_len, update)? {
             return Err(TerminalBranchError::Conflict);
         }
 
@@ -153,6 +143,78 @@ impl CheckpointView {
             .map_err(|_| TerminalBranchError::CommitUncertain)?;
         require_head(&own, update.reference).map_err(|_| TerminalBranchError::CommitUncertain)
     }
+
+    pub(super) fn lock_published_terminal_tip<'a>(
+        &self,
+        held: &'a HeldCheckoutGit,
+        update: TerminalBranchUpdate<'a>,
+        protected: &dyn Fn(&Path) -> bool,
+    ) -> Result<LockedTerminalTip<'a>, TerminalBranchError> {
+        if !update.reference.starts_with("refs/heads/")
+            || gix_validate::reference::branch_name(update.reference.as_bytes().into()).is_err()
+        {
+            return Err(TerminalBranchError::Unavailable);
+        }
+        let (common_path, common) = self.protected_common(held, protected)?;
+        let (own_path, own) = held.open_own_directory()?;
+        require_protected_directory(own_path, protected)?;
+        let relative = Path::new(update.reference);
+        let parent = relative.parent().ok_or(TerminalBranchError::Unavailable)?;
+        let name = relative
+            .file_name()
+            .ok_or(TerminalBranchError::Unavailable)?;
+
+        // Match the branch publisher's lock order. The caller takes index.lock last.
+        let packed_lock = lock_ref(&common_path.join("packed-refs"), protected)?;
+        let head_lock = lock_ref(&own_path.join("HEAD"), protected)?;
+        require_head(&own, update.reference)?;
+        let directory = open_ref_directory(common_path, &common, parent, false, protected)?
+            .ok_or(TerminalBranchError::Conflict)?;
+        let branch_lock = lock_ref(&common_path.join(relative), protected)?;
+        let locked = LockedTerminalTip {
+            held,
+            common,
+            own,
+            directory,
+            parent,
+            name,
+            oid_len: self.checkout.oid_hex_len,
+            update,
+            _locks: (branch_lock, head_lock, packed_lock),
+        };
+        locked.confirm()?;
+        Ok(locked)
+    }
+}
+
+pub(super) struct LockedTerminalTip<'a> {
+    held: &'a HeldCheckoutGit,
+    common: File,
+    own: File,
+    directory: File,
+    parent: &'a Path,
+    name: &'a OsStr,
+    oid_len: usize,
+    update: TerminalBranchUpdate<'a>,
+    _locks: (RefLock, RefLock, RefLock),
+}
+
+impl LockedTerminalTip<'_> {
+    pub(super) fn confirm(&self) -> Result<(), TerminalBranchError> {
+        self.held.confirm()?;
+        require_head(&self.own, self.update.reference)?;
+        require_entry(&self.common, self.parent.as_os_str(), &self.directory)?;
+        if !terminal_tip_matches(
+            self.held,
+            &self.directory,
+            self.name,
+            self.oid_len,
+            &self.update,
+        )? {
+            return Err(TerminalBranchError::Conflict);
+        }
+        Ok(())
+    }
 }
 
 fn lock_ref(
@@ -191,6 +253,25 @@ fn read_ref(directory: &File, name: &OsStr) -> io::Result<Option<Vec<u8>>> {
         return Err(io::Error::from(ErrorKind::InvalidData));
     }
     Ok(Some(bytes))
+}
+
+fn terminal_tip_matches(
+    held: &HeldCheckoutGit,
+    directory: &File,
+    name: &OsStr,
+    oid_len: usize,
+    update: &TerminalBranchUpdate<'_>,
+) -> Result<bool, TerminalBranchError> {
+    match read_ref(directory, name)? {
+        Some(bytes) => {
+            let tip = line(&bytes)?;
+            if !is_hex(tip, oid_len) {
+                return Err(TerminalBranchError::Unavailable);
+            }
+            Ok(tip == update.expected.as_str().as_bytes())
+        }
+        None => packed_tip_matches(held, oid_len, update),
+    }
 }
 
 fn packed_tip_matches(
