@@ -1785,6 +1785,12 @@ async fn bindings_scope_reads_and_keep_cache_consistent() -> Result<()> {
     let target = format!("dm:{CHAT}");
     let mut expected = original;
     expected["telegram_agent_targets"][&target] = json!(successor);
+    // The holder's start goes with the switch; the successor has no transcript to start from.
+    expected["telegram_agent_target_starts"]
+        .as_object_mut()
+        .context("starts before the switch")?
+        .remove(&target)
+        .context("holder start before the switch")?;
     assert_eq!(rig.config(&channel).await?, expected);
     let successful = active();
     assert_eq!(
