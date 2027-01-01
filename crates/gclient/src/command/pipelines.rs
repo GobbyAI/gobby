@@ -91,18 +91,26 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
     }
     let as_json = parsed.has("--json");
     if matches!(verb, "approve" | "reject") {
-        let Ok(client) = context.client() else { return unavailable() };
+        let Ok(client) = context.client() else {
+            return unavailable();
+        };
         return decide(&client, verb, argument, as_json).await;
     }
     let project = find_project_root(&context.cwd).and_then(|root| read_project_id(&root).ok());
     let project = project.as_deref();
     if verb == "list" {
         return match catalog(context, project).await {
-            Ok(rows) => render_catalog(definitions(&rows, project, true).into_values(), parsed.value("--tag"), as_json),
+            Ok(rows) => render_catalog(
+                definitions(&rows, project, true).into_values(),
+                parsed.value("--tag"),
+                as_json,
+            ),
             Err(output) => output,
         };
     }
-    let Ok(client) = context.client() else { return unavailable() };
+    let Ok(client) = context.client() else {
+        return unavailable();
+    };
     let mut query = Vec::new();
     if let Some(project) = project {
         query.push(("project_id", project));
@@ -147,13 +155,28 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
     submit_run(&client, &body, RUN_DEADLINE, as_json).await
 }
 
-async fn catalog(context: &OperatorContext, project: Option<&str>) -> Result<Vec<Value>, OperatorOutput> {
-    let Ok(client) = context.client() else { return offline_catalog(context, project).await };
+async fn catalog(
+    context: &OperatorContext,
+    project: Option<&str>,
+) -> Result<Vec<Value>, OperatorOutput> {
+    let Ok(client) = context.client() else {
+        return offline_catalog(context, project).await;
+    };
     let mut query = vec![("enabled", "true")];
     if let Some(project) = project {
         query.push(("project_id", project));
     }
-    let response = match client.send(Method::GET, DEFINITIONS, &query, None, None, CATALOG_DEADLINE).await {
+    let response = match client
+        .send(
+            Method::GET,
+            DEFINITIONS,
+            &query,
+            None,
+            None,
+            CATALOG_DEADLINE,
+        )
+        .await
+    {
         Ok(response) => response,
         Err(error) if error.code == 3 => return offline_catalog(context, project).await,
         Err(error) => return Err(failure(&error.message)),
@@ -161,32 +184,50 @@ async fn catalog(context: &OperatorContext, project: Option<&str>) -> Result<Vec
     let status = response.status();
     let reply = OperatorClient::read_reply(response).await;
     if status != StatusCode::OK {
-        let reason = reply.ok().and_then(|reply| reply.into_json().err()).map_or_else(
-            || format!("HTTP {}", status.as_u16()), |error| error.message,
-        );
-        return Err(failure(&format!("Pipeline catalog request failed in daemon: {reason}")));
+        let reason = reply
+            .ok()
+            .and_then(|reply| reply.into_json().err())
+            .map_or_else(
+                || format!("HTTP {}", status.as_u16()),
+                |error| error.message,
+            );
+        return Err(failure(&format!(
+            "Pipeline catalog request failed in daemon: {reason}"
+        )));
     }
-    let Ok(reply) = reply else { return offline_catalog(context, project).await };
-    let body = reply.into_json().map_err(|error| failure(&format!(
-        "Pipeline catalog request failed in daemon: invalid response: {}", error.message,
-    )))?;
+    let Ok(reply) = reply else {
+        return offline_catalog(context, project).await;
+    };
+    let body = reply.into_json().map_err(|error| {
+        failure(&format!(
+            "Pipeline catalog request failed in daemon: invalid response: {}",
+            error.message,
+        ))
+    })?;
     definition_rows(body).ok_or_else(invalid_daemon_catalog)
 }
 
-async fn offline_catalog(context: &OperatorContext, project: Option<&str>) -> Result<Vec<Value>, OperatorOutput> {
+async fn offline_catalog(
+    context: &OperatorContext,
+    project: Option<&str>,
+) -> Result<Vec<Value>, OperatorOutput> {
     let daemon = context.gdaemon().map_err(OperatorOutput::from_error)?;
     let mut arguments = vec!["pipeline-catalog"];
     if let Some(project) = project {
         arguments.extend(["--project-id", project]);
     }
     let home = context.gobby_home.to_string_lossy();
-    let reply = daemon.read(arguments, &[("GOBBY_HOME", &home)]).await.map_err(OperatorOutput::from_error)?;
+    let reply = daemon
+        .read(arguments, &[("GOBBY_HOME", &home)])
+        .await
+        .map_err(OperatorOutput::from_error)?;
     if reply.exit != 0 {
         return Err(failure("Could not read the installed pipeline catalog."));
     }
     let body = serde_json::from_slice(&reply.stdout)
         .map_err(|_| failure("The installed pipeline catalog returned an invalid response."))?;
-    definition_rows(body).ok_or_else(|| failure("The installed pipeline catalog returned an invalid response."))
+    definition_rows(body)
+        .ok_or_else(|| failure("The installed pipeline catalog returned an invalid response."))
 }
 
 fn definition_rows(mut body: Value) -> Option<Vec<Value>> {
@@ -200,11 +241,21 @@ fn invalid_daemon_catalog() -> OperatorOutput {
     failure("Pipeline catalog request failed in daemon: invalid response: expected a definitions array of objects.")
 }
 
-fn definitions<'a>(rows: &'a [Value], project: Option<&str>, enabled_only: bool) -> BTreeMap<&'a str, Definition<'a>> {
+fn definitions<'a>(
+    rows: &'a [Value],
+    project: Option<&str>,
+    enabled_only: bool,
+) -> BTreeMap<&'a str, Definition<'a>> {
     let mut definitions: BTreeMap<&str, Definition<'_>> = BTreeMap::new();
-    for row in rows.iter().filter_map(|row| Definition::parse(row, project)) {
+    for row in rows
+        .iter()
+        .filter_map(|row| Definition::parse(row, project))
+    {
         if (!enabled_only || row.enabled)
-            && (row.is_project || !definitions.get(row.name).is_some_and(|prior| prior.is_project))
+            && (row.is_project
+                || !definitions
+                    .get(row.name)
+                    .is_some_and(|prior| prior.is_project))
         {
             definitions.insert(row.name, row);
         }
