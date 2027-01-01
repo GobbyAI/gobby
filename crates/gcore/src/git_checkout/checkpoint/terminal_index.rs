@@ -19,7 +19,7 @@ use super::refs::{require_protected, require_protected_directory};
 use super::terminal_branch::{TerminalBranchError, TerminalBranchUpdate};
 use super::{CheckpointCommit, CheckpointView, HeldCheckoutGit, ImportedCheckpointObjects};
 
-const INDEX: &str = "index";
+pub(super) const INDEX: &str = "index";
 
 /// The authoritative index observed before the private view is staged.
 pub struct TerminalIndexOriginal {
@@ -107,8 +107,23 @@ pub(super) struct IndexStamp {
 
 impl IndexStamp {
     pub(super) fn read(file: &File) -> io::Result<Self> {
+        Self::read_with_links(file, 1)
+    }
+
+    pub(super) fn read_linked_anchor(file: &File) -> io::Result<Self> {
+        Self::read_with_links(file, 2)
+    }
+
+    pub(super) fn matches_after_anchor_link(&self, prepared: &Self) -> bool {
+        self.identity == prepared.identity
+            && self.modified == prepared.modified
+            && self.len == prepared.len
+            && self.permissions == prepared.permissions
+    }
+
+    fn read_with_links(file: &File, link_count: u64) -> io::Result<Self> {
         let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > INDEX_CAP {
+        if !metadata.is_file() || metadata.nlink() != link_count || metadata.len() > INDEX_CAP {
             return Err(unavailable());
         }
         Ok(Self {
