@@ -55,6 +55,10 @@ fn production_serve_owns_the_external_mcp_dispatch_by_default() {
         native_mount: false,
         connect_fixture: false,
     });
+    let (status, reply) = harness.get("/api/mcp/servers");
+    assert_eq!(status, 200, "server listing answered {reply}");
+    assert_listed_once(&reply["servers"], WORKER_ONLY_SERVER);
+
     let agent = harness.agent_session(SEED_PROJECT_ID);
     let before = mark(&harness);
     assert_completed(
