@@ -934,23 +934,41 @@ async fn serial_db_cron_tools_keep_verified_agent_and_session_scope() {
             ..ToolContext::default()
         };
         let other = Uuid::new_v4();
-        let error = super::cron::call(&fixture.db, &context, "list_cron_jobs", &json!({"project_id": other}))
-            .await.expect_err("argument cannot select an unrelated project");
+        let error = super::cron::call(
+            &fixture.db,
+            &context,
+            "list_cron_jobs",
+            &json!({"project_id": other}),
+        )
+        .await
+        .expect_err("argument cannot select an unrelated project");
         assert_eq!(error.message(), "Project not found");
         for (tool, args) in [
-            ("create_cron_job", json!({"action_type": "shell", "action_config": {}, "name": "blocked"})),
+            (
+                "create_cron_job",
+                json!({"action_type": "shell", "action_config": {}, "name": "blocked"}),
+            ),
             ("toggle_cron_job", json!({"job_id": other})),
             ("delete_cron_job", json!({"job_id": other})),
             ("run_cron_job", json!({"job_id": other})),
         ] {
             let error = super::cron::call(&fixture.db, &context, tool, &args)
-                .await.expect_err("agent mutation must be refused");
-            assert_eq!(error.class(), gobby_core::domain_error::DomainErrorClass::Forbidden, "{tool}");
+                .await
+                .expect_err("agent mutation must be refused");
+            assert_eq!(
+                error.class(),
+                gobby_core::domain_error::DomainErrorClass::Forbidden,
+                "{tool}"
+            );
         }
         context.project_id = None;
         let error = super::cron::call(&fixture.db, &context, "list_cron_jobs", &json!({}))
-            .await.expect_err("a missing project cannot enter the operator path");
-        assert_eq!(error.class(), gobby_core::domain_error::DomainErrorClass::Forbidden);
+            .await
+            .expect_err("a missing project cannot enter the operator path");
+        assert_eq!(
+            error.class(),
+            gobby_core::domain_error::DomainErrorClass::Forbidden
+        );
     }
 }
 

@@ -94,11 +94,25 @@ pub async fn call_admitted(
     tool: &str,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
-    let agent = matches!(caller, ToolCaller::Session { .. } | ToolCaller::Agent { .. });
-    if project.is_none() && !matches!(caller, ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. }) {
-        return Err(DomainError::new(Class::Forbidden, "Cron tool requires a project"));
+    let agent = matches!(
+        caller,
+        ToolCaller::Session { .. } | ToolCaller::Agent { .. }
+    );
+    if project.is_none()
+        && !matches!(
+            caller,
+            ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. }
+        )
+    {
+        return Err(DomainError::new(
+            Class::Forbidden,
+            "Cron tool requires a project",
+        ));
     }
-    let runtime = Runtime { manual: family.manual(), files: family.files() };
+    let runtime = Runtime {
+        manual: family.manual(),
+        files: family.files(),
+    };
     dispatch(db, project, agent, tool, arguments, runtime)
         .await
         .map_err(scheduler_error)
@@ -297,7 +311,8 @@ async fn dispatch_project(
     args: &Map<String, Value>,
 ) -> Result<Option<Uuid>, DomainError> {
     if matches!(tool, "create_cron_job" | "list_cron_jobs") {
-        if let Some(requested) = optional::<String>(args, "project_id")?.filter(|id| !id.is_empty()) {
+        if let Some(requested) = optional::<String>(args, "project_id")?.filter(|id| !id.is_empty())
+        {
             let requested = Uuid::parse_str(&requested)
                 .map_err(|_| DomainError::new(Class::Missing, "Project not found"))?;
             if bound.is_some_and(|project| project != requested) {
@@ -306,22 +321,32 @@ async fn dispatch_project(
             return Ok(Some(requested));
         }
         return Ok(bound.or_else(|| {
-            (tool == "create_cron_job").then(|| {
-                Uuid::parse_str(PERSONAL_PROJECT_ID).expect("Personal has a fixed UUID")
-            })
+            (tool == "create_cron_job")
+                .then(|| Uuid::parse_str(PERSONAL_PROJECT_ID).expect("Personal has a fixed UUID"))
         }));
     }
-    if bound.is_some() || !matches!(tool,
-        "get_cron_job" | "update_cron_job" | "toggle_cron_job" | "delete_cron_job" | "run_cron_job" | "list_cron_runs"
-    ) {
+    if bound.is_some()
+        || !matches!(
+            tool,
+            "get_cron_job"
+                | "update_cron_job"
+                | "toggle_cron_job"
+                | "delete_cron_job"
+                | "run_cron_job"
+                | "list_cron_runs"
+        )
+    {
         return Ok(bound);
     }
     let id = job_id(args)?;
     let client = db.get().await.map_err(DomainError::internal)?;
-    let row = client.query_opt("SELECT project_id FROM cron_jobs WHERE id = $1", &[&id])
+    let row = client
+        .query_opt("SELECT project_id FROM cron_jobs WHERE id = $1", &[&id])
         .await
         .map_err(DomainError::internal)?;
-    row.map(|row| row.try_get(0)).transpose().map_err(DomainError::internal)
+    row.map(|row| row.try_get(0))
+        .transpose()
+        .map_err(DomainError::internal)
 }
 
 fn effective_caller(caller: &Caller) -> &Caller {

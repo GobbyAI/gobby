@@ -16,7 +16,8 @@ pub(crate) use gobby_codeindex::jobs::nightly::production::HANDLER as NIGHTLY_HA
 
 pub(crate) fn nightly_cut(ctx: &FamilyContext) -> bool {
     super::scheduler_cut(ctx)
-        && ctx.extension::<NativeCronHandlers>()
+        && ctx
+            .extension::<NativeCronHandlers>()
             .is_some_and(|handlers| handlers.get(NIGHTLY_HANDLER).is_some())
 }
 
@@ -35,11 +36,18 @@ pub(super) async fn reconcile(
             true,
             Map::from_iter([("handler".to_owned(), json!(WORKSPACE_HANDLER))]),
         );
-        Jobs::reconcile_daemon_handler(pool, job, now, HandlerSchedule::PreserveEnabledAndTimezone).await?;
+        Jobs::reconcile_daemon_handler(pool, job, now, HandlerSchedule::PreserveEnabledAndTimezone)
+            .await?;
     }
     if native_names.contains(&NIGHTLY_HANDLER) {
         let epoch = ctx.config_epoch();
-        Jobs::reconcile_daemon_handler(pool, nightly_job(&epoch.active_values), now, HandlerSchedule::FollowConfiguration).await?;
+        Jobs::reconcile_daemon_handler(
+            pool,
+            nightly_job(&epoch.active_values),
+            now,
+            HandlerSchedule::FollowConfiguration,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -51,16 +59,31 @@ fn nightly_job(values: &Map<String, Value>) -> NewJob {
     let config = Map::from_iter([
         ("handler".to_owned(), json!(NIGHTLY_HANDLER)),
         ("purpose".to_owned(), json!(DESCRIPTION)),
-        ("timeout_seconds".to_owned(), json!(number("code_index.nightly_repair_timeout_seconds", 28_800))),
-        ("concurrency".to_owned(), json!(number("code_index.nightly_repair_concurrency", 1))),
-        ("log_file".to_owned(), json!(text("code_index.maintenance_log_file", "~/.gobby/logs/code-index-maintenance.log"))),
+        (
+            "timeout_seconds".to_owned(),
+            json!(number("code_index.nightly_repair_timeout_seconds", 28_800)),
+        ),
+        (
+            "concurrency".to_owned(),
+            json!(number("code_index.nightly_repair_concurrency", 1)),
+        ),
+        (
+            "log_file".to_owned(),
+            json!(text(
+                "code_index.maintenance_log_file",
+                "~/.gobby/logs/code-index-maintenance.log"
+            )),
+        ),
     ]);
     definition(
         "gobby:code-index-nightly-repair",
         DESCRIPTION,
         text("code_index.nightly_repair_cron", "0 2 * * *"),
         text("code_index.nightly_repair_timezone", ""),
-        values.get("code_index.nightly_repair_enabled").and_then(Value::as_bool).unwrap_or(true),
+        values
+            .get("code_index.nightly_repair_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
         config,
     )
 }

@@ -83,7 +83,9 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         cut: crate::cron_runtime::nightly_cut,
     },
     OwnerRow {
-        keys: &[OwnerKey::CronHandler(crate::cron_runtime::WORKSPACE_HANDLER)],
+        keys: &[OwnerKey::CronHandler(
+            crate::cron_runtime::WORKSPACE_HANDLER,
+        )],
         family: "cron",
         cut: crate::cron_runtime::scheduler_cut,
     },

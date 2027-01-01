@@ -160,7 +160,9 @@ fn admitted_tool_scope(context: &ToolContext) -> Option<(Option<Uuid>, &ToolCall
     }
     let project = project.map(Uuid::parse_str).transpose().ok()?;
     if let ToolCaller::Session { project_id, .. } | ToolCaller::Agent { project_id, .. } = caller
-        && Uuid::parse_str(project_id).ok().is_none_or(|bound| Some(bound) != project)
+        && Uuid::parse_str(project_id)
+            .ok()
+            .is_none_or(|bound| Some(bound) != project)
     {
         return None;
     }

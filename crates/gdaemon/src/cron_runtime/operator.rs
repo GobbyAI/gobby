@@ -10,7 +10,9 @@ pub(crate) fn operator_service(bootstrap: PathBuf) -> OperatorService {
     OperatorService(Arc::new(move |parts| {
         let bootstrap = bootstrap.clone();
         Box::pin(async move {
-            parts.extensions.get::<ObservedPeer>()
+            parts
+                .extensions
+                .get::<ObservedPeer>()
                 .is_some_and(|peer| peer.0.ip().to_canonical().is_loopback())
                 && presents_machine_bearer(&bootstrap, &parts.headers).await
         })
@@ -24,7 +26,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn operator_cron_credential_requires_machine_bearer_and_observed_loopback() -> anyhow::Result<()> {
+    async fn operator_cron_credential_requires_machine_bearer_and_observed_loopback()
+    -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let bootstrap = home.path().join("bootstrap.yaml");
         tokio::fs::write(&bootstrap, "api_key: fixture-machine-key\n").await?;
@@ -35,11 +38,17 @@ mod tests {
             .body(())?
             .into_parts();
         assert!(!(service.0)(&parts).await);
-        parts.extensions.insert(ObservedPeer("192.0.2.1:50123".parse()?));
+        parts
+            .extensions
+            .insert(ObservedPeer("192.0.2.1:50123".parse()?));
         assert!(!(service.0)(&parts).await);
-        parts.extensions.insert(ObservedPeer("127.0.0.1:50123".parse()?));
+        parts
+            .extensions
+            .insert(ObservedPeer("127.0.0.1:50123".parse()?));
         assert!((service.0)(&parts).await);
-        parts.headers.insert(AUTHORIZATION, "Bearer fixture-ordinary-api-key".parse()?);
+        parts
+            .headers
+            .insert(AUTHORIZATION, "Bearer fixture-ordinary-api-key".parse()?);
         assert!(!(service.0)(&parts).await);
         Ok(())
     }

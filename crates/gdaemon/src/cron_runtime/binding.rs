@@ -149,7 +149,10 @@ impl CronBinding {
         self
     }
 
-    pub(super) fn with_system_handler_jobs(mut self, ctx: gobby_core::family::FamilyContext) -> Self {
+    pub(super) fn with_system_handler_jobs(
+        mut self,
+        ctx: gobby_core::family::FamilyContext,
+    ) -> Self {
         self.system_handler_jobs = Some(ctx);
         self
     }
@@ -351,8 +354,12 @@ impl CronLease {
                                 let now = Utc::now();
                                 if let Some(ctx) = &self.binding.system_handler_jobs {
                                     super::system_handler_jobs::reconcile(
-                                        ctx, &self.binding.pool, &self.binding.native_names, now,
-                                    ).await?;
+                                        ctx,
+                                        &self.binding.pool,
+                                        &self.binding.native_names,
+                                        now,
+                                    )
+                                    .await?;
                                 }
                                 runtime.recover(&self.binding.pool, now).await
                             })

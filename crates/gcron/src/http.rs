@@ -81,7 +81,9 @@ impl<'a> Route<'a> {
         match (method, scope, id, suffix) {
             (&Method::GET | &Method::HEAD, "jobs", None, None) => Some(Self::ListJobs),
             (&Method::POST, "jobs", None, None) => Some(Self::Create),
-            (&Method::GET | &Method::HEAD, "jobs", Some("by-name"), None) => Some(Self::GetJobByName),
+            (&Method::GET | &Method::HEAD, "jobs", Some("by-name"), None) => {
+                Some(Self::GetJobByName)
+            }
             (&Method::GET | &Method::HEAD, "jobs", Some(id), None) => Some(Self::GetJob(id)),
             (&Method::POST, "jobs", Some(id), Some("park")) => Some(Self::Park(id)),
             (&Method::POST, "jobs", Some(id), Some("wake")) => Some(Self::Wake(id)),
@@ -103,15 +105,25 @@ impl<'a> Route<'a> {
     fn is_write(self) -> bool {
         matches!(
             self,
-            Self::Create | Self::Patch(_) | Self::Delete(_) | Self::Toggle(_) | Self::Run(_)
-                | Self::OperatorCreate | Self::Park(_) | Self::Wake(_)
+            Self::Create
+                | Self::Patch(_)
+                | Self::Delete(_)
+                | Self::Toggle(_)
+                | Self::Run(_)
+                | Self::OperatorCreate
+                | Self::Park(_)
+                | Self::Wake(_)
         )
     }
 
     fn operator_only(self) -> bool {
         matches!(
             self,
-            Self::GetJobByName | Self::OperatorCreate | Self::OperatorRuns(_) | Self::Park(_) | Self::Wake(_)
+            Self::GetJobByName
+                | Self::OperatorCreate
+                | Self::OperatorRuns(_)
+                | Self::Park(_)
+                | Self::Wake(_)
         )
     }
 }
@@ -314,9 +326,15 @@ async fn dispatch_with_pool(
     let fields = match route {
         Route::Create | Route::OperatorCreate => {
             let fields = body_object(body).await?;
-            return create(pool, scope, &fields, parts, matches!(route, Route::OperatorCreate))
-                .await
-                .map(|payload| json_response(Status::OK, payload));
+            return create(
+                pool,
+                scope,
+                &fields,
+                parts,
+                matches!(route, Route::OperatorCreate),
+            )
+            .await
+            .map(|payload| json_response(Status::OK, payload));
         }
         Route::Patch(_) => patch_fields(body_object(body).await?)?,
         _ => Default::default(),
@@ -330,10 +348,16 @@ async fn dispatch_with_pool(
     });
     let payload = match route {
         Route::ListJobs => list_jobs(&db, scope, &query).await?,
-        Route::Create | Route::OperatorCreate => unreachable!("create dispatched before the read checkout"),
+        Route::Create | Route::OperatorCreate => {
+            unreachable!("create dispatched before the read checkout")
+        }
         Route::GetJobByName => {
-            let name = query.get("name").ok_or_else(|| detail(Status::BAD_REQUEST, "Job name is required"))?;
-            let job = Jobs::by_name(&db, name).await.map_err(domain)?
+            let name = query
+                .get("name")
+                .ok_or_else(|| detail(Status::BAD_REQUEST, "Job name is required"))?;
+            let job = Jobs::by_name(&db, name)
+                .await
+                .map_err(domain)?
                 .ok_or_else(|| operator_job_missing(name))?;
             job_reply(&db, job).await?
         }
@@ -358,12 +382,17 @@ async fn dispatch_with_pool(
         }
         Route::OperatorRuns(selector) => {
             let id = Uuid::parse_str(selector).map_err(|_| operator_job_missing(selector))?;
-            let job = Jobs::by_id(&db, None, id).await.map_err(domain)?
+            let job = Jobs::by_id(&db, None, id)
+                .await
+                .map_err(domain)?
                 .ok_or_else(|| operator_job_missing(selector))?;
-            let limit = query.get("limit").map_or(Ok(20), |raw| raw.parse::<i64>())
+            let limit = query
+                .get("limit")
+                .map_or(Ok(20), |raw| raw.parse::<i64>())
                 .map_err(|_| detail(Status::BAD_REQUEST, "Limit must be an integer"))?;
             let runs = Runs::list_for_operator(&db, stored_id(&job.project_id)?, id, limit)
-                .await.map_err(domain)?;
+                .await
+                .map_err(domain)?;
             let mut reply = job_reply(&db, job).await?;
             reply["runs"] = json!(runs);
             reply

@@ -86,8 +86,19 @@ pub(super) async fn call(
     tool: &str,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
-    let (project, caller) = super::admitted_tool_scope(context)
-        .ok_or_else(|| DomainError::new(DomainErrorClass::Forbidden, "Cron tool requires verified caller scope"))?;
-    gobby_cron::mcp::call_admitted(pool, &gobby_cron::family::CRON, project, caller, tool, arguments)
-        .await
+    let (project, caller) = super::admitted_tool_scope(context).ok_or_else(|| {
+        DomainError::new(
+            DomainErrorClass::Forbidden,
+            "Cron tool requires verified caller scope",
+        )
+    })?;
+    gobby_cron::mcp::call_admitted(
+        pool,
+        &gobby_cron::family::CRON,
+        project,
+        caller,
+        tool,
+        arguments,
+    )
+    .await
 }

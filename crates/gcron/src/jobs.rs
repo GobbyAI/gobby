@@ -339,13 +339,19 @@ impl Jobs {
                     let mut existing = CronJob::from_row(&row)?;
                     let id = row.try_get("id").map_err(storage_error)?;
                     if handler_schedule.is_some() && !existing.is_system {
-                        tx.execute("UPDATE cron_jobs SET is_system = TRUE WHERE id = $1", &[&id])
-                            .await
-                            .map_err(storage_error)?;
+                        tx.execute(
+                            "UPDATE cron_jobs SET is_system = TRUE WHERE id = $1",
+                            &[&id],
+                        )
+                        .await
+                        .map_err(storage_error)?;
                         existing.is_system = true;
                     }
                     require_system(&existing)?;
-                    if matches!(handler_schedule, Some(HandlerSchedule::PreserveEnabledAndTimezone)) {
+                    if matches!(
+                        handler_schedule,
+                        Some(HandlerSchedule::PreserveEnabledAndTimezone)
+                    ) {
                         desired.timezone.clone_from(&existing.timezone);
                     }
                     let mut fields = definition_changes(&existing, &desired, now);

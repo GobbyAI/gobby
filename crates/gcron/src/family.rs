@@ -140,7 +140,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CronFamily {
                         .map(|service| Arc::clone(&service.0)),
                     protected: ctx.extension::<ProtectedService>().as_deref().cloned(),
                     files: ctx.extension::<OutputFiles>().as_deref().cloned(),
-                    operator: ctx.extension::<OperatorService>().map(|service| Arc::clone(&service.0)),
+                    operator: ctx
+                        .extension::<OperatorService>()
+                        .map(|service| Arc::clone(&service.0)),
                     context: None,
                 });
             }

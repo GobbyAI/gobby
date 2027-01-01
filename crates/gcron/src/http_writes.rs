@@ -162,7 +162,8 @@ pub(super) async fn create(
         input.into_operator_job(project)
     } else {
         input.into_new(project)
-    }.map_err(domain)?;
+    }
+    .map_err(domain)?;
     drop(db);
     let job = Jobs::create(pool, input, Utc::now())
         .await
