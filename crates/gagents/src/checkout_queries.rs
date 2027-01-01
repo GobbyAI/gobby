@@ -496,6 +496,15 @@ pub(crate) async fn http(
     Ok(json!({(table(kind)):rows}))
 }
 
+/// The worktree a reference names among the rows `caller` may see.
+pub(crate) async fn resolve_worktree(
+    ctx: &FamilyContext,
+    caller: &Principal,
+    reference: &str,
+) -> Result<Result<Uuid, String>, DomainError> {
+    detail::resolve(&Reader::new(ctx, caller)?, reference).await
+}
+
 pub(crate) async fn mcp(
     ctx: &FamilyContext,
     project: Option<Uuid>,

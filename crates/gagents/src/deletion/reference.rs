@@ -3,6 +3,7 @@
 use super::{Kind, WriteError, authorized, forbidden, local, require_status, unavailable};
 use crate::{
     checkout_gate::Principal,
+    checkout_queries::resolve_worktree,
     effects::{LocalCheckoutInspection, MachineEffects},
 };
 use gobby_core::{
@@ -15,8 +16,8 @@ use gobby_core::{
 use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
-/// Without a project an id or prefix reaches every project; the delete itself authorizes the
-/// row it finds. Adopting a path needs the project.
+/// A prefix reaches the rows the caller may see, in every project, as in Python; the delete
+/// itself authorizes the row it finds. Adopting a path needs the project.
 pub(crate) async fn resolve_reference(
     ctx: &FamilyContext,
     kind: Kind,
@@ -37,27 +38,10 @@ pub(crate) async fn resolve_reference(
     if let Ok(id) = reference.parse::<Uuid>() {
         return Ok(Ok(id));
     }
-    if matches!(kind, Kind::Clone) {
-        return Ok(Err(format!("Clone not found: {reference}")));
+    match kind {
+        Kind::Worktree => resolve_worktree(ctx, caller, reference).await,
+        Kind::Clone => Ok(Err(format!("Clone not found: {reference}"))),
     }
-    if reference.is_empty()
-        || !reference
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() || b == b'-')
-    {
-        return Ok(Err(format!("Worktree '{reference}' not found")));
-    }
-    let conn = pool.get().await.map_err(DomainError::internal)?;
-    let rows = conn.query("SELECT id FROM worktrees WHERE ($1::uuid IS NULL OR project_id=$1) AND left(id::text,length($2))=$2 ORDER BY id LIMIT 2", &[&project, &reference]).await.map_err(DomainError::internal)?;
-    Ok(match rows.as_slice() {
-        [row] => Ok(row.get(0)),
-        [first, second] => Err(format!(
-            "Ambiguous worktree reference '{reference}' matches: {}, {}. Pass the full worktree UUID to disambiguate.",
-            first.get::<_, Uuid>(0),
-            second.get::<_, Uuid>(0)
-        )),
-        _ => Err(format!("Worktree '{reference}' not found")),
-    })
 }
 
 fn project_mismatch(kind: Kind, path: &str) -> String {

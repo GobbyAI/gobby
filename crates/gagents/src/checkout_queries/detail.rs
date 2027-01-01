@@ -96,7 +96,7 @@ pub(super) async fn by_task(
 
 /// A full UUID, else a unique id prefix among all worktrees the caller may read, as Python's
 /// `resolve_reference` takes it. The inner error is the caller-facing refusal.
-async fn resolve(
+pub(super) async fn resolve(
     reader: &Reader<'_>,
     reference: &str,
 ) -> Result<Result<Uuid, String>, DomainError> {
