@@ -1,15 +1,13 @@
 //! Registry effects run after its transaction and under the same captured lease.
 
 use gobby_ai::llm::TextGenerationRequest;
+use gobby_templates::prompt_loader::load_prompt;
 
 use super::*;
 use crate::mcp::registry::lifecycle::{
     DescriptionLimits, LifecycleEffect, ListToolsOutcome, ServerHealth, describe_with_model,
     save_description, warm,
 };
-
-const USER_TEMPLATE: &str = "Describe what {{ server_name | untrusted }} provides based on these tools:\n{{ tools_list | untrusted }}";
-const SYSTEM_TEMPLATE: &str = "Write one concise technical sentence about the MCP server.";
 
 pub(crate) struct RegistryEffectContext<'a> {
     pub fence: FenceCapture,
@@ -40,6 +38,11 @@ impl ExternalBackend {
         match effect {
             LifecycleEffect::None => ServerHealth::default(),
             LifecycleEffect::Disconnect(id) => {
+                self.note_configuration(id, None);
+                self.empty_inventory
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
                 let mut current = None;
                 if let Ok(Some(row)) = registry::get_by_id(&self.db, project, id).await
                     && row.enabled
@@ -99,7 +102,7 @@ impl ExternalBackend {
                 auth_command: Some(command),
                 ..
             })) => {
-                self.note_configuration(row.id, true);
+                self.note_configuration(row.id, Some(&[]));
                 return ListToolsOutcome::AuthorizationRequired { command };
             }
             _ => return ListToolsOutcome::Unavailable,
@@ -111,18 +114,18 @@ impl ExternalBackend {
         .await
         {
             Ok(Ok(resolved)) => {
-                self.note_configuration(row.id, false);
+                self.note_configuration(row.id, None);
                 resolved
             }
             Ok(Err(SpecError::NeedsConfiguration { missing, .. })) => {
-                self.note_configuration(row.id, true);
+                self.note_configuration(row.id, Some(&missing));
                 return ListToolsOutcome::MissingSecrets {
                     names: missing,
                     global: row.project_id.to_string() == GLOBAL_PROJECT_ID,
                 };
             }
             Ok(Err(SpecError::ReservedSecretValue { .. })) => {
-                self.note_configuration(row.id, true);
+                self.note_configuration(row.id, Some(&[]));
                 return ListToolsOutcome::Unavailable;
             }
             _ => return ListToolsOutcome::Unavailable,
@@ -189,18 +192,34 @@ impl ExternalBackend {
         let Some(deadline) = Instant::now().checked_add(budget) else {
             return;
         };
-        let Ok(Some(mut description)) = timeout_at(
-            deadline,
+        let user_path = values
+            .get("tool_summarizer.server_description_prompt_path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .unwrap_or("features/server_description");
+        let system_path = values
+            .get("tool_summarizer.server_description_system_prompt_path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .unwrap_or("features/server_description_system");
+        let Ok(Some(mut description)) = timeout_at(deadline, async {
+            // The daemon's summarizer loads global and bundled prompts.
+            let Ok(user) = load_prompt(&self.db, user_path, None).await else {
+                tracing::warn!(server_id = %row.id, "MCP server description prompt could not be loaded");
+                return None;
+            };
+            let system = load_prompt(&self.db, system_path, None).await.ok();
             describe_with_model(
                 model,
                 request,
                 row,
                 health,
-                USER_TEMPLATE,
-                SYSTEM_TEMPLATE,
+                &user,
+                system.as_ref(),
                 DescriptionLimits::from_config(context.epoch),
-            ),
-        )
+            )
+            .await
+        })
         .await
         else {
             return;

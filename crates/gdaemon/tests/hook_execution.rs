@@ -697,6 +697,7 @@ fn binding_with_summary_model<D: RuleDriver + 'static>(
             driver,
             tools: Arc::new(parts.tools.clone()),
             activation,
+            composer: None,
         });
     }
     if let Some(port) = parts.codex {
@@ -1170,7 +1171,7 @@ mod saved_results {
 
     fn parts(pass: &Arc<Recorder>, home: &Path) -> Parts {
         Parts {
-            projects: Some(claude_projects_root(Some(home))),
+            projects: Some(claude_projects_root(Some(home), None)),
             ..Parts::with(pass)
         }
     }
@@ -1197,9 +1198,21 @@ mod saved_results {
     fn a_sessions_own_saved_result_replaces_its_notice() -> Result<()> {
         let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
+        let config = home.join("custom-claude");
+        let projects = config.join("projects");
+        std::fs::create_dir_all(&projects)?;
+        std::fs::set_permissions(projects, Permissions::from_mode(0o700))?;
+        let session = format!("custom-claude/projects/-srv-app/{EXTERNAL}");
         for (saved, expected) in [(TEXT, TEXT), ("a\r\nb\rc\n", "a\nb\nc\n")] {
-            let path = save(&home, &own_session(), saved)?;
-            assert_eq!(read_back(&hub, &home, &path)?, json!(expected), "{saved:?}");
+            let path = save(&home, &session, saved)?;
+            let delivery = post_tool(EpochScope::Local, &hub.project_dir, &path);
+            let mut fixture = parts(&Recorder::new(allow), &home);
+            fixture.projects = Some(claude_projects_root(Some(&home), Some(config.as_os_str())));
+            assert_eq!(
+                response(&hub, fixture, &delivery)?,
+                json!(expected),
+                "{saved:?}"
+            );
         }
         Ok(())
     }

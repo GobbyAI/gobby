@@ -119,6 +119,74 @@ impl WorkspaceReadStore {
         Ok(json!({"node_ref": node.reference, "workspaces": rows}))
     }
 
+    /// The receiving machine anchors the owner scope, including for a remote selection.
+    pub async fn list_nodes(&self, node: Option<&str>) -> Result<Value, WorkspaceOpError> {
+        let node = node.filter(|node| !node.is_empty());
+        let selected = match node {
+            Some(node) => {
+                let needle = node.trim();
+                let numeric =
+                    !needle.is_empty() && needle.bytes().all(|byte| byte.is_ascii_digit());
+                let id = if needle.is_empty() {
+                    Some(self.machine)
+                } else if numeric {
+                    None
+                } else {
+                    needle.parse::<Uuid>().ok()
+                };
+                let reference = if numeric { needle.parse().ok() } else { None };
+                let name = (id.is_none() && !numeric).then_some(needle);
+                Some(self.find_node(needle, id, reference, name, false).await?.id)
+            }
+            None => None,
+        };
+        self.pool
+            .transaction_with_local(Some(STATEMENT_LIMIT), None, async |tx| {
+                let rows = tx
+                    .query(
+                        "SELECT m.id, m.hostname, m.os, m.label, m.tailscale_name, m.owner_user_id,
+                                to_char(m.first_seen AT TIME ZONE 'UTC',
+                                        'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'),
+                                to_char(m.last_seen AT TIME ZONE 'UTC',
+                                        'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), m.ref
+                         FROM machines m
+                         JOIN machines local ON local.owner_user_id = m.owner_user_id
+                         WHERE local.id = $1 AND ($2::uuid IS NULL OR m.id = $2)
+                         ORDER BY m.first_seen, m.id",
+                        &[&self.machine, &selected],
+                    )
+                    .await?;
+                if rows.is_empty() {
+                    let reason = match node {
+                        Some(node) => format!("Node {} not found", python_repr(node.trim())),
+                        None => format!("Local machine {} is not registered", self.machine),
+                    };
+                    return Err(Error::NotFound(reason.into()));
+                }
+                let nodes: Vec<Value> = rows
+                    .iter()
+                    .map(|row| {
+                        let id: Uuid = row.get(0);
+                        json!({
+                            "id": id,
+                            "hostname": row.get::<_, Option<&str>>(1),
+                            "os": row.get::<_, Option<&str>>(2),
+                            "label": row.get::<_, Option<&str>>(3),
+                            "tailscale_name": row.get::<_, Option<&str>>(4),
+                            "owner_user_id": row.get::<_, Uuid>(5),
+                            "first_seen": row.get::<_, &str>(6).replacen(".000000+", "+", 1),
+                            "last_seen": row.get::<_, &str>(7).replacen(".000000+", "+", 1),
+                            "ref": row.get::<_, Option<i32>>(8),
+                            "local": id == self.machine,
+                        })
+                    })
+                    .collect();
+                Ok(json!({"nodes": nodes}))
+            })
+            .await
+            .map_err(operation_error)
+    }
+
     async fn list_rows(&self, machine: Uuid) -> Result<Value, WorkspaceOpError> {
         self.pool
             .transaction_with_local(Some(STATEMENT_LIMIT), None, async |tx| {
@@ -173,6 +241,17 @@ impl WorkspaceReadStore {
         };
         let reference = node.parse::<i32>().ok();
         let name = (id.is_none() && reference.is_none()).then_some(node);
+        self.find_node(node, id, reference, name, confined).await
+    }
+
+    async fn find_node(
+        &self,
+        node: &str,
+        id: Option<Uuid>,
+        reference: Option<i32>,
+        name: Option<&str>,
+        confined: bool,
+    ) -> Result<Node, WorkspaceOpError> {
         self.pool
             .transaction_with_local(Some(STATEMENT_LIMIT), None, async |tx| {
                 let nodes = tx

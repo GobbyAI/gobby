@@ -98,6 +98,7 @@ pub(super) fn hook_door_with_extensions(
             driver: Arc::new(AllowEnd(None)),
             tools: handles.tools.clone(),
             activation: Arc::new(UnboundActivation),
+            composer: None,
         });
     }
     extensions.insert::<Arc<dyn CompletionDelivery>>(deliveries.clone());
@@ -186,6 +187,10 @@ impl CompletionDelivery for Deliveries {
 }
 
 impl Deliveries {
+    pub(super) fn handoffs(&self) -> Vec<CompletionHandoff> {
+        self.0.lock().expect("deliveries").clone()
+    }
+
     /// The run of each hand-off, in order.
     pub(super) fn runs(&self) -> Vec<Uuid> {
         self.0

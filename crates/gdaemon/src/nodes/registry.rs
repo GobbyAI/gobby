@@ -1,23 +1,39 @@
 //! Lifetime machine slots fence channel publication and bookkeeping.
-use crate::node_commands::{CommandFrame, ReplyFrame, skills::encoded_fits};
+use crate::node_commands::{
+    CONTRACT_VERSION, CommandFrame, ErrReply, ErrorBody, FalseFlag, MergeCommand, OkReply,
+    ReplyFrame, ReplyResult, ReplyTag, Stage, skills::encoded_fits,
+};
+use crate::nodes::release_frames::Refusal;
+use chrono::{DateTime, Utc};
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use std::{
     collections::HashMap,
     future::Future,
     sync::{Arc, Mutex},
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
+
+pub mod release_target_cache;
+
+#[cfg(test)]
+mod tests;
 
 pub struct OutboundCommand {
     pub frame: CommandFrame,
     pub reply: oneshot::Sender<ReplyFrame>,
 }
 
+struct PendingReply {
+    sender: oneshot::Sender<ReplyFrame>,
+    checkout_read: bool,
+}
+
 // None inside the map reserves a request before its send or after its reply has
 // been resolved. The guard releases the ID when request() exits. The outer None
 // fences a closed connection, including senders cloned before a replacement.
-type ReplySender = Option<oneshot::Sender<ReplyFrame>>;
-type Pending = Arc<Mutex<Option<HashMap<Uuid, ReplySender>>>>;
+type Pending = Arc<Mutex<Option<HashMap<Uuid, Option<PendingReply>>>>>;
 
 #[derive(Clone)]
 pub struct CommandSender {
@@ -34,6 +50,13 @@ pub struct CommandReceiver {
 struct PendingGuard {
     id: Uuid,
     pending: Pending,
+}
+
+pub(crate) enum FencedRequestError {
+    NotQueued,
+    QueueTimedOut,
+    AuthorityLost,
+    ReplyLost,
 }
 
 impl Drop for PendingGuard {
@@ -65,6 +88,56 @@ impl CommandSender {
         }) {
             return None;
         }
+        if let CommandFrame::Read(read) = &frame
+            && (read.request_id.parse::<Uuid>().ok() != Some(id)
+                || read.v != CONTRACT_VERSION
+                || !encoded_fits(&frame))
+        {
+            return None;
+        }
+        let _guard = self.reserve_request(id)?;
+        let (reply, receiver) = oneshot::channel();
+        self.sender
+            .send(OutboundCommand { frame, reply })
+            .await
+            .ok()?;
+        receiver.await.ok()
+    }
+
+    /// Wait for queue capacity without holding the fence, then check and enqueue atomically.
+    pub(crate) async fn request_merge(
+        &self,
+        id: Uuid,
+        frame: MergeCommand,
+        pool: &Pool,
+        fence: &FenceCapture,
+        deadline: Instant,
+    ) -> Result<ReplyFrame, FencedRequestError> {
+        let _guard = self
+            .reserve_request(id)
+            .ok_or(FencedRequestError::NotQueued)?;
+        let permit = timeout_at(deadline, self.sender.reserve()).await;
+        let (reply, receiver) = oneshot::channel();
+        fence
+            .with_current_binding(pool, || -> Result<(), FencedRequestError> {
+                let permit = permit
+                    .map_err(|_| FencedRequestError::QueueTimedOut)?
+                    .map_err(|_| FencedRequestError::NotQueued)?;
+                permit.send(OutboundCommand {
+                    frame: CommandFrame::Merge(frame),
+                    reply,
+                });
+                Ok(())
+            })
+            .map_err(|_| FencedRequestError::AuthorityLost)??;
+        timeout_at(deadline, receiver)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(FencedRequestError::ReplyLost)
+    }
+
+    fn reserve_request(&self, id: Uuid) -> Option<PendingGuard> {
         if let std::collections::hash_map::Entry::Vacant(entry) = self
             .pending
             .lock()
@@ -76,16 +149,10 @@ impl CommandSender {
         } else {
             return None;
         }
-        let _guard = PendingGuard {
+        Some(PendingGuard {
             id,
             pending: self.pending.clone(),
-        };
-        let (reply, receiver) = oneshot::channel();
-        self.sender
-            .send(OutboundCommand { frame, reply })
-            .await
-            .ok()?;
-        receiver.await.ok()
+        })
     }
 
     fn close(&self) {
@@ -121,7 +188,10 @@ impl CommandReceiver {
             if command.reply.is_closed() {
                 continue;
             }
-            *entry = Some(command.reply);
+            *entry = Some(PendingReply {
+                sender: command.reply,
+                checkout_read: matches!(&command.frame, CommandFrame::Read(_)),
+            });
             return Some(command.frame);
         }
     }
@@ -140,8 +210,13 @@ impl CommandReceiver {
                 .and_then(Option::take)
         });
         match sender {
-            Some(sender) => {
-                let _ = sender.send(reply);
+            Some(pending) => {
+                let reply = if pending.checkout_read {
+                    validate_checkout_reply(reply)
+                } else {
+                    reply
+                };
+                let _ = pending.sender.send(reply);
             }
             None => tracing::warn!(
                 target: "gobby.nodes.registry",
@@ -149,6 +224,38 @@ impl CommandReceiver {
             ),
         }
     }
+}
+
+fn validate_checkout_reply(reply: ReplyFrame) -> ReplyFrame {
+    let request_id = match &reply {
+        ReplyFrame::Ok(OkReply {
+            v: CONTRACT_VERSION,
+            result: ReplyResult::CheckoutRead(_),
+            ..
+        })
+        | ReplyFrame::Err(ErrReply {
+            v: CONTRACT_VERSION,
+            error:
+                ErrorBody {
+                    stage: Some(Stage::None),
+                    ..
+                },
+            ..
+        }) => return reply,
+        ReplyFrame::Ok(frame) => &frame.request_id,
+        ReplyFrame::Err(frame) => &frame.request_id,
+    };
+    ReplyFrame::Err(ErrReply {
+        frame_type: ReplyTag,
+        v: CONTRACT_VERSION,
+        request_id: request_id.clone(),
+        ok: FalseFlag,
+        error: ErrorBody {
+            code: "invalid_reply".into(),
+            message: "Invalid checkout read reply".into(),
+            stage: Some(Stage::None),
+        },
+    })
 }
 
 impl Drop for CommandReceiver {
@@ -160,12 +267,35 @@ impl Drop for CommandReceiver {
 #[derive(Default)]
 pub struct Registry {
     slots: Mutex<HashMap<Uuid, Slot>>,
+    release_target_cache: release_target_cache::ReleaseTargetCache,
+}
+
+/// The last contract refusal for a machine awaiting an admitted channel.
+#[derive(Clone, Debug)]
+pub struct MachineRefusal {
+    pub refusal: Refusal,
+    pub node_version: String,
+    pub at: DateTime<Utc>,
+}
+
+/// Connection and refusal state captured under the same registry lock.
+#[derive(Debug, Default)]
+pub struct MachineReadiness {
+    pub connected: bool,
+    pub refusal: Option<MachineRefusal>,
 }
 
 #[derive(Default)]
 struct Slot {
     current: Option<ChannelHandle>,
     gate: Arc<AsyncMutex<()>>,
+    refusal: Option<MachineRefusal>,
+}
+
+impl Slot {
+    fn is_live(&self) -> bool {
+        self.current.as_ref().is_some_and(|entry| entry.live)
+    }
 }
 
 struct ChannelHandle {
@@ -182,6 +312,11 @@ pub enum PersistOutcome<T> {
 }
 
 impl Registry {
+    /// The release target cache shared by this hub's channel and machine views.
+    pub fn release_target_cache(&self) -> &release_target_cache::ReleaseTargetCache {
+        &self.release_target_cache
+    }
+
     pub fn register(
         &self,
         machine: Uuid,
@@ -251,23 +386,53 @@ impl Registry {
     }
     pub fn mark_live(&self, machine: Uuid, connection: Uuid) -> bool {
         let mut slots = self.slots.lock().expect("registry mutex poisoned");
-        if let Some(entry) = slots
-            .get_mut(&machine)
-            .and_then(|slot| slot.current.as_mut())
+        if let Some(slot) = slots.get_mut(&machine)
+            && let Some(entry) = slot.current.as_mut()
             && entry.connection_id == connection
         {
             entry.live = true;
+            slot.refusal = None;
             return true;
         }
         false
     }
+
+    /// Remember an authenticated rejected hello while the machine is disconnected.
+    pub fn record_refusal(
+        &self,
+        machine: Uuid,
+        refusal: Refusal,
+        node_version: String,
+        at: DateTime<Utc>,
+    ) {
+        let mut slots = self.slots.lock().expect("registry mutex poisoned");
+        let slot = slots.entry(machine).or_default();
+        if !slot.is_live() {
+            slot.refusal = Some(MachineRefusal {
+                refusal,
+                node_version,
+                at,
+            });
+        }
+    }
+
+    /// Read the connection and refusal state for a single machine consistently.
+    pub fn readiness(&self, machine: Uuid) -> MachineReadiness {
+        let slots = self.slots.lock().expect("registry mutex poisoned");
+        slots
+            .get(&machine)
+            .map_or_else(MachineReadiness::default, |slot| MachineReadiness {
+                connected: slot.is_live(),
+                refusal: slot.refusal.clone(),
+            })
+    }
+
     pub fn is_connected(&self, machine: Uuid) -> bool {
         self.slots
             .lock()
             .expect("registry mutex poisoned")
             .get(&machine)
-            .and_then(|slot| slot.current.as_ref())
-            .is_some_and(|entry| entry.live)
+            .is_some_and(Slot::is_live)
     }
     pub fn command_sender(&self, machine: Uuid) -> Option<CommandSender> {
         self.slots

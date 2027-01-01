@@ -32,7 +32,7 @@ from gobby.config.bootstrap import DEFAULT_DAEMON_BIND_HOST
 from gobby.config.code_index import CodeIndexConfig
 from gobby.config.communications import CommunicationsConfig
 from gobby.config.cron import CronConfig
-from gobby.config.daemon_sandbox import DaemonOwnedSandboxConfig
+from gobby.config.daemon_sandbox import AgentSandboxConfig, DaemonOwnedSandboxConfig
 from gobby.config.database_concurrency import DatabaseConcurrencyConfig
 from gobby.config.extensions import HookExtensionsConfig
 from gobby.config.feature_base import iter_feature_default_configs, validate_feature_candidates
@@ -54,6 +54,7 @@ from gobby.config.hooks import (
     CodexHookObservationConfig,
     HookTimeoutConfig,
 )
+from gobby.config.hub_backup import HubBackupConfig
 from gobby.config.indexing import IndexingConfig
 from gobby.config.logging import LoggingSettings, common_log_parent
 from gobby.config.node_reports import NodeReportsConfig
@@ -381,8 +382,8 @@ class DaemonConfig(BaseModel):
         ),
         description="Daemon-owned sandbox defaults for web chat runtimes.",
     )
-    agent_sandbox: DaemonOwnedSandboxConfig = Field(
-        default_factory=lambda: DaemonOwnedSandboxConfig(
+    agent_sandbox: AgentSandboxConfig = Field(
+        default_factory=lambda: AgentSandboxConfig(
             backend="srt",
             allow_network=False,
         ),
@@ -395,6 +396,10 @@ class DaemonConfig(BaseModel):
     communications: CommunicationsConfig = Field(
         default_factory=CommunicationsConfig,
         description="Communications channel configuration",
+    )
+    hub_backup: HubBackupConfig = Field(
+        default_factory=HubBackupConfig,
+        description="Native hub backup timing limits",
     )
     recommend_tools: RecommendToolsConfig = Field(
         default_factory=RecommendToolsConfig,

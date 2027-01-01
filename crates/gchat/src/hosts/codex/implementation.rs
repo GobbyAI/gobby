@@ -4,11 +4,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use gobby_core::acp::SandboxPrepare;
 use gobby_core::acp::codex::{CodexClient, CodexConnectionState, CodexTurnOptions};
+use gobby_core::acp::{SandboxPrepare, SupervisorCommand};
+use gobby_core::child::WATCHDOG_ARG;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::hosts::connect_task::{ConnectCancel, ConnectTask};
@@ -36,7 +38,7 @@ mod tool_projection;
 mod transcript;
 
 use authority::Authority;
-use session_launch::{ConnectFailure, Connection, ProcessConfig};
+use session_launch::{ConnectFailure, Connection, ProcessConfig, stop_client};
 
 /// A configured Codex app-server host for an explicit provider registration.
 #[cfg_attr(all(test, unix), derive(Default))]
@@ -49,6 +51,7 @@ type Sessions = Mutex<HashMap<TurnIdentity, Arc<Slot>>>;
 
 struct Slot {
     cancel: ConnectCancel,
+    serving_stop: ConnectCancel,
     startup: AsyncMutex<Connecting>,
     session: OnceLock<Arc<Session>>,
 }
@@ -72,16 +75,19 @@ impl Connecting {
         }
     }
 
-    async fn stop(&mut self) -> Result<(), ()> {
+    async fn stop(&mut self, deadline: Option<Instant>) -> Result<(), ()> {
+        if self.unreaped.is_none() && self.late_connection.is_none() {
+            let finished = self.finish().await;
+            if self.unreaped.is_none() {
+                self.late_connection = finished?;
+            }
+        }
         if let Some(client) = &self.unreaped {
-            client.stop().await.map_err(|_| ())?;
+            stop_client(client, deadline).await.map_err(|_| ())?;
             self.unreaped = None;
         }
-        if self.late_connection.is_none() {
-            self.late_connection = self.finish().await?;
-        }
         if let Some(connection) = &self.late_connection {
-            connection.stop().await.map_err(|_| ())?;
+            connection.stop(deadline).await.map_err(|_| ())?;
             self.late_connection = None;
         }
         Ok(())
@@ -129,6 +135,12 @@ impl Host {
         Self {
             process: ProcessConfig {
                 executable,
+                supervisor: std::env::current_exe()
+                    .ok()
+                    .map(|executable| SupervisorCommand {
+                        executable,
+                        dispatch_arg: WATCHDOG_ARG.into(),
+                    }),
                 sandbox_prepare,
                 parent_env: None,
             },
@@ -150,7 +162,65 @@ impl Host {
         }
     }
 
+    async fn retire(
+        &self,
+        target: &TurnIdentity,
+        deadline: Option<Instant>,
+    ) -> Result<StopOutcome, String> {
+        let slot = lock(&self.sessions).get(target).cloned();
+        let Some(slot) = slot else {
+            return Ok(StopOutcome::AlreadyGone);
+        };
+        if deadline.is_some() {
+            slot.serving_stop.cancel();
+        }
+        slot.cancel.cancel();
+        let retire = async {
+            let mut startup = slot.startup.lock().await;
+            if let Some(session) = slot.session.get() {
+                session.interrupt();
+                let mut state = session.state.lock().await;
+                state
+                    .connect
+                    .stop(deadline)
+                    .await
+                    .map_err(|_| UNAVAILABLE)?;
+                state.connection.retired.store(true, Ordering::Release);
+                state
+                    .connection
+                    .stop(deadline)
+                    .await
+                    .map_err(|_| UNAVAILABLE)?;
+            } else {
+                startup.stop(deadline).await.map_err(|_| UNAVAILABLE)?;
+            }
+            self.forget(target, &slot);
+            Ok(StopOutcome::Stopped)
+        };
+        if deadline.is_some() {
+            retire.await
+        } else {
+            tokio::select! {
+                biased;
+                () = slot.serving_stop.cancelled() => Err(UNAVAILABLE.into()),
+                result = retire => result,
+            }
+        }
+    }
+
     async fn ready(
+        &self,
+        target: &TurnIdentity,
+        session: &Session,
+    ) -> Result<(Arc<Connection>, Option<String>), TurnStreamError> {
+        tokio::select! {
+            biased;
+            () = session.cancel.cancelled() => Err(TurnStreamError::Connection),
+            ready = self.connect_ready(target, session) => ready,
+        }
+    }
+
+    async fn connect_ready(
         &self,
         target: &TurnIdentity,
         session: &Session,
@@ -161,7 +231,7 @@ impl Host {
         }
         state
             .connect
-            .stop()
+            .stop(None)
             .await
             .map_err(|_| TurnStreamError::Connection)?;
         if session.cancel.is_cancelled() {
@@ -173,7 +243,7 @@ impl Host {
             || connection.client.state() != CodexConnectionState::Connected
         {
             connection
-                .stop()
+                .stop(None)
                 .await
                 .map_err(|_| TurnStreamError::Connection)?;
             let resume = connection.thread.id.0.clone();
@@ -216,6 +286,7 @@ impl ProviderHost for Host {
 
             let slot = Arc::new(Slot {
                 cancel: ConnectCancel::new(),
+                serving_stop: ConnectCancel::new(),
                 startup: AsyncMutex::default(),
                 session: OnceLock::new(),
             });
@@ -341,24 +412,18 @@ impl ProviderHost for Host {
     }
 
     fn stop<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
+        Box::pin(self.retire(target, None))
+    }
+
+    fn stop_serving<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<StopOutcome, String>> {
         Box::pin(async move {
-            let slot = lock(&self.sessions).get(target).cloned();
-            let Some(slot) = slot else {
-                return Ok(StopOutcome::AlreadyGone);
-            };
-            slot.cancel.cancel();
-            let mut startup = slot.startup.lock().await;
-            if let Some(session) = slot.session.get() {
-                session.interrupt();
-                let mut state = session.state.lock().await;
-                state.connect.stop().await.map_err(|_| UNAVAILABLE)?;
-                state.connection.retired.store(true, Ordering::Release);
-                state.connection.stop().await.map_err(|_| UNAVAILABLE)?;
-            } else {
-                startup.stop().await.map_err(|_| UNAVAILABLE)?;
-            }
-            self.forget(target, &slot);
-            Ok(StopOutcome::Stopped)
+            timeout_at(deadline, self.retire(target, Some(deadline)))
+                .await
+                .map_err(|_| UNAVAILABLE.to_string())?
         })
     }
 

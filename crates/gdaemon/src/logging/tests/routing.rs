@@ -551,6 +551,8 @@ fn code_index_breaker_warning_reaches_daemon_logs() {
 #[cfg(unix)]
 #[test]
 fn only_named_workflow_warnings_reach_daemon_logs() {
+    assert_eq!(surface_for_target("gobby.workflows"), Some(Surface::Daemon));
+    assert_eq!(surface_for_target("gobby_workflows::engine"), None);
     assert_family_warning(
         "logging::tests::routing::only_named_workflow_warnings_reach_daemon_logs",
         "named workflow fixture warning",
@@ -571,6 +573,7 @@ fn process_routes_native_warnings_and_preserves_exclusions() {
     const CHILD_LOGS: &str = "GOBBY_LOGGING_TEST_NATIVE_CHILD_LOGS";
     const DAEMON_WARNING: &str = "agent workspace backup failed";
     const INGRESS_WARNING: &str = "Could not read the hub machine id for a node hook route";
+    const TERMINAL_WARNING: &str = "terminal control fixture warning";
     const ID_TAIL: &str = "oversized-external-id-tail-marker";
     if let Some(dir) = std::env::var_os(CHILD_LOGS) {
         install_pre_config();
@@ -626,6 +629,7 @@ fn process_routes_native_warnings_and_preserves_exclusions() {
             });
 
         tracing::error!(target: "gdaemon::native_logging_test", "native fixture error");
+        tracing::warn!(target: "gobby_terminal::host::control", "{TERMINAL_WARNING}");
         tracing::warn!(
             detail = "before\nfixture line break",
             "native fixture escapes fields"
@@ -671,6 +675,7 @@ fn process_routes_native_warnings_and_preserves_exclusions() {
     for message in [
         DAEMON_WARNING,
         INGRESS_WARNING,
+        TERMINAL_WARNING,
         "native fixture error",
         "stop_ui_server called during test - skipping",
     ] {

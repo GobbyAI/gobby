@@ -1,7 +1,9 @@
 //! Claude Code stream-json session client: the pinned Claude Agent SDK 0.2.144
 //! transport and control protocol, driven without the SDK.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,11 +12,16 @@ use serde_json::{Value, json};
 use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::diagnostics::credential_values;
-use super::launch::{SandboxCleanup, env_get};
+use super::launch::{ProtocolChild, SandboxCleanup, env_get, launch_supervised_reporting};
 use super::transport::{ShutdownStep, StderrDrain, Writer, next_shutdown_step};
-use super::{CallbackFuture, ChildEnvironment, ClientError, PromptInput, SandboxLaunch, SessionId};
+use super::{
+    CallbackFuture, ChildEnvironment, ClientError, PromptInput, SandboxLaunch, SessionId,
+    SupervisorCommand,
+};
+use crate::child::StopLadder;
 
 #[cfg(test)]
 mod deadlines;
@@ -94,20 +101,60 @@ pub enum ClaudeEvent {
 pub struct ClaudeClient {
     shared: Arc<reader::Shared>,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<ClaudeEvent, ClientError>>>,
-    child: Arc<tokio::sync::Mutex<Child>>,
+    child: Arc<tokio::sync::Mutex<ProtocolChild>>,
     stderr: StderrDrain,
     reader: Mutex<Option<JoinHandle<()>>>,
     cleanup: Mutex<SandboxCleanup>,
+    cleanup_runtime: Option<tokio::runtime::Handle>,
     disconnected: tokio::sync::OnceCell<()>,
+}
+
+/// The pending initialization exchange of an owned Claude process.
+pub struct ClaudeInitialization {
+    request: Value,
+    close_timeout: Option<OsString>,
+}
+
+impl ClaudeInitialization {
+    pub async fn run(self, client: &ClaudeClient) -> Result<(), ClientError> {
+        client
+            .shared
+            .request(self.request, self.close_timeout.as_deref())
+            .await?;
+        Ok(())
+    }
 }
 
 impl ClaudeClient {
     /// Spawn the CLI and complete the `initialize` control exchange. A prepared
     /// launch's cleanup runs once on every failure after it was handed over.
     pub async fn connect(
-        mut options: ClaudeLaunchOptions,
+        options: ClaudeLaunchOptions,
         callbacks: ClaudeCallbacks,
     ) -> Result<Self, ClientError> {
+        let (client, initialize) = Self::spawn(options, callbacks, None).await?;
+        if let Err(error) = initialize.run(&client).await {
+            let _ = client.disconnect().await;
+            return Err(error);
+        }
+        Ok(client)
+    }
+
+    /// Starts a chat-owned CLI. The caller keeps the client while initializing it,
+    /// including when the initialization exchange is interrupted by serving stop.
+    pub async fn spawn_supervised(
+        options: ClaudeLaunchOptions,
+        callbacks: ClaudeCallbacks,
+        supervisor: &SupervisorCommand,
+    ) -> Result<(Self, ClaudeInitialization), ClientError> {
+        Self::spawn(options, callbacks, Some(supervisor)).await
+    }
+
+    async fn spawn(
+        mut options: ClaudeLaunchOptions,
+        callbacks: ClaudeCallbacks,
+        supervisor: Option<&SupervisorCommand>,
+    ) -> Result<(Self, ClaudeInitialization), ClientError> {
         let mut cleanup = SandboxCleanup::default();
         let prepared = options.prepared_launch.take().map(|launch| {
             cleanup = SandboxCleanup(Some(launch.cleanup));
@@ -116,26 +163,46 @@ impl ClaudeClient {
         let (prepared_argv, overlay) = prepared.unzip();
         let env = launch::compose_env(&options, overlay.as_ref());
         let mut argv = launch::cli_command(&options, prepared_argv, &env)?;
-        launch::check_version(&options.parent_env, &argv, &env).await;
-        argv.extend(launch::build_flags(&options, callbacks.control.is_some())?);
-        let mut command = tokio::process::Command::new(&argv[0]);
-        command
-            .args(&argv[1..])
-            .env_clear()
-            .envs(&env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if !options.cwd.as_os_str().is_empty() {
-            command.current_dir(&options.cwd);
+        if supervisor.is_none() {
+            launch::check_version(&options.parent_env, &argv, &env).await;
         }
-        let mut child = command
-            .spawn()
-            .map_err(|error| spawn_error(&options, &argv, error))?;
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
+        argv.extend(launch::build_flags(&options, callbacks.control.is_some())?);
+        let mut child = if let Some(supervisor) = supervisor {
+            let cwd = if options.cwd.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                options.cwd.as_path()
+            };
+            let child = launch_supervised_reporting(supervisor, &argv, &env, cwd)
+                .await
+                .map_err(|failure| {
+                    let error = failure.os.map_or_else(
+                        || io::Error::other(failure.error),
+                        io::Error::from_raw_os_error,
+                    );
+                    spawn_error(&options, &argv, error)
+                })?;
+            ProtocolChild::Supervised(Box::new(child))
+        } else {
+            let mut command = tokio::process::Command::new(&argv[0]);
+            command
+                .args(&argv[1..])
+                .env_clear()
+                .envs(&env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            if !options.cwd.as_os_str().is_empty() {
+                command.current_dir(&options.cwd);
+            }
+            ProtocolChild::Direct(
+                command
+                    .spawn()
+                    .map_err(|error| spawn_error(&options, &argv, error))?,
+            )
+        };
+        let (Some(stdin), Some(stdout), Some(stderr)) = child.take_pipes() else {
             return Err(ClientError::Launch(
                 "Claude Code stdio was not piped".into(),
             ));
@@ -160,19 +227,20 @@ impl ClaudeClient {
             child,
             stderr: StderrDrain::start(stderr),
             reader: Mutex::new(Some(reader)),
+            cleanup_runtime: (supervisor.is_some() && cleanup.0.is_some())
+                .then(tokio::runtime::Handle::current),
             cleanup: Mutex::new(cleanup),
             disconnected: tokio::sync::OnceCell::new(),
         };
         let hooks = options
             .hooks
             .filter(|hooks| hooks.as_object().is_some_and(|hooks| !hooks.is_empty()));
-        let initialize = json!({"subtype": "initialize", "hooks": hooks});
-        let initialize_override = env_get(&options.parent_env, "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT");
-        if let Err(error) = client.shared.request(initialize, initialize_override).await {
-            let _ = client.disconnect().await;
-            return Err(error);
-        }
-        Ok(client)
+        let initialize = ClaudeInitialization {
+            request: json!({"subtype": "initialize", "hooks": hooks}),
+            close_timeout: env_get(&options.parent_env, "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT")
+                .map(ToOwned::to_owned),
+        };
+        Ok((client, initialize))
     }
 
     /// Send one user turn (`ClaudeSDKClient.query`, default `session_id`).
@@ -224,13 +292,28 @@ impl ClaudeClient {
     /// the same teardown; a cancelled call leaves it for the next caller, and later
     /// calls return `Ok` at once.
     pub async fn disconnect(&self) -> Result<(), ClientError> {
-        self.disconnected.get_or_init(|| self.teardown()).await;
+        self.disconnected
+            .get_or_try_init(|| self.teardown(None))
+            .await?;
+        Ok(())
+    }
+
+    /// Stop the supervised process tree before the serving deadline. The client
+    /// remains the owner if the watchdog cannot confirm exit in time.
+    pub async fn disconnect_serving(&self, deadline: Instant) -> Result<(), ClientError> {
+        timeout_at(
+            deadline,
+            self.disconnected
+                .get_or_try_init(|| self.teardown(Some(deadline))),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout("Claude serving stop".into()))??;
         Ok(())
     }
 
     /// Every step tolerates a repeat, so a teardown cut short by cancellation
     /// can run again from the start.
-    async fn teardown(&self) {
+    async fn teardown(&self, deadline: Option<Instant>) -> Result<(), ClientError> {
         self.shared
             .retire(|| ClientError::UnexpectedEof("Claude client disconnected".into()));
         self.shared.abort_handlers();
@@ -246,6 +329,30 @@ impl ClaudeClient {
         self.stderr.stop();
         let writer = &self.shared.writer;
         let mut child = self.child.lock().await;
+        match &mut *child {
+            ProtocolChild::Supervised(child) => {
+                let ladder = if let Some(deadline) = deadline {
+                    StopLadder::immediate_force(deadline.saturating_duration_since(Instant::now()))
+                } else {
+                    writer.close().await;
+                    let _ = timeout(CLOSE_GRACE, child.wait()).await;
+                    StopLadder::graceful(CLOSE_GRACE, CLOSE_GRACE)
+                };
+                child.stop_checked(ladder).await.map_err(io::Error::other)?;
+                writer.close().await;
+            }
+            ProtocolChild::Direct(child) => self.teardown_direct(child).await,
+        }
+        drop(child);
+        self.cleanup
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .run();
+        Ok(())
+    }
+
+    async fn teardown_direct(&self, child: &mut Child) {
+        let writer = &self.shared.writer;
         if matches!(child.try_wait(), Ok(None)) {
             let mut steps = CLOSE_STEPS.into_iter();
             let mut exited = false;
@@ -263,7 +370,7 @@ impl ClaudeClient {
                         true
                     }
                     ShutdownStep::Terminate => {
-                        terminate(&mut child);
+                        terminate(child);
                         false
                     }
                     ShutdownStep::Kill => {
@@ -275,11 +382,6 @@ impl ClaudeClient {
         } else {
             writer.close().await;
         }
-        drop(child);
-        self.cleanup
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .run();
     }
 }
 
@@ -295,6 +397,27 @@ impl Drop for ClaudeClient {
             reader.abort();
         }
         self.stderr.stop();
+        if let Some(runtime) = &self.cleanup_runtime
+            && let Some(cleanup) = self
+                .cleanup
+                .get_mut()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .0
+                .take()
+        {
+            let child = self.child.clone();
+            runtime.spawn(async move {
+                let mut child = child.lock().await;
+                if let ProtocolChild::Supervised(child) = &mut *child
+                    && child
+                        .finish_watched_stop(StopLadder::immediate_force(CLOSE_GRACE))
+                        .await
+                        .is_ok()
+                {
+                    cleanup();
+                }
+            });
+        }
     }
 }
 

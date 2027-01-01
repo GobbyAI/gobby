@@ -2,6 +2,9 @@
 //! `srt_socket_paths.py`). One broker per runner identity serves every darwin SRT run;
 //! each run receives the version-addressed socket it must reach.
 
+#[path = "monitor/snapshot.rs"]
+pub mod snapshot;
+pub(crate) mod started;
 #[cfg(test)]
 #[path = "monitor/tests.rs"]
 mod tests;
@@ -23,7 +26,6 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    thread,
     time::Duration,
 };
 
@@ -313,9 +315,7 @@ fn start(
     }
     // The monitor outlives this launch; reap it whenever it exits so it never
     // lingers as a zombie of the daemon.
-    thread::spawn(move || {
-        let _ = child.wait();
-    });
+    started::MONITORS.track(child);
     Ok(())
 }
 

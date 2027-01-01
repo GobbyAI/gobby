@@ -66,7 +66,7 @@ fn expand_user(path: &Path) -> PathBuf {
 /// case-insensitive volume, where Python keeps the spelling it was given.
 #[cfg(unix)]
 pub(crate) fn resolve_lenient(path: &Path) -> PathBuf {
-    walk_links(path).0
+    walk_links(path, |_| {}).0
 }
 
 /// Why [`resolve_links`] left a path unresolved.
@@ -84,7 +84,16 @@ pub enum LinkUnresolved {
 /// is kept as spelled, as Python keeps it, and a chain of any length is followed to its end.
 #[cfg(unix)]
 pub fn resolve_links(path: &Path) -> Result<PathBuf, LinkUnresolved> {
-    match walk_links(path) {
+    resolve_links_observing(path, |_| {})
+}
+
+/// Resolve a path while reporting each symlink encountered, including linked directories.
+#[cfg(unix)]
+pub(crate) fn resolve_links_observing(
+    path: &Path,
+    observe_link: impl FnMut(&Path),
+) -> Result<PathBuf, LinkUnresolved> {
+    match walk_links(path, observe_link) {
         (resolved, None) => Ok(resolved),
         (_, Some(unresolved)) => Err(unresolved),
     }
@@ -99,7 +108,10 @@ pub fn resolve_links(path: &Path) -> Result<PathBuf, LinkUnresolved> {
 
 /// The resolved path and the first link the walk left unresolved, if any.
 #[cfg(unix)]
-fn walk_links(path: &Path) -> (PathBuf, Option<LinkUnresolved>) {
+fn walk_links(
+    path: &Path,
+    mut observe_link: impl FnMut(&Path),
+) -> (PathBuf, Option<LinkUnresolved>) {
     use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::OsStrExt as _;
@@ -153,6 +165,7 @@ fn walk_links(path: &Path) -> (PathBuf, Option<LinkUnresolved>) {
             resolved = candidate;
             continue;
         }
+        observe_link(&candidate);
         if let Some(known) = seen.get(&candidate) {
             if known.is_none() {
                 unresolved.get_or_insert(LinkUnresolved::Loop);

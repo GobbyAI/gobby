@@ -420,3 +420,87 @@ fn ci_coverage_job_frees_runner_disk_first() {
         "the disk cleanup must be the coverage job's first step"
     );
 }
+
+#[test]
+fn release_workflows_sign_checksums() {
+    let workflows = [
+        include_str!("../../../.github/workflows/release-gcode.yml"),
+        include_str!("../../../.github/workflows/release-ghook.yml"),
+        include_str!("../../../.github/workflows/release-gclient.yml"),
+        include_str!("../../../.github/workflows/release-gdaemon.yml"),
+        include_str!("../../../.github/workflows/release-gmcp.yml"),
+        include_str!("../../../.github/workflows/release-gterminal.yml"),
+    ];
+    for workflow in workflows {
+        let (name, _) = workflow.split_once('\n').unwrap();
+        let (_, job) = workflow.split_once("\n  release:\n").expect(name);
+        let (prepare, upload) = job.split_once("- name: Create GitHub Release").expect(name);
+        let (checksums, signing) = prepare.split_once("- name: Sign checksums").expect(name);
+        assert!(checksums.contains("environment: release"), "{name}");
+        assert!(
+            checksums.contains(&format!("actions/checkout@{ACTIONS_CHECKOUT_SHA}")),
+            "{name}"
+        );
+        assert!(checksums.contains("persist-credentials: false"), "{name}");
+        assert!(
+            checksums.contains("- name: Generate SHA-256 checksums"),
+            "{name}"
+        );
+        assert!(
+            signing.contains("scripts/release/sign_release.sh\" sums"),
+            "{name}"
+        );
+        assert!(
+            signing.contains("GOBBY_RELEASE_SIGNING_KEY: ${{ secrets.GOBBY_RELEASE_SIGNING_KEY }}"),
+            "{name}"
+        );
+        assert!(upload.contains("SHA256SUMS SHA256SUMS.sig"), "{name}");
+        assert!(signing.contains(" > release-tag"), "{name}");
+        assert!(
+            upload.contains("release-tag SHA256SUMS SHA256SUMS.sig"),
+            "{name}"
+        );
+        assert!(upload.contains(GH_RELEASE_CREATE), "{name}");
+    }
+}
+
+#[test]
+fn release_gmcp_builds_and_uploads_six_targets() {
+    let workflow = include_str!("../../../.github/workflows/release-gmcp.yml");
+    for required in [
+        "- \"gmcp-v*\"",
+        "Verify tag matches Cargo.toml version",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-pc-windows-msvc",
+        "x86_64-pc-windows-msvc",
+        "cargo publish -p gobby-mcp",
+        "gmcp-*.tar.gz.sha256 gmcp-*.zip.sha256",
+        GH_RELEASE_CREATE,
+    ] {
+        assert!(
+            workflow.contains(required),
+            "missing gmcp release contract {required}"
+        );
+    }
+}
+
+#[test]
+fn release_client_depends_on_current_terminal_version() {
+    let client = include_str!("../../gclient/Cargo.toml");
+    let terminal = include_str!("../../gterminal/Cargo.toml");
+    let (_, version) = terminal
+        .lines()
+        .find_map(|line| line.split_once("version = "))
+        .unwrap();
+    let dependency = client
+        .lines()
+        .find(|line| line.starts_with("gobby-terminal = "))
+        .unwrap();
+    assert!(
+        dependency.contains(&format!("version = {version},")),
+        "gclient must publish against gterm's manifest version {version}"
+    );
+}

@@ -52,7 +52,7 @@ use crate::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome,
     AdmittedDelivery, PendingHold, UnboundAdapterExecution,
 };
-use crate::adapters::capabilities::is_tool_decision;
+use crate::adapters::capabilities::{is_tool_decision, logged_event_type};
 use crate::envelope::{Envelope, EnvelopeError};
 use crate::hook_responses as answer;
 
@@ -62,7 +62,7 @@ mod live_answer;
 mod replay;
 
 use admission::AdmissionHandle;
-pub use admission::{SessionAdmission, SessionSlot};
+pub use admission::{AdmissionCutoff, SessionAdmission, SessionSlot};
 use claim::{Taken, claim_detached};
 use live_answer::processed;
 pub use replay::{REPLAYED_HOLD_REASON, Replay, ReplayOutcome};
@@ -221,7 +221,8 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
     let timeout = adapter_timeout(context);
-    let deadline = Instant::now() + timeout;
+    let admission_started_at = Instant::now();
+    let deadline = admission_started_at + timeout;
     // A tool decision leaves the queue while its refusal still reaches the client, which runs the
     // tool on an adapter timeout in a session nobody spawned. A reserve as long as the timeout
     // leaves no time to decide, so it is refused at once.
@@ -232,26 +233,42 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     let queued_until = reserve.map_or(deadline, |reserve| {
         deadline.checked_sub(reserve).unwrap_or_else(Instant::now)
     });
+    let session_wait_started_at = Instant::now();
     let slot = match &session {
         None => None,
-        Some(session) => match door.admission.acquire(session, timeout, queued_until).await {
-            Some(slot) => Some(slot),
-            None if decides => {
+        Some(session) => match door
+            .admission
+            .acquire_for(
+                session,
+                timeout,
+                queued_until,
+                logged_event_type(&source, &hook_type),
+            )
+            .await
+        {
+            Ok(slot) => Some(slot),
+            Err(cutoff) if decides => {
                 if reserve.is_some_and(|reserve| reserve >= timeout) {
                     tracing::warn!(target: LOG, %session, %hook_type, "refusing every tool: hooks.blocking_call_reserve must be below hooks.adapter_timeout");
                 } else {
-                    tracing::warn!(target: LOG, %session, %hook_type, "refusing a tool still queued behind its session's previous hook");
+                    let (holder_operation, holder_held_ms) =
+                        cutoff.holder_operation_and_age().unzip();
+                    tracing::warn!(target: LOG, %session, %hook_type, holder_operation, holder_held_ms, "refusing a tool still queued behind its session's previous hook");
                 }
                 pending.release().await;
                 return answer::manager_unavailable();
             }
-            None => {
+            Err(cutoff) => {
                 pending.release().await;
-                tracing::warn!(target: LOG, stage = "session_admission", "retrying hook after adapter timeout");
+                let (holder_operation, holder_held_ms) = cutoff.holder_operation_and_age().unzip();
+                tracing::warn!(target: LOG, stage = "session_admission", holder_operation, holder_held_ms, "retrying hook after adapter timeout");
                 return answer::retry("adapter_timeout");
             }
         },
     };
+    let same_session_wait_ms = slot
+        .as_ref()
+        .map_or(0, |_| session_wait_started_at.elapsed().as_millis());
     if !pending.owned().await {
         // Another owner holds the envelope now: answer as its duplicate and run nothing.
         pending.disarm();
@@ -281,9 +298,20 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         interaction_authority: parts.extensions.get().cloned(),
         admission: Box::new(AdmissionHandle::of(slot.as_ref())),
     };
-    use crate::adapter_execution::{HTTP_OPEN_ADMISSION, OpenHookAdmission};
+    use crate::adapter_execution::{
+        HTTP_HOOK_TIMING, HTTP_OPEN_ADMISSION, HookTiming, OpenHookAdmission,
+    };
     let open = parts.extensions.get::<OpenHookAdmission>().copied();
-    let execution = HTTP_OPEN_ADMISSION.scope(open, async move { port.execute(delivery).await });
+    let execution = HTTP_OPEN_ADMISSION.scope(open, async move {
+        let timing = HookTiming {
+            admission_started_at: admission_started_at.into_std(),
+            same_session_wait_ms,
+            worker_entry_ms: admission_started_at.elapsed().as_millis(),
+        };
+        HTTP_HOOK_TIMING
+            .scope(timing, async move { port.execute(delivery).await })
+            .await
+    });
     let Some((_renewal, result)) = run(&mut pending, renewal, slot, execution, deadline).await
     else {
         // The late finalizer releases a refused worker's claim.

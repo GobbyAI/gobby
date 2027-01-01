@@ -5,7 +5,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use gobby_agents::host::{WakeRoute, WakeState};
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
-use gobby_terminals::repository::{self, RepositoryError, State, Terminal, session_binding};
+use gobby_terminals::repository::{self, RepositoryError, Terminal, session_binding};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -21,7 +21,7 @@ const SELECT_SESSION: &str = "SELECT s.status, s.agent_depth, s.session_type, \
      (v.variables -> 'live_wake_sent_at')::text, \
      (v.variables -> '_handoff_turn_end_pending')::text, \
      (v.variables -> 'set_handoff_pending')::text, \
-     s.source, s.updated_at, s.last_activity, s.agent_run_id \
+     s.source, s.updated_at, s.last_activity \
      FROM sessions s LEFT JOIN session_variables v ON v.session_id = s.id \
      WHERE s.id = $1";
 
@@ -33,6 +33,15 @@ const SELECT_READ_SINCE: &str = "SELECT EXISTS (SELECT 1 FROM inter_session_mess
 const SELECT_RECEIPT: &str = "SELECT 1 FROM session_handoff_deliveries \
      WHERE handoff_id = $1 AND attempt_id = $2 AND boundary_kind = 'compact' \
      AND continuation_session_id = $3";
+
+/// The same positive binding gates the writer exemption and the operator switch.
+/// The enclosing query supplies the terminal row as `terminal`.
+pub(crate) const LIVE_SPAWNED_TERMINAL: &str = "(terminal.state = 'live' AND EXISTS (
+    SELECT 1 FROM sessions s JOIN agent_runs r ON r.id = s.agent_run_id
+    WHERE s.id = terminal.session_id AND r.id = terminal.agent_run_id
+      AND r.child_session_id = s.id AND r.terminal_id = terminal.id
+      AND r.machine_id = terminal.machine_id AND r.status = 'running'
+))";
 
 struct Session {
     id: Uuid,
@@ -46,7 +55,6 @@ struct Session {
     source: String,
     updated_at: DateTime<Utc>,
     last_activity: DateTime<Utc>,
-    agent_run_id: Option<Uuid>,
 }
 
 /// What a reconcile reads of a session: its row's clocks, and the local terminal it is
@@ -70,10 +78,10 @@ pub(super) async fn facts(
         let Some(session) = session(tx, id).await? else {
             return Ok(None);
         };
-        let terminal = match route(tx, machine_id, &session).await?.0 {
-            WakeRoute::LocalTerminal(terminal) => terminal.parse().ok(),
-            _ => None,
-        };
+        let terminal = managed_terminal(tx, &session)
+            .await?
+            .filter(|terminal| terminal.machine_id == machine_id)
+            .map(|terminal| terminal.id);
         Ok(Some(Facts {
             id,
             status: session.status,
@@ -110,7 +118,7 @@ async fn read(
     };
     let debounced = debounced(tx, &session).await?;
     let handoff_attempt = handoff_attempt(tx, &session).await?;
-    let (route, spawned_run_id) = route(tx, machine_id, &session).await?;
+    let (route, spawned_run_id, pane_no_wakes) = route(tx, machine_id, &session).await?;
     let handoff_pending = session.turn_end_pending == Some(Value::Bool(true))
         && session
             .handoff_marker
@@ -120,6 +128,7 @@ async fn read(
         status: session.status,
         route,
         spawned_run_id,
+        pane_no_wakes,
         unread: session.unread,
         debounced,
         handoff_pending,
@@ -149,7 +158,6 @@ async fn session(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Session>, Repo
         source: row.try_get(7).map_err(TransactionError::from)?,
         updated_at: row.try_get(8).map_err(TransactionError::from)?,
         last_activity: row.try_get(9).map_err(TransactionError::from)?,
-        agent_run_id: row.try_get(10).map_err(TransactionError::from)?,
     }))
 }
 
@@ -213,47 +221,48 @@ async fn route(
     tx: &Transaction<'_>,
     machine_id: Uuid,
     session: &Session,
-) -> Result<(WakeRoute, Option<Uuid>), RepositoryError> {
+) -> Result<(WakeRoute, Option<Uuid>, bool), RepositoryError> {
     if session.session_type == "web_chat" {
-        return Ok((WakeRoute::WebChat, None));
+        return Ok((WakeRoute::WebChat, None, false));
     }
     if let Some(terminal) = managed_terminal(tx, session).await? {
-        if terminal.machine_id != machine_id {
-            return Ok((
-                WakeRoute::NodeTerminal {
-                    id: terminal.id.to_string(),
-                    machine_id: terminal.machine_id.to_string(),
-                },
-                None,
-            ));
-        }
-        let mut spawned_run_id = None;
-        if let Some(run_id) = session.agent_run_id
-            && terminal.state == State::Live
-            && terminal.session_id == Some(session.id)
-            && terminal.agent_run_id == Some(run_id)
-            && tx
-                .query_opt(
-                    "SELECT 1 FROM agent_runs WHERE id = $1 AND child_session_id = $2
-                     AND terminal_id = $3 AND machine_id = $4 AND status = 'running'",
-                    &[&run_id, &session.id, &terminal.id, &machine_id],
-                )
-                .await?
-                .is_some()
-        {
-            spawned_run_id = Some(run_id);
-        }
-        return Ok((
-            WakeRoute::LocalTerminal(terminal.id.to_string()),
-            spawned_run_id,
-        ));
+        let row = tx
+            .query_one(
+                &format!(
+                    "SELECT COALESCE((
+                         SELECT p.no_wakes FROM workspace_panes p
+                         JOIN workspace_tabs t ON t.id = p.tab_id
+                         JOIN workspaces w ON w.id = t.workspace_id
+                         WHERE p.terminal_id = terminal.id AND w.machine_id = terminal.machine_id
+                           AND t.project_id = terminal.project_id
+                     ), false),
+                     CASE WHEN terminal.machine_id = $2 AND terminal.session_id = $3
+                               AND {LIVE_SPAWNED_TERMINAL}
+                          THEN terminal.agent_run_id END
+                     FROM terminals terminal WHERE terminal.id = $1"
+                ),
+                &[&terminal.id, &machine_id, &session.id],
+            )
+            .await?;
+        let pane_no_wakes = row.try_get(0).map_err(TransactionError::from)?;
+        let spawned_run_id = row.try_get(1).map_err(TransactionError::from)?;
+        let id = terminal.id.to_string();
+        let route = if terminal.machine_id == machine_id {
+            WakeRoute::LocalTerminal(id)
+        } else {
+            WakeRoute::NodeTerminal {
+                id,
+                machine_id: terminal.machine_id.to_string(),
+            }
+        };
+        return Ok((route, spawned_run_id, pane_no_wakes));
     }
     let route = if session.agent_depth == 0 {
         WakeRoute::Unavailable
     } else {
         WakeRoute::Sdk
     };
-    Ok((route, None))
+    Ok((route, None, false))
 }
 
 /// The pending or live row bound to the session. Python's `resolve_live_for_session`
@@ -265,6 +274,9 @@ async fn managed_terminal(
     tx: &Transaction<'_>,
     session: &Session,
 ) -> Result<Option<Terminal>, RepositoryError> {
+    if session.session_type == "web_chat" {
+        return Ok(None);
+    }
     let Some(id) = session_binding::live_for_session(tx, session.id).await? else {
         return Ok(None);
     };

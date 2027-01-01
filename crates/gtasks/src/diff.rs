@@ -129,7 +129,7 @@ fn validate(request: &DiffRequest) -> Result<(), DiffError> {
 }
 
 /// `_task_commits`: linked commits in order without repeats, else the close commit.
-fn task_commits(commits: &Value, closed_commit: Option<&str>) -> Vec<String> {
+pub fn task_commits(commits: &Value, closed_commit: Option<&str>) -> Vec<String> {
     let mut values: Vec<String> = match commits {
         Value::Array(items) if !items.is_empty() => items
             .iter()

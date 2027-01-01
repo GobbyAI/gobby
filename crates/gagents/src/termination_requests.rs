@@ -38,6 +38,16 @@ impl KillSignal {
             _ => return None,
         })
     }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Term => "TERM",
+            Self::Kill => "KILL",
+            Self::Int => "INT",
+            Self::Hup => "HUP",
+            Self::Quit => "QUIT",
+        }
+    }
 }
 
 /// The status a killed run ends with.

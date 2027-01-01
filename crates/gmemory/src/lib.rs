@@ -22,6 +22,7 @@ pub mod session_reads;
 mod store;
 mod write;
 
+pub use backup::{BackupFileError, backup_to_path};
 pub use mcp::write_tools::BeforeMemoryWrite;
 
 use std::sync::{Arc, OnceLock};
@@ -240,7 +241,7 @@ impl MemoryFamily {
         after_first_page: impl std::future::Future<Output = ()> + Send,
     ) -> Result<usize, BackupFixtureError> {
         let store = self.record_store().ok_or(BackupFixtureError::Unavailable)?;
-        backup::export(store, path, project, after_first_page)
+        backup::export(store.pool(), path, project, after_first_page)
             .await
             .map_err(|_| BackupFixtureError::Failed)
     }
@@ -334,12 +335,7 @@ impl MemoryFamily {
             }
             context
         };
-        let store = self.record_store().ok_or_else(|| ToolError::Failed {
-            code: gobby_core::domain_error::DomainErrorClass::Unavailable
-                .as_str()
-                .into(),
-            message: "Memory tools are not active".into(),
-        })?;
+        let store = self.mcp_record_store()?;
         mcp::mem2_tools::Mem2Tools::new(store.family_context().clone())
             .invoke("get_related_memories", context, arguments)
             .await
@@ -489,12 +485,7 @@ impl MemoryFamily {
         context: &ToolContext,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, ToolError> {
-        let store = self.record_store().ok_or_else(|| ToolError::Failed {
-            code: gobby_core::domain_error::DomainErrorClass::Unavailable
-                .as_str()
-                .into(),
-            message: "Memory tools are not active".into(),
-        })?;
+        let store = self.mcp_record_store()?;
         let has_verified_project = context
             .project_id
             .as_deref()
@@ -513,6 +504,42 @@ impl MemoryFamily {
         mcp::mem2_tools::Mem2Tools::new(store.family_context().clone())
             .invoke(tool, context, arguments)
             .await
+    }
+
+    /// Dispatch an admitted maintenance tool through the serve generation's shared binding.
+    pub async fn dispatch_mem2_maintenance(
+        &self,
+        tool: &str,
+        context: &ToolContext,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, ToolError> {
+        let store = self.mcp_record_store()?;
+        let family = store.family_context();
+        let binding = self.maintenance();
+        let service = binding
+            .get()
+            .or_else(|| {
+                // An explicitly native tool can also be selected while HTTP is on Proxy.
+                let service = graph::Maintenance::new(family)?;
+                Some(binding.get_or_init(|| service))
+            })
+            .ok_or_else(|| ToolError::Failed {
+                code: "memory_unavailable".into(),
+                message: "Memory tools are unavailable".into(),
+            })?;
+        mcp::mem2_tools::Mem2Tools::new(family.clone())
+            .with_maintenance(Arc::clone(service))
+            .invoke(tool, context, arguments)
+            .await
+    }
+
+    fn mcp_record_store(&self) -> Result<&MemoryStore, ToolError> {
+        self.record_store().ok_or_else(|| ToolError::Failed {
+            code: gobby_core::domain_error::DomainErrorClass::Unavailable
+                .as_str()
+                .into(),
+            message: "Memory tools are not active".into(),
+        })
     }
 
     fn record_store(&self) -> Option<&MemoryStore> {

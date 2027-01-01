@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:3d9f620eceabb705bb5e767d56e69f670c344383"
+    "head:1eb84debc8cf5c97dc6c0291d572a228c02d5125"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -55,7 +55,9 @@
           "extra_deny_write_paths": [],
           "extra_read_paths": [],
           "extra_write_paths": [],
-          "mode": "permissive"
+          "mode": "permissive",
+          "startup_reap_artifact_bytes": 16777216,
+          "startup_reap_entry_limit": 25000
         },
         "ai": {
           "max_concurrency": 1,
@@ -237,6 +239,7 @@
           "embedding_enabled": true,
           "enabled": false,
           "graph_enabled": true,
+          "grep_statement_timeout_ms": 10000,
           "maintenance_index_timeout_seconds": 900,
           "maintenance_interval_seconds": 3600,
           "maintenance_log_file": "~/.gobby/logs/code-index-maintenance.log",
@@ -314,6 +317,15 @@
             "rate_limit_per_minute": 30,
             "retention_days": 90,
             "retry_count": 3
+          },
+          "outbound_attachment_limits": {
+            "default": 26214400,
+            "discord": 26214400,
+            "email": 26214400,
+            "slack": 1073741824,
+            "sms": 5242880,
+            "teams": 262144000,
+            "telegram": 52428800
           }
         },
         "context_handoff": {
@@ -346,6 +358,7 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
+          "native_pool_max_size": "auto",
           "native_pool_share": 2,
           "pool_max_size": "auto",
           "pool_recycle_timeout_ms": 1000,
@@ -661,6 +674,7 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "codex_thread_action_timeout_ms": 5000,
           "codex_window_code_lifetime_seconds": 10.0,
           "codex_window_failed_proofs": 3,
           "codex_window_panes_at_once": 4,
@@ -671,6 +685,9 @@
           "edit_claim_wait_ms": 250,
           "grok_pending_message_selection": 16,
           "hold_answer_margin_seconds": 30.0,
+          "hook_inbox_barrier_budget_seconds": 5.0,
+          "hook_inbox_barrier_hard_limit_seconds": 60.0,
+          "hook_inbox_barrier_poll_ms": 50,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
           "inline_mcp_wait_seconds": 10.0,
@@ -680,8 +697,16 @@
           "pre_dispatch_error_queue_capacity": 256,
           "pre_dispatch_error_writers": 4,
           "provider_timeout": 120,
+          "quarantine_interval_seconds": 3600,
+          "quarantine_retention_seconds": 86400,
+          "quarantine_scan_limit": 100000,
+          "quarantine_sidecar_bytes": 65536,
           "terminal_probe_max_threads": 4,
           "terminal_probe_timeout_ms": 100
+        },
+        "hub_backup": {
+          "volume_restart_health_seconds": 120,
+          "volume_stop_grace_seconds": 45
         },
         "import_mcp_server": {
           "candidates": [
@@ -710,6 +735,7 @@
           "max_deterministic_attempts": 3
         },
         "logging": {
+          "allow_audit_drain_margin_seconds": 3,
           "allow_audit_max_size_mb": 256,
           "allow_audit_queue_capacity": 8192,
           "allow_audit_retention_days": 14,
@@ -885,6 +911,7 @@
           "refresh_enabled": false
         },
         "python_worker": {
+          "place_wait_ms": 1000,
           "queue_capacity": 4
         },
         "recommend_tools": {
@@ -1282,7 +1309,9 @@
           "extra_deny_write_paths": [],
           "extra_read_paths": [],
           "extra_write_paths": [],
-          "mode": "permissive"
+          "mode": "permissive",
+          "startup_reap_artifact_bytes": 16777216,
+          "startup_reap_entry_limit": 25000
         },
         "ai": {
           "max_concurrency": 1,
@@ -1464,6 +1493,7 @@
           "embedding_enabled": true,
           "enabled": false,
           "graph_enabled": true,
+          "grep_statement_timeout_ms": 10000,
           "maintenance_index_timeout_seconds": 900,
           "maintenance_interval_seconds": 3600,
           "maintenance_log_file": "~/.gobby/logs/code-index-maintenance.log",
@@ -1541,6 +1571,15 @@
             "rate_limit_per_minute": 30,
             "retention_days": 90,
             "retry_count": 3
+          },
+          "outbound_attachment_limits": {
+            "default": 26214400,
+            "discord": 26214400,
+            "email": 26214400,
+            "slack": 1073741824,
+            "sms": 5242880,
+            "teams": 262144000,
+            "telegram": 52428800
           }
         },
         "context_handoff": {
@@ -1573,6 +1612,7 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
+          "native_pool_max_size": "auto",
           "native_pool_share": 2,
           "pool_max_size": "auto",
           "pool_recycle_timeout_ms": 1000,
@@ -1888,6 +1928,7 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "codex_thread_action_timeout_ms": 5000,
           "codex_window_code_lifetime_seconds": 10.0,
           "codex_window_failed_proofs": 3,
           "codex_window_panes_at_once": 4,
@@ -1898,6 +1939,9 @@
           "edit_claim_wait_ms": 250,
           "grok_pending_message_selection": 16,
           "hold_answer_margin_seconds": 30.0,
+          "hook_inbox_barrier_budget_seconds": 5.0,
+          "hook_inbox_barrier_hard_limit_seconds": 60.0,
+          "hook_inbox_barrier_poll_ms": 50,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
           "inline_mcp_wait_seconds": 10.0,
@@ -1907,8 +1951,16 @@
           "pre_dispatch_error_queue_capacity": 256,
           "pre_dispatch_error_writers": 4,
           "provider_timeout": 120,
+          "quarantine_interval_seconds": 3600,
+          "quarantine_retention_seconds": 86400,
+          "quarantine_scan_limit": 100000,
+          "quarantine_sidecar_bytes": 65536,
           "terminal_probe_max_threads": 4,
           "terminal_probe_timeout_ms": 100
+        },
+        "hub_backup": {
+          "volume_restart_health_seconds": 120,
+          "volume_stop_grace_seconds": 45
         },
         "import_mcp_server": {
           "candidates": [
@@ -1937,6 +1989,7 @@
           "max_deterministic_attempts": 3
         },
         "logging": {
+          "allow_audit_drain_margin_seconds": 3,
           "allow_audit_max_size_mb": 256,
           "allow_audit_queue_capacity": 8192,
           "allow_audit_retention_days": 14,
@@ -2112,6 +2165,7 @@
           "refresh_enabled": false
         },
         "python_worker": {
+          "place_wait_ms": 1000,
           "queue_capacity": 4
         },
         "recommend_tools": {

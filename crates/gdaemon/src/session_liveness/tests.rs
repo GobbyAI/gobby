@@ -427,6 +427,223 @@ fn liveness_native_turn_ended_rows_use_only_the_bound_terminal() -> Result<()> {
 }
 
 #[test]
+fn one_tui_exit_settles_only_its_session_once() -> Result<()> {
+    use gobby_ingress::sessions::seat_search::Seat;
+    use gobby_terminals::native_seat::ProbeError;
+
+    use super::codex_shared::{
+        CodexConnectionGeneration, CodexThreadSeatSnapshot, CodexThreadState, CodexWorkerEvidence,
+        settle_lost_tui,
+    };
+
+    with_fixture(async |fixture| {
+        let lost_id = Uuid::from_u128(45);
+        let live_id = Uuid::from_u128(46);
+        let lost_terminal = Uuid::from_u128(47);
+        let live_terminal = Uuid::from_u128(48);
+        let lost_tui = Seat {
+            pid: 202,
+            create_time: 1_800_000_001.0,
+        };
+        for (session, terminal, pid) in [
+            (lost_id, lost_terminal, lost_tui.pid),
+            (live_id, live_terminal, 203),
+        ] {
+            fixture
+                .session(
+                    session,
+                    MACHINE,
+                    "paused",
+                    json!({
+                        "gobby_terminal_id":terminal,
+                        "gobby_host_epoch":HOST_EPOCH,
+                        "parent_pid":pid,
+                        "parent_create_time":lost_tui.create_time,
+                    }),
+                )
+                .await?;
+            fixture.terminal(terminal, session, "live", "gobby").await?;
+        }
+        let db = fixture.monitor.pool.get().await?;
+        let row = db
+            .query_one(
+                "SELECT s.updated_at, t.updated_at FROM sessions s
+                 JOIN terminals t ON t.session_id = s.id WHERE s.id = $1 AND t.id = $2",
+                &[&lost_id, &lost_terminal],
+            )
+            .await?;
+        drop(db);
+        let capture = CodexThreadSeatSnapshot {
+            machine_id: MACHINE,
+            session_id: lost_id,
+            terminal_id: lost_terminal,
+            terminal_epoch: HOST_EPOCH.into(),
+            row_updated_at: row.try_get(0)?,
+            terminal_updated_at: row.try_get(1)?,
+            tui: lost_tui,
+            thread_id: lost_id.to_string(),
+            worker: CodexWorkerEvidence::Live {
+                process: Seat {
+                    pid: 201,
+                    create_time: 1_800_000_000.0,
+                },
+                generation: CodexConnectionGeneration(Uuid::from_u128(49)),
+            },
+            state: CodexThreadState::Idle,
+        };
+        assert!(
+            !settle_lost_tui(&fixture.monitor, &capture, Err(ProbeError::Unreadable)).await?,
+            "an unreadable TUI birth cannot settle the session"
+        );
+        for birth in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                !settle_lost_tui(&fixture.monitor, &capture, Ok(birth)).await?,
+                "an invalid TUI birth cannot settle the session"
+            );
+        }
+        let (first, second) = tokio::join!(
+            settle_lost_tui(&fixture.monitor, &capture, Err(ProbeError::Gone)),
+            settle_lost_tui(&fixture.monitor, &capture, Err(ProbeError::Gone)),
+        );
+        assert_eq!(
+            usize::from(first?) + usize::from(second?),
+            1,
+            "only one loss settlement wins"
+        );
+        assert_eq!(fixture.status(lost_id).await?, "expired");
+        assert_eq!(fixture.status(live_id).await?, "paused");
+        let db = fixture.monitor.pool.get().await?;
+        let panes = db
+            .query_one(
+                "SELECT lost.state, live.state FROM terminals lost CROSS JOIN terminals live
+                 WHERE lost.id = $1 AND live.id = $2",
+                &[&lost_terminal, &live_terminal],
+            )
+            .await?;
+        assert_eq!(panes.try_get::<_, String>(0)?, "exited");
+        assert_eq!(panes.try_get::<_, String>(1)?, "live");
+        assert_eq!(*fixture.summaries.0.lock().unwrap(), [lost_id]);
+        Ok(())
+    })
+}
+
+#[test]
+fn thread_release_allows_new_proof_without_clearing_new_holder() -> Result<()> {
+    use gobby_ingress::sessions::seat_search::Seat;
+
+    use super::codex_shared::{
+        CodexConnectionGeneration, CodexThreadSeatSnapshot, CodexThreadState, CodexWorkerEvidence,
+        release_not_loaded,
+    };
+
+    with_fixture(async |fixture| {
+        let old = Uuid::from_u128(52);
+        let replacement = Uuid::from_u128(53);
+        let pane = Uuid::from_u128(54);
+        let tui = Seat {
+            pid: 202,
+            create_time: 1_800_000_001.0,
+        };
+        let old_row = fixture
+            .session(
+                old,
+                MACHINE,
+                "paused",
+                json!({
+                    "gobby_terminal_id":pane,
+                    "gobby_host_epoch":HOST_EPOCH,
+                    "parent_pid":tui.pid,
+                    "parent_create_time":tui.create_time,
+                    "log_file":"fixture-transcript",
+                }),
+            )
+            .await?;
+        fixture
+            .session(replacement, MACHINE, "paused", json!({}))
+            .await?;
+        fixture.terminal(pane, old, "live", "gobby").await?;
+        let pane_row = fixture
+            .monitor
+            .pool
+            .get()
+            .await?
+            .query_one("SELECT updated_at FROM terminals WHERE id = $1", &[&pane])
+            .await?;
+        let captured = CodexThreadSeatSnapshot {
+            machine_id: MACHINE,
+            session_id: old,
+            terminal_id: pane,
+            terminal_epoch: HOST_EPOCH.into(),
+            row_updated_at: old_row.updated_at,
+            terminal_updated_at: pane_row.try_get(0)?,
+            tui,
+            thread_id: old.to_string(),
+            worker: CodexWorkerEvidence::Live {
+                process: Seat {
+                    pid: 201,
+                    create_time: 1_800_000_000.0,
+                },
+                generation: CodexConnectionGeneration(Uuid::from_u128(55)),
+            },
+            state: CodexThreadState::NotLoaded,
+        };
+        let stale_pane = CodexThreadSeatSnapshot {
+            terminal_updated_at: captured.terminal_updated_at - chrono::TimeDelta::seconds(1),
+            ..captured.clone()
+        };
+        assert!(
+            !release_not_loaded(&fixture.monitor, &stale_pane, Ok(tui.create_time)).await?,
+            "a stale pane version cannot release its current holder"
+        );
+        assert!(
+            release_not_loaded(&fixture.monitor, &captured, Ok(tui.create_time)).await?,
+            "exact unloaded thread releases its owned pane"
+        );
+        let db = fixture.monitor.pool.get().await?;
+        let row = db
+            .query_one(
+                "SELECT session_id,state FROM terminals WHERE id=$1",
+                &[&pane],
+            )
+            .await?;
+        assert_eq!(row.try_get::<_, Option<Uuid>>(0)?, None);
+        assert_eq!(row.try_get::<_, String>(1)?, "live");
+        let row = db
+            .query_one(
+                "SELECT terminal_context FROM sessions WHERE id = $1",
+                &[&old],
+            )
+            .await?;
+        assert_eq!(
+            row.try_get::<_, Value>(0)?,
+            json!({"log_file":"fixture-transcript"})
+        );
+        db.execute(
+            "UPDATE terminals SET session_id=$1 WHERE id=$2",
+            &[&replacement, &pane],
+        )
+        .await?;
+        drop(db);
+
+        assert!(
+            !release_not_loaded(&fixture.monitor, &captured, Ok(tui.create_time)).await?,
+            "stale observations cannot clear a new binding"
+        );
+        let row = fixture
+            .monitor
+            .pool
+            .get()
+            .await?
+            .query_one("SELECT session_id FROM terminals WHERE id=$1", &[&pane])
+            .await?;
+        assert_eq!(row.try_get::<_, Option<Uuid>>(0)?, Some(replacement));
+        assert_eq!(fixture.status(old).await?, "paused");
+        assert_eq!(fixture.status(replacement).await?, "paused");
+        Ok(())
+    })
+}
+
+#[test]
 fn liveness_cleanup_error_keeps_expiry_and_remaining_cleanup() -> Result<()> {
     with_fixture(async |fixture| {
         let id = Uuid::from_u128(28);

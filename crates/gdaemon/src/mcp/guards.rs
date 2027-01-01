@@ -203,17 +203,24 @@ impl Exposure {
             Some("funnel") => ExposureMode::Funnel,
             _ => ExposureMode::Off,
         };
-        let port = values
-            .get("mcp_exposure.port")
-            .and_then(lax_integer)
-            .and_then(|port| match port {
-                LaxInteger::Fits(port) => u16::try_from(port).ok(),
-                LaxInteger::Beyond => None,
-            })
-            .filter(|port| *port != 0)
-            .unwrap_or(HTTPS_PORT);
-        Self { mode, port }
+        Self {
+            mode,
+            port: exposure_port(values, "mcp_exposure.port"),
+        }
     }
+}
+
+/// The port that `key` records, read as [`Exposure::from_values`] describes.
+pub(crate) fn exposure_port(values: &Map<String, Value>, key: &str) -> u16 {
+    values
+        .get(key)
+        .and_then(lax_integer)
+        .and_then(|port| match port {
+            LaxInteger::Fits(port) => u16::try_from(port).ok(),
+            LaxInteger::Beyond => None,
+        })
+        .filter(|port| *port != 0)
+        .unwrap_or(HTTPS_PORT)
 }
 
 /// The configured `mcp_allowed_hosts` of the active configuration values, or none when the

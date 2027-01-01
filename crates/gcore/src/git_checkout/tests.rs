@@ -1,7 +1,233 @@
-use super::{AheadBehind, Checkout, Unavailable};
-use std::fs;
+use super::{AheadBehind, Checkout, CheckpointView, HeldCheckoutGit, Unavailable};
+use std::collections::BTreeSet;
+use std::fs::{self, File, FileTimes};
+use std::io::{ErrorKind, Read as _};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+#[tokio::test]
+async fn checkpoint_view_keeps_the_index_and_new_objects_private() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let original_index = git(root, &["ls-files", "--stage", "-z"])?;
+    let original_head = git(root, &["rev-parse", "HEAD"])?;
+    fs::write(root.join("tracked.txt"), "checkpoint contents\n")?;
+    fs::write(root.join("untracked.txt"), "leave untracked\n")?;
+    let before = git(root, &["status", "--porcelain=v1", "-z"])?;
+
+    let mut view = CheckpointView::open(&held)
+        .await
+        .map_err(|_| anyhow::anyhow!("open the private checkpoint view"))?;
+    assert_eq!(view.status().await?, before);
+    let parent = view.head().await?;
+    assert_eq!(parent.as_str().as_bytes(), original_head.trim_ascii_end());
+    let old_tree = view.write_tree().await?;
+    view.stage_tracked().await?;
+    assert_eq!(view.status().await?, b"M  tracked.txt\0?? untracked.txt\0");
+    let new_tree = view.write_tree().await?;
+    assert_ne!(new_tree, old_tree);
+    let checkpoint = view
+        .commit_tree(&new_tree, &parent, "local checkpoint")
+        .await?;
+    assert_ne!(checkpoint, parent);
+
+    assert_eq!(git(root, &["ls-files", "--stage", "-z"])?, original_index);
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, original_head);
+    assert_eq!(git(root, &["status", "--porcelain=v1", "-z"])?, before);
+    assert!(git(root, &["cat-file", "-e", new_tree.as_str()]).is_err());
+    assert!(git(root, &["cat-file", "-e", checkpoint.as_str()]).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_carries_autocrlf_for_staging() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    git(root, &["config", "core.autocrlf", "input"])?;
+    fs::write(fixture.source.join("tracked.txt"), "changed\r\n")?;
+    git(&fixture.source, &["add", "--", "tracked.txt"])?;
+    assert_eq!(
+        git(&fixture.source, &["show", ":tracked.txt"])?,
+        b"changed\n"
+    );
+    let expected = git(&fixture.source, &["write-tree"])?;
+    fs::write(root.join("tracked.txt"), "changed\r\n")?;
+
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let mut view = CheckpointView::open(&held).await?;
+    view.stage_tracked().await?;
+    assert_eq!(
+        view.write_tree().await?.as_str().as_bytes(),
+        expected.trim_ascii_end(),
+        "honor CRLF normalization when creating the staged tree"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_carries_trustctime_with_the_preserved_index_mtime() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    git(root, &["config", "core.trustctime", "false"])?;
+    let query = &["config", "--type=bool", "--get", "core.trustctime"];
+    assert_eq!(git(root, query)?, b"false\n");
+    let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    let original_index = fixture.worktree_metadata().join("index");
+    File::open(&original_index)?.set_times(FileTimes::new().set_modified(modified))?;
+
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let view = CheckpointView::open(&held).await?;
+    let git_dir = view.private_git_dir();
+    assert_eq!(fs::metadata(git_dir.join("index"))?.modified()?, modified);
+    assert_eq!(
+        git(git_dir, query)
+            .map_err(|_| anyhow::anyhow!("carry core.trustctime into private Git config"))?,
+        b"false\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_carries_untracked_status_policy() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    fs::create_dir(root.join("nested"))?;
+    fs::write(root.join("nested/new.txt"), "new\n")?;
+    for (policy, expected) in [
+        ("all", b"?? nested/new.txt\0".as_slice()),
+        ("no", b"".as_slice()),
+    ] {
+        git(root, &["config", "status.showUntrackedFiles", policy])?;
+        assert_eq!(git(root, &["status", "--porcelain=v1", "-z"])?, expected);
+
+        let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+        let view = CheckpointView::open(&held).await?;
+        assert_eq!(
+            view.status().await?,
+            expected,
+            "honor {policy} untracked policy"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_terminal_status_includes_untracked_leaves_and_rename() -> anyhow::Result<()>
+{
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    git(root, &["config", "status.showUntrackedFiles", "no"])?;
+    git(root, &["mv", "--", "tracked.txt", "moved.txt"])?;
+    fs::create_dir(root.join("nested"))?;
+    fs::write(root.join("nested/new.txt"), "new\n")?;
+    let expected = b"R  moved.txt\0tracked.txt\0?? nested/new.txt\0";
+    assert_eq!(
+        git(
+            root,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+        )?,
+        expected
+    );
+
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let view = CheckpointView::open(&held).await?;
+    assert_eq!(
+        view.status_all()
+            .await
+            .map_err(|_| anyhow::anyhow!("read terminal status"))?,
+        expected
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_monitor_commit_uses_configured_identity() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    git(root, &["config", "user.name", "Checkpoint Fixture"])?;
+    git(root, &["config", "user.email", "fixture@example.invalid"])?;
+    git(
+        root,
+        &["config", "committer.email", "committer@example.invalid"],
+    )?;
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let mut view = CheckpointView::open(&held).await?;
+    let parent = view.head().await?;
+    let tree = view.write_tree().await?;
+    let commit = view
+        .commit_tree(&tree, &parent, "monitor checkpoint")
+        .await?;
+    let raw = git(
+        view.private_git_dir(),
+        &["cat-file", "commit", commit.as_str()],
+    )?;
+    let raw = std::str::from_utf8(&raw)?;
+    assert!(
+        raw.lines()
+            .any(|line| line.starts_with("author Checkpoint Fixture <fixture@example.invalid> "))
+    );
+    assert!(
+        raw.lines()
+            .any(|line| line
+                .starts_with("committer Checkpoint Fixture <committer@example.invalid> "))
+    );
+    let terminal = view
+        .commit_terminal_tree(&tree, &parent, "terminal checkpoint")
+        .await?;
+    let raw = git(
+        view.private_git_dir(),
+        &["cat-file", "commit", terminal.as_str()],
+    )?;
+    let raw = std::str::from_utf8(&raw)?;
+    for role in ["author", "committer"] {
+        let expected = format!("{role} Gobby Coordinator <gobby-coordinator@localhost> ");
+        assert!(raw.lines().any(|line| line.starts_with(&expected)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_stages_admitted_literals_from_head() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    fs::write(root.join("tracked.txt"), "staged only\n")?;
+    git(root, &["add", "--", "tracked.txt"])?;
+    fs::write(root.join("tracked.txt"), "one\n")?;
+    fs::write(root.join("new[1].txt"), "admitted\n")?;
+    fs::write(root.join("new1.txt"), "outside the admitted set\n")?;
+    let original_index = git(root, &["ls-files", "--stage", "-z"])?;
+
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let mut view = CheckpointView::open(&held).await?;
+    let parent = view.head().await?;
+    let admitted = BTreeSet::from(["new[1].txt".to_owned()]);
+    view.stage_admitted(&parent, &admitted)
+        .await
+        .map_err(|_| anyhow::anyhow!("stage admitted literal paths from HEAD"))?;
+    assert_eq!(view.status().await?, b"A  new[1].txt\0?? new1.txt\0");
+    assert_eq!(git(root, &["ls-files", "--stage", "-z"])?, original_index);
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_refuses_a_replaced_checkout_marker() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let view = CheckpointView::open(&held)
+        .await
+        .map_err(|_| anyhow::anyhow!("open the private view before replacing the marker"))?;
+    let marker = root.join(".git");
+    let bytes = fs::read(&marker)?;
+    fs::rename(&marker, root.join("old-marker"))?;
+    fs::write(marker, bytes)?;
+
+    assert!(view.status().await.is_err());
+    Ok(())
+}
 
 /// A source checkout on `main` with one commit and `origin/main`, and a linked worktree on
 /// `feature` made from it.
@@ -44,11 +270,18 @@ impl Fixture {
 }
 
 fn git(root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    git_with_home(root, args, None)
+}
+
+fn git_with_home(root: &Path, args: &[&str], home: Option<&Path>) -> anyhow::Result<Vec<u8>> {
     let mut git = Command::new("git");
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"GIT_") {
             git.env_remove(name);
         }
+    }
+    if let Some(home) = home {
+        git.env("HOME", home);
     }
     let output = git
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -95,6 +328,807 @@ async fn open(root: &Path) -> Checkout {
     Checkout::open(root)
         .await
         .unwrap_or_else(|_| panic!("{} should open as a verified checkout", root.display()))
+}
+
+#[test]
+fn held_git_reads_the_standalone_index() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let expected = fs::read(fixture.source.join(".git/index"))?;
+    assert_held_git_index(&fixture.source, &expected)
+}
+
+#[test]
+fn held_git_reads_the_linked_worktrees_own_index() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.worktree.join("linked-only.txt"), "linked\n")?;
+    git(&fixture.worktree, &["add", "linked-only.txt"])?;
+    let source_index = fs::read(fixture.source.join(".git/index"))?;
+    let linked_index = fs::read(fixture.worktree_metadata().join("index"))?;
+    assert_ne!(source_index, linked_index);
+    assert_held_git_index(&fixture.worktree, &linked_index)
+}
+
+fn assert_held_git_index(root: &Path, expected: &[u8]) -> anyhow::Result<()> {
+    let checkout = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let mut index = checkout.open_index()?.expect("existing checkout index");
+    let mut actual = Vec::new();
+    index.read_to_end(&mut actual)?;
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
+fn held_git_reports_a_missing_index() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    fs::remove_file(fixture.worktree_metadata().join("index"))?;
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    assert!(checkout.open_index()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn held_git_refuses_replaced_metadata_before_opening_index() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let checkout = HeldCheckoutGit::open(&fixture.source, File::open(&fixture.source)?)?;
+    fs::rename(
+        fixture.source.join(".git"),
+        fixture.home.join("previous-git"),
+    )?;
+    git(&fixture.source, &["init", "--quiet"])?;
+
+    assert!(checkout.open_index().is_err());
+    Ok(())
+}
+
+#[test]
+fn held_git_copy_preserves_linked_index_bytes_and_timestamp() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("index");
+    let source_index = fixture.worktree_metadata().join("index");
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_789);
+    let source = fs::OpenOptions::new().write(true).open(&source_index)?;
+    source.set_times(fs::FileTimes::new().set_modified(modified))?;
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+
+    assert!(checkout.copy_index(&destination)?);
+    assert_eq!(fs::read(&destination)?, fs::read(&source_index)?);
+    let metadata = fs::metadata(&destination)?;
+    assert_eq!(metadata.modified()?, source.metadata()?.modified()?);
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    Ok(())
+}
+
+#[test]
+fn held_git_copy_leaves_a_missing_index_absent() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("index");
+    fs::remove_file(fixture.source.join(".git/index"))?;
+    let checkout = HeldCheckoutGit::open(&fixture.source, File::open(&fixture.source)?)?;
+
+    assert!(!checkout.copy_index(&destination)?);
+    assert_eq!(fs::read_dir(private.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn held_git_copy_does_not_replace_an_existing_destination() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("index");
+    fs::write(&destination, b"existing contents")?;
+    let checkout = HeldCheckoutGit::open(&fixture.source, File::open(&fixture.source)?)?;
+
+    assert_eq!(
+        checkout.copy_index(&destination).unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&destination)?, b"existing contents");
+    assert_eq!(fs::read_dir(private.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn held_git_copy_refuses_over_limit_without_publishing() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("index");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(fixture.source.join(".git/index"))?
+        .set_len(256 * 1024 * 1024 + 1)?;
+    let checkout = HeldCheckoutGit::open(&fixture.source, File::open(&fixture.source)?)?;
+
+    assert_eq!(
+        checkout.copy_index(&destination).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read_dir(private.path())?.count(), 0);
+    Ok(())
+}
+
+fn private_index_dir(home: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(home)
+}
+
+#[test]
+fn held_git_view_reads_an_index_from_a_separate_git_directory() -> anyhow::Result<()> {
+    let private = tempfile::tempdir()?;
+    let root = private.path().join("checkout");
+    let git_directory = private.path().join("metadata");
+    fs::create_dir(&root)?;
+    git(
+        &root,
+        &["init", "--quiet", "--separate-git-dir=../metadata"],
+    )?;
+    fs::write(root.join("tracked.txt"), b"tracked")?;
+    git(&root, &["add", "--", "tracked.txt"])?;
+    assert_eq!(git(&root, &["ls-files"])?, b"tracked.txt\n");
+
+    assert_held_git_index(&root, &fs::read(git_directory.join("index"))?)
+}
+
+#[test]
+fn held_git_view_reads_a_relative_linked_git_directory() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let metadata = fixture.worktree_metadata();
+    fs::write(
+        fixture.worktree.join(".git"),
+        b"gitdir: ../source/.git/worktrees/worktree\n",
+    )?;
+    assert_eq!(git(&fixture.worktree, &["ls-files"])?, b"tracked.txt\n");
+
+    assert_held_git_index(&fixture.worktree, &fs::read(metadata.join("index"))?)
+}
+
+#[tokio::test]
+async fn held_git_view_preserves_an_active_worktree_config_override() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let private = private_index_dir(&fixture.home)?;
+    append(
+        &fixture.source.join(".git/config"),
+        "\n[extensions]\n\tworktreeConfig = \"true\"\n",
+    )?;
+    git(
+        &fixture.source,
+        &["config", "--local", "core.filemode", "false"],
+    )?;
+    git(
+        &fixture.worktree,
+        &["config", "--worktree", "core.filemode", "true"],
+    )?;
+    let effective = git(&fixture.worktree, &["config", "--get", "core.filemode"])?;
+    assert_eq!(effective, b"true\n");
+
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    assert_private_filemode(&checkout, private.path(), &effective).await
+}
+
+#[tokio::test]
+async fn held_git_view_uses_common_config_without_the_worktree_extension() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let private = private_index_dir(&fixture.home)?;
+    git(
+        &fixture.source,
+        &["config", "--local", "core.filemode", "false"],
+    )?;
+    fs::write(
+        fixture.worktree_metadata().join("config.worktree"),
+        b"[core]\n\tfilemode = true\n",
+    )?;
+    let effective = git(&fixture.worktree, &["config", "--get", "core.filemode"])?;
+    assert_eq!(effective, b"false\n");
+
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    assert_private_filemode(&checkout, private.path(), &effective).await
+}
+
+#[tokio::test]
+async fn held_git_view_accepts_git_boolean_spellings_in_worktree_config() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    git(
+        &fixture.source,
+        &["config", "extensions.worktreeConfig", "true"],
+    )?;
+    git(
+        &fixture.source,
+        &["config", "--local", "core.filemode", "false"],
+    )?;
+
+    for (setting, value) in [
+        ("filemode = \"true\"", "true\n"),
+        ("filemode = 2", "true\n"),
+        ("filemode = -1", "true\n"),
+        ("filemode = 0x10", "true\n"),
+        ("filemode = 0k", "false\n"),
+        ("filemode = 1g", "true\n"),
+        ("filemode = yes", "true\n"),
+        ("filemode = on", "true\n"),
+        ("filemode", "true\n"),
+    ] {
+        fs::write(
+            fixture.worktree_metadata().join("config.worktree"),
+            format!("[core]\n\t{setting}\n"),
+        )?;
+        let effective = git(
+            &fixture.worktree,
+            &["config", "--type=bool", "--get", "core.filemode"],
+        )?;
+        assert_eq!(effective, value.as_bytes(), "{setting}");
+
+        let private = private_index_dir(&fixture.home)?;
+        let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+        anyhow::Context::with_context(
+            assert_private_filemode(&checkout, private.path(), &effective).await,
+            || format!("snapshot config for {setting}"),
+        )?;
+    }
+    Ok(())
+}
+
+async fn assert_private_filemode(
+    checkout: &HeldCheckoutGit,
+    directory: &Path,
+    expected: &[u8],
+) -> anyhow::Result<()> {
+    assert_eq!(private_filemode(checkout, directory, None).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_git_view_reads_relative_config_include() -> anyhow::Result<()> {
+    assert_eq!(
+        filemode_with_include("include", "carried.conf").await?,
+        b"true\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_git_view_reads_gitdir_config_include() -> anyhow::Result<()> {
+    assert_eq!(
+        filemode_with_include(
+            r#"includeIf "gitdir:**/worktrees/worktree""#,
+            "carried.conf"
+        )
+        .await?,
+        b"true\n",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_git_view_reads_branch_config_include() -> anyhow::Result<()> {
+    assert_eq!(
+        filemode_with_include(r#"includeIf "onbranch:feature""#, "carried.conf").await?,
+        b"true\n",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_git_view_reads_home_relative_config_include() -> anyhow::Result<()> {
+    assert_eq!(
+        filemode_with_include("include", "~/carried.conf").await?,
+        b"true\n"
+    );
+    Ok(())
+}
+
+async fn filemode_with_include(section: &str, include_path: &str) -> anyhow::Result<Vec<u8>> {
+    let fixture = Fixture::new()?;
+    git(
+        &fixture.source,
+        &["config", "extensions.worktreeConfig", "true"],
+    )?;
+    git(
+        &fixture.source,
+        &["config", "--local", "core.filemode", "false"],
+    )?;
+    let own = fixture.worktree_metadata();
+    let include_file = if let Some(relative) = include_path.strip_prefix("~/") {
+        fixture.home.join(relative)
+    } else {
+        own.join(include_path)
+    };
+    fs::write(include_file, b"[core]\n\tfilemode = true\n")?;
+    fs::write(
+        own.join("config.worktree"),
+        format!("[{section}]\n\tpath = {include_path}\n"),
+    )?;
+    let effective = git_with_home(
+        &fixture.worktree,
+        &[
+            "config",
+            "--includes",
+            "--type=bool",
+            "--get",
+            "core.filemode",
+        ],
+        Some(&fixture.home),
+    )?;
+    assert_eq!(effective, b"true\n");
+
+    let private = private_index_dir(&fixture.home)?;
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    private_filemode(&checkout, private.path(), Some(&fixture.home)).await
+}
+
+async fn private_filemode(
+    checkout: &HeldCheckoutGit,
+    directory: &Path,
+    home: Option<&Path>,
+) -> anyhow::Result<Vec<u8>> {
+    let config = directory.join("effective-config");
+    if let Some(home) = home {
+        checkout
+            .write_effective_config_after_layout(&config, Some(home), None, || Ok(()))
+            .await?;
+    } else {
+        checkout.write_effective_config(&config, None).await?;
+    }
+    git(
+        directory,
+        &[
+            "config",
+            "--file",
+            "effective-config",
+            "--get",
+            "core.filemode",
+        ],
+    )
+}
+
+#[tokio::test]
+async fn held_git_layout_accepts_a_quoted_repository_format_version() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    append(
+        &fixture.source.join(".git/config"),
+        "\n[core]\n\trepositoryformatversion = \"0\"\n",
+    )?;
+    assert_eq!(
+        git(
+            &fixture.worktree,
+            &[
+                "config",
+                "--type=int",
+                "--get",
+                "core.repositoryformatversion"
+            ],
+        )?,
+        b"0\n",
+    );
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("effective-config");
+    checkout.write_effective_config(&destination, None).await?;
+    assert_eq!(
+        git(
+            private.path(),
+            &[
+                "config",
+                "--file",
+                "effective-config",
+                "--get",
+                "core.repositoryformatversion"
+            ],
+        )?,
+        b"0\n",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_git_layout_accepts_a_bracket_in_a_quoted_subsection() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    git(
+        &fixture.source,
+        &["config", "--local", "core.filemode", "true"],
+    )?;
+    append(
+        &fixture.source.join(".git/config"),
+        "\n[url \"https://[::1]/\"]\n\tinsteadOf = fixture://\n",
+    )?;
+    assert_eq!(
+        git(
+            &fixture.worktree,
+            &["config", "--get", "url.https://[::1]/.insteadof"]
+        )?,
+        b"fixture://\n",
+    );
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    let private = private_index_dir(&fixture.home)?;
+    assert_eq!(
+        private_filemode(&checkout, private.path(), None).await?,
+        b"true\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_git_layout_refuses_when_common_config_changes_between_reads() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("effective-config");
+    let common_config = fixture.source.join(".git/config");
+    let result = checkout
+        .write_effective_config_after_layout(&destination, None, None, || {
+            let mut replacement = fs::read(&common_config)?;
+            replacement.extend_from_slice(b"\n[core]\n\tfilemode = false\n");
+            let temporary = common_config.with_extension("replacement");
+            fs::write(&temporary, replacement)?;
+            fs::rename(&temporary, &common_config)
+        })
+        .await;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+    assert!(!destination.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_git_layout_accepts_relative_worktree_extensions() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let worktree = fixture.home.join("relative-worktree");
+    git(
+        &fixture.source,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            "--relative-paths",
+            worktree.to_str().expect("utf-8 fixture path"),
+        ],
+    )?;
+    append(
+        &fixture.source.join(".git/config"),
+        "\n[extensions]\n\tnoop = true\n\tnoop-v1 = true\n\tpreciousObjects = true\n",
+    )?;
+    assert_eq!(
+        git(
+            &worktree,
+            &[
+                "config",
+                "--type=bool",
+                "--get",
+                "extensions.relativeWorktrees"
+            ],
+        )?,
+        b"true\n",
+    );
+    let effective = git(
+        &worktree,
+        &["config", "--type=bool", "--get", "core.filemode"],
+    )?;
+    let checkout = anyhow::Context::context(
+        HeldCheckoutGit::open(&worktree, File::open(&worktree)?),
+        "hold native relative worktree",
+    )?;
+    let private = private_index_dir(&fixture.home)?;
+    anyhow::Context::context(
+        assert_private_filemode(&checkout, private.path(), &effective).await,
+        "carry effective config from native relative worktree",
+    )
+}
+
+fn blobless_clone(fixture: &Fixture) -> anyhow::Result<PathBuf> {
+    let clone = fixture.home.join("blobless");
+    let origin = format!("file://{}", fixture.source.display());
+    git(
+        &fixture.source,
+        &["config", "uploadpack.allowFilter", "true"],
+    )?;
+    git(
+        &fixture.source,
+        &[
+            "clone",
+            "--quiet",
+            "--no-checkout",
+            "--filter=blob:none",
+            &origin,
+            clone.to_str().expect("utf-8 fixture path"),
+        ],
+    )?;
+    let oid = String::from_utf8(git(&fixture.source, &["rev-parse", "HEAD:tracked.txt"])?)?;
+    let objects = git(
+        &clone,
+        &["rev-list", "--objects", "--missing=print", "HEAD"],
+    )?;
+    let missing = format!("?{}", oid.trim());
+    assert!(
+        String::from_utf8(objects)?
+            .lines()
+            .any(|line| line == missing)
+    );
+    Ok(clone)
+}
+
+async fn write_fixture_fetch_config(
+    fixture: &Fixture,
+    clone: &Path,
+    config: &Path,
+    sibling_write_root: Option<&Path>,
+) -> anyhow::Result<()> {
+    let common_config = clone.join(".git/config");
+    let is_protected = |origin: &Path| {
+        (origin == common_config || !origin.starts_with(clone))
+            && !sibling_write_root.is_some_and(|root| origin.starts_with(root))
+    };
+    let checkout = HeldCheckoutGit::open(clone, File::open(clone)?)?;
+    checkout
+        .write_effective_config_after_layout(
+            config,
+            Some(&fixture.home),
+            Some(&is_protected),
+            || Ok(()),
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_partial_clone_preserves_promisor_config() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let clone = blobless_clone(&fixture)?;
+    git(&clone, &["config", "filter.fixture.clean", "false"])?;
+    let private = private_index_dir(&fixture.home)?;
+    let config = private.path().join("effective-config");
+    write_fixture_fetch_config(&fixture, &clone, &config, None).await?;
+    let config_name = config.to_str().expect("utf-8 fixture path");
+    for key in [
+        "remote.origin.url",
+        "remote.origin.promisor",
+        "remote.origin.partialclonefilter",
+    ] {
+        let expected = git(&clone, &["config", "--get", key])?;
+        let actual = anyhow::Context::with_context(
+            git(
+                private.path(),
+                &["config", "--file", config_name, "--get", key],
+            ),
+            || format!("carry {key} from the registered partial clone"),
+        )?;
+        assert_eq!(actual, expected, "{key}");
+    }
+    let settings = git(private.path(), &["config", "--file", config_name, "--list"])?;
+    assert!(!String::from_utf8(settings)?.contains("filter.fixture.clean"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_partial_clone_preserves_protected_fetch_settings() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let clone = blobless_clone(&fixture)?;
+    let include = fixture.home.join("protected-fetch.cfg");
+    fs::write(
+        &include,
+        "[fetch]\n\tfsckObjects = true\n[transfer]\n\tfsckObjects = true\n\
+         [http]\n\textraHeader = first\n\textraHeader =\n\textraHeader = last\n",
+    )?;
+    git(
+        &clone,
+        &[
+            "config",
+            "include.path",
+            include.to_str().expect("fixture path"),
+        ],
+    )?;
+
+    let private = private_index_dir(&fixture.home)?;
+    let config = private.path().join("effective-config");
+    write_fixture_fetch_config(&fixture, &clone, &config, None).await?;
+    let config_name = config.to_str().expect("fixture path");
+    for key in [
+        "fetch.fsckObjects",
+        "transfer.fsckObjects",
+        "http.extraHeader",
+    ] {
+        let expected = git(
+            &clone,
+            &["config", "--includes", "--null", "--get-all", key],
+        )?;
+        let actual = anyhow::Context::with_context(
+            git(
+                private.path(),
+                &["config", "--file", config_name, "--null", "--get-all", key],
+            ),
+            || format!("carry {key} from protected effective fetch config"),
+        )?;
+        assert_eq!(actual, expected, "{key}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_partial_clone_requires_trust_for_checkout_include() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let clone = blobless_clone(&fixture)?;
+    let nested = clone.join("fetch.cfg");
+    fs::write(&nested, "[core]\n\tsshCommand = false\n")?;
+    let outside = fixture.home.join("transitive.cfg");
+    git(
+        &clone,
+        &[
+            "config",
+            "--file",
+            outside.to_str().expect("fixture path"),
+            "include.path",
+            nested.to_str().expect("fixture path"),
+        ],
+    )?;
+    git(
+        &clone,
+        &[
+            "config",
+            "include.path",
+            outside.to_str().expect("fixture path"),
+        ],
+    )?;
+    assert_eq!(
+        git(
+            &clone,
+            &["config", "--includes", "--get", "core.sshCommand"]
+        )?,
+        b"false\n"
+    );
+
+    let private = private_index_dir(&fixture.home)?;
+    let config = private.path().join("effective-config");
+    write_fixture_fetch_config(&fixture, &clone, &config, None).await?;
+    assert_fetch_projection_local_only(private.path(), &config)
+}
+
+#[tokio::test]
+async fn partial_clone_requires_trust_for_writable_sibling_include() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let clone = blobless_clone(&fixture)?;
+    let sibling = fixture.home.join("writable-seat");
+    fs::create_dir(&sibling)?;
+    let include = sibling.join("fetch.cfg");
+    fs::write(&include, "[transfer]\n\tfsckObjects = true\n")?;
+    let link = fixture.home.join("linked-fetch.cfg");
+    std::os::unix::fs::symlink(&include, &link)?;
+    git(
+        &clone,
+        &[
+            "config",
+            "include.path",
+            link.to_str().expect("fixture path"),
+        ],
+    )?;
+
+    let private = private_index_dir(&fixture.home)?;
+    let config = private.path().join("effective-config");
+    write_fixture_fetch_config(&fixture, &clone, &config, Some(&sibling)).await?;
+    assert_fetch_projection_local_only(private.path(), &config)
+}
+
+#[tokio::test]
+async fn partial_clone_requires_trust_for_writable_intermediate_link() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let clone = blobless_clone(&fixture)?;
+    let sibling = fixture.home.join("writable-seat");
+    fs::create_dir(&sibling)?;
+    let protected = fixture.home.join("protected-fetch.cfg");
+    fs::write(&protected, "[transfer]\n\tfsckObjects = true\n")?;
+    let intermediate = sibling.join("fetch.cfg");
+    std::os::unix::fs::symlink(&protected, &intermediate)?;
+    let reported = fixture.home.join("linked-fetch.cfg");
+    std::os::unix::fs::symlink(&intermediate, &reported)?;
+    git(
+        &clone,
+        &[
+            "config",
+            "include.path",
+            reported.to_str().expect("fixture path"),
+        ],
+    )?;
+    assert_eq!(
+        git(
+            &clone,
+            &["config", "--includes", "--get", "transfer.fsckObjects"]
+        )?,
+        b"true\n"
+    );
+
+    let private = private_index_dir(&fixture.home)?;
+    let config = private.path().join("effective-config");
+    write_fixture_fetch_config(&fixture, &clone, &config, Some(&sibling)).await?;
+    assert_fetch_projection_local_only(private.path(), &config)
+}
+
+#[tokio::test]
+async fn partial_clone_preserves_protected_global_fetch_setting() -> anyhow::Result<()> {
+    const CHILD_CHECKOUT: &str = "GOBBY_TEST_CHECKOUT_FETCH_GLOBAL_CHILD";
+    if let Some(checkout) = std::env::var_os(CHILD_CHECKOUT) {
+        let root = PathBuf::from(checkout);
+        let directory = root.parent().expect("fixture directory");
+        let config = directory.join("effective-config");
+        let held = HeldCheckoutGit::open(&root, File::open(&root)?)?;
+        let common_config = root.join(".git/config");
+        let protected = |origin: &Path| origin == common_config || !origin.starts_with(&root);
+        held.write_effective_config(&config, Some(&protected))
+            .await?;
+        assert_eq!(
+            git(
+                directory,
+                &[
+                    "config",
+                    "--file",
+                    "effective-config",
+                    "--get",
+                    "fetch.fsckObjects"
+                ]
+            )?,
+            b"true\n"
+        );
+        return Ok(());
+    }
+
+    let fixture = Fixture::new()?;
+    let clone = blobless_clone(&fixture)?;
+    fs::write(
+        fixture.home.join(".gitconfig"),
+        "[fetch]\n\tfsckObjects = true\n",
+    )?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "git_checkout::tests::partial_clone_preserves_protected_global_fetch_setting",
+        ])
+        .env(CHILD_CHECKOUT, &clone)
+        .env("HOME", &fixture.home)
+        .env("XDG_CONFIG_HOME", fixture.home.join("xdg"))
+        .output()?;
+    anyhow::ensure!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "global Git config fixture failed: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Ok(())
+}
+
+fn assert_fetch_projection_local_only(directory: &Path, config: &Path) -> anyhow::Result<()> {
+    let settings = git(
+        directory,
+        &[
+            "config",
+            "--file",
+            config.to_str().expect("fixture path"),
+            "--name-only",
+            "--list",
+        ],
+    )?;
+    let settings = String::from_utf8(settings)?;
+    assert!(settings.lines().any(|line| line == "core.filemode"));
+    assert!(
+        !settings
+            .lines()
+            .any(|line| line.starts_with("remote.") || line == "core.sshcommand"),
+        "an unchecked fetch setting origin must leave the view local-only"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_git_layout_refuses_an_unknown_version_one_extension() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    append(
+        &fixture.source.join(".git/config"),
+        "\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tunsupportedfixture = true\n",
+    )?;
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("effective-config");
+    let result = checkout.write_effective_config(&destination, None).await;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+    assert!(!destination.exists());
+    Ok(())
 }
 
 #[tokio::test]

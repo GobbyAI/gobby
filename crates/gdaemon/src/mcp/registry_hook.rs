@@ -29,6 +29,13 @@ use crate::front_door::sessions;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::intercept::NativeTools;
 
+#[path = "registry_hook/agent_inventory.rs"]
+mod agent_inventory;
+#[path = "registry_hook/pipeline_executions.rs"]
+mod pipeline_executions;
+
+use agent_inventory::EvaluationInventory;
+
 /// The gateway's `NativeTools`, for a family composed before serve builds them.
 ///
 /// `production_registry` puts one empty slot in `ServeDeps::services` before any family
@@ -243,15 +250,21 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         deps.services,
     ));
-    families.push(gobby_workflows::registry::contribute(
+    let inventory = deps
+        .services
+        .get::<EvaluationInventory>()
+        .map(|reader| -> Arc<dyn gobby_workflows::registry::AgentMcpInventoryReader> { reader });
+    families.push(gobby_workflows::registry::contribute_with_agent_inventory(
         Arc::clone(&deps.pool),
         deps.services,
+        inventory,
     ));
     families.push(Box::new(
         gobby_pipelines::mcp::PipelineDefinitionTools::new(Arc::new(
             gobby_pipelines::store::PipelineStore::from_shared_pool(Arc::clone(&deps.pool)),
         )),
     ));
+    families.push(Box::new(pipeline_executions::family(deps)));
     if let Some(home) = deps.services.get::<TemplatesHome>() {
         families.push(gobby_templates::mcp::family(
             Arc::clone(&deps.pool),
@@ -409,8 +422,7 @@ fn terminal_owner(
 /// The production registry: an empty `NativeToolsSlot` in the bag, then
 /// `production_families` compiled by `ToolRegistry::new`.
 pub fn production_registry(deps: &mut ServeDeps<'_>) -> Result<ToolRegistry, RegistryError> {
-    deps.services.insert(NativeToolsSlot::default());
-    ToolRegistry::new(production_families(deps))
+    compile_registry(deps, None, Vec::new(), Vec::new())
 }
 
 pub(crate) fn registry_with_broker(
@@ -419,13 +431,34 @@ pub(crate) fn registry_with_broker(
     task_writes: Vec<Fragment>,
     close_and_landing: Vec<Fragment>,
 ) -> Result<ToolRegistry, RegistryError> {
+    compile_registry(deps, Some(broker), task_writes, close_and_landing)
+}
+
+fn compile_registry(
+    deps: &mut ServeDeps<'_>,
+    broker: Option<crate::websocket::broker::BroadcastBroker>,
+    task_writes: Vec<Fragment>,
+    close_and_landing: Vec<Fragment>,
+) -> Result<ToolRegistry, RegistryError> {
     deps.services.insert(NativeToolsSlot::default());
-    ToolRegistry::new(production_families_with_broker(
+    let inventory = deps
+        .services
+        .get::<super::external::ExternalBackend>()
+        .map(|backend| {
+            let inventory = Arc::new(EvaluationInventory::new(Arc::clone(&deps.pool), backend));
+            deps.services.insert_shared(Arc::clone(&inventory));
+            inventory
+        });
+    let registry = ToolRegistry::new(production_families_with_broker(
         deps,
-        Some(broker),
+        broker,
         task_writes,
         close_and_landing,
-    ))
+    ))?;
+    if let Some(inventory) = inventory {
+        inventory.bind_internal(&registry);
+    }
+    Ok(registry)
 }
 
 #[cfg(all(test, unix))]

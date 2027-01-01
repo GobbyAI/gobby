@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{VerifyContext, check_cancel, invalid};
+use super::{ProofFailure, ProofStage, VerifyContext, check_cancel, invalid};
 use crate::services::docker_guard::{DockerError, Invocation, Output};
 
 pub(super) const DISPOSABLE: &str = "io.gobby.disposable";
@@ -29,6 +29,14 @@ struct Inspection {
     name: String,
     config: Config,
     network_settings: Option<Value>,
+    state: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerState {
+    status: String,
+    exit_code: i32,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +118,11 @@ impl<'a> Container<'a> {
         let id = output.as_ref().ok().and_then(complete_id);
         let started = match output {
             Ok(output) if output.code == 0 && id.is_some() => check_cancel(context.cancel),
+            Ok(output) if output.code != 0 => Err(ProofFailure::exit(
+                ProofStage::Start,
+                output.code,
+                "scratch container failed to start",
+            )),
             Ok(_) => Err(io::Error::other("scratch container failed to start")),
             Err(error) => Err(error),
         };
@@ -130,14 +143,12 @@ impl<'a> Container<'a> {
                     .and_then(Inspection::parse)
                     .filter(|record| record.owns(&name, &nonce));
                 let Some(record) = confirmed else {
-                    let kind = started
-                        .as_ref()
-                        .err()
-                        .map_or(io::ErrorKind::Other, io::Error::kind);
-                    return Err(io::Error::new(
-                        kind,
-                        format!("scratch container {name} may remain without a confirmed ID"),
-                    ));
+                    let message =
+                        format!("scratch container {name} may remain without a confirmed ID");
+                    return Err(match started {
+                        Err(error) => ProofFailure::with_context(error, message),
+                        Ok(()) => io::Error::other(message),
+                    });
                 };
                 record.id
             }
@@ -187,7 +198,7 @@ impl<'a> Container<'a> {
     pub(super) async fn remove(&self) -> io::Result<()> {
         // A cancelled verification must not cancel its own cleanup.
         let cancel = CancelSignal::new();
-        match self.inspect(&cancel).await {
+        match self.inspect(&cancel, CONTROL_LIMIT).await {
             Some(None) => return Ok(()),
             Some(Some(_)) => {}
             None => {
@@ -204,7 +215,7 @@ impl<'a> Container<'a> {
             &cancel,
         )
         .await;
-        if matches!(self.inspect(&cancel).await, Some(None)) {
+        if matches!(self.inspect(&cancel, CONTROL_LIMIT).await, Some(None)) {
             return Ok(());
         }
         Err(io::Error::other(format!(
@@ -213,21 +224,41 @@ impl<'a> Container<'a> {
         )))
     }
 
-    pub(super) async fn network_settings(&self) -> io::Result<Value> {
-        let inspection = self.inspect(self.context.cancel).await;
+    pub(super) async fn network_settings(&self, limit: Duration) -> io::Result<Value> {
+        let inspection = self.inspect(self.context.cancel, limit).await;
         check_cancel(self.context.cancel)?;
-        inspection
+        let record = inspection
             .flatten()
-            .and_then(|record| record.network_settings)
+            .ok_or_else(|| invalid("scratch Qdrant binding ownership could not be confirmed"))?;
+        let state = record
+            .state
+            .and_then(|state| serde_json::from_value::<ContainerState>(state).ok());
+        match state {
+            Some(state) if state.status == "running" => {}
+            Some(state) if matches!(state.status.as_str(), "exited" | "dead") => {
+                return Err(ProofFailure::exit(
+                    ProofStage::Readiness,
+                    state.exit_code,
+                    "scratch Qdrant stopped",
+                ));
+            }
+            _ => {
+                return Err(invalid(
+                    "scratch Qdrant running state could not be confirmed",
+                ));
+            }
+        }
+        record
+            .network_settings
             .ok_or_else(|| invalid("scratch Qdrant binding ownership could not be confirmed"))
     }
 
     // Some(None) requires Docker's exact absence diagnostic for this ID.
-    async fn inspect(&self, cancel: &CancelSignal) -> Option<Option<Inspection>> {
+    async fn inspect(&self, cancel: &CancelSignal, limit: Duration) -> Option<Option<Inspection>> {
         let output = run(
             self.context,
             ["container", "inspect", &self.id],
-            CONTROL_LIMIT,
+            limit,
             cancel,
         )
         .await
@@ -339,7 +370,8 @@ pub(super) fn settled<T>(result: io::Result<T>, cleanup: io::Result<()>) -> io::
         (Ok(_), Err(cleanup)) => Err(cleanup),
         (Err(error), Ok(())) => Err(error),
         (Err(error), Err(cleanup)) => {
-            Err(io::Error::new(error.kind(), format!("{error}; {cleanup}")))
+            let message = format!("{error}; {cleanup}");
+            Err(ProofFailure::with_context(error, message))
         }
     }
 }

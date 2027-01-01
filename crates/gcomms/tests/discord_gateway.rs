@@ -698,12 +698,16 @@ async fn bounds_gateway_io_and_redacts_diagnostics() {
             // Fail the upgrade before any provider auth frame can be sent.
             drop(harness.tcp().await);
         }
-        let result = harness
+        let (mut ninth_attempt, _) = harness.accept().await;
+        hello(&mut ninth_attempt, 60_000).await;
+        assert_eq!(recv(&mut ninth_attempt).await["op"], 2);
+        provider_close(&mut ninth_attempt, 4014).await;
+        let error = harness
             .stopped()
             .await
-            .expect_err("retry budget must terminate");
-        assert!(matches!(result, AdapterError::Transient(_)));
-        assert_safe_error(&result);
+            .expect_err("fatal close must end the gateway");
+        assert!(matches!(error, AdapterError::Config(_)));
+        assert_safe_error(&error);
     })
     .await;
 }

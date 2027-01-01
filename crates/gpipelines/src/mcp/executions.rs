@@ -1,14 +1,14 @@
-//! Dormant MCP tools for pipeline executions, and one tool per exposed pipeline.
+//! MCP tools for pipeline executions, and one tool per exposed pipeline.
 //!
 //! Mirrors the execution tools of `src/gobby/mcp_proxy/tools/workflows/_pipelines.py`,
-//! `_pipeline_exposed.py`, `_query.py` and `__init__.py`. Nothing is registered with the daemon.
+//! `_pipeline_exposed.py`, `_query.py` and `__init__.py`.
 //!
 //! The run control and the approval store take no project, so the tools check it here first.
 
 mod exposed;
 mod reads;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use gobby_core::domain_error::DomainError;
 use gobby_core::mcp::{
@@ -38,8 +38,39 @@ pub trait MachineOwners: Send + Sync {
 /// The collaborators of [`PipelineExecutionTools`].
 pub struct ExecutionToolPorts {
     pub pool: Arc<Pool>,
-    pub control: Arc<RunControl>,
+    pub control: ExecutionControl,
     pub owners: Arc<dyn MachineOwners>,
+}
+
+/// The serve registry is built before the runtime. Keep a weak reference because
+/// running a pipeline can dispatch tools back through that registry.
+#[derive(Clone, Default)]
+pub struct RunControlSlot(Arc<OnceLock<Weak<RunControl>>>);
+
+impl RunControlSlot {
+    /// Publish the run control once. Returns false if already bound.
+    pub fn bind(&self, control: &Arc<RunControl>) -> bool {
+        self.0.set(Arc::downgrade(control)).is_ok()
+    }
+}
+
+/// Access to the runtime from the MCP registry or a standalone caller.
+pub enum ExecutionControl {
+    Ready(Arc<RunControl>),
+    Deferred(RunControlSlot),
+}
+
+impl ExecutionControl {
+    fn get(&self) -> Result<Arc<RunControl>, String> {
+        match self {
+            Self::Ready(control) => Ok(Arc::clone(control)),
+            Self::Deferred(slot) => slot
+                .0
+                .get()
+                .and_then(Weak::upgrade)
+                .ok_or_else(|| "Native pipeline runtime is unavailable".to_owned()),
+        }
+    }
 }
 
 /// Execution tools composed into a caller-supplied registry.
@@ -366,7 +397,7 @@ async fn run(
         continuation_prompt,
         launcher: launcher(caller),
     };
-    ports.control.run(request).await.map_err(message)
+    ports.control.get()?.run(request).await.map_err(message)
 }
 
 async fn resume(
@@ -387,7 +418,7 @@ async fn resume(
             .map(str::to_owned),
         launcher: launcher(caller),
     };
-    ports.control.resume(request).await.map_err(message)
+    ports.control.get()?.resume(request).await.map_err(message)
 }
 
 fn execution_id(text: &str) -> Result<Uuid, String> {
@@ -412,6 +443,7 @@ async fn cancel(
     };
     ports
         .control
+        .get()?
         .cancel(execution, owner.as_deref())
         .await
         .map_err(message)
@@ -481,11 +513,12 @@ async fn decision(
     if !owned {
         return Err(token_refused(token));
     }
+    let control = ports.control.get().map_err(ExecError::Invalid)?;
     if approve {
         let launcher = launcher(caller);
-        ports.control.approve(token, Some(decider), launcher).await
+        control.approve(token, Some(decider), launcher).await
     } else {
-        ports.control.reject(token, decider).await
+        control.reject(token, decider).await
     }
 }
 

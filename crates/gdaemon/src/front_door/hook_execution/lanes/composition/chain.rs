@@ -20,6 +20,7 @@ use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::status_sink_from;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
+use gobby_terminals::composer_ledger::ComposerLedger;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
     PassProject, RuleDriver,
@@ -51,7 +52,7 @@ use crate::hook_dispatch_composition::LaneHookOwners;
 use crate::hook_handlers::session_start::terminal_owner::LocalCliProof;
 use crate::hook_handlers::session_start::terminal_owner::native::ProvenPane;
 use crate::hook_handlers::session_start::terminal_owner::native::reported_pane::PaneProbe;
-use crate::hook_rule_queries::{HookRuleSessionQueries, HookRuleTaskQueries};
+use crate::hook_rule_queries::{HookRuleHost, HookRuleSessionQueries, HookRuleTaskQueries};
 use crate::native_seat_repair::SystemProbe;
 
 /// The help routing of a delivery that carries no prompt: the deferred start consults routing
@@ -233,6 +234,8 @@ struct HeldEffects<'a> {
     project: Uuid,
     rows: &'a HookRows<'a>,
     hub: Uuid,
+    /// Where the pass's checkout and session folder helpers answer.
+    host: HookRuleHost,
     bound: Option<Uuid>,
     adopts: bool,
     picked: &'a OnceLock<SessionRow>,
@@ -242,6 +245,8 @@ struct HeldEffects<'a> {
     classes: ToolClassPolicy,
     /// The activation a start's session is reconciled with ahead of its rules.
     activation: &'a dyn SessionActivation,
+    /// The ledger the pass's composer states are read from.
+    composer: Option<&'a tokio::sync::Mutex<ComposerLedger>>,
     scope: EpochScope,
     live: Mutex<LivePass>,
 }
@@ -336,8 +341,16 @@ impl RuleDriver for HeldEffects<'_> {
             // The pass's session and task helpers read the hub's rows within the resolved
             // project.
             let definitions = hook_definition_reads(Arc::clone(self.pool));
+            let local_project_context = input.checkout_origin == EpochScope::Local
+                && input
+                    .session_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.machine_id == self.hub);
             let mut helpers = HookRuleHelperQueries::new(
-                HookRuleSessionQueries::new(self.pool, ProjectScope::Confined(self.project)),
+                HookRuleSessionQueries::new(self.pool, ProjectScope::Confined(self.project))
+                    .with_local_project_context(local_project_context)
+                    .with_composer(self.composer)
+                    .with_host(self.host.clone()),
                 definitions(),
             );
             let mut tasks =
@@ -574,12 +587,17 @@ impl Lanes {
             project,
             rows,
             hub: self.handles.hub,
+            host: HookRuleHost {
+                machine: self.handles.hub,
+                workspaces: self.handles.home.join("agents_workspaces"),
+            },
             bound: session,
             adopts,
             picked,
             live_event: &live_event,
             classes: pass.tools.tool_classes(),
             activation: &*pass.activation,
+            composer: pass.composer.as_deref(),
             scope,
             live: Mutex::default(),
         };

@@ -20,12 +20,34 @@ use gobby_test_support::{
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::front_door::hook_execution::lanes::LaneShellLedger;
+
 use super::{
-    BackgroundReceipt, background_receipt, execution_id,
+    BackgroundReceipt, ShellCheckout, ShellEdits, ShellWriteLedger, background_receipt,
+    execution_id,
     job_tree::{self, JobProcess, JobProcesses, JobTree},
     select_checkout,
     store::{self, Begin, Binding, Digests, OwnedPath, Record, Store},
 };
+
+#[cfg(unix)]
+#[test]
+fn shell_status_timeout_respects_the_receipt_settlement_budget() {
+    let now = std::time::Instant::now();
+    let cap = std::time::Duration::from_secs(10);
+    let remaining = std::time::Duration::from_millis(350);
+
+    assert_eq!(super::shell_status_timeout(None, now), cap);
+    assert_eq!(super::shell_status_timeout(Some(now + cap * 2), now), cap);
+    assert_eq!(
+        super::shell_status_timeout(Some(now + remaining), now),
+        remaining,
+    );
+    assert_eq!(
+        super::shell_status_timeout(Some(now), now),
+        std::time::Duration::ZERO,
+    );
+}
 
 fn names(values: &[&str]) -> BTreeSet<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
@@ -321,6 +343,121 @@ async fn variables(pool: &Pool, session: Uuid) -> anyhow::Result<serde_json::Val
         )
         .await?;
     Ok(row.map_or_else(|| json!({}), |row| row.get(0)))
+}
+
+#[derive(Default)]
+struct TaskReadProbe(Mutex<Option<(i64, i64)>>);
+
+impl ShellWriteLedger for TaskReadProbe {
+    async fn claimed_paths(
+        &self,
+        txn: &Transaction<'_>,
+        checkout: ShellCheckout<'_>,
+        locked_claims: Option<&BTreeSet<String>>,
+    ) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
+        async fn task_scans(txn: &Transaction<'_>) -> anyhow::Result<i64> {
+            Ok(txn
+                .query_one(
+                    "SELECT seq_scan + COALESCE(idx_scan, 0) FROM pg_stat_xact_user_tables
+                     WHERE relid = 'public.tasks'::regclass",
+                    &[],
+                )
+                .await?
+                .try_get(0)?)
+        }
+
+        let before = task_scans(txn).await?;
+        let paths = LaneShellLedger
+            .claimed_paths(txn, checkout, locked_claims)
+            .await?;
+        let after = task_scans(txn).await?;
+        *self.0.lock().expect("task read probe") = Some((before, after));
+        Ok(paths)
+    }
+
+    async fn held_paths(
+        &self,
+        txn: &Transaction<'_>,
+        checkout: ShellCheckout<'_>,
+        paths: &BTreeSet<String>,
+    ) -> anyhow::Result<BTreeSet<String>> {
+        LaneShellLedger.held_paths(txn, checkout, paths).await
+    }
+
+    async fn record(&self, txn: &Transaction<'_>, edits: ShellEdits<'_>) -> anyhow::Result<()> {
+        LaneShellLedger.record(txn, edits).await
+    }
+}
+
+#[tokio::test]
+async fn registered_snapshot_reads_claims_once_and_keeps_only_owned_paths() -> anyhow::Result<()> {
+    let (_database, pool) = ledger_fixture().await?;
+    let dir = tempfile::tempdir()?;
+    let checkout = dir.path().canonicalize()?;
+    let root = checkout.to_str().expect("fixture path is UTF-8");
+    let own_task = Uuid::from_u128(401);
+    let peer_task = Uuid::from_u128(402);
+    let client = pool.get().await?;
+    client
+        .execute(
+            "UPDATE project_checkouts SET root_path = $3 WHERE machine_id = $1 AND project_id = $2",
+            &[&MACHINE, &PROJECT, &root],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id) VALUES
+             ($1, $2, 1, 'Snapshot owner', $3), ($4, $2, 2, 'Snapshot peer', $5)",
+            &[&own_task, &PROJECT, &OWNER, &peer_task, &PEER],
+        )
+        .await?;
+    for (session, task, path) in [(OWNER, own_task, "own.rs"), (PEER, peer_task, "peer.rs")] {
+        std::fs::write(checkout.join(path), path)?;
+        let digest = store::checkout_fingerprint(&checkout, path)
+            .flatten()
+            .expect("the fixture file exists and can be hashed");
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+                &[&session, &json!({
+                    "task_edited_checkout_hashes": {(task.to_string()): {(root): {(path): digest}}},
+                })],
+            )
+            .await?;
+    }
+    drop(client);
+
+    let store = Store {
+        pool: &pool,
+        session: OWNER,
+        scope: HookMutationScope {
+            machine_id: MACHINE,
+            project_id: PROJECT,
+        },
+    };
+    let ledger = TaskReadProbe::default();
+    store.snapshot(&ledger, root, "claim-probe").await?;
+
+    let stored = variables(&pool, OWNER).await?;
+    let owned = stored["claimed_shell_snapshots"]["claim-probe"]["owned"]
+        .as_object()
+        .expect("the registered snapshot is populated");
+    assert_eq!(
+        owned.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["own.rs"]
+    );
+    assert_eq!(owned["own.rs"]["task_id"], own_task.to_string());
+    let (before, after) = ledger
+        .0
+        .lock()
+        .expect("task read probe")
+        .expect("ledger was called");
+    assert!(
+        before > 0,
+        "the snapshot must first read the scoped task claims"
+    );
+    assert_eq!(after, before, "the ledger read the tasks table again");
+    Ok(())
 }
 
 #[tokio::test]

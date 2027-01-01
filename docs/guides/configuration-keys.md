@@ -27,6 +27,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `agent_sandbox.extra_read_paths` | `array` | `[]` | — | live | public | Additional filesystem paths to allow read access inside the sandbox. |
 | `agent_sandbox.extra_write_paths` | `array` | `[]` | — | live | public | Additional filesystem paths to allow write access inside the sandbox. |
 | `agent_sandbox.mode` | `string` | `"permissive"` | `"permissive"`, `"restrictive"` | live | public | Sandbox strictness level for daemon-owned runtimes. |
+| `agent_sandbox.startup_reap_artifact_bytes` | `integer` | `16777216` | ≥ `1`, ≤ `67108864` | restart_required | public | Total bytes copied from sandbox diagnostics during node startup cleanup. |
+| `agent_sandbox.startup_reap_entry_limit` | `integer` | `25000` | ≥ `1`, ≤ `100000` | restart_required | public | Maximum entries in each scan and tree-walk phase of node sandbox startup cleanup. |
 
 ### ai.decisions
 
@@ -196,6 +198,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `code_index.embedding_enabled` | `boolean` | `true` | — | live | public | Enable Qdrant vector embeddings for semantic search |
 | `code_index.enabled` | `boolean` | `true` | — | live | public | Enable code indexing via tree-sitter AST parsing |
 | `code_index.graph_enabled` | `boolean` | `true` | — | live | public | Enable FalkorDB call/import graph |
+| `code_index.grep_statement_timeout_ms` | `integer` | `10000` | ≥ `1`, ≤ `2147483647` | live | public | PostgreSQL statement timeout in milliseconds for gcode grep |
 | `code_index.maintenance_index_timeout_seconds` | `integer` | `900` | ≥ `1` | live | public | Timeout for each lightweight maintenance gcode index command |
 | `code_index.maintenance_interval_seconds` | `integer` | `3600` | ≥ `1` | live | public | Lightweight background reindex interval in seconds |
 | `code_index.maintenance_log_file` | `string` | `"~/.gobby/logs/code-index-maintenance.log"` | — | live | public | Dedicated rotating log file for code-index prune and nightly maintenance |
@@ -244,6 +247,13 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `communications.chat_stop_timeout_seconds` | `integer` | `30` | ≥ `1` | live | public | Seconds a native chat command waits for a stopped turn to end |
 | `communications.enabled` | `boolean` | `false` | — | live | public | — |
 | `communications.operator_alert_channel` | `string` | `""` | — | live | public | — |
+| `communications.outbound_attachment_limits.default` | `integer` | `26214400` | ≥ `1` | live | public | Outbound attachment size limit in bytes for other platforms |
+| `communications.outbound_attachment_limits.discord` | `integer` | `26214400` | ≥ `1` | live | public | Outbound attachment size limit in bytes for Discord |
+| `communications.outbound_attachment_limits.email` | `integer` | `26214400` | ≥ `1` | live | public | Outbound attachment size limit in bytes for email |
+| `communications.outbound_attachment_limits.slack` | `integer` | `1073741824` | ≥ `1` | live | public | Outbound attachment size limit in bytes for Slack |
+| `communications.outbound_attachment_limits.sms` | `integer` | `5242880` | ≥ `1` | live | public | Outbound attachment size limit in bytes for SMS |
+| `communications.outbound_attachment_limits.teams` | `integer` | `262144000` | ≥ `1` | live | public | Outbound attachment size limit in bytes for Teams |
+| `communications.outbound_attachment_limits.telegram` | `integer` | `52428800` | ≥ `1` | live | public | Outbound attachment size limit in bytes for Telegram |
 | `communications.retention_batch_limit` | `integer` | `500` | ≥ `1`, ≤ `500` | live | public | Maximum messages and maximum orphan attachments removed per native retention pass |
 | `communications.retention_days` | `integer` | `30` | ≥ `1`, ≤ `3650` | live | public | Days the native retention pass keeps communications messages and attachments |
 | `communications.webhook_base_url` | `string` | `""` | — | live | public | — |
@@ -296,7 +306,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `database_concurrency.coverage_max_concurrency` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Concurrent plan coverage evaluations, or 'auto' for CPU sizing. |
 | `database_concurrency.executor_max_workers` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Blocking database worker count, or 'auto' for CPU sizing. |
-| `database_concurrency.native_pool_share` | `integer` | `2` | ≥ `2`, ≤ `4294967295` | restart_required | public | Maximum connections in each native PostgreSQL pool. |
+| `database_concurrency.native_pool_max_size` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Native serving pool maximum, or 'auto' for the rest of the native budget. |
+| `database_concurrency.native_pool_share` | `integer` | `2` | ≥ `2`, ≤ `4294967295` | restart_required | public | Ceiling for each native control pool and basis of the native budget. |
 | `database_concurrency.pool_max_size` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Runtime PostgreSQL pool maximum, or 'auto' for capacity sizing. |
 | `database_concurrency.pool_recycle_timeout_ms` | `integer` | `1000` | ≥ `1` | restart_required | public | Milliseconds a returned pool connection may spend resetting before discard. |
 | `database_concurrency.serve_pool_acquire_timeout_ms` | `integer` | `5000` | ≥ `1` | restart_required | public | Milliseconds the native serve pool may spend acquiring a connection. |
@@ -317,6 +328,12 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `databases.qdrant.collection_prefix` | `string` | `"code_symbols_"` | — | restart_required | public | Qdrant collection name prefix for code symbol embeddings |
 | `databases.qdrant.port` | `integer` | `6333` | — | restart_required | public | HTTP port for Qdrant server |
 | `databases.qdrant.url` | `string or null` | `null` | — or null | restart_required | public | URL for Qdrant server (Docker-managed). |
+
+### gobby-daemon
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `gobby-daemon.node_release_manifest_max_bytes` | `integer` | `1048576` | ≥ `1`, ≤ `18446744073709551615` | live | public | Maximum bytes accepted for a node release manifest |
 
 ### gobby-tasks
 
@@ -362,6 +379,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.additional_context_limit` | `integer` | `9950` | — | live | public | Default additionalContext character limit for hook injection. Claude Code / Agent SDK hard-truncates at 10K; keep the default slightly below that. Raise a provider override when its CLI limit grows. |
 | `hooks.blocking_call_reserve` | `number` | `2.0` | ≥ `0` | live | public | Seconds the native hook door keeps free at the end of adapter_timeout, so a required rule call that runs out of time still blocks instead of timing the hook out. Python's own dispatcher does not read it. The default was chosen, not measured. |
 | `hooks.claude_saved_result_bytes` | `integer` | `16777216` | > `0` | live | public | Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice. |
+| `hooks.codex_thread_action_timeout_ms` | `integer` | `5000` | ≥ `500`, ≤ `30000` | live | public | Maximum duration in milliseconds for one Codex thread wake or stop action. |
 | `hooks.codex_window_code_lifetime_seconds` | `number` | `10.0` | > `0`, ≤ `60` | live | public | Seconds a printed Codex window code may link its thread to a pane after it was made. Python does not read it. |
 | `hooks.codex_window_failed_proofs` | `integer` | `3` | > `0`, ≤ `100` | live | public | Failed links in a row after which a Codex thread gets no window code until it starts again. Python does not read it. |
 | `hooks.codex_window_panes_at_once` | `integer` | `4` | > `0`, ≤ `16` | live | public | Panes read at once while the daemon looks for a Codex window code. Python does not read it. |
@@ -372,6 +390,9 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.edit_claim_wait_ms` | `integer` | `250` | > `0` | live | public | Milliseconds per attempt to hold a claimed task row for structured edit attribution in the native hook door. Each attempt is capped by the hook settlement cutoff. |
 | `hooks.grok_pending_message_selection` | `integer` | `16` | > `0` | live | public | Maximum pending inter-session messages considered for one Native Grok briefing. |
 | `hooks.hold_answer_margin_seconds` | `number` | `30.0` | > `0`, ≤ `300` | live | public | Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. The hook client accepts at most 600 seconds in total. The limit AGY itself enforces changes only with the next gobby install. |
+| `hooks.hook_inbox_barrier_budget_seconds` | `number` | `5.0` | > `0` | restart_required | public | Seconds the native hook inbox barrier waits without progress. |
+| `hooks.hook_inbox_barrier_hard_limit_seconds` | `number` | `60.0` | > `0` | restart_required | public | Maximum seconds the native hook inbox barrier waits even with progress. |
+| `hooks.hook_inbox_barrier_poll_ms` | `integer` | `50` | ≥ `1` | restart_required | public | Milliseconds between native hook inbox barrier polls. |
 | `hooks.inline_mcp_credential_ttl_seconds` | `integer` | `30` | ≥ `1`, ≤ `60` | live | public | Lifetime in seconds of a per-call credential for inline MCP compatibility. |
 | `hooks.inline_mcp_shared_timeout_seconds` | `number` | `30.0` | > `0`, ≤ `120` | live | public | Timeout in seconds for a shared inline MCP execution. |
 | `hooks.inline_mcp_wait_seconds` | `number` | `10.0` | > `0`, ≤ `30` | live | public | Maximum hook wait for an inline MCP call, capped by the effect's limit. |
@@ -381,6 +402,10 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.pre_dispatch_error_queue_capacity` | `integer` | `256` | — | restart_required | public | Maximum pending Native pre-dispatch failure records. |
 | `hooks.pre_dispatch_error_writers` | `integer` | `4` | — | restart_required | public | Concurrent writers for Native pre-dispatch failure records. |
 | `hooks.provider_timeout` | `integer` | `120` | > `0` | live | public | Provider hook timeout in seconds emitted by supported installers. |
+| `hooks.quarantine_interval_seconds` | `integer` | `3600` | ≥ `5`, ≤ `31536000` | restart_required | public | Seconds between node-local hook quarantine retention passes. |
+| `hooks.quarantine_retention_seconds` | `integer` | `86400` | ≥ `1`, ≤ `31536000` | restart_required | public | Age in seconds before node-local quarantined hook files can be pruned. |
+| `hooks.quarantine_scan_limit` | `integer` | `100000` | ≥ `1`, ≤ `100000` | restart_required | public | Maximum entries examined per node-local hook quarantine retention pass. |
+| `hooks.quarantine_sidecar_bytes` | `integer` | `65536` | ≥ `128`, ≤ `1048576` | restart_required | public | Maximum sidecar bytes read for each node-local hook quarantine record. |
 | `hooks.terminal_probe_max_threads` | `integer` | `4` | ≥ `1`, ≤ `16` | restart_required | public | Threads that all pane proofs of native hooks may hold together. While each of them hangs, a further proof starts none and the stored pane stays as it is. A change needs a daemon restart. Python does not read it. |
 | `hooks.terminal_probe_timeout_ms` | `integer` | `100` | ≥ `1`, ≤ `1000` | live | public | Milliseconds a native hook may spend proving that its CLI runs in the pane it reports. Over it the stored pane stays as it is. Python does not read it. |
 
@@ -389,6 +414,13 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `http_body_drain_timeout_ms` | `integer` | `1000` | ≥ `1`, ≤ `2000` | restart_required | public | Milliseconds the front door waits to discard a request body its handler answered without reading, so the connection stays open for the next request. A body still arriving after this is dropped and its connection closed. Read at daemon start. |
+
+### hub_backup
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `hub_backup.volume_restart_health_seconds` | `integer` | `120` | ≥ `1`, ≤ `4294967295` | live | public | Seconds a managed service may take to become healthy after backup restart. |
+| `hub_backup.volume_stop_grace_seconds` | `integer` | `45` | ≥ `1`, ≤ `4294967295` | live | public | Seconds Docker allows a managed service to stop before cold volume capture. |
 
 ### import_mcp_server
 
@@ -420,6 +452,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
+| `logging.allow_audit_drain_margin_seconds` | `integer` | `3` | ≥ `0` | restart_required | public | Extra seconds native shutdown waits beyond the rule allow audit deadline. |
 | `logging.allow_audit_max_size_mb` | `integer` | `256` | — | live | public | Maximum size of each rule allow audit rotation |
 | `logging.allow_audit_queue_capacity` | `integer` | `8192` | — | live | public | Maximum queued rule allow audit lines; overflow drops newest |
 | `logging.allow_audit_retention_days` | `integer` | `14` | ≥ `14` | live | public | Target retention in days for durable rule allow audit lines |
@@ -560,6 +593,13 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `metrics.list_limit` | `integer` | `10000` | — | live | public | Maximum items to fetch when counting sessions/tasks for metrics. Set higher for large installs to avoid underreporting. Use 0 for unbounded (uses COUNT queries instead of list). |
 
+### node
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `node.enrollment_max_response_bytes` | `integer` | `65536` | ≥ `1`, ≤ `18446744073709551615` | live | public | Maximum bytes accepted for a node enrollment response |
+| `node.service_command_timeout_seconds` | `integer` | `15` | ≥ `1`, ≤ `18446744073709551615` | live | public | Maximum seconds for one node setup service manager command |
+
 ### node_checkouts
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
@@ -602,6 +642,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
+| `python_worker.place_wait_ms` | `integer` | `1000` | ≥ `0`, ≤ `4000` | restart_required | public | Milliseconds that the transcript deliveries of one read may wait in total for a free place in the Python worker's queue, from 0 to 4000. A reply that finds no place is kept and delivered on a later read. |
 | `python_worker.queue_capacity` | `integer` | `4` | ≥ `1`, ≤ `64` | restart_required | public | Calls that can wait for the Python worker, from 1 to 64. The worker serves one call at a time, so a longer queue adds waiting. |
 
 ### recommend_tools

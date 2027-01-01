@@ -89,7 +89,10 @@ impl Fixture {
             plan_path: PLAN_PATH.into(),
             original_hash: decode_plan(ORIGINAL.as_bytes())?.source_hash,
             candidate: String::from_utf8(candidate)?,
-            compiled_spec: json!({"tasks": [{"id": "1.1", "title": "Write docs"}]}),
+            compiled_spec: json!({
+                "phases": [{"id": "P1"}],
+                "tasks": [{"id": "1.1", "title": "Write docs"}],
+            }),
             compile_validation: json!({"valid": true, "errors": []}),
             expansion_qa: json!({"check_0": {"passed": true}}),
         };
@@ -179,6 +182,48 @@ impl Fixture {
             .query_one("SELECT plan_hash FROM plans WHERE id = $1", &[&PLAN])
             .await?;
         Ok(row.try_get(0)?)
+    }
+
+    /// The run's log lines without their timestamps.
+    async fn logs(&self) -> Result<Vec<Value>> {
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT COALESCE(logs_json, '[]'::jsonb) FROM expansion_runs WHERE id = $1",
+                &[&RUN],
+            )
+            .await?;
+        let logs: Value = row.try_get(0)?;
+        Ok(logs
+            .as_array()
+            .context("run logs must be a list")?
+            .iter()
+            .map(|log| json!([log["level"], log["message"], log["extra"]]))
+            .collect())
+    }
+
+    fn synthesized_line(&self) -> Result<Value> {
+        let plan_file = self.root.path().canonicalize()?.join(PLAN_PATH);
+        Ok(json!([
+            "info",
+            "Synthesized missing Plan-Coverage Contract manifest",
+            {"plan_file": plan_file, "outcome": "fresh"},
+        ]))
+    }
+
+    fn published_lines(&self) -> Result<Vec<Value>> {
+        let plan_file = self.root.path().canonicalize()?.join(PLAN_PATH);
+        Ok(vec![
+            self.synthesized_line()?,
+            json!([
+                "info",
+                "Detected Plan-Coverage Contract plan; compiling deterministically",
+                {"plan_file": plan_file},
+            ]),
+            json!(["info", "Expansion compile completed", {"task_count": 1, "phase_count": 1}]),
+        ])
     }
 
     async fn ddl(&self, statements: &'static str) -> Result<()> {
@@ -298,26 +343,35 @@ async fn prepared_running_run_publishes_and_replays_without_rewriting() -> Resul
         fixture.registry_hash().await?,
         decode_plan(fixture.prepared.candidate.as_bytes())?.source_hash
     );
+    assert_eq!(fixture.logs().await?, fixture.published_lines()?);
     let identity = fixture.plan_identity()?;
     assert_eq!(fixture.finish().await?, (status, spec));
     assert_eq!(fixture.plan_identity()?, identity);
+    assert_eq!(fixture.logs().await?, fixture.published_lines()?);
     Ok(())
 }
 
 #[tokio::test]
-async fn cancelled_run_reconciles_a_file_written_before_lost_commit() -> Result<()> {
-    let fixture = Fixture::new("cancelled").await?;
-    fs::write(fixture.plan_path(), &fixture.prepared.candidate)?;
-    for _ in 0..2 {
-        assert_eq!(fixture.finish().await?, (ExpansionStatus::Cancelled, None));
-        assert_eq!(
-            fs::read_to_string(fixture.plan_path())?,
-            fixture.prepared.candidate
-        );
-        assert_eq!(
-            fixture.registry_hash().await?,
-            decode_plan(fixture.prepared.candidate.as_bytes())?.source_hash
-        );
+async fn ended_run_reconciles_a_file_written_before_lost_commit() -> Result<()> {
+    for (name, status) in [
+        ("cancelled", ExpansionStatus::Cancelled),
+        ("failed", ExpansionStatus::Failed),
+    ] {
+        let fixture = Fixture::new(name).await?;
+        fs::write(fixture.plan_path(), &fixture.prepared.candidate)?;
+        for _ in 0..2 {
+            assert_eq!(fixture.finish().await?, (status, None));
+            assert_eq!(
+                fs::read_to_string(fixture.plan_path())?,
+                fixture.prepared.candidate
+            );
+            assert_eq!(
+                fixture.registry_hash().await?,
+                decode_plan(fixture.prepared.candidate.as_bytes())?.source_hash
+            );
+            // The file was written, but the run never compiled.
+            assert_eq!(fixture.logs().await?, [fixture.synthesized_line()?]);
+        }
     }
     Ok(())
 }
@@ -343,12 +397,14 @@ async fn rejected_commit_recovers_published_bytes_without_renaming_again() -> Re
         fs::read_to_string(fixture.plan_path())?,
         fixture.prepared.candidate
     );
+    assert!(fixture.logs().await?.is_empty());
     let identity = fixture.plan_identity()?;
     fixture
         .ddl("DROP TRIGGER reject_compiled ON expansion_runs")
         .await?;
     assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
     assert_eq!(fixture.plan_identity()?, identity);
+    assert_eq!(fixture.logs().await?, fixture.published_lines()?);
     Ok(())
 }
 
@@ -384,9 +440,11 @@ async fn aborted_finalize_recovers_a_rename_without_doing_it_again() -> Result<(
         fixture.registry_hash().await?,
         fixture.prepared.original_hash
     );
+    assert!(fixture.logs().await?.is_empty());
     let identity = fixture.plan_identity()?;
     assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
     assert_eq!(fixture.plan_identity()?, identity);
+    assert_eq!(fixture.logs().await?, fixture.published_lines()?);
     Ok(())
 }
 
@@ -431,9 +489,11 @@ async fn fence_lost_after_rename_leaves_recovery_to_the_successor() -> Result<()
         )
         .await?;
     fixture.pool.rebind_fence(WriteFence::new(TOKEN, 2));
+    assert!(fixture.logs().await?.is_empty());
     let identity = fixture.plan_identity()?;
     assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
     assert_eq!(fixture.plan_identity()?, identity);
+    assert_eq!(fixture.logs().await?, fixture.published_lines()?);
     Ok(())
 }
 
@@ -669,6 +729,7 @@ async fn cancelled_run_cannot_publish_and_running_run_cannot_replace_third_bytes
             cancelled.registry_hash().await?,
             cancelled.prepared.original_hash
         );
+        assert!(cancelled.logs().await?.is_empty());
     }
     let running = Fixture::new("running").await?;
     fs::write(running.plan_path(), "concurrent edit")?;
@@ -684,6 +745,7 @@ async fn cancelled_run_cannot_publish_and_running_run_cannot_replace_third_bytes
             running.registry_hash().await?,
             running.prepared.original_hash
         );
+        assert!(running.logs().await?.is_empty());
     }
     Ok(())
 }

@@ -15,6 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
+use gobby_core::project_metadata::{self, MetadataRefusal};
 use gobby_core::route_family::BoxFut;
 #[cfg(unix)]
 use gobby_core::{checkout_admission::removal::Reservation, postgres_pool::FenceCapture};
@@ -206,28 +207,6 @@ pub enum RemoveOutcome {
     Busy,
 }
 
-/// A `checkout.status` payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckoutStatusRequest {
-    /// The project the checkout belongs to.
-    pub project_id: String,
-    /// The owning machine's registered checkout.
-    pub root_path: String,
-}
-
-/// A `checkout.status` result.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckoutStatus {
-    /// The current branch, or `None` on a detached HEAD.
-    pub current_branch: Option<String>,
-    /// The number of local branches.
-    pub branch_count: u64,
-    /// Commits ahead of the upstream, or `None` with no upstream.
-    pub ahead: Option<u64>,
-    /// Commits behind the upstream, or `None` with no upstream.
-    pub behind: Option<u64>,
-}
-
 /// A `checkout.read` payload: one query run in `cwd`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckoutRead {
@@ -392,13 +371,6 @@ pub trait MachineEffects: Send + Sync {
         request: WorkspaceRemove,
     ) -> BoxFut<'_, Result<RemoveOutcome, EffectFailure>>;
 
-    /// Sends `checkout.status` to `machine_id`.
-    fn checkout_status(
-        &self,
-        machine_id: Uuid,
-        request: CheckoutStatusRequest,
-    ) -> BoxFut<'_, Result<CheckoutStatus, EffectFailure>>;
-
     /// Sends `checkout.read` to `machine_id`.
     fn checkout_read(
         &self,
@@ -455,21 +427,114 @@ pub trait MachineEffects: Send + Sync {
 /// roll back: the worktree is removed, and its branch is deleted only when this call
 /// created it and its tip is still the fork commit.
 pub trait CreateEffects: Send + Sync {
-    /// Writes the isolation marker for `checkout`, forked from `source_root` at
-    /// `base_commit`. The source's metadata must name `project`, the admitted project. An
-    /// error answers "Failed to write isolation marker: {error}" with
-    /// `isolation_marker_failed`.
+    /// Writes the isolation marker for `checkout` from a validated source snapshot.
     fn isolation_marker(
         &self,
         project: Uuid,
         source_root: &Path,
         checkout: &Path,
         base_commit: &str,
+        metadata: IsolationMetadata,
     ) -> BoxFut<'_, Result<(), String>>;
 
     /// Pins the code index for `checkout`; the MCP create only. An error answers
     /// "Failed to pin code index: {error}" with `code_index_pin_failed`.
     fn pin(&self, checkout: &Path) -> BoxFut<'_, Result<(), String>>;
+}
+
+/// A committed marker's original bytes and admitted project identity.
+pub struct IsolationMetadata {
+    bytes: Vec<u8>,
+    project_id: String,
+}
+
+impl IsolationMetadata {
+    /// The source marker's bytes, with formatting preserved.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The admitted ID in the source marker's original spelling.
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+}
+
+/// Refusals before the marker write, or a failure reported by the destination effect.
+pub enum IsolationMarkerFailure {
+    /// The source guard refused to supply committed metadata.
+    Metadata(MetadataRefusal),
+    /// The source metadata does not name the admitted project.
+    ProjectIdentity,
+    /// The destination effect failed.
+    Write(String),
+}
+
+impl IsolationMarkerFailure {
+    /// The public marker failure diagnostic, without source contents.
+    pub fn message(self, checkout: &Path) -> String {
+        match self {
+            Self::Write(message) => message,
+            _ => format!(
+                "Failed to write isolation marker in isolated environment {}",
+                checkout.display()
+            ),
+        }
+    }
+}
+
+/// Read committed metadata once and release its guard before returning the snapshot.
+pub async fn snapshot_isolation_metadata(
+    project: Uuid,
+    source_root: &Path,
+) -> Result<Option<IsolationMetadata>, IsolationMarkerFailure> {
+    let source = source_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let Some(bytes) = project_metadata::read_raw_bounded(
+            &source,
+            project_metadata::MAX_LOCK_WAIT,
+            1024 * 1024,
+        )
+        .map_err(IsolationMarkerFailure::Metadata)?
+        else {
+            return Ok(None);
+        };
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| IsolationMarkerFailure::Metadata(MetadataRefusal::Malformed))?;
+        let metadata = value
+            .as_object()
+            .ok_or(IsolationMarkerFailure::Metadata(MetadataRefusal::NotObject))?;
+        let project_id = metadata
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| id.parse::<Uuid>().ok() == Some(project))
+            .ok_or(IsolationMarkerFailure::ProjectIdentity)?;
+        Ok(Some(IsolationMetadata {
+            bytes,
+            project_id: project_id.to_owned(),
+        }))
+    })
+    .await
+    .map_err(|_| {
+        IsolationMarkerFailure::Metadata(MetadataRefusal::Unreadable(std::io::ErrorKind::Other))
+    })?
+}
+
+/// Snapshot the source and then write its isolation marker to a worktree.
+pub async fn write_isolation_marker(
+    effects: &dyn CreateEffects,
+    project: Uuid,
+    source_root: &Path,
+    checkout: &Path,
+    base_commit: &str,
+) -> Result<(), IsolationMarkerFailure> {
+    if let Some(snapshot) = snapshot_isolation_metadata(project, source_root).await? {
+        effects
+            .isolation_marker(project, source_root, checkout, base_commit, snapshot)
+            .await
+            .map_err(IsolationMarkerFailure::Write)?;
+    }
+    Ok(())
 }
 
 /// A local removal whose configuration has already been resolved.

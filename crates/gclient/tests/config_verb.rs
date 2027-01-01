@@ -2,6 +2,7 @@
 
 use std::process::Output;
 
+use gobby_core::pid_file::{claim_pid_file, PidFileClaim, Role};
 use serde_json::{json, Value};
 
 use crate::mock_daemon::MockDaemon;
@@ -10,6 +11,7 @@ const VALUES: &str = "/api/config/values";
 const OPERATOR: &str = "config-fixture-operator";
 
 pub(super) struct OperatorProgram {
+    _daemon: PidFileClaim,
     home: tempfile::TempDir,
     executable: std::path::PathBuf,
 }
@@ -17,14 +19,48 @@ pub(super) struct OperatorProgram {
 impl OperatorProgram {
     pub(super) fn new() -> Self {
         let home = tempfile::tempdir().expect("temporary operator home");
+        let daemon = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)
+            .expect("claim fixture daemon PID file")
+            .expect("fixture daemon PID file available");
         let executable = home
             .path()
             .join(format!("gobby{}", std::env::consts::EXE_SUFFIX));
         std::fs::copy(env!("CARGO_BIN_EXE_gclient"), &executable).expect("copy gclient as gobby");
-        Self { home, executable }
+        Self {
+            _daemon: daemon,
+            home,
+            executable,
+        }
     }
 
-    pub(super) async fn run(&self, url: &str, token: Option<&str>, args: &[&str]) -> Output {
+    pub(super) fn cwd(&self) -> &std::path::Path {
+        self.home.path()
+    }
+
+    pub(super) fn home(&self) -> &std::path::Path {
+        self.home.path()
+    }
+
+    /// Puts a `gdaemon` that runs the shell script `body` into this home's binary directory.
+    pub(super) fn install_gdaemon(&self, body: &str) {
+        let directory = self.home.path().join("bin");
+        std::fs::create_dir_all(&directory).expect("binary directory");
+        let path = directory.join(format!("gdaemon{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write the fake gdaemon");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("make it executable");
+        }
+    }
+
+    pub(super) fn command(
+        &self,
+        url: &str,
+        token: Option<&str>,
+        args: &[&str],
+    ) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.executable);
         command
             .args(args)
@@ -36,7 +72,14 @@ impl OperatorProgram {
         if let Some(token) = token {
             command.env("GOBBY_AGENT_API_TOKEN", token);
         }
-        command.output().await.expect("run operator command")
+        command
+    }
+
+    pub(super) async fn run(&self, url: &str, token: Option<&str>, args: &[&str]) -> Output {
+        self.command(url, token, args)
+            .output()
+            .await
+            .expect("run operator command")
     }
 }
 

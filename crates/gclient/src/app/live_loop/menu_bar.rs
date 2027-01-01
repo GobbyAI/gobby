@@ -147,5 +147,9 @@ fn edit_items<W: WorkspaceView>(ws: &W, chrome: &Chrome) -> Vec<MenuItem> {
             MenuAction::TogglePassthrough(pane),
         ));
     }
+    items.push(item(
+        "Turn wakes back on for all panes",
+        MenuAction::ResetPaneWakes,
+    ));
     items
 }

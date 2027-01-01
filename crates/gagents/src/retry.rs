@@ -12,14 +12,14 @@ use gobby_terminals::repository::{State, get_for_update};
 use uuid::Uuid;
 
 use crate::capture::{
-    EndedRun, NoTerminal, RunTerminal, RunTermination, StopFailure, TerminalIncarnation,
-    end_admitted_run, stop_recorded,
+    EndBinding, EndedRun, NoTerminal, RunTerminal, RunTermination, StopFailure,
+    TerminalIncarnation, end_bound_run, stop_recorded,
 };
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent, store_intent,
-    superseded,
+    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent, bind_intent,
+    idle_termination_lock, store_intent, superseded, withdraw_replaced_intent,
 };
 
 /// An active run whose termination was recorded, or whose session ended under a terminal that
@@ -124,10 +124,11 @@ fn pending_action(text: &str) -> Option<TerminalAction> {
 }
 
 /// Ends one candidate, then hands its completion off once if this call ended it. `None` when
-/// the run is no longer the candidate that was selected, which leaves its intent in place.
-/// `terminal` must be the candidate's terminal. Every host call is bound to the terminal
-/// attempt read under admission's lock, and a run with no terminal makes none; a host
-/// holding another attempt ends nothing and also returns `None`.
+/// the run is no longer the candidate that was selected, which leaves its intent in place, or
+/// when [`withdraw_replaced_intent`] cleared the intent.
+/// `terminal` must be the candidate's terminal. Every host call and the ending are bound to the
+/// terminal attempt read under admission's lock, and a run with no terminal makes no call; a
+/// host or a terminal row holding another attempt ends nothing and also returns `None`.
 pub async fn retry_termination(
     pool: &Pool,
     terminal: &dyn RunTerminal,
@@ -208,7 +209,7 @@ pub async fn retry_termination(
         terminal,
         &request.intent,
         state,
-        Some(&admitted),
+        &admitted,
         incarnation.as_ref(),
     )
     .await
@@ -226,9 +227,19 @@ pub async fn retry_termination(
         }
         stopped => stopped?,
     };
-    let (ended, _) =
-        end_admitted_run(pool, sessions, &request, &stopped, None, Some(&admitted)).await?;
-    // Another instance holds the run, and the next pass may select it again.
+    let (ended, _) = end_bound_run(
+        pool,
+        sessions,
+        &request,
+        &stopped,
+        None,
+        Some(&admitted),
+        incarnation
+            .as_ref()
+            .map_or(EndBinding::Run, EndBinding::Terminal),
+    )
+    .await?;
+    // Another instance holds the run or its terminal, and the next pass may select it again.
     if !ended.ended_here && matches!(ended.status, RunStatus::Pending | RunStatus::Running) {
         return Ok(None);
     }
@@ -262,18 +273,30 @@ enum Admission {
 /// candidate: the same terminal, start time, stored intent and request time, and for a
 /// candidate selected for its ended session, the same child, a terminal that may still run
 /// and a session that still ended. That session is the child, or with no child, one linked
-/// to the run. `None` when it is not.
+/// to the run. `None` when it is not, when the terminal is not proven to be the run's own on
+/// its machine, or when its intent was for a replaced attempt, which withdraws the intent.
 /// A run that is gone or no longer active is reported as the intent write finds it.
 async fn admit(
     tx: &Transaction<'_>,
     candidate: &TerminationCandidate,
     intent: &TerminationIntent<'_>,
 ) -> Result<Option<Admission>, RunReadError> {
+    let idle_owned: bool = tx
+        .query_one(
+            "SELECT NOT pg_try_advisory_xact_lock(hashtext($1))",
+            &[&idle_termination_lock(candidate.run_id)],
+        )
+        .await?
+        .get(0);
+    if idle_owned {
+        return Ok(None);
+    }
     let Some(row) = tx
         .query_opt(
             "SELECT status IN ('pending', 'running'), terminal_id, child_session_id,
                     pending_terminal_action, pending_terminal_reason,
-                    result, capture_id, capture_revision, started_at, termination_requested_at
+                    result, capture_id, capture_revision, started_at, termination_requested_at,
+                    machine_id
              FROM agent_runs WHERE id = $1 FOR UPDATE",
             &[&candidate.run_id],
         )
@@ -289,6 +312,12 @@ async fn admit(
     let mut locked = None;
     if let Some(terminal_id) = terminal_id {
         locked = get_for_update(tx, terminal_id).await?;
+    }
+    if locked.as_ref().is_some_and(|terminal| {
+        terminal.machine_id != row.get::<_, Uuid>(10)
+            || terminal.agent_run_id != Some(candidate.run_id)
+    }) {
+        return Ok(None);
     }
     let terminal_runs = locked
         .as_ref()
@@ -314,6 +343,7 @@ async fn admit(
         || action != candidate.action.map(TerminalAction::as_str)
         || reason != candidate.reason.as_deref()
         || requested_at != candidate.requested_at
+        || withdraw_replaced_intent(tx, candidate.run_id).await?
     {
         return Ok(None);
     }
@@ -345,12 +375,14 @@ async fn admit(
             capture_id: row.get(6),
             capture_revision: row.get(7),
         };
+        // What the intent did not name yet is now this attempt's, for every later pass.
+        bind_intent(tx, candidate.run_id).await?;
         return Ok(Some(Admission::Recorded(state, requested_at, incarnation)));
     }
     record(tx, intent, incarnation).await.map(Some)
 }
 
-/// Writes the intent, then reads back the request time it stamped.
+/// Writes the intent for the locked attempt, with the request time it stamped.
 async fn record(
     tx: &Transaction<'_>,
     intent: &TerminationIntent<'_>,
@@ -358,13 +390,7 @@ async fn record(
 ) -> Result<Admission, RunReadError> {
     Ok(match store_intent(tx, intent).await? {
         IntentOutcome::Recorded(state) => {
-            let requested_at = tx
-                .query_one(
-                    "SELECT termination_requested_at FROM agent_runs WHERE id = $1",
-                    &[&intent.run_id],
-                )
-                .await?
-                .get(0);
+            let requested_at = bind_intent(tx, intent.run_id).await?;
             Admission::Recorded(state, requested_at, incarnation)
         }
         IntentOutcome::NotActive { status } => Admission::Refused(status),

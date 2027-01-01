@@ -172,6 +172,7 @@ fn recorded_passes(
         driver: driver.clone(),
         tools: Arc::new(NativeToolsSlot::default()),
         activation: Arc::new(UnboundActivation),
+        composer: None,
     });
     let publisher = Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default()));
     extensions.insert(LaneHandles {
@@ -202,8 +203,10 @@ fn recorded_passes(
         activation: Arc::new(UnboundActivation),
         admission: Arc::default(),
         scope: Arc::new(InstalledScope::fixture(Arc::clone(&pool))),
+        composer: None,
         pool,
         hub,
+        host: None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

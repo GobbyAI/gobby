@@ -117,6 +117,8 @@ where
             }
             Err(error) => return unavailable(&error),
         };
+        // The attempt counts as verified even if session storage is unavailable.
+        self.limiter.reset(&client_id);
         // `_get_auth_store`'s 503, never reached: only a hub verifies a user.
         let Some(pool) = &self.pool else {
             return no_database();
@@ -129,7 +131,6 @@ where
             Ok(None) => return self.invalid_credentials(&client_id),
             Err(error) => return unavailable(&error),
         };
-        self.limiter.reset(&client_id);
         let mut response = json_response(StatusCode::OK, SUCCESS_BODY);
         match HeaderValue::from_str(&session_cookie(&session.token, request.remember_me)) {
             Ok(cookie) => {

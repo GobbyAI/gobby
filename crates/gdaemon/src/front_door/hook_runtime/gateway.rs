@@ -17,6 +17,7 @@ use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_tasks::git::{registered_overlay, require_root};
+use gobby_terminals::composer_ledger::ComposerLedger;
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::rule_queries::TaskQueries;
 use gobby_workflows::engine::driver::{
@@ -33,7 +34,7 @@ use super::policy::{PendingToolContexts, RegisteredTools, SessionActivation, rec
 use crate::front_door::hook_execution::lanes::{INLINE_CALLER, InlineCaller, claimed_run_matches};
 use crate::front_door::hook_execution::row_binding;
 use crate::hook_definition_reads::hook_definition_reads;
-use crate::hook_rule_queries::{HookRuleSessionQueries, HookRuleTaskQueries};
+use crate::hook_rule_queries::{HookRuleHost, HookRuleSessionQueries, HookRuleTaskQueries};
 use crate::mcp::authority::AuthorizedScope;
 use crate::mcp::dispatch::{
     CallContext, CanonicalCall, DirectCompletionTarget, InstalledScope, PolicyError, PolicyOutcome,
@@ -62,8 +63,12 @@ pub(super) struct GatewayPolicy {
     /// The installed-scope evaluator a native memory write is classified by, shared with the
     /// hook pass's inline calls.
     pub(super) scope: Arc<InstalledScope>,
+    /// The composer states a rule reads. `None` answers unavailable.
+    pub(super) composer: Option<Arc<tokio::sync::Mutex<ComposerLedger>>>,
     pub(super) pool: Arc<Pool>,
     pub(super) hub: Uuid,
+    /// Where the checkout and session folder helpers answer; without it they are unavailable.
+    pub(super) host: Option<HookRuleHost>,
 }
 
 impl PreDispatch for GatewayPolicy {
@@ -96,9 +101,14 @@ impl PreDispatch for GatewayPolicy {
             // Held for this pass only, behind the session's in-flight hook.
             let _slot = self
                 .admission
-                .acquire(&ctx.session_id, PREFLIGHT_TIMEOUT, deadline)
+                .acquire_for(
+                    &ctx.session_id,
+                    PREFLIGHT_TIMEOUT,
+                    deadline,
+                    "native_mcp_policy",
+                )
                 .await
-                .ok_or(PolicyError::Unavailable)?;
+                .map_err(|_| PolicyError::Unavailable)?;
             self.decide(ctx, call, session_id, project).await
         })
     }
@@ -262,9 +272,14 @@ impl GatewayPolicy {
         };
         // The session helpers read within the call's project; without one they answer
         // unavailable.
+        let local_project_context =
+            speaks_for_row && row.as_ref().is_some_and(|row| row.machine_id == self.hub);
         let mut helpers = project.map(|id| {
             HookRuleHelperQueries::new(
-                HookRuleSessionQueries::new(&self.pool, ProjectScope::Confined(id)),
+                HookRuleSessionQueries::new(&self.pool, ProjectScope::Confined(id))
+                    .with_local_project_context(local_project_context)
+                    .with_composer(self.composer.as_deref())
+                    .with_host(self.host.clone()),
                 hook_definition_reads(Arc::clone(&self.pool))(),
             )
         });

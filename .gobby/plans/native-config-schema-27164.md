@@ -107,7 +107,8 @@ line. Each entry merges the contract entry and the carrier spec for one key or
 pattern. The top-level members are:
 
 - `version`
-- `codec`, holding `safe`, `vectors`, `invalid` and `invalidText`
+- `codec`, holding `safe`, `vectors` and `invalid`
+- `invalidText`, holding rows of UTF-16 code units
 - `removedKeys`
 - `bootstrapPaths`
 - `candidate`
@@ -668,13 +669,14 @@ Targets:
   has frozen the policy vectors and the validation corpora. The Python
   generator and recorders no longer guard anything, so the native generator
   takes over the two artifacts Python still wrote.
-- Web vectors: render `export const DYNAMIC_SEGMENT_CODEC_VECTORS` and
-  `INVALID_DYNAMIC_SEGMENT_TEXT_VECTORS` from the registry's `codec.vectors`
-  and `codec.invalidText`. Keep the current literal escaping of
-  `render_web_vectors` (`literal` and `invalid_text_literal` in the deleted
-  script). Change only the two header lines, which now name
-  `crates/gcore/tests/runtime_config_registry.rs`. Prove that the vector
-  lines are unchanged with `git diff` limited to the header.
+- Web vectors: render `DYNAMIC_SEGMENT_CODEC_VECTORS`,
+  `INVALID_DYNAMIC_SEGMENTS` and `INVALID_DYNAMIC_SEGMENT_TEXT_VECTORS` from
+  `codec.vectors`, `codec.invalid` and top-level `invalidText`, respectively.
+  Match the literal escaping of Python's `render_web_vectors` and preserve
+  the existing header while the Python freshness test is live. At Python
+  retirement, update the header to name
+  `crates/gcore/tests/runtime_config_registry.rs`. Use `git diff` to verify
+  that the retirement changes only the header.
 - Policy vectors stay checked in, frozen, and replayed by `typed_contract`.
   The generator never writes them.
 - Python test coverage moves as follows:

@@ -26,6 +26,7 @@ pub struct RequestRecord {
     pub method: String,
     pub target: String,
     pub authorization: Option<String>,
+    pub project_id: Option<String>,
     pub body: Option<Value>,
 }
 
@@ -793,6 +794,7 @@ async fn serve_connection(
     let method = request_parts.next().unwrap_or_default().to_string();
     let target = request_parts.next().unwrap_or_default().to_string();
     let mut authorization = None;
+    let mut project_id = None;
     let mut websocket_key = None;
     let mut content_length = 0;
     for line in lines {
@@ -801,6 +803,7 @@ async fn serve_connection(
         };
         match name.trim().to_ascii_lowercase().as_str() {
             "authorization" => authorization = Some(value.trim().to_string()),
+            "x-gobby-project-id" => project_id = Some(value.trim().to_string()),
             "sec-websocket-key" => websocket_key = Some(value.trim().to_string()),
             "content-length" => content_length = value.trim().parse().unwrap_or(0),
             _ => {}
@@ -846,6 +849,7 @@ async fn serve_connection(
             method: method.clone(),
             target: target.clone(),
             authorization,
+            project_id,
             body,
         });
         state.request_recorded.notify_waiters();
@@ -980,6 +984,7 @@ async fn serve_websocket(
                         method: "WS".into(),
                         target: "/ws".into(),
                         authorization: authorization.clone(),
+                        project_id: None,
                         body: Some(value.clone()),
                     });
                     state.request_recorded.notify_waiters();

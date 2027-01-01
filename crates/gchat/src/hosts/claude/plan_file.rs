@@ -31,7 +31,7 @@ impl Chat {
         let (Some(fields), Some(admitted)) = (input.as_object(), admitted) else {
             return;
         };
-        let root = self.launch.lock().await.cwd.clone();
+        let root = self.launch.lock().await.plan.cwd.clone();
         let written = resolved_write_targets(tool, fields, &root);
         let Some([path]) = written.as_deref() else {
             return;

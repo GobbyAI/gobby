@@ -1,5 +1,8 @@
 //! Attempt-bound admission for remote termination through the shared run lifecycle.
 
+#[cfg(test)]
+pub mod loop_checkpoint;
+
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -127,7 +130,7 @@ pub async fn terminate_remote(
         terminal,
         &intent,
         recorded.state,
-        Some(&recorded.admitted),
+        &recorded.admitted,
         Some(&recorded.terminal),
     )
     .await?;
@@ -416,14 +419,25 @@ async fn record_checkpoint(
         &Uuid::NAMESPACE_URL,
         format!("{run}:{}", checkpoint.commit_sha).as_bytes(),
     );
+    insert_checkpoint(tx, id, run, task, session, checkpoint).await?;
+    Ok(())
+}
+
+async fn insert_checkpoint(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    run: Uuid,
+    task: Uuid,
+    session: Option<Uuid>,
+    checkpoint: &RemoteCheckpoint<'_>,
+) -> Result<u64, RunReadError> {
     let files_changed =
         i32::try_from(checkpoint.files_changed).map_err(|_| RunReadError::Decode {
             column: "files_changed",
         })?;
-    tx.execute(
+    Ok(tx.execute(
         "INSERT INTO checkpoints (id, task_id, session_id, run_id, ref_name, commit_sha, parent_sha, files_changed, message)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT ON CONSTRAINT checkpoints_pkey DO NOTHING",
         &[&id, &task, &session, &run, &checkpoint.ref_name, &checkpoint.commit_sha, &checkpoint.parent_sha, &files_changed, &checkpoint.message],
-    ).await?;
-    Ok(())
+    ).await?)
 }

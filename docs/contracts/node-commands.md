@@ -1,6 +1,6 @@
 # Node commands
 
-Version 5 of the hub-node command contract. Spawn and resume carry the trusted
+Version 6 of the hub-node command contract. Spawn and resume carry the trusted
 registered `project_name` separately from the internal `project_id`; agent workspace
 directories use the name. A missing or unsafe name refuses launch. The golden messages live in
 `crates/gdaemon/tests/fixtures/node_commands/corpus.json`. The Rust types in
@@ -14,7 +14,7 @@ gives as "or null" accepts an explicit `null` and fails when it is missing.
 Values are not coerced: a string never parses as a number, and a number never
 parses as a boolean.
 
-Both sides define `CONTRACT_VERSION` as 5: a Rust `pub const` and a Python
+Both sides define `CONTRACT_VERSION` as 6: a Rust `pub const` and a Python
 module constant. Every frame and every node body carries it as `v`; answers
 carry no `v`. A new command or field bumps `v`. Every handler and route
 refuses a `v` other than `CONTRACT_VERSION` with `unsupported_version`: a node
@@ -27,19 +27,19 @@ request rather than fail in the parser.
 Hub to node:
 
 ```json
-{"type":"command","v":5,"request_id":"<uuid>","command":"<name>","payload":{}}
+{"type":"command","v":6,"request_id":"<uuid>","command":"<name>","payload":{}}
 ```
 
 Node to hub, success:
 
 ```json
-{"type":"reply","v":5,"request_id":"<uuid>","ok":true,"result":{}}
+{"type":"reply","v":6,"request_id":"<uuid>","ok":true,"result":{}}
 ```
 
 Node to hub, or gdaemon when it must answer for the node:
 
 ```json
-{"type":"reply","v":5,"request_id":"<uuid>","ok":false,"error":{"code":"<code>","message":"<text>","stage":"none"}}
+{"type":"reply","v":6,"request_id":"<uuid>","ok":false,"error":{"code":"<code>","message":"<text>","stage":"none"}}
 ```
 
 A command frame's fields are `type` (`"command"`), `v`, `request_id`,
@@ -170,6 +170,7 @@ Payload, in order:
 | `source_root` | string |
 | `build_root` | string, the daemon's configured build-output root (`agent_build.build_root`), absolute and canonical; cargo target folders for every launch live under it |
 | `credential_authority_roots` | string array, default empty: credential authorities the hub resolved outside the child environment, carried into the node's sandbox policy |
+| `external_write_roots` | string array: the roots of the requested write grant, also listed in `sandbox.extra_write_paths`. The node applies the strict grant check to these alone. Python's hub leaves the field out; the node then checks every path in `sandbox.extra_write_paths` by the rule of the policy compiler |
 | `workspace` | `{mode, path, branch_name, base_branch}` |
 | `agent_name`, `api_base`, `api_token`, `codex_oss_provider`, `resume_session_id`, `execution_mode`, `code_index_preflight`, `task_id` | string or null |
 | `extra_env` | object of strings |
@@ -415,6 +416,18 @@ project marker or a nonempty unowned `current`, `workspace_stale` for a fence
 below the stored fence or equal to it from a different session, and
 `workspace_unavailable` for filesystem or containment refusals. An older node
 answers `unknown_command`, which the hub treats as a refused bind.
+
+## v6 checkout transport
+
+The existing `checkout.read` shape travels over the authenticated machine
+channel. The hub selects the machine from the admitted request and uses the
+registered checkout. `cwd` is a lookup operand. The connection owns its pending
+request IDs, and replacement discards its pending requests. A checkout reply
+must match the pending ID and carry the current version. It contains a typed
+checkout result or an error with `stage` set to `"none"`. The hub returns
+`invalid_reply` when a correlated reply fails those checks. Both peers cap a
+WebSocket message at 16 MiB, including JSON and base64 expansion. The existing
+8 MiB checkout content budget still applies.
 
 ## Node bodies
 
@@ -745,18 +758,43 @@ Reports:
   dir is admitted; every other path is outside. A path under the node's gobby
   home is outside unless it is under `<home>/worktrees/` or `<home>/clones/`.
   It returns no content or git result for an outside path.
-- It runs `git` only with the global options `-c core.fsmonitor=false`,
+- The request may supply the global options `-c core.fsmonitor=false`,
   `--literal-pathspecs`, `--no-optional-locks`, and `--no-pager`, plus `-C`,
-  `--git-dir`, and `--work-tree` when they name an admitted path. The
-  subcommand is one of `rev-parse`, `diff`, `ls-files`, `ls-tree`, `status`,
-  `log`, `check-ignore`, `merge-base`, or `rev-list`.
+  `--git-dir`, and `--work-tree` when they name an admitted path. The node
+  admits the following arguments per verb and emits accepted options by their
+  full spelling. Scoped query paths appear after an explicit `--` boundary.
+  Every `diff` invocation emits this boundary, including revision-only calls.
+
+  | Verb | Accepted arguments |
+  | --- | --- |
+  | `rev-parse` | Checkout directory probes (`--show-toplevel`, `--git-dir`, `--absolute-git-dir`, `--path-format=absolute --git-common-dir`), one-revision `--verify` probes with the caller's quiet and end-of-options forms, or `--git-path rebase-merge --git-path rebase-apply` |
+  | `diff` | `--cached`, `--name-only`, `--name-status`, `--stat`, `-z`, `--no-renames`, `--no-relative`, `--ignore-submodules=none`, `--diff-filter=U`, `--diff-filter=ACDMRTUXB`, up to two revisions drawn from `HEAD`, `HEAD...MERGE_HEAD`, and complete object IDs, and optional pathspecs |
+  | `diff-tree` | Exactly `--root --no-commit-id --name-only -r --no-renames -z --diff-merges=first-parent` and one of `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `REBASE_HEAD` |
+  | `ls-files` | `--cached`, `--others`, `--exclude-standard`, `--full-name`, `-z`, and optional pathspecs |
+  | `ls-tree` | `--name-only`, `-r`, `-z`, one of `HEAD`, `MERGE_HEAD`, or a complete object ID, and optional pathspecs |
+  | `status` | `--porcelain` or `--porcelain=v1`, optionally `-z`, `--untracked-files=no` or `--untracked-files=all`, and pathspecs |
+  | `log` | `-1 --format=%ct` with optional pathspecs, or a numeric `-N` count with `--format=%H\|%s` |
+  | `check-ignore` | Exactly `--stdin -z` with admitted NUL-delimited path input |
+  | `merge-base` | Two revisions, optionally preceded by `--is-ancestor` |
+  | `rev-list` | Revisions followed by a terminal `--` |
+
+  Other forms answer `invalid_payload` with a fixed explanation. Only
+  `check-ignore --stdin -z` accepts stdin. The caller's `--literal-pathspecs`
+  choice controls pathspec interpretation. An admitted Git pathspec expression
+  retains its original spelling so Git applies the caller's query within the
+  held checkout. Repeated `-C` operands resolve in order and the resulting
+  directory is the base for relative metadata, work-tree, and pathspec operands.
 - It refuses `--output` and `--output=*`, `--no-index`, `--ext-diff`,
   `--textconv`, `-O*`, `--orderfile*`, `--exclude-from*`, and
   `--open-files-in-pager` anywhere in the arguments, with `invalid_payload`. It
-  answers `outside` for a `-C`, `--git-dir`, or `--work-tree` path it does not
-  admit.
+  answers `outside` for an unadmitted path operand. The node retains its
+  checkout, metadata, effective configuration, and operand proofs through
+  launch. Those proofs cover configured filters and Git's reachable paths.
 - It removes every `GIT_*` variable from git's environment, sets
-  `GIT_OPTIONAL_LOCKS=0`, and kills git at `timeout_ms`.
+  `GIT_OPTIONAL_LOCKS=0`, and kills git at `timeout_ms`. The node disables the
+  pager, optional locks, filesystem monitor, and hooks on every invocation.
+  It disables external diff and text conversion for `diff`, `diff-tree`, and
+  `log`.
 - It fills the 8 MiB reply budget in request order over `data` and git
   `stdout`. An entry cut by the budget has `truncated` `true`.
 - A `files` query with more than 1,000 paths, or a `cwd` that is not a

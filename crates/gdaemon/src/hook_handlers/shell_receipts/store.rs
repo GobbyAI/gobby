@@ -17,7 +17,7 @@ use super::{
     BackgroundReceipt, ShellCheckout, ShellEdits, ShellWriteLedger,
     checkout_calls::{CheckoutTries, lock_checkout, overlaps},
     credit,
-    formatter_proof::FormatterStart,
+    formatter_proof::{self, FormatterStart},
     job_tree::{self, JobProcesses, JobTree},
     registration::HOLD_REGISTRATION,
     terminal_pid,
@@ -213,7 +213,7 @@ impl Store<'_> {
                     return Ok(());
                 }
                 let checkout = self.checkout(root);
-                let mut candidates = ledger.claimed_paths(txn, checkout).await?;
+                let mut candidates = ledger.claimed_paths(txn, checkout, Some(&claimed)).await?;
                 candidates.retain(|path, owned| {
                     claimed.contains(&owned.task_id)
                         && checkout_fingerprint(checkout.root, path)
@@ -411,17 +411,17 @@ impl Store<'_> {
                     .await?
                     .and_then(|row| row.get::<_, Option<Value>>(0));
                 let Some(call) = state.filter(|call| call["root"].as_str() == Some(root)) else {
-                    return Ok(false);
+                    return Ok((false, None));
                 };
                 if rerun.is_some_and(|token| registration(&call).as_deref() != Some(token)) {
-                    return Ok(false);
+                    return Ok((false, None));
                 }
                 // Pending/background calls can only be settled by a separate completion proof.
                 if completion == Completion::Reported
                     && (call["pending_receipt"].as_bool() == Some(true)
                         || call["output_path"].is_string())
                 {
-                    return Ok(false);
+                    return Ok((false, None));
                 }
                 let before: Option<Digests> = serde_json::from_value(call["dirty"].clone()).ok();
                 anyhow::ensure!(
@@ -461,19 +461,11 @@ impl Store<'_> {
                         call["attributable"].as_bool() == Some(true),
                         &BTreeSet::new(),
                     );
-                    if let Some(owned) = formatter {
-                        settled.attributable_paths.retain(|path| {
-                            completion == Completion::Reported
-                                && rerun.is_none()
-                                && !settled.overlaps.contains(path)
-                                && owned.as_ref().is_some_and(|proof| {
-                                    proof
-                                        .owned
-                                        .get(path)
-                                        .is_some_and(|digest| before.get(path) == Some(digest))
-                                })
-                        });
-                    }
+                    let reason = formatter.and_then(|proof| {
+                        let reported = completion == Completion::Reported;
+                        let (proof, repeated) = (proof.as_ref(), rerun.is_some());
+                        formatter_proof::retain(&mut settled, &before, proof, reported, repeated)
+                    });
                     let attributable = &mut settled.attributable_paths;
                     let lost = credit::drop_changed(attributable, root, &call)
                         && !credit::leave_warning(variables, call_id);
@@ -491,7 +483,7 @@ impl Store<'_> {
                     if overlaps.is_empty() {
                         variables.insert(OVERLAPS.into(), Value::Null);
                     }
-                    ((settled, lost), true)
+                    ((settled, (lost, reason)), true)
                 })
                 .await?;
                 if !settled.attributable_paths.is_empty() {
@@ -517,11 +509,16 @@ impl Store<'_> {
                                 },
                             )
                             .await?;
+                    } else if call.get("formatter").is_some() {
+                        return Ok((lost.0, Some("another live session holds the files")));
                     }
                 }
                 Ok(lost)
             });
-            if let Some(lost) = tried.await? {
+            if let Some((lost, reason)) = tried.await? {
+                if let Some(reason) = reason {
+                    credit::log_formatter(self.session, reason);
+                }
                 if lost {
                     credit::log_uncredited(self.session, call_id, root);
                 }

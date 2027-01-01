@@ -22,6 +22,26 @@ fn source_metadata(fixture: &Fixture) -> PathBuf {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_create_refuses_pending_project_recovery() -> Result<()> {
+    let fixture = open().await?;
+    let journal = fixture.repo.join(".gobby/.project-update-recovery");
+    std::fs::create_dir(&journal)?;
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700))?;
+    let pending = journal.join("pending.json");
+    std::fs::write(&pending, b"{}")?;
+    let candidate = json!({"id": PROJECT, "name": "pending candidate"}).to_string();
+    std::fs::write(source_metadata(&fixture), &candidate)?;
+
+    assert_marker_refused(&fixture, None, "pending project recovery").await?;
+    assert_eq!(
+        std::fs::read_to_string(source_metadata(&fixture))?,
+        candidate
+    );
+    assert_eq!(std::fs::read(pending)?, b"{}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_create_records_the_new_branch_base_without_exposing_it_in_mcp() -> Result<()> {
     let fixture = open().await?;
     anyhow::ensure!(
@@ -217,21 +237,21 @@ async fn source_metadata_is_bounded() -> Result<()> {
     Ok(())
 }
 
-/// Source metadata linked to another file of the source checkout is accepted, and the copy
-/// is a regular file.
+/// The metadata guard refuses even a link to another file inside the source checkout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_metadata_linked_inside_is_accepted() -> Result<()> {
+async fn source_metadata_linked_inside_is_refused() -> Result<()> {
     let fixture = open().await?;
     let shared = fixture.repo.join(".gobby/shared.json");
     std::fs::rename(source_metadata(&fixture), &shared)?;
     symlink("shared.json", source_metadata(&fixture))?;
+    let bytes = std::fs::read(&shared)?;
 
-    let checkout = created(&fixture, &json!({"branch_name": "seat"})).await?;
-
-    assert_eq!(marker(&checkout)?, expected_marker(&fixture, CALLER_TIP));
-    let copied = checkout.join(".gobby/project.json");
-    assert!(std::fs::symlink_metadata(&copied)?.file_type().is_file());
-    assert_eq!(std::fs::read(&copied)?, std::fs::read(&shared)?);
+    assert_marker_refused(&fixture, None, "in-tree source metadata link").await?;
+    assert_eq!(
+        std::fs::read_link(source_metadata(&fixture))?,
+        Path::new("shared.json")
+    );
+    assert_eq!(std::fs::read(&shared)?, bytes);
     Ok(())
 }
 

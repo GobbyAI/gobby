@@ -409,7 +409,7 @@ async fn node_startup_requires_a_pinned_hub() {
     let error = NodeServices::prepare(&bootstrap, &path, home.path())
         .err()
         .expect("missing pin refusal");
-    assert!(error.to_string().contains("gobby auth login"));
+    assert!(error.to_string().contains("gobby node enroll"));
     assert!(
         error
             .to_string()
@@ -1409,7 +1409,7 @@ async fn malformed_node_reply_warning_omits_the_rejected_value() -> Result<()> {
 
         let malformed = serde_json::json!({
             "type": "reply",
-            "v": 5,
+            "v": 6,
             "request_id": "fixture-request",
             "ok": false,
             "error": {"code": "fixture", "message": "fixture", "stage": MARKER},

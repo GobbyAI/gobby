@@ -14,6 +14,7 @@ use gobby_ingress::adapter_execution::AdapterExecutionPort;
 use gobby_ingress::pending_tool_context::PendingToolContexts as IngressPendingContexts;
 use gobby_sessions::SessionServices;
 use gobby_sessions::mutate::StatusSink;
+use gobby_terminals::composer_ledger::ComposerLedger;
 use gobby_workflows::engine::compiled::HubRuleSource;
 use gobby_workflows::engine::driver::{DriverError, RuleDriver};
 use gobby_workflows::engine::eval_context::RuleConfig;
@@ -40,6 +41,7 @@ use super::gateway::GatewayPolicy;
 use super::observer_host::{ComposedObserverReads, ObserverHost};
 use super::path_host::{HubPathFacts, path_host};
 use crate::hook_fact_reads::StopConfirmationModel;
+use crate::hook_rule_queries::{HookRuleHost, step_helper_reads};
 use crate::mcp::dispatch::{InstalledScope, PreDispatch};
 use crate::mcp::registry_hook::NativeToolsSlot;
 use lending::LendingDriver;
@@ -56,6 +58,8 @@ pub struct PolicySeams {
     pub activation: Arc<dyn SessionActivation>,
     /// The served tools a rule's inline call runs on. The default, empty slot serves none.
     pub inline_tools: NativeToolsSlot,
+    /// The composer states both passes read. `None` answers unavailable.
+    pub composer: Option<Arc<tokio::sync::Mutex<ComposerLedger>>>,
 }
 
 /// The gateway's tool registrations as a rule pass reads them: each tool's `read_only` flag, and
@@ -233,7 +237,8 @@ impl RulePasses {
 /// them and the rule config from the observer host's config epoch. Build them once: the
 /// driver orders each session's passes.
 pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
-    rule_pass_with_commands(pool, hub, seams, None, None)
+    let audit = AllowAuditSettings::from_values(&seams.observer_host.config.borrow().active_values);
+    rule_pass_with_commands(pool, hub, seams, None, audit, None)
 }
 
 pub(super) fn rule_pass_with_commands(
@@ -241,6 +246,7 @@ pub(super) fn rule_pass_with_commands(
     hub: Uuid,
     seams: PolicySeams,
     commands: Option<Arc<dyn RunCommandHost>>,
+    audit: AllowAuditSettings,
     stop_confirmation: Option<Arc<StopConfirmationModel>>,
 ) -> RulePasses {
     let PolicySeams {
@@ -253,11 +259,16 @@ pub(super) fn rule_pass_with_commands(
         pending_tool_contexts,
         activation,
         inline_tools,
+        composer,
     } = seams;
     let definitions = crate::hook_definition_reads::hook_definition_reads(Arc::clone(&pool));
     // A step handler's `when` reads sessions and tasks in the step check's own transaction,
     // confined to the verified project (safe_evaluator.py:579, :612).
-    let (sessions, tasks) = crate::hook_rule_queries::step_helper_reads();
+    let host = hub_paths.as_ref().map(|paths| HookRuleHost {
+        machine: hub,
+        workspaces: paths.gobby_home.join("agents_workspaces"),
+    });
+    let (sessions, tasks) = step_helper_reads(host.clone());
     let enforcement = HubToolEnforcement::new(
         Arc::clone(&pool),
         helpers,
@@ -269,9 +280,7 @@ pub(super) fn rule_pass_with_commands(
     let config = observer_host.config.clone();
     let archive_dir = observer_host.archive_dir.clone();
     let user_home = observer_host.user_home.clone();
-    let allow_audit = AllowAudit::configured(AllowAuditSettings::from_values(
-        &config.borrow().active_values,
-    ));
+    let allow_audit = AllowAudit::configured(audit);
     let observer_reads = ComposedObserverReads::new(Arc::clone(&pool), hub, observer_host);
     let lifecycle = NativeLifecycle::new(
         Arc::new(NativeObservers::new(Arc::new(observer_reads))),
@@ -286,6 +295,9 @@ pub(super) fn rule_pass_with_commands(
         definitions,
         Arc::new(lifecycle),
     )
+    .with_node_checkout(|| {
+        Box::new(crate::front_door::hook_execution::node_checkout::NodeCheckout::current())
+    })
     // Each event reads the epoch published now (core.py:321-330); unpublished, the engine's
     // defaults apply.
     .with_rule_config({
@@ -342,8 +354,10 @@ pub(super) fn rule_pass_with_commands(
         activation: Arc::clone(&activation),
         admission: Arc::clone(&admission),
         scope,
+        composer: composer.clone(),
         pool,
         hub,
+        host,
     });
     RulePasses {
         allow_audit,
@@ -354,6 +368,7 @@ pub(super) fn rule_pass_with_commands(
             driver,
             tools: registrations,
             activation,
+            composer,
         },
     }
 }

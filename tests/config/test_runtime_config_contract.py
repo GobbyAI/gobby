@@ -50,6 +50,27 @@ VALIDATION_CARRIER = (
     REPOSITORY_ROOT / "crates" / "gruntime" / "assets" / "runtime_config_validation.json"
 )
 PRIVATE_ENTRY_FIELDS = ("key", "daemonKey", "identityField")
+PYTHON_ROWS: tuple[dict[str, object], ...] = (
+    {"key": "first", "seq": 0},
+    {"key": "second", "seq": 1},
+)
+RUST_ONLY_ROW: dict[str, object] = {
+    "key": "rust.timeout",
+    "seq": 2,
+    "rustOnly": True,
+    "pattern": False,
+    "type": "integer",
+    "default": 7,
+    "description": "Rust-only timeout.",
+    "namespace": "rust",
+    "visibility": "public",
+    "activation": "live",
+    "secrecy": "none",
+    "machineExport": False,
+    "sourcePath": "rust.timeout",
+    "schema": {"type": "int", "ge": 1},
+    "fields": [],
+}
 
 
 def _generated(flag: str) -> bytes:
@@ -64,7 +85,7 @@ def _generated(flag: str) -> bytes:
 
 
 def test_checked_in_contract_matches_registry() -> None:
-    """The checked-in Rust asset must equal fresh registry output byte-for-byte."""
+    """The checked-in Rust contract must equal fresh output, Rust-only rows included."""
     assert _generated("--stdout") == CONTRACT.read_bytes()
 
 
@@ -172,6 +193,16 @@ def _contract() -> dict[str, object]:
     return loaded
 
 
+def _python_contract() -> dict[str, object]:
+    contract = _contract()
+    python_keys = {spec.key for spec in CONFIG_REGISTRY.specs}
+    for section, name_field in (("exactKeys", "key"), ("patterns", "pattern")):
+        entries = contract[section]
+        assert isinstance(entries, list)
+        contract[section] = [entry for entry in entries if entry[name_field] in python_keys]
+    return contract
+
+
 def _entries(contract: dict[str, object]) -> list[dict[str, object]]:
     entries: list[dict[str, object]] = []
     for section in ("exactKeys", "patterns"):
@@ -182,8 +213,8 @@ def _entries(contract: dict[str, object]) -> list[dict[str, object]]:
 
 
 def test_contract_carries_private_carrier_metadata() -> None:
-    """Every entry records daemonKey and its identity field; removed keys ride along."""
-    contract = _contract()
+    """Python-owned rows record daemonKey and the identity field where applicable."""
+    contract = _python_contract()
     specs = {spec.key: spec for spec in CONFIG_REGISTRY.specs}
     for entry in _entries(contract):
         name = entry.get("key", entry.get("pattern"))
@@ -202,9 +233,9 @@ def test_contract_carries_private_carrier_metadata() -> None:
 
 
 def test_public_schema_is_the_public_contract_projection() -> None:
-    """GET /api/config/schema equals the public entries minus private carrier fields."""
+    """Python's public schema omits carrier metadata and Rust-owned entries."""
     properties: dict[str, object] = {}
-    for entry in _entries(_contract()):
+    for entry in _entries(_python_contract()):
         if entry["visibility"] != ConfigVisibility.PUBLIC.value:
             continue
         name = entry.get("key", entry.get("pattern"))
@@ -222,7 +253,7 @@ def test_checked_in_policy_vectors_match_python() -> None:
 
 
 def test_checked_in_validation_carrier_matches_registry() -> None:
-    """gruntime's validation carrier must equal fresh output from the registry's schemas."""
+    """Rust's validator must equal fresh output, Rust-only rows and Python's schema included."""
     assert _generated("--stdout-validation-carrier") == VALIDATION_CARRIER.read_bytes()
 
 
@@ -262,14 +293,96 @@ def test_validation_carrier_uses_authored_sequence(carrier_registry_path: Path) 
             [{"key": "first", "seq": 1}, {"key": "second", "seq": 2}, {"key": "extra", "seq": 3}],
             "unexpected authored keys: extra",
         ),
+        (
+            [{"key": "first", "seq": 1, "rustOnly": True}, {"key": "second", "seq": 2}],
+            "Rust-only registry key also defined by Python: first",
+        ),
+        (
+            [*PYTHON_ROWS, {**RUST_ONLY_ROW, "rustOnly": False}],
+            "rustOnly must be true: rust.timeout",
+        ),
+        (
+            [*PYTHON_ROWS, {**RUST_ONLY_ROW, "pattern": True}],
+            "Unsupported Rust-only pattern: rust.timeout",
+        ),
+        (
+            [*PYTHON_ROWS, {**RUST_ONLY_ROW, "fields": [{"name": "id"}]}],
+            "Unsupported Rust-only structured fields: rust.timeout",
+        ),
+        (
+            [
+                *PYTHON_ROWS,
+                {
+                    **RUST_ONLY_ROW,
+                    "schema": {
+                        "type": "nullable",
+                        "schema": {"type": "function-after", "function": "f", "schema": {}},
+                    },
+                },
+            ],
+            "Unsupported Rust-only function schema: rust.timeout",
+        ),
     ],
 )
 def test_validation_carrier_refuses_inconsistent_registry(
-    carrier_registry_path: Path, entries: list[dict[str, str | int]], message: str
+    carrier_registry_path: Path, entries: list[dict[str, object]], message: str
 ) -> None:
     carrier_registry_path.write_text(json.dumps({"entries": entries}), encoding="utf-8")
     with pytest.raises(ValueError, match=message):
         generator.build_validation_carrier()
+    with pytest.raises(ValueError, match=message):
+        generator.build_contract()
+
+
+def test_rust_only_row_is_kept_in_both_generated_files(carrier_registry_path: Path) -> None:
+    """A marked row comes from the authored registry, in order and without its mark."""
+    entries = [{"key": "first", "seq": 3}, RUST_ONLY_ROW, {"key": "second", "seq": 1}]
+    carrier_registry_path.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+
+    specs = generator.build_validation_carrier()["specs"]
+    assert isinstance(specs, list)
+    assert [spec["key"] for spec in specs] == ["second", "rust.timeout", "first"]
+    assert specs[1] == {
+        "key": "rust.timeout",
+        "pattern": False,
+        "visibility": "public",
+        "activation": "live",
+        "secrecy": "none",
+        "sourcePath": "rust.timeout",
+        "placeholders": [],
+        "referenceFields": [],
+        "schema": {"type": "int", "ge": 1},
+        "fields": [],
+    }
+
+    exact_keys = generator.build_contract()["exactKeys"]
+    assert isinstance(exact_keys, list)
+    assert [entry["key"] for entry in exact_keys] == ["first", "rust.timeout", "second"]
+    assert exact_keys[1] == {
+        "key": "rust.timeout",
+        "type": "integer",
+        "default": 7,
+        "description": "Rust-only timeout.",
+        "namespace": "rust",
+        "visibility": "public",
+        "activation": "live",
+        "secrecy": "none",
+        "machineExport": False,
+        "daemonKey": True,
+    }
+
+
+def test_restricted_rust_only_row_is_named_when_the_contract_omits_it(
+    carrier_registry_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The contract holds no restricted rows, so the generator says which one it left out."""
+    entries = [*PYTHON_ROWS, {**RUST_ONLY_ROW, "visibility": "restricted"}]
+    carrier_registry_path.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+
+    exact_keys = generator.build_contract()["exactKeys"]
+    assert isinstance(exact_keys, list)
+    assert [entry["key"] for entry in exact_keys] == ["first", "second"]
+    assert "rust.timeout" in capsys.readouterr().err
 
 
 def test_task_protection_validate_roots_still_enforced_by_its_loader(tmp_path: Path) -> None:

@@ -1196,6 +1196,39 @@ fn compare(
         *identity =
             serde_json::to_value(expected_schema_identity()).map_err(|error| error.to_string())?;
     }
+    // Add Rust-only defaults to the expected copy of the Python values recording.
+    if case.name == "a1_config_values_ok" {
+        for path in ["/body/desired", "/body/active"] {
+            let values = recorded
+                .pointer_mut(path)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| format!("the config values recording must contain {path}"))?;
+            for (namespace, defaults) in [
+                (
+                    "mcp_discovery",
+                    json!({"failure_suggestion_timeout_ms": 5000, "vector_page_size": 100}),
+                ),
+                (
+                    "node",
+                    json!({
+                        "enrollment_max_response_bytes": 65536,
+                        "service_command_timeout_seconds": 15,
+                    }),
+                ),
+                (
+                    "gobby-daemon",
+                    json!({"node_release_manifest_max_bytes": 1048576}),
+                ),
+            ] {
+                if values.contains_key(namespace) {
+                    return Err(format!(
+                        "the config values recording now contains {path}/{namespace}"
+                    ));
+                }
+                values.insert(namespace.to_owned(), defaults);
+            }
+        }
+    }
     let mut expected = normalize_document(
         &recorded_document(case, &recorded, &recorded_db, &recorded_side),
         &case.mask,

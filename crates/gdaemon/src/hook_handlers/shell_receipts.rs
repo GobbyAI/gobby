@@ -76,10 +76,12 @@ pub struct ShellEdits<'a> {
 
 /// Access the existing task edit ledger inside the shell receipt transaction.
 pub trait ShellWriteLedger: Send + Sync {
+    /// Reuse claims locked for this checkout in `txn`, or read them if the caller has none.
     fn claimed_paths(
         &self,
         txn: &Transaction<'_>,
         checkout: ShellCheckout<'_>,
+        locked_claims: Option<&BTreeSet<String>>,
     ) -> impl Future<Output = anyhow::Result<BTreeMap<String, OwnedPath>>> + Send;
 
     fn held_paths(
@@ -148,15 +150,23 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         let state = store.read().await?;
         let formatter = event.data.get("canonical_formatter_mutation") == Some(&Value::Bool(true));
         let input = CheckoutInput::from_event(event);
+        let uncredited = |reason| {
+            if formatter {
+                credit::log_formatter(*session, reason);
+            }
+        };
         let Some(root) = tokio::task::spawn_blocking(move || input.root()).await? else {
+            uncredited("its folder was not proven");
             return Ok(());
         };
         if !store.registered(&root).await? {
+            uncredited("its checkout is not registered");
             return Ok(());
         }
         let bound = binding(event, call_id, &root, &state.variables);
         let binding = bound.as_ref().map(|(binding, _, _)| *binding);
         if formatter && !binding.is_some_and(|binding| binding.attributable) {
+            uncredited("no claimed task was bound");
             return Ok(());
         }
         let before = if binding.is_some() {
@@ -165,7 +175,10 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
             None
         };
         match store::begin(true, false, binding, before.is_some()) {
-            store::Begin::Ignore => Ok(()),
+            store::Begin::Ignore => {
+                uncredited("the first scan failed");
+                Ok(())
+            }
             store::Begin::SnapshotClaimed => store.snapshot(&self.ledger, &root, call_id).await,
             store::Begin::Register(binding) => {
                 let before = before
@@ -178,7 +191,9 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                     let owned = self
                         .pool
                         .transaction(None, async |txn| {
-                            self.ledger.claimed_paths(txn, store.checkout(&root)).await
+                            self.ledger
+                                .claimed_paths(txn, store.checkout(&root), None)
+                                .await
                         })
                         .await?;
                     Some(formatter_proof::FormatterStart::new(
@@ -208,19 +223,19 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         event: &HookEvent,
         session: &Uuid,
     ) -> anyhow::Result<Option<JobTree>> {
-        self.receipt_job_tree_until(event, session, None).await
+        let Some(output) = event_receipt(event).and_then(|receipt| receipt.output_path) else {
+            return Ok(None);
+        };
+        self.receipt_job_tree_until(output, session, None).await
     }
 
     pub(crate) async fn receipt_job_tree_until(
         &self,
-        event: &HookEvent,
+        output: String,
         session: &Uuid,
         cutoff: Option<Instant>,
     ) -> anyhow::Result<Option<JobTree>> {
-        let (Some(store), Some(output)) = (
-            self.store(*session),
-            event_receipt(event).and_then(|receipt| receipt.output_path),
-        ) else {
+        let Some(store) = self.store(*session) else {
             return Ok(None);
         };
         let terminal = store.read_until(cutoff).await?.terminal;
@@ -298,6 +313,7 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                     .is_some()
                     && event.metadata.get("is_failure") == Some(&Value::Bool(true));
                 let after = if failed_formatter {
+                    credit::log_formatter(*session, "the formatter failed");
                     None
                 } else {
                     let after = dirty_digests_until(root.clone(), cutoff).await?;
@@ -550,7 +566,7 @@ fn event_call_id(event: &HookEvent) -> Option<&str> {
     execution_id(&event.data, event.lifecycle.request_id.as_deref())
 }
 
-fn event_receipt(event: &HookEvent) -> Option<BackgroundReceipt> {
+pub(super) fn event_receipt(event: &HookEvent) -> Option<BackgroundReceipt> {
     background_receipt(&Value::Object(event.data.clone()))
 }
 
@@ -721,7 +737,11 @@ async fn dirty_digests_until(
     let Ok(checkout) = gobby_core::git_checkout::Checkout::open(Path::new(&root)).await else {
         return Ok(None);
     };
-    let Ok((held, paths)) = checkout.dirty_paths().await else {
+    let timeout = shell_status_timeout(cutoff, Instant::now());
+    if timeout.is_zero() {
+        return Err(TransactionError::DeadlinePassed.into());
+    }
+    let Ok((held, paths)) = checkout.dirty_paths(timeout).await else {
         return Ok(None);
     };
     Ok(tokio::task::spawn_blocking(move || {
@@ -742,6 +762,14 @@ async fn dirty_digests_until(
         )
     })
     .await??)
+}
+
+#[cfg(unix)]
+fn shell_status_timeout(cutoff: Option<Instant>, now: Instant) -> Duration {
+    let limit = Duration::from_secs(10);
+    cutoff.map_or(limit, |deadline| {
+        deadline.saturating_duration_since(now).min(limit)
+    })
 }
 
 #[cfg(not(unix))]
