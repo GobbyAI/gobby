@@ -467,7 +467,8 @@ fn authenticated_front_door(target: SocketAddr, resolver: Arc<dyn KeyResolver>) 
                 .expect("auth state"),
         ),
     );
-    let table = RouteTable::new(FAMILIES, &BTreeMap::new(), &state);
+    let routes = BTreeMap::from([("mcp-registry".to_owned(), RouteBackend::Proxy)]);
+    let table = RouteTable::new(FAMILIES, &routes, &state);
     FrontDoor::new(state, table)
 }
 
