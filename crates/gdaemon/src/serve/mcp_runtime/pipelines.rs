@@ -5,11 +5,13 @@ use gobby_agents::completion_wait::CompletionWaiter;
 use gobby_agents::messaging::{Mailbox, WakeDispatcher};
 use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
+use gobby_core::bootstrap::runtime_bootstrap_path;
 use gobby_core::daemon_url::daemon_url_at;
 use gobby_core::family::{ConfigEpoch, ContextParts, lifecycle::StartFailure};
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::postgres_pool::{RowError, TransactionError};
 use gobby_pipelines::executor::{ConfigSource, PipelineConfig};
+use gobby_pipelines::http::executions::PipelineExecutions;
 use gobby_pipelines::mcp::executions::RunControlSlot;
 use gobby_pipelines::render::StepRenderer;
 use gobby_workflows::templates::Templates;
@@ -71,7 +73,7 @@ pub(super) async fn install(parts: &mut ContextParts) -> Result<(), StartFailure
         .map_err(|_| {
             pipeline_start_failure("native pipeline recovery could not read the database clock")
         })?;
-    let base_url = daemon_url_at(&parts.home.join("bootstrap.yaml")).map_err(|_| {
+    let base_url = daemon_url_at(&runtime_bootstrap_path(&parts.home)).map_err(|_| {
         pipeline_start_failure("native pipeline webhooks require a valid daemon URL")
     })?;
     let tool_entry = CallEntry::new(Arc::clone(tools), Arc::clone(cancel), Arc::new(NoUpstream))
@@ -106,7 +108,7 @@ pub(super) async fn install(parts: &mut ContextParts) -> Result<(), StartFailure
             renderer: StepRenderer::new(Some(Arc::new(Templates::new()))),
             command_environment: environment,
             run_services: PipelineRunServices {
-                definitions: Arc::new(MailboxFacts(pool)),
+                definitions: Arc::new(MailboxFacts(Arc::clone(&pool))),
                 terminal: Arc::new(move |run, terminal| {
                     Box::new(terminals.terminal(run, terminal))
                 }),
@@ -132,6 +134,9 @@ pub(super) async fn install(parts: &mut ContextParts) -> Result<(), StartFailure
             "native pipeline run control already bound",
         ));
     }
+    parts
+        .extensions
+        .insert(PipelineExecutions::new(pool, Arc::clone(&runtime.control)));
     parts.extensions.insert(runtime);
     Ok(())
 }

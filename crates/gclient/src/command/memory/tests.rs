@@ -49,6 +49,7 @@ async fn memory_backup_rejects_an_unknown_option_as_recorded() {
     let context = OperatorContext {
         cwd: cwd.path().to_owned(),
         gobby_home: cwd.path().join("home"),
+        config_path: None,
         bin_dir: cwd.path().join("bin"),
         search_path: None,
         session: None,
@@ -71,6 +72,7 @@ async fn memory_backup_dispatches_scoped_and_projectless_paths_offline() -> anyh
     let context = OperatorContext {
         cwd: root.join("project"),
         gobby_home: root.join("home"),
+        config_path: None,
         bin_dir: root.join("bin"),
         search_path: None,
         session: None,

@@ -133,7 +133,7 @@ fn perform(action: Action) -> Result<String, String> {
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn files_home(home: &Path) -> Result<PathBuf, String> {
-    bootstrap::read_files_home_view_at(&home.join("bootstrap.yaml"))
+    bootstrap::read_files_home_view_at(&bootstrap::runtime_bootstrap_path(home))
         .map_err(|_| "the local files_home could not be read")?
         .files_home
         .ok_or_else(|| "a local files_home is required".into())
@@ -153,10 +153,11 @@ async fn backup(
     cancel: &CancelSignal,
 ) -> Result<String, String> {
     const UNREADABLE: &str = "the hub backup configuration could not be read";
-    let url =
-        bootstrap::postgres_database_url_from_bootstrap_file(&postgres.home.join("bootstrap.yaml"))
-            .map_err(|_| UNREADABLE)?
-            .ok_or(UNREADABLE)?;
+    let url = bootstrap::postgres_database_url_from_bootstrap_file(
+        &bootstrap::runtime_bootstrap_path(&postgres.home),
+    )
+    .map_err(|_| UNREADABLE)?
+    .ok_or(UNREADABLE)?;
     let output = output.unwrap_or_else(|| {
         postgres
             .home
@@ -263,9 +264,36 @@ async fn capture_with_config<T>(
     let state = read_state
         .await
         .map_err(|_| "the hub backup configuration could not be read")?;
+    let limits = cold_limits(state.as_ref())?;
+    capture(limits, state).await
+}
+
+/// The limits for a machine that may have no reachable hub yet: the active configuration when
+/// it can be read, otherwise the defaults.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(super) async fn local_cold_limits(home: &Path) -> Result<ColdServiceLimits, String> {
+    let url = bootstrap::postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"));
+    let pool = url
+        .ok()
+        .flatten()
+        .map(|url| crate::native_pools::build_serve(&url));
+    let state = match pool {
+        Some(Ok(pool)) => {
+            let pool = std::sync::Arc::new(pool);
+            gobby_runtime::config::active_state(&pool, &deployment_token(home))
+                .await
+                .ok()
+                .flatten()
+        }
+        _ => None,
+    };
+    cold_limits(state.as_ref())
+}
+
+#[cfg(any(test, target_os = "linux", target_vendor = "apple"))]
+fn cold_limits(state: Option<&ActiveState>) -> Result<ColdServiceLimits, String> {
     let seconds = |key| {
         state
-            .as_ref()
             .and_then(|active| active.document.active_values.get(key))
             .or_else(|| gobby_core::config::exact_key_default(key))
             .and_then(serde_json::Value::as_u64)
@@ -273,11 +301,10 @@ async fn capture_with_config<T>(
             .filter(|value| *value > 0)
             .ok_or_else(|| format!("Invalid hub backup timing: {key}"))
     };
-    let limits = ColdServiceLimits {
+    Ok(ColdServiceLimits {
         stop_grace_seconds: seconds("hub_backup.volume_stop_grace_seconds")?,
         restart_health_seconds: seconds("hub_backup.volume_restart_health_seconds")?,
-    };
-    capture(limits, state).await
+    })
 }
 
 #[cfg(test)]

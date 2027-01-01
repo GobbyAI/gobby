@@ -44,8 +44,16 @@ mod hooks_run_operator;
 #[path = "webhook_verbs.rs"]
 mod webhook_verbs;
 
+#[path = "pipeline_operator_verbs.rs"]
+mod pipeline_operator_verbs;
+#[path = "rules_file_verbs.rs"]
+mod rules_file_verbs;
+
 #[path = "feedback_verbs.rs"]
 mod feedback_verbs;
+
+#[path = "panes_verbs.rs"]
+mod panes_verbs;
 
 #[path = "skills_verbs.rs"]
 mod skills_verbs;
@@ -55,6 +63,15 @@ mod memory_dream_verbs;
 
 #[path = "memory_record_verbs.rs"]
 mod memory_record_verbs;
+
+#[path = "memory_gap_verbs.rs"]
+mod memory_gap_verbs;
+
+#[path = "memory_restore_verb.rs"]
+mod memory_restore_verb;
+
+#[path = "merge_verbs.rs"]
+mod merge_verbs;
 
 #[path = "observations_verbs.rs"]
 mod observations_verbs;
@@ -173,6 +190,9 @@ mod menu_bar;
 #[path = "operator_dispatch.rs"]
 mod operator_dispatch;
 
+#[path = "operator_root_options.rs"]
+mod operator_root_options;
+
 #[path = "worktrees_verbs.rs"]
 mod worktrees_verbs;
 
@@ -252,6 +272,9 @@ mod ui_carve_guard;
 
 #[path = "v1a_goldens.rs"]
 mod v1a_goldens;
+
+#[path = "v1b_install_rtk.rs"]
+mod v1b_install_rtk;
 
 #[path = "workspace.rs"]
 mod workspace;

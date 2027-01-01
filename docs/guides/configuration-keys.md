@@ -377,6 +377,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `hooks.adapter_timeout` | `number` | `26.0` | > `0` | live | public | Daemon endpoint timeout in seconds for synchronous hook execution. Must expire inside the ghook transport window so the daemon answers before the client stops waiting. |
 | `hooks.additional_context_limit` | `integer` | `9950` | — | live | public | Default additionalContext character limit for hook injection. Claude Code / Agent SDK hard-truncates at 10K; keep the default slightly below that. Raise a provider override when its CLI limit grows. |
+| `hooks.agy_acp_guard_timeout_ms` | `integer` | `30000` | ≥ `1`, ≤ `30000` | live | public | AGY ACP receipt deadline in milliseconds, leaving time for the guard to deny. |
 | `hooks.blocking_call_reserve` | `number` | `2.0` | ≥ `0` | live | public | Seconds the native hook door keeps free at the end of adapter_timeout, so a required rule call that runs out of time still blocks instead of timing the hook out. Python's own dispatcher does not read it. The default was chosen, not measured. |
 | `hooks.claude_saved_result_bytes` | `integer` | `16777216` | > `0` | live | public | Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice. |
 | `hooks.codex_thread_action_timeout_ms` | `integer` | `5000` | ≥ `500`, ≤ `30000` | live | public | Maximum duration in milliseconds for one Codex thread wake or stop action. |
@@ -569,6 +570,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `memory_backup.backup_path` | `string` | `".gobby/memories.jsonl"` | — plus a custom validation rule | live | public | Path to the memories backup file (relative to project root or absolute) |
 | `memory_backup.enabled` | `boolean` | `true` | — | live | public | Enable memory JSONL backup and restore tools |
+| `memory_backup.restore_max_bytes` | `integer` | `134217728` | ≥ `1`, ≤ `536870912` | live | public | Maximum JSONL backup upload size in bytes for native memory restore |
 
 ### merge_resolution
 

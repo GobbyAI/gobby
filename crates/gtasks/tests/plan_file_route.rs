@@ -593,17 +593,18 @@ fn file_limit_follows_the_published_epoch() -> Result<()> {
         for (revision, bytes, expected) in [
             (
                 1,
-                PLAN.len() - 1,
+                Some(PLAN.len() - 1),
                 refused("Plan file exceeds the configured byte limit"),
             ),
-            (2, PLAN.len(), normal.clone()),
-            (3, 0, normal),
+            (2, Some(PLAN.len()), normal.clone()),
+            (3, None, normal),
         ] {
             let epoch = ConfigEpoch {
                 revision,
                 active_values: Arc::new(
-                    [(plan_file_limit::KEY.to_owned(), json!(bytes))]
+                    bytes
                         .into_iter()
+                        .map(|bytes| (plan_file_limit::KEY.to_owned(), json!(bytes)))
                         .collect(),
                 ),
             };

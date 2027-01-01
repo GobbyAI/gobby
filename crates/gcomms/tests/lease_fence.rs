@@ -326,6 +326,7 @@ async fn a_telegram_target_is_set_only_under_the_lease() -> Result<()> {
             planted.telegram_channel,
             "dm:42",
             Some(planted.session),
+            None,
             &[planted.session],
         )
         .await?;
@@ -342,6 +343,7 @@ async fn a_telegram_target_is_cleared_only_under_the_lease() -> Result<()> {
             pool,
             planted.telegram_channel,
             "dm:42",
+            None,
             None,
             &[planted.session],
         )

@@ -19,11 +19,15 @@ pub mod handoff_guard;
 pub mod hub_backup;
 pub mod managed_services;
 mod memory_backup;
+pub mod memory_restore;
 pub mod pack;
+pub mod pipeline_catalog;
 pub mod postgres_admin;
 pub mod postgres_backup;
 pub mod project_init;
 mod provider_hook_settings;
+#[cfg(test)]
+mod rtk_install;
 pub mod secrets;
 mod srt_install;
 pub mod start_proof;
@@ -84,6 +88,9 @@ pub enum Oneshot {
     /// Print the hub's status rows.
     #[command(hide = true)]
     StatusRead(status_read::Options),
+    /// Print the installed pipeline catalog visible to a local checkout.
+    #[command(hide = true)]
+    PipelineCatalog(pipeline_catalog::Options),
     /// Print retained token event ledger statistics.
     #[command(hide = true)]
     TokenLedgerStats(token_ledger::StatsOptions),
@@ -135,6 +142,9 @@ pub enum Oneshot {
     /// Publish the bundled content and the user's own templates to the hub.
     #[command(hide = true)]
     ContentSync(content_sync::Options),
+    /// Restore a local memory backup through the hub's write fence.
+    #[command(hide = true)]
+    MemoryRestore(memory_restore::Options),
     /// Register a checkout as a project and index its code.
     #[command(hide = true)]
     ProjectInit(project_init::Options),
@@ -152,6 +162,7 @@ impl Oneshot {
             Self::StopSignal(options) => stop_signal::run(options, caller),
             Self::StartProof(options) => start_proof::run(options, caller),
             Self::StatusRead(options) => status_read::run(options, caller),
+            Self::PipelineCatalog(options) => pipeline_catalog::run(options),
             Self::TokenLedgerStats(options) => token_ledger::stats(options),
             Self::TokenLedgerAudit(options) => token_ledger::audit(options),
             Self::PostgresAdmin(options) => postgres_admin::run(options, caller),
@@ -169,6 +180,7 @@ impl Oneshot {
             Self::Pack(options) => pack::run(options, caller),
             Self::Unpack(options) => pack::run_unpack(options, caller),
             Self::ContentSync(options) => content_sync::run(options, caller),
+            Self::MemoryRestore(options) => memory_restore::run(options, caller),
             Self::ProjectInit(options) => project_init::run(options, caller),
             Self::Ui(options) => ui::run(options, caller),
         }

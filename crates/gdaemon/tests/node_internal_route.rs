@@ -143,12 +143,27 @@ async fn command_round_trips() -> Result<()> {
             let id = Uuid::parse_str(frame["request_id"].as_str().unwrap())?;
             assert!(ids.insert(id));
             let mut answer = reply(&frame);
-            // The hub handler, not the transport, owns unsupported-version replies.
             answer["v"] = json!(CONTRACT_VERSION + 1);
             peer.send(Message::Text(answer.to_string().into())).await?;
+            let expected = if original["command"] == "checkout.read" {
+                json!({
+                    "type": "reply",
+                    "v": CONTRACT_VERSION,
+                    "request_id": id,
+                    "ok": false,
+                    "error": {
+                        "code": "invalid_reply",
+                        "message": "Invalid checkout read reply",
+                        "stage": "none",
+                    },
+                })
+            } else {
+                // Other commands keep their version handling at the hub caller.
+                answer
+            };
             assert_eq!(
                 response(timeout(TIMEOUT, http).await??, StatusCode::OK).await,
-                answer
+                expected
             );
         }
         Ok(())

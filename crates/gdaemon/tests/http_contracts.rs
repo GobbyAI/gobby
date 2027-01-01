@@ -949,6 +949,27 @@ async fn check_code_index_search_fallback(
 }
 
 #[tokio::test]
+async fn code_index_default_replays_recorded_worker_responses() {
+    let up: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/code_index_graph_search_ok.json"
+    ))
+    .expect("recorded code-index search");
+    let (worker, seen) = stub_backend(&up).await;
+    let default = start_front_door(worker, BTreeMap::new()).await;
+    let (actual, _) = replay(default, &up).await;
+    assert_eq!(actual, expected_response(&up), "{}", up["name"]);
+    assert_request_unchanged(&up, &seen);
+
+    let down: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/http/code_index_backend_down.json"
+    ))
+    .expect("recorded code-index worker outage");
+    let default = start_front_door(refused_addr().await, BTreeMap::new()).await;
+    let (actual, _) = replay(default, &down).await;
+    assert_eq!(actual, expected_response(&down), "{}", down["name"]);
+}
+
+#[tokio::test]
 async fn native_health_replays_equal_up_and_down() {
     let manifest = load_manifest();
     let waivers = WaiverManifest::embedded().expect("waiver manifest");

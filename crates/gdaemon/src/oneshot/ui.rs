@@ -105,11 +105,12 @@ fn perform(action: Action) -> Result<String, String> {
         ));
     }
     let home = gobby_core::gobby_home().map_err(|error| error.to_string())?;
-    let bootstrap = read_hub_database_bootstrap_file(&home.join("bootstrap.yaml"))
-        .ok()
-        .flatten()
-        // The error could quote the file, which holds the hub's password.
-        .ok_or("bootstrap.yaml cannot be read")?;
+    let bootstrap =
+        read_hub_database_bootstrap_file(&gobby_core::bootstrap::runtime_bootstrap_path(&home))
+            .ok()
+            .flatten()
+            // The error could quote the file, which holds the hub's password.
+            .ok_or("bootstrap.yaml cannot be read")?;
     let hub = Hub::open(home)?;
     let values = hub.values()?;
     let recorded = Recorded::from_values(&values);

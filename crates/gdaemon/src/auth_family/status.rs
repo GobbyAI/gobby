@@ -310,7 +310,7 @@ fn driver_outage(error: &tokio_postgres::Error) -> bool {
 /// SQLSTATE. The driver words its failures differently, so its own text would match no marker for
 /// a lost connection. `None` where psycopg raises something else, whose message Python never
 /// reads: an answer that breaks the protocol, or a value that cannot be encoded or decoded.
-fn psycopg_text(error: &tokio_postgres::Error) -> Option<String> {
+pub(crate) fn psycopg_text(error: &tokio_postgres::Error) -> Option<String> {
     if error.is_closed() {
         return Some("the connection is closed".to_owned());
     }

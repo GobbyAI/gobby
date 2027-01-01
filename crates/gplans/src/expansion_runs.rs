@@ -238,19 +238,29 @@ pub async fn cleanup_stale_runs(
     timeout_minutes: i32,
     parent_task_id: Option<Uuid>,
 ) -> Result<Vec<ExpansionRun>, TransactionError> {
-    let error = format!("Expansion run exceeded stale timeout ({timeout_minutes}m)");
     pool.fenced_transaction(None, async |tx| {
-        tx.query_as(
-            "UPDATE expansion_runs
-             SET status = 'failed', error = $1, completed_at = NOW(), updated_at = NOW()
-             WHERE status IN ('running', 'applying')
-               AND NOT COALESCE(checkpoints_json ? 'compile_prepare', false)
-               AND updated_at < NOW() - make_interval(mins => $2)
-               AND ($3::uuid IS NULL OR parent_task_id = $3)
-             RETURNING *",
-            &[&error, &timeout_minutes, &parent_task_id],
-        )
-        .await
+        cleanup_stale_runs_in(tx, timeout_minutes, parent_task_id).await
     })
+    .await
+}
+
+/// [`cleanup_stale_runs`] in the caller's transaction. Publish the returned rows only after
+/// that transaction has committed.
+pub async fn cleanup_stale_runs_in(
+    tx: &Transaction<'_>,
+    timeout_minutes: i32,
+    parent_task_id: Option<Uuid>,
+) -> Result<Vec<ExpansionRun>, TransactionError> {
+    let error = format!("Expansion run exceeded stale timeout ({timeout_minutes}m)");
+    tx.query_as(
+        "UPDATE expansion_runs
+         SET status = 'failed', error = $1, completed_at = NOW(), updated_at = NOW()
+         WHERE status IN ('running', 'applying')
+           AND NOT COALESCE(checkpoints_json ? 'compile_prepare', false)
+           AND updated_at < NOW() - make_interval(mins => $2)
+           AND ($3::uuid IS NULL OR parent_task_id = $3)
+         RETURNING *",
+        &[&error, &timeout_minutes, &parent_task_id],
+    )
     .await
 }

@@ -134,6 +134,28 @@ pub(super) async fn read(pool: &Pool, id: Uuid) -> Result<Option<ExpansionRun>, 
         .await
 }
 
+/// The full ID of the current transaction, which another connection can look up.
+pub(super) async fn transaction_id(tx: &Transaction<'_>) -> Result<String, TransactionError> {
+    let row = tx
+        .query_one("SELECT pg_current_xact_id()::text", &[])
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+/// Whether the server recorded the transaction as committed.
+pub(super) async fn committed(pool: &Pool, id: &str) -> Result<bool, TransactionError> {
+    pool.transaction(None, async |tx| {
+        let row = tx
+            .query_one(
+                "SELECT COALESCE(pg_xact_status($1::text::xid8) = 'committed', false)",
+                &[&id],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
+    })
+    .await
+}
+
 pub(super) fn has_prepare(run: &ExpansionRun) -> bool {
     run.checkpoints
         .as_ref()

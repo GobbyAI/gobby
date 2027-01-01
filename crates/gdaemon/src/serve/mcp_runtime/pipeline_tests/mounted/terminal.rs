@@ -256,3 +256,198 @@ fn mounted_pipeline_stops_each_run_at_its_own_terminal() -> Result<()> {
         },
     )
 }
+
+#[test]
+fn mounted_pipeline_retries_unfinished_cancellation_cleanup() -> Result<()> {
+    let fixture = Fixture::new()?;
+    with_hook_database_on_prepared(
+        &mut tokio::runtime::Builder::new_current_thread(),
+        |url| fixture.prepare(url),
+        async |pool| {
+            pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+            let executions = ExecutionStore::new(Arc::clone(&pool), Some(fixture.project));
+            let execution = fixture.create_running(&executions).await?;
+            let terminal = create_agent(&fixture, &pool, execution, "retry-slot", 50_002).await?;
+            let run = terminal.agent_run_id.context("fixture child run")?;
+            let host = Host::default();
+            host.0.lock().unwrap().live = vec![entry(&terminal, "retry-slot")];
+            let terminals =
+                RunTerminals::new(Arc::clone(&pool), Arc::new(host.clone()), Arc::new(Groups));
+            let (context, stop) = fixture
+                .start_with(&pool, |extensions| extensions.insert_shared(terminals))
+                .await?;
+            let result = async {
+                let runtime = context
+                    .extension::<PipelineRuntime>()
+                    .context("serve startup must publish the native pipeline runtime")?;
+                pool.transaction(None, async |tx| {
+                    tx.execute(
+                        "UPDATE agent_runs SET terminal_id = NULL WHERE id = $1",
+                        &[&run],
+                    )
+                    .await?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?;
+                let first = runtime.control.cancel(execution, None).await?;
+                assert_eq!(first["status"], "cancelled", "{first}");
+                assert_eq!(first["agents_not_killed"], json!([run.to_string()]));
+                assert!(host.0.lock().unwrap().stops.is_empty());
+
+                pool.transaction(None, async |tx| {
+                    tx.execute(
+                        "UPDATE agent_runs SET terminal_id = $1 WHERE id = $2",
+                        &[&terminal.id, &run],
+                    )
+                    .await?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?;
+                let retry = runtime.control.cancel(execution, None).await?;
+                assert_eq!(retry["success"], true, "{retry}");
+                assert!(retry.get("agents_not_killed").is_none(), "{retry}");
+                assert_eq!(host.0.lock().unwrap().stops, ["retry-slot"]);
+                Ok(())
+            }
+            .await;
+            stop.stop().await;
+            result
+        },
+    )
+}
+
+#[derive(Default)]
+struct PausedOwner {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl gobby_pipelines::runs::MachineOwner for PausedOwner {
+    fn require_owned(&self, _: Uuid) -> BoxFut<'_, Result<(), &'static str>> {
+        Box::pin(async {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn mounted_pipeline_stop_quiesces_then_drains_under_the_lease() -> Result<()> {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    use gobby_pipelines::executions::ExecutionStatus;
+    use tokio::sync::{oneshot, watch};
+
+    use crate::lease::{ActiveDaemonLease, LeaseMode, LeaseState, NamedLock};
+    use crate::lifecycle::backend::{BackendConfig, BackendSupervisor, SupervisorExit};
+    use crate::lifecycle::pid_file::{Role, claim_pid_file};
+    use crate::lifecycle::worker_handshake::RunnerMode;
+
+    let fixture = Fixture::new()?;
+    with_hook_database_on_prepared(
+        &mut tokio::runtime::Builder::new_current_thread(),
+        |url| fixture.prepare(url),
+        async |pool| {
+            let home = fixture.home.path();
+            let pid = claim_pid_file(&home.join("gobby.pid"), Role::Daemon)?
+                .context("fixture PID claim")?;
+            let lease = ActiveDaemonLease::new(
+                Arc::clone(&pool),
+                &fixture.machine.to_string(),
+                DEPLOYMENT,
+                LeaseMode::Standalone,
+            )?;
+            let mut lease_state = lease.subscribe();
+            let lease = Arc::new(NamedLock::new(lease));
+            let mut supervisor = BackendSupervisor::with_runner(
+                Some(Arc::clone(&lease)),
+                pid,
+                BackendConfig::from_command_json(home, None)?,
+                RunnerMode::Rust,
+            )
+            .without_child();
+            let (lifetime, fence) = {
+                let mut guard = lease.lock_as("pipeline stop fixture acquire").await;
+                supervisor.configure_epoch_retirement(&mut guard);
+                let lifetime = guard
+                    .begin_lifetime(None)
+                    .await?
+                    .context("fixture lease acquisition")?;
+                let fence = guard.write_fence().context("fixture writer fence")?;
+                (lifetime, fence)
+            };
+            pool.rebind_fence(fence);
+            let executions = ExecutionStore::new(Arc::clone(&pool), Some(fixture.project));
+            let execution = fixture.create_running(&executions).await?;
+            let (context, delivery) = fixture.start(&pool).await?;
+            let result = async {
+                let runtime = context
+                    .extension::<PipelineRuntime>()
+                    .context("mounted pipeline runtime")?;
+                let control = &runtime.control;
+                supervisor.bind_pipeline(Arc::clone(control));
+                let (shut, shutdown) = watch::channel(false);
+                let (ready, started) = oneshot::channel();
+                let owner = PausedOwner::default();
+                let cancelled = Cell::new(false);
+                let serving = async {
+                    let exit = supervisor
+                        .run_admitting(shutdown, async |fence| {
+                            anyhow::ensure!(fence.is_some(), "owner has its lease fence");
+                            ready.send(()).expect("fixture waits for admission");
+                            Ok(())
+                        })
+                        .await?;
+                    anyhow::ensure!(
+                        cancelled.get(),
+                        "the supervisor released before the pending mutation"
+                    );
+                    assert_eq!(exit, SupervisorExit::Stopped);
+                    Ok::<_, anyhow::Error>(())
+                };
+                let cancel = async {
+                    started.await?;
+                    let reply = control.cancel(execution, Some(&owner)).await?;
+                    assert_eq!(reply["status"], "cancelled", "{reply}");
+                    cancelled.set(true);
+                    Ok::<_, anyhow::Error>(())
+                };
+                let operator = async {
+                    owner.entered.notified().await;
+                    shut.send_replace(true);
+                    let refused = loop {
+                        let reply = control.cancel(Uuid::nil(), None).await?;
+                        if reply["error"] == "Pipeline runtime is shutting down" {
+                            break reply;
+                        }
+                        tokio::task::yield_now().await;
+                    };
+                    assert_eq!(refused["success"], false);
+                    assert_eq!(*lease_state.borrow_and_update(), LeaseState::Active);
+                    owner.release.notify_one();
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::try_join!(serving, cancel, operator)
+                })
+                .await??;
+                assert_eq!(*lease_state.borrow(), LeaseState::Standby);
+                lifetime.lose();
+                assert_eq!(
+                    executions
+                        .get_execution(execution)
+                        .await?
+                        .context("cancelled execution")?
+                        .status,
+                    ExecutionStatus::Cancelled
+                );
+                Ok(())
+            }
+            .await;
+            delivery.stop().await;
+            result
+        },
+    )
+}

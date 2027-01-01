@@ -10,9 +10,12 @@ use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
 use crate::common::gw2_harness::{
-    AgentSession, GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_PROJECT_ID,
-    seed_project,
+    AgentSession, GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_MACHINE_ID,
+    SEED_PROJECT_ID, seed_project,
 };
+
+#[path = "config_hub_read_tools.rs"]
+mod config_hub_read_tools;
 
 const PATH: &str = "/api/config/values";
 const AUTH_EVENT: &str = "config_patch_authorization";

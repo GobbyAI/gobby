@@ -7,7 +7,7 @@
 //! under their locks, as in [`crate::self_end`].
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
@@ -15,6 +15,8 @@ use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::repository::{State, get_for_update};
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::hub_enforcement;
+use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::capture::{
@@ -72,11 +74,20 @@ struct Shared {
     host: Arc<dyn BlockedRunHost>,
     delivery: Arc<dyn CompletionDelivery>,
     sessions: StatusSink,
-    /// The runs being ended now. A repeat for one of them starts nothing.
-    ending: Mutex<HashSet<Uuid>>,
+    endings: watch::Sender<Endings>,
 }
 
-/// Holds a run's place in [`Shared::ending`] until its ending returns, fails or panics.
+/// Admission and the admitted endings, under one lock, so none starts once a drain has closed it.
+#[derive(Default)]
+struct Endings {
+    closed: bool,
+    /// The shutdown deadline has passed: endings still at work stop where they are.
+    cut_off: bool,
+    /// The runs being ended now. A repeat for one of them starts nothing.
+    at_work: HashSet<Uuid>,
+}
+
+/// Holds a run's place in [`Endings::at_work`] until its ending returns, fails or panics.
 struct Place {
     shared: Arc<Shared>,
     run_id: Uuid,
@@ -84,15 +95,14 @@ struct Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        self.shared
-            .ending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.run_id);
+        self.shared.endings.send_modify(|endings| {
+            endings.at_work.remove(&self.run_id);
+        });
     }
 }
 
 enum Failure {
+    Shutdown,
     Facts,
     Stop(StopFailure),
 }
@@ -101,6 +111,7 @@ impl Failure {
     /// Names the failure for the log, without the text of any error.
     const fn kind(&self) -> &'static str {
         match self {
+            Self::Shutdown => "shutdown",
             Self::Facts => "facts",
             Self::Stop(StopFailure::NotFound) => "not_found",
             Self::Stop(StopFailure::NotActive { .. }) => "not_active",
@@ -114,6 +125,15 @@ impl Failure {
             Self::Stop(StopFailure::OtherAttempt) => "other_attempt",
             Self::Stop(StopFailure::Ending(_)) => "ending",
         }
+    }
+
+    /// One line for each failed attempt, with nothing of the refusal.
+    fn log(&self, run_id: Uuid) {
+        tracing::error!(
+            %run_id,
+            failure = self.kind(),
+            "Terminal enforcement cleanup failed for agent run"
+        );
     }
 }
 
@@ -131,24 +151,49 @@ impl BlockedRunEnding {
                 host,
                 delivery,
                 sessions,
-                ending: Mutex::default(),
+                endings: watch::Sender::default(),
             }),
+        }
+    }
+
+    /// Closes admission and lets accepted endings finish until the caller's shutdown deadline, as
+    /// `_settle_terminal_delivery_barrier` does in `src/gobby/runner_lifecycle_shutdown.py`.
+    /// Overdue endings are cut off. What they stored stays for the next start.
+    pub async fn drain_until(&self, deadline: Instant) {
+        let endings = &self.shared.endings;
+        endings.send_modify(|endings| endings.closed = true);
+        let mut seen = endings.subscribe();
+        let idle = seen.wait_for(|endings| endings.at_work.is_empty());
+        if timeout_at(deadline, idle).await.is_ok() {
+            return;
+        }
+        let mut overdue = Vec::new();
+        endings.send_modify(|endings| {
+            endings.cut_off = true;
+            overdue.extend(endings.at_work.iter().copied());
+        });
+        if !overdue.is_empty() {
+            tracing::error!(runs = ?overdue, "Detached overdue agent run endings");
         }
     }
 }
 
 impl hub_enforcement::RunTermination for BlockedRunEnding {
     /// Ends the run in its own task, because stopping the agent drops this future. Answers `Ok`
-    /// when the run is ending or has ended already.
+    /// when the run is ending or has ended already. Once a drain has closed admission, it leaves
+    /// the run alone and answers the error.
     fn fail<'a>(&'a self, run_id: &'a str, error: &'a str) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             let run_id = Uuid::parse_str(run_id).map_err(|_| DriverError::SeamUnavailable)?;
-            let started = self
-                .shared
-                .ending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(run_id);
+            let mut closed = false;
+            let started = self.shared.endings.send_if_modified(|endings| {
+                closed = endings.closed;
+                !closed && endings.at_work.insert(run_id)
+            });
+            if closed {
+                Failure::Shutdown.log(run_id);
+                return Err(DriverError::SeamUnavailable);
+            }
             if !started {
                 return Ok(());
             }
@@ -158,13 +203,17 @@ impl hub_enforcement::RunTermination for BlockedRunEnding {
             };
             let error = error.to_owned();
             tokio::spawn(async move {
-                let ended = place.shared.end(run_id, &error).await;
+                let mut endings = place.shared.endings.subscribe();
+                let cut_off = async {
+                    let _ = endings.wait_for(|endings| endings.cut_off).await;
+                };
+                let ended = tokio::select! {
+                    biased;
+                    ended = place.shared.end(run_id, &error) => ended,
+                    () = cut_off => Err(Failure::Shutdown),
+                };
                 if let Err(failure) = &ended {
-                    tracing::error!(
-                        %run_id,
-                        failure = failure.kind(),
-                        "Terminal enforcement cleanup failed for agent run"
-                    );
+                    failure.log(run_id);
                 }
                 ended.map_err(|_| DriverError::SeamUnavailable)
             })
@@ -360,6 +409,7 @@ async fn admit(
         started_at: row.get(3),
         child_session: Some(row.get(4)),
         requested_at: None,
+        terminal_attempt: None,
     };
     let locked = match terminal_id {
         Some(terminal_id) => get_for_update(tx, terminal_id).await?,

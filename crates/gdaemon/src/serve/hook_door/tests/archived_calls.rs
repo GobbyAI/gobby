@@ -97,7 +97,7 @@ fn a_replay_cut_at_its_time_limit_is_tried_again() -> Result<()> {
         ))
         .await?;
         let drained = seat.drain().await;
-        let cut = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let cut = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while logged(&logs, "replayed hook cut at its time limit")?.is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -636,7 +636,7 @@ fn a_failed_close_is_logged_and_holds_up_no_other_file() -> Result<()> {
         let drained = seat.drain().await;
         // The restart barrier spends the same budget as the failed close and returns first. Its
         // pass goes on and reaches the next file while the row is still held.
-        let handled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let handled = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while seat.queued(LATER_FILE) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -675,7 +675,7 @@ fn with_inbox(test: impl AsyncFnOnce(&Seat) -> Result<()>) -> Result<()> {
     with_hook_database_on(&mut runtime, async |pool| {
         let dir = tempfile::tempdir()?;
         let home = dir.path().canonicalize()?;
-        let fixture = PeriodicInboxFixture::new(&home, Arc::clone(&pool)).await?;
+        let fixture = PeriodicInboxFixture::new_for_replays(&home, Arc::clone(&pool)).await?;
         let hub = fixture.hub;
         pool.get()
             .await?

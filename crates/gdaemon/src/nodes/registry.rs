@@ -1,5 +1,8 @@
 //! Lifetime machine slots fence channel publication and bookkeeping.
-use crate::node_commands::{CommandFrame, MergeCommand, ReplyFrame, skills::encoded_fits};
+use crate::node_commands::{
+    CONTRACT_VERSION, CommandFrame, ErrReply, ErrorBody, FalseFlag, MergeCommand, OkReply,
+    ReplyFrame, ReplyResult, ReplyTag, Stage, skills::encoded_fits,
+};
 use crate::nodes::release_frames::Refusal;
 use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{FenceCapture, Pool};
@@ -22,11 +25,15 @@ pub struct OutboundCommand {
     pub reply: oneshot::Sender<ReplyFrame>,
 }
 
+struct PendingReply {
+    sender: oneshot::Sender<ReplyFrame>,
+    checkout_read: bool,
+}
+
 // None inside the map reserves a request before its send or after its reply has
 // been resolved. The guard releases the ID when request() exits. The outer None
 // fences a closed connection, including senders cloned before a replacement.
-type ReplySender = Option<oneshot::Sender<ReplyFrame>>;
-type Pending = Arc<Mutex<Option<HashMap<Uuid, ReplySender>>>>;
+type Pending = Arc<Mutex<Option<HashMap<Uuid, Option<PendingReply>>>>>;
 
 #[derive(Clone)]
 pub struct CommandSender {
@@ -79,6 +86,13 @@ impl CommandSender {
         if skills_scope.is_some_and(|(request, scope)| {
             request != id || !self.admits_skills(scope.machine_id) || !encoded_fits(&frame)
         }) {
+            return None;
+        }
+        if let CommandFrame::Read(read) = &frame
+            && (read.request_id.parse::<Uuid>().ok() != Some(id)
+                || read.v != CONTRACT_VERSION
+                || !encoded_fits(&frame))
+        {
             return None;
         }
         let _guard = self.reserve_request(id)?;
@@ -163,6 +177,13 @@ impl CommandReceiver {
                 CommandFrame::SkillsLocal(frame) => Ok(frame.request_id),
                 CommandFrame::SkillsCancel(frame) => Ok(frame.request_id),
                 CommandFrame::WorkspaceBind(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptRead(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptWindow(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptSearch(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptStatus(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptRestore(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptCompactBoundary(frame) => Ok(frame.request_id),
+                CommandFrame::TranscriptProcess(frame) => Ok(frame.request_id),
             };
             let Ok(id) = id else {
                 continue;
@@ -174,7 +195,10 @@ impl CommandReceiver {
             if command.reply.is_closed() {
                 continue;
             }
-            *entry = Some(command.reply);
+            *entry = Some(PendingReply {
+                sender: command.reply,
+                checkout_read: matches!(&command.frame, CommandFrame::Read(_)),
+            });
             return Some(command.frame);
         }
     }
@@ -193,8 +217,13 @@ impl CommandReceiver {
                 .and_then(Option::take)
         });
         match sender {
-            Some(sender) => {
-                let _ = sender.send(reply);
+            Some(pending) => {
+                let reply = if pending.checkout_read {
+                    validate_checkout_reply(reply)
+                } else {
+                    reply
+                };
+                let _ = pending.sender.send(reply);
             }
             None => tracing::warn!(
                 target: "gobby.nodes.registry",
@@ -202,6 +231,38 @@ impl CommandReceiver {
             ),
         }
     }
+}
+
+fn validate_checkout_reply(reply: ReplyFrame) -> ReplyFrame {
+    let request_id = match &reply {
+        ReplyFrame::Ok(OkReply {
+            v: CONTRACT_VERSION,
+            result: ReplyResult::CheckoutRead(_),
+            ..
+        })
+        | ReplyFrame::Err(ErrReply {
+            v: CONTRACT_VERSION,
+            error:
+                ErrorBody {
+                    stage: Some(Stage::None),
+                    ..
+                },
+            ..
+        }) => return reply,
+        ReplyFrame::Ok(frame) => &frame.request_id,
+        ReplyFrame::Err(frame) => &frame.request_id,
+    };
+    ReplyFrame::Err(ErrReply {
+        frame_type: ReplyTag,
+        v: CONTRACT_VERSION,
+        request_id: request_id.clone(),
+        ok: FalseFlag,
+        error: ErrorBody {
+            code: "invalid_reply".into(),
+            message: "Invalid checkout read reply".into(),
+            stage: Some(Stage::None),
+        },
+    })
 }
 
 impl Drop for CommandReceiver {

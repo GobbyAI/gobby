@@ -131,8 +131,11 @@ pub(super) async fn run(
         }
     }
     let result = async {
-        let client =
-            OperatorClient::for_local_listener(&context.daemon_url()?, &context.gobby_home)?;
+        let client = OperatorClient::for_local_listener(
+            &context.daemon_url()?,
+            &context.gobby_home,
+            &context.bootstrap_path(),
+        )?;
         match leaf {
             "claim" => claim(&client, context, parsed.positions[0], parsed.positions[1]).await,
             "create" => create(&client, context, &parsed).await,

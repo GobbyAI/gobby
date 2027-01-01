@@ -7,30 +7,37 @@ use super::{
     verify_proxy_patch_with, verify_srt_content, with_install_lock,
 };
 
+pub(super) enum RunnerRestage {
+    Restaged,
+    Ineligible,
+    InvalidTree(SandboxError),
+}
+
 pub(crate) fn restage_srt_installation(home: &Path) -> Result<(), SandboxError> {
     let root = install_root(home);
     with_install_lock(&root, || match verify_locked(&root) {
         Ok(_) => Ok(()),
-        Err(original) => {
-            if restage_runner(&root)? {
-                verify_locked(&root).map(|_| ())
-            } else {
-                Err(original)
-            }
-        }
+        Err(original) => match restage_runner(&root, || verify_node_health().map(|_| ()))? {
+            RunnerRestage::Restaged => verify_locked(&root).map(|_| ()),
+            RunnerRestage::Ineligible => Err(original),
+            RunnerRestage::InvalidTree(error) => Err(error),
+        },
     })
 }
 
-fn restage_runner(root: &Path) -> Result<bool, SandboxError> {
+pub(super) fn restage_runner(
+    root: &Path,
+    check_node: impl FnOnce() -> Result<(), SandboxError>,
+) -> Result<RunnerRestage, SandboxError> {
     let failed = |_| lockout("failed to restage the managed SRT runner");
     if sha256_hex(BUNDLED_RUNNER) != SRT_RELEASE.runner_sha256 {
         return Err(lockout("bundled SRT runner checksum mismatch"));
     }
     let Ok(metadata) = fs::symlink_metadata(root) else {
-        return Ok(false);
+        return Ok(RunnerRestage::Ineligible);
     };
     if !metadata.is_dir() {
-        return Ok(false);
+        return Ok(RunnerRestage::Ineligible);
     }
     let runner = root.join("runner.mjs");
     let receipt = root.join("receipt.json");
@@ -39,7 +46,7 @@ fn restage_runner(root: &Path) -> Result<bool, SandboxError> {
         .into_iter()
         .any(|file| !fs::symlink_metadata(file).is_ok_and(|metadata| metadata.is_file()))
     {
-        return Ok(false);
+        return Ok(RunnerRestage::Ineligible);
     }
     let (Some(mut receipt_data), Some(mut manifest_data), Some(package), Ok(old_runner)) = (
         read_json(&receipt).and_then(|value| value.as_object().cloned()),
@@ -47,7 +54,7 @@ fn restage_runner(root: &Path) -> Result<bool, SandboxError> {
         read_json(&root.join("node_modules/@anthropic-ai/sandbox-runtime/package.json")),
         fs::read(&runner),
     ) else {
-        return Ok(false);
+        return Ok(RunnerRestage::Ineligible);
     };
     let fields = receipt_fields();
     if receipt_data
@@ -62,14 +69,17 @@ fn restage_runner(root: &Path) -> Result<bool, SandboxError> {
         || manifest_data.get("package-lock.json").map(String::as_str)
             != Some(SRT_RELEASE.lockfile_sha256)
     {
-        return Ok(false);
+        return Ok(RunnerRestage::Ineligible);
     }
 
     manifest_data.insert("runner.mjs".to_owned(), sha256_hex(&old_runner));
-    verify_proxy_patch_with(root, PROXY_PATCHES)?;
-    verify_srt_content(root, &manifest_data)?;
-    verify_protected_content(root, &manifest_data)?;
-    verify_node_health()?;
+    if let Err(error) = verify_proxy_patch_with(root, PROXY_PATCHES)
+        .and_then(|()| verify_srt_content(root, &manifest_data))
+        .and_then(|()| verify_protected_content(root, &manifest_data))
+    {
+        return Ok(RunnerRestage::InvalidTree(error));
+    }
+    check_node()?;
 
     manifest_data.insert(
         "runner.mjs".to_owned(),
@@ -91,7 +101,7 @@ fn restage_runner(root: &Path) -> Result<bool, SandboxError> {
         .and_then(|()| replace_file(&manifest, &manifest_data, 0o444));
     fs::set_permissions(root, permissions).map_err(failed)?;
     replaced.map_err(failed)?;
-    Ok(true)
+    Ok(RunnerRestage::Restaged)
 }
 
 fn replace_file(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
@@ -113,7 +123,7 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
 
-    use super::super::{build_srt_content_manifest, walk};
+    use super::super::{acquire::install_srt, build_srt_content_manifest, walk};
     use super::*;
 
     struct Fixture {
@@ -169,7 +179,7 @@ mod tests {
         let proxy = root.join(PROXY_PATCHES[0].0);
         let proxy_inode = fs::metadata(&proxy)?.ino();
         let runner_inode = fs::metadata(&runner)?.ino();
-        restage_srt_installation(fixture.home.path())?;
+        install_srt(fixture.home.path())?;
         assert_eq!(fs::read(&runner)?, BUNDLED_RUNNER);
         assert_ne!(fs::metadata(&runner)?.ino(), runner_inode);
         assert_eq!(fs::metadata(&proxy)?.ino(), proxy_inode);

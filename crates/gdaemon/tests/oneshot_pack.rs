@@ -21,6 +21,8 @@ use crate::http_replay::text_alias::{alias_response, run_text, with_run_database
 mod cli_golden;
 #[path = "../../gclient/tests/support/pack_goldens.rs"]
 mod pack_goldens;
+#[path = "oneshot_pack_volumes.rs"]
+mod volumes;
 
 const AGENT_MARKERS: [&str; 4] = [
     "GOBBY_AGENT_RUN_ID",
@@ -276,19 +278,12 @@ with tarfile.open(sys.argv[1], "w:gz") as archive:
         "--no-postgres".to_owned(),
     ];
     let child = fixture_process(&account, &home, root.path(), &arguments)?.output()?;
-    if child.status.success() {
-        let stdout = String::from_utf8(child.stdout)?;
-        assert!(
-            stdout.contains("fixture-volume") && stdout.to_ascii_lowercase().contains("skip"),
-            "unreported skipped volume: {stdout}"
-        );
-    } else {
-        let stderr = String::from_utf8(child.stderr)?;
-        assert!(
-            stderr.to_ascii_lowercase().contains("docker volume"),
-            "volume refusal did not explain the unsupported operation: {stderr}"
-        );
-    }
+    assert_eq!(child.status.code(), Some(1), "an unknown volume was taken");
+    let stderr = String::from_utf8(child.stderr)?;
+    assert!(
+        stderr.contains("fixture-volume") && stderr.contains("Docker volume"),
+        "volume refusal did not name the member: {stderr}"
+    );
     assert!(!home.join("docker-volumes").exists());
     Ok(())
 }
@@ -451,5 +446,127 @@ fn pack_without_a_database_includes_project_state_and_no_postgres_payload() -> a
     let stdout = String::from_utf8(child.stdout)?;
     assert!(stdout.contains(NO_POSTGRES_BACKUP), "{stdout}");
     assert!(!stdout.contains("gobby/postgres/"), "{stdout}");
+    Ok(())
+}
+
+fn init_hook_fixture_repository(cwd: &Path, account: &Path) -> anyhow::Result<()> {
+    let git_path = std::env::var_os("PATH").context("PATH contains Git for the fixture")?;
+    let output = std::process::Command::new("git")
+        .args(["init", "--quiet", "--template="])
+        .env_clear()
+        .env("PATH", git_path)
+        .env("HOME", account)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", account.join("absent-gitconfig"))
+        .current_dir(cwd)
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "initialize isolated Git repository: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+fn hook_fixture_archive(account: &Path, home: &Path, cwd: &Path) -> anyhow::Result<PathBuf> {
+    let archive = cwd.join("hooks-restore.tar.gz");
+    let arguments = [
+        "pack".to_owned(),
+        archive.display().to_string(),
+        "--no-docker".to_owned(),
+    ];
+    let output = fixture_process(account, home, cwd, &arguments)?.output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "create the isolated archive: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(archive)
+}
+
+fn unpack_hook_fixture(
+    account: &Path,
+    home: &Path,
+    cwd: &Path,
+    archive: &Path,
+    dry_run: bool,
+) -> anyhow::Result<Command> {
+    let mut arguments = vec![
+        "unpack".to_owned(),
+        archive.display().to_string(),
+        "--force".to_owned(),
+        "--no-docker".to_owned(),
+        "--no-postgres".to_owned(),
+    ];
+    if dry_run {
+        arguments.push("--dry-run".to_owned());
+    }
+    let mut command = fixture_process(account, home, cwd, &arguments)?;
+    command
+        .env("HOME", account)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", account.join("absent-gitconfig"));
+    Ok(command)
+}
+
+#[test]
+fn unpack_refreshes_git_hooks_only_after_restore() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let cwd = root.path().canonicalize()?;
+    let (home, account) = pack_fixture_home(&cwd, None)?;
+    init_hook_fixture_repository(&cwd, &account)?;
+    let hooks = cwd.join(".git/hooks");
+    fs::create_dir_all(&hooks)?;
+    let stale = hooks.join("pre-push");
+    let stale_bytes =
+        b"#!/bin/sh\n\n# >>> GOBBY HOOK START >>>\n# stale fixture\n# <<< GOBBY HOOK END <<<\n";
+    fs::write(&stale, stale_bytes)?;
+    let user = hooks.join("post-merge");
+    let user_bytes = b"#!/bin/sh\nprintf 'my own hook\\n'\n";
+    fs::write(&user, user_bytes)?;
+    let archive = hook_fixture_archive(&account, &home, &cwd)?;
+    unpack_hook_fixture(&account, &home, &cwd, &archive, true)?
+        .assert()
+        .success();
+    assert_eq!(fs::read(&stale)?, stale_bytes);
+
+    let project = cwd.join(".gobby/project.json");
+    fs::remove_file(&project)?;
+    unpack_hook_fixture(&account, &home, &cwd, &archive, false)?
+        .assert()
+        .success();
+    assert_eq!(fs::read(project)?, b"{}\n");
+    let installed = fs::read_to_string(stale)?;
+    assert!(installed.contains("GOBBY HOOK START"), "{installed}");
+    assert!(!installed.contains("stale fixture"), "{installed}");
+    let retained = fs::read(user)?;
+    assert!(retained.ends_with(&user_bytes[b"#!/bin/sh\n".len()..]));
+    Ok(())
+}
+
+#[test]
+fn unpack_reports_git_hook_failure_after_a_successful_restore() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let cwd = root.path().canonicalize()?;
+    let (home, account) = pack_fixture_home(&cwd, None)?;
+    init_hook_fixture_repository(&cwd, &account)?;
+    let outside = cwd.join("external-hooks");
+    fs::create_dir(&outside)?;
+    let private = outside.join("pre-push");
+    fs::write(&private, b"outside hook")?;
+    std::os::unix::fs::symlink(&outside, cwd.join(".git/hooks"))?;
+    let archive = hook_fixture_archive(&account, &home, &cwd)?;
+    let project = cwd.join(".gobby/project.json");
+    fs::remove_file(&project)?;
+
+    let output = unpack_hook_fixture(&account, &home, &cwd, &archive, false)?.output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(fs::read(project)?, b"{}\n");
+    assert_eq!(fs::read(private)?, b"outside hook");
+    assert!(
+        stderr.contains("Warning: Could not open the Git hooks directory"),
+        "{stderr}"
+    );
     Ok(())
 }

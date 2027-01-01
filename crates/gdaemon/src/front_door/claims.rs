@@ -15,8 +15,8 @@ use std::sync::Arc;
 use axum::body::Body;
 #[cfg(unix)]
 use axum::http::StatusCode;
-use axum::http::{Request, Response};
-use gobby_core::route_family::{Credential, Gate, Kind, PeerRule};
+use axum::http::{Method, Request, Response};
+use gobby_core::route_family::{Credential, Gate, Kind, PeerRule, RouteFamily};
 
 use super::browser_testing::{self, Step};
 #[cfg(unix)]
@@ -26,6 +26,7 @@ use super::ws;
 use super::{FrontDoorState, admission, auth, proxy, request_path};
 #[cfg(unix)]
 use crate::lifecycle::backend::BackendStatus;
+use crate::mcp::{rest, surface::GatewaySurface};
 use crate::nodes::internal_api;
 
 /// What the claim runner decided for one backend-door request.
@@ -127,14 +128,35 @@ async fn serve_phase(
 ) -> Result<Request<Body>, Box<Response<Body>>> {
     let (gate, credential) = phase;
     let upgrade = ws::is_upgrade(request.headers());
-    let Some((family, claim)) = table.claimant(
-        state,
-        request.method(),
-        &request_path::of(&request),
-        upgrade,
-        gate,
-        credential,
-    ) else {
+    // An escaped slash misses the decoded per-tool template. Look up the claim on
+    // the original segments solely to apply its admission before returning 404.
+    let escaped_claimant = (phase == AFTER_REFUSAL_AUTHENTICATED
+        && !upgrade
+        && request.method() == Method::POST
+        && rest::native_escaped_pipeline_path(state, request.uri()))
+    .then(|| {
+        table.claimant(
+            state,
+            request.method(),
+            request.uri().path(),
+            upgrade,
+            gate,
+            credential,
+        )
+    })
+    .flatten()
+    .filter(|(family, _)| family.name() == GatewaySurface.name());
+    let escaped_pipeline = escaped_claimant.is_some();
+    let Some((family, claim)) = escaped_claimant.or_else(|| {
+        table.claimant(
+            state,
+            request.method(),
+            &request_path::of(&request),
+            upgrade,
+            gate,
+            credential,
+        )
+    }) else {
         return Ok(request);
     };
     if let Some(refusal) = super::worker_admission::hooks_refusal(
@@ -151,6 +173,7 @@ async fn serve_phase(
     }
     let request = match browser_testing::step(state, request).await {
         Step::Proceed(request) => request,
+        Step::Decline(_) if escaped_pipeline => return Err(Box::new(request_path::refused())),
         Step::Decline(request) => return Ok(request),
         Step::Answer(response) => return Err(Box::new(response)),
     };
@@ -177,6 +200,9 @@ async fn serve_phase(
     } else {
         request
     };
+    if escaped_pipeline {
+        return Err(Box::new(rest::escaped_pipeline_not_found()));
+    }
     // The handler reads the decoded path; a request it passes on gets its raw target back.
     let mut request = request_path::for_native(request);
     if upgrade {

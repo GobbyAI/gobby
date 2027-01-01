@@ -47,13 +47,15 @@ pub(crate) use close::check_proxied_close;
 type Reads = Option<Arc<Pool>>;
 
 /// What the start hook took from the context: the serve pool, the frame publisher
-/// the task and comment writes broadcast through, the closure evaluator a close and a delete's
+/// the task and comment writes broadcast through, the notifier and checkout probe a claim
+/// uses, the closure evaluator a close and a delete's
 /// vacated parent go through, and the daemon's home, which holds the machine id.
 #[derive(Clone)]
 pub(crate) struct Handles {
     pub(crate) pool: Reads,
     pub(crate) publisher: Option<Arc<dyn FramePublisher>>,
     pub(crate) assignment: Option<Arc<crate::AssignmentNotifierPort>>,
+    pub(crate) probe: Option<Arc<crate::CheckoutProbePort>>,
     pub(crate) closure: Option<Arc<dyn crate::closure::ClosureEvaluator>>,
     pub(crate) home: Option<PathBuf>,
 }

@@ -19,7 +19,8 @@ use super::health::json_response;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedPath {
     path: String,
-    round_trips: bool,
+    escaped_slash: bool,
+    valid: bool,
 }
 
 impl DecodedPath {
@@ -29,12 +30,14 @@ impl DecodedPath {
         if !raw.contains('%') {
             return Self {
                 path: raw.to_owned(),
-                round_trips: true,
+                escaped_slash: false,
+                valid: true,
             };
         }
         let input = raw.as_bytes();
         let mut bytes = Vec::with_capacity(input.len());
-        let mut round_trips = true;
+        let mut escaped_slash = false;
+        let mut valid = true;
         let mut index = 0;
         while index < input.len() {
             let escaped = (input[index] == b'%')
@@ -47,7 +50,8 @@ impl DecodedPath {
                 .and_then(|hex| u8::from_str_radix(hex, 16).ok());
             match escaped {
                 Some(byte) => {
-                    round_trips &= byte != b'/' && byte != 0;
+                    escaped_slash |= byte == b'/';
+                    valid &= byte != 0;
                     bytes.push(byte);
                     index += 3;
                 }
@@ -60,11 +64,15 @@ impl DecodedPath {
         let path = match String::from_utf8(bytes) {
             Ok(path) => path,
             Err(error) => {
-                round_trips = false;
+                valid = false;
                 String::from_utf8_lossy(error.as_bytes()).into_owned()
             }
         };
-        Self { path, round_trips }
+        Self {
+            path,
+            escaped_slash,
+            valid,
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -74,7 +82,11 @@ impl DecodedPath {
     /// Whether the decoded path names the raw one unambiguously: no escape decoded to `/`
     /// or NUL, and the decoded bytes are UTF-8.
     pub fn round_trips(&self) -> bool {
-        self.round_trips
+        self.valid && !self.escaped_slash
+    }
+
+    pub(crate) fn only_escaped_slash(&self) -> bool {
+        self.valid && self.escaped_slash
     }
 }
 

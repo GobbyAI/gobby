@@ -28,6 +28,7 @@ pub fn run_ready(
                 LiveDaemon::unconnected(&ready.daemon_url, ready.token.unwrap_or_default())?;
             let mut workspace = Workspace::live(daemon);
             workspace.set_gobby_home(ready.gobby_home.clone());
+            workspace.select_bootstrap(ready.bootstrap_path);
             // Without a machine id the sidebar still lists agents; they just
             // sit under an empty machine name until the daemon fills it in.
             let machine = gobby_core::machine::read_local_machine_id().unwrap_or_default();

@@ -211,10 +211,17 @@ class _DockerFake:
             return self._done(args, stdout=b"PONG\n" if ready else b"")
         if "GRAPH.LIST" in command:
             return self._done(args, stdout=("\n".join(self.graphs) + "\n").encode())
-        if "GRAPH.QUERY" in command:
-            graph = next(name for name in self.graph_counts if f"GRAPH.QUERY {name} " in command)
-            metric = "nodes" if "count(n)" in command else "edges"
-            return self._done(args, stdout=f"{self.graph_counts[graph][metric]}\n".encode())
+        if "GRAPH.QUERY" in command or "GRAPH.RO_QUERY" in command:
+            graph = next(name for name in self.graph_counts if f" {name} " in command)
+            column = "count(n)" if "count(n)" in command else "count(r)"
+            metric = "nodes" if column == "count(n)" else "edges"
+            value = self.graph_counts[graph][metric]
+            stats = "Query internal execution time: 0.067125 milliseconds"
+            if "--json" in command:
+                reply = f'[["{column}"],[[{value}]],["Cached execution: 0","{stats}"]]'
+            else:
+                reply = f"1\n{column}\n3\n{value}\nCached execution: 0\n{stats}\nGraph version: 1"
+            return self._done(args, stdout=f"{reply}\n".encode())
         raise AssertionError(f"unexpected redis command: {command}")
 
     @staticmethod
@@ -865,23 +872,28 @@ def test_verify_falkordb_restore_raises_when_rdb_missing(tmp_path: Path) -> None
         )
 
 
+@pytest.mark.parametrize("metric", ["nodes", "edges"])
 def test_verify_falkordb_restore_rejects_same_graph_names_with_missing_content(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    metric: str,
 ) -> None:
     fake = _DockerFake()
     fake.graphs = ["memory"]
-    fake.graph_counts = {"memory": {"nodes": 2, "edges": 1}}
+    expected = {"memory": {"nodes": 5, "edges": 3}}
+    fake.graph_counts = {"memory": expected["memory"].copy()}
+    fake.graph_counts["memory"][metric] -= 1
     _install(monkeypatch, fake)
 
     with pytest.raises(click.ClickException) as excinfo:
         _verify.verify_falkordb_restore(
             _falkor_rdb(tmp_path),
-            {"memory": {"nodes": 3, "edges": 1}},
+            expected,
         )
 
     assert "memory" in str(excinfo.value)
-    assert "nodes" in str(excinfo.value)
+    assert metric in str(excinfo.value)
+    assert str(fake.graph_counts["memory"][metric]) in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------

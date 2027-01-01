@@ -41,6 +41,7 @@ use std::task::Poll;
 
 use gobby_comms::attachments::{
     BindingComms, BindingError, BindingSession, ConversationBindings, TELEGRAM_AGENT_TARGETS,
+    TranscriptPoint,
 };
 use gobby_comms::inbound::OperatorSessions;
 use gobby_comms::inbound::OperatorTarget::{self, Live, Nobody, Offline};
@@ -249,6 +250,7 @@ impl BindingComms for Fake {
         channel_id: Uuid,
         conversation_id: &'a str,
         session_id: Option<Uuid>,
+        _start: Option<TranscriptPoint>,
         retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
@@ -269,6 +271,16 @@ impl BindingComms for Fake {
         })
     }
 
+    fn store_telegram_agent_start<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a str,
+        _: Uuid,
+        _: TranscriptPoint,
+    ) -> BoxFut<'a, Result<(), StoreError>> {
+        unreachable!("no session here has a transcript")
+    }
+
     fn cancel_transcript_messages(&self, session_id: Uuid) -> BoxFut<'_, Result<(), StoreError>> {
         Box::pin(async move {
             lock(&self.world).calls.push(Call::Cancel(session_id));
@@ -276,8 +288,11 @@ impl BindingComms for Fake {
         })
     }
 
-    fn transcript_offset<'a>(&'a self, _transcript_path: &'a str) -> BoxFut<'a, u64> {
-        Box::pin(async { 0 })
+    fn transcript_point<'a>(
+        &'a self,
+        _transcript_path: &'a str,
+    ) -> BoxFut<'a, Option<TranscriptPoint>> {
+        Box::pin(async { None })
     }
 }
 

@@ -221,8 +221,7 @@ impl ChatRuntime {
             config.mode = mode;
             state.effective_mode(conversation_id, mode)
         };
-        // The plan wait resolves once the decision is accepted; AGY's native hook ingress owns
-        // it (Python plan_approval.py:76-96).
+        // Web chat evaluates the resolution notification after accepting the plan decision.
         let resolution = match decision {
             PlanDecision::RequestChanges { .. } => "abandoned",
             _ => "resumed",

@@ -532,7 +532,7 @@ fn cutover(
     if let Some(refusal) = host.admission() {
         return Err(format!("Refusing to cut over: {refusal}"));
     }
-    let bootstrap_file = context.gobby_home.join("bootstrap.yaml");
+    let bootstrap_file = context.bootstrap_path();
     let bootstrap = gobby_core::bootstrap::private::read(&bootstrap_file)
         .map_err(|error| refuse(format!("invalid bootstrap.yaml: {error}")))?;
     if bootstrap.mode == RunMode::Node {

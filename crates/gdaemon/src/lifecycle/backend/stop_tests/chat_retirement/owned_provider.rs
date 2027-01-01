@@ -43,6 +43,7 @@ async fn launch(home: &Path) -> Result<(Arc<ConfiguredAcpHost>, TurnIdentity)> {
                 dispatch_arg: "--acp-supervisor".into(),
             },
             sandbox_prepare: None,
+            agy_guard: None,
             supports_cached_auth: false,
         })
         .map_err(anyhow::Error::msg)?,
@@ -83,7 +84,6 @@ async fn launch(home: &Path) -> Result<(Arc<ConfiguredAcpHost>, TurnIdentity)> {
             source_session_id: None,
             history: LaunchHistory::None,
             system_prompt_override: None,
-            agy_hook_proof: None,
         },
     )
     .await

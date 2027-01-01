@@ -65,6 +65,7 @@ impl Bench {
             fs::create_dir(base.join(directory)).expect("create a bench directory");
         }
         let context = OperatorContext {
+            config_path: None,
             cwd: base.join("workspace"),
             gobby_home: base.join("home"),
             bin_dir: base.join("bin"),

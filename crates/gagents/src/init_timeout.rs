@@ -325,6 +325,7 @@ pub async fn stop_uninitialized_run(
         started_at: Some(run.started_at),
         child_session: Some(Some(run.child_session)),
         requested_at: Some(Some(requested_at)),
+        terminal_attempt: None,
     };
     let release = |superseded_only| {
         release_intent(

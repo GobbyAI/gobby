@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Result};
 use gobby_core::api_key_format;
-use gobby_core::bootstrap::parse_hub_database_bootstrap;
+use gobby_core::bootstrap::{parse_hub_database_bootstrap, HubDatabaseBootstrap};
 use gobby_core::durable_file::exclusive_file_lock;
 use gobby_core::hub_identity::local_hostname;
 use gobby_core::local_api_key::{is_local, publish_bootstrap_expecting, read_regular_bootstrap};
 use gobby_core::machine::read_machine_id_from_home;
 use reqwest::header::{HeaderValue, AUTHORIZATION};
-use reqwest::{Client, Method, Response, StatusCode, Url};
+use reqwest::{Client, ClientBuilder, Method, Response, StatusCode, Url};
 use serde_json::{json, Value};
 use serde_yaml::Mapping;
 use uuid::Uuid;
@@ -22,6 +22,45 @@ const KEYS: &str = "/api/auth/keys";
 const STATUS: &str = "/api/auth/status";
 const KEY_CLEANUP: &str = "`gobby auth key list` or the hub UI";
 const ENROLL: &str = "run `gobby node enroll` first.";
+pub(in crate::command) fn node_upload_request(
+    context: &OperatorContext,
+    path: &str,
+) -> Result<Option<reqwest::RequestBuilder>> {
+    let data = read_regular_bootstrap(&context.bootstrap_path())
+        .map_err(|_| anyhow!("could not read bootstrap.yaml for memory restore"))?;
+    if is_local(&data) {
+        return Ok(None);
+    }
+    let hub = node_bootstrap(&data)?;
+    let origin = hub
+        .hub_daemon_url
+        .as_deref()
+        .ok_or_else(|| anyhow!("no hub_daemon_url is configured"))?;
+    ensure!(
+        origin.starts_with("https://"),
+        "Node memory restore requires an HTTPS hub URL"
+    );
+    let client = KeyClient::new_node(
+        hub,
+        KeyClient::builder(Duration::from_secs(300))
+            .connect_timeout(Duration::from_secs(10))
+            .https_only(true)
+            .retry(reqwest::retry::never()),
+    )?;
+    let key = Key::from_bootstrap(&data)
+        .filter(|key| api_key_format::parse(&key.secret).is_some())
+        .ok_or_else(|| anyhow!("no valid API key is enrolled; {ENROLL}"))?;
+    client
+        .request_builder(&key, Method::POST, path, None)
+        .map(Some)
+}
+
+fn node_bootstrap(data: &Mapping) -> Result<HubDatabaseBootstrap> {
+    let yaml = serde_yaml::to_string(data).map_err(|_| anyhow!("invalid bootstrap.yaml"))?;
+    parse_hub_database_bootstrap(&yaml)
+        .map_err(|_| anyhow!("invalid hub configuration in bootstrap.yaml"))?
+        .ok_or_else(|| anyhow!("invalid bootstrap.yaml"))
+}
 
 struct Key {
     secret: String,
@@ -63,7 +102,7 @@ pub(super) async fn run(
     operation: Operation<'_>,
     context: &OperatorContext,
 ) -> Result<OperatorOutput> {
-    let path = context.gobby_home.join("bootstrap.yaml");
+    let path = context.bootstrap_path();
     let data = read_regular_bootstrap(&path)?;
     let key =
         Key::from_bootstrap(&data).ok_or_else(|| anyhow!("no API key is enrolled; {ENROLL}"))?;
@@ -116,41 +155,48 @@ struct KeyClient {
 }
 
 impl KeyClient {
-    fn new(context: &OperatorContext, data: &Mapping) -> Result<Self> {
-        let mut builder = Client::builder()
-            .timeout(Duration::from_secs(10))
+    fn builder(timeout: Duration) -> ClientBuilder {
+        Client::builder()
+            .timeout(timeout)
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
-        let origin = if is_local(data) {
-            context
+            .redirect(reqwest::redirect::Policy::none())
+    }
+
+    fn new(context: &OperatorContext, data: &Mapping) -> Result<Self> {
+        let builder = Self::builder(Duration::from_secs(10));
+        if is_local(data) {
+            let origin = context
                 .daemon_url()
-                .map_err(|_| anyhow!("cannot determine the daemon URL"))?
+                .map_err(|_| anyhow!("cannot determine the daemon URL"))?;
+            Self::with_origin(builder, &origin)
         } else {
-            let yaml =
-                serde_yaml::to_string(data).map_err(|_| anyhow!("invalid bootstrap.yaml"))?;
-            let hub = parse_hub_database_bootstrap(&yaml)
-                .map_err(|_| anyhow!("invalid hub configuration in bootstrap.yaml"))?
-                .ok_or_else(|| anyhow!("invalid bootstrap.yaml"))?;
-            let origin = hub
-                .hub_daemon_url
-                .ok_or_else(|| anyhow!("no hub_daemon_url is configured"))?;
-            if origin.starts_with("https://") {
-                let path = hub
-                    .hub_cert
-                    .ok_or_else(|| anyhow!("no hub_cert is pinned; {ENROLL}"))?;
-                let pem = std::fs::read(path)
-                    .map_err(|_| anyhow!("cannot read the pinned hub certificate"))?;
-                let certificates = reqwest::Certificate::from_pem_bundle(&pem)
-                    .map_err(|_| anyhow!("invalid pinned hub certificate"))?;
-                ensure!(!certificates.is_empty(), "invalid pinned hub certificate");
-                builder = builder.tls_built_in_root_certs(false);
-                for certificate in certificates {
-                    builder = builder.add_root_certificate(certificate);
-                }
+            Self::new_node(node_bootstrap(data)?, builder)
+        }
+    }
+
+    fn new_node(hub: HubDatabaseBootstrap, mut builder: ClientBuilder) -> Result<Self> {
+        let origin = hub
+            .hub_daemon_url
+            .ok_or_else(|| anyhow!("no hub_daemon_url is configured"))?;
+        if origin.starts_with("https://") {
+            let path = hub
+                .hub_cert
+                .ok_or_else(|| anyhow!("no hub_cert is pinned; {ENROLL}"))?;
+            let pem = std::fs::read(path)
+                .map_err(|_| anyhow!("cannot read the pinned hub certificate"))?;
+            let certificates = reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|_| anyhow!("invalid pinned hub certificate"))?;
+            ensure!(!certificates.is_empty(), "invalid pinned hub certificate");
+            builder = builder.tls_built_in_root_certs(false);
+            for certificate in certificates {
+                builder = builder.add_root_certificate(certificate);
             }
-            origin
-        };
-        let origin = Url::parse(&origin).map_err(|_| anyhow!("invalid daemon URL"))?;
+        }
+        Self::with_origin(builder, &origin)
+    }
+
+    fn with_origin(builder: ClientBuilder, origin: &str) -> Result<Self> {
+        let origin = Url::parse(origin).map_err(|_| anyhow!("invalid daemon URL"))?;
         ensure!(
             matches!(origin.scheme(), "http" | "https")
                 && origin.host().is_some()
@@ -167,14 +213,13 @@ impl KeyClient {
         Ok(Self { http, origin })
     }
 
-    async fn request(
+    fn request_builder(
         &self,
         key: &Key,
         method: Method,
         path: &str,
         id: Option<&str>,
-        label: Option<&str>,
-    ) -> Result<Response> {
+    ) -> Result<reqwest::RequestBuilder> {
         let mut url = self.origin.clone();
         url.set_path(path);
         if let Some(id) = id {
@@ -185,10 +230,21 @@ impl KeyClient {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {}", key.secret))
             .map_err(|_| anyhow!("invalid enrolled API key"))?;
         authorization.set_sensitive(true);
-        let mut request = self
+        Ok(self
             .http
-            .request(method.clone(), url)
-            .header(AUTHORIZATION, authorization);
+            .request(method, url)
+            .header(AUTHORIZATION, authorization))
+    }
+
+    async fn request(
+        &self,
+        key: &Key,
+        method: Method,
+        path: &str,
+        id: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<Response> {
+        let mut request = self.request_builder(key, method.clone(), path, id)?;
         if let Some(label) = label {
             request = request.json(&json!({"label": label}));
         }

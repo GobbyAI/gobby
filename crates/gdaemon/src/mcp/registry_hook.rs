@@ -32,7 +32,7 @@ use crate::mcp::intercept::NativeTools;
 #[path = "registry_hook/agent_inventory.rs"]
 mod agent_inventory;
 #[path = "registry_hook/pipeline_executions.rs"]
-mod pipeline_executions;
+pub(crate) mod pipeline_executions;
 
 use agent_inventory::EvaluationInventory;
 
@@ -146,8 +146,9 @@ pub(crate) fn bind_tool_ai(ctx: &FamilyContext) {
 }
 
 /// The daemon's resolved Gobby home, for the templates tool family, whose calls export under
-/// it. Serve inserts it in `ServeDeps::services` before composing. The composer leaves the
-/// family out while the bag holds none; it never supplies a home of its own.
+/// it, and the machine ID tool, which reads it. Serve inserts it in `ServeDeps::services`
+/// before composing. The composer leaves both out while the bag holds none; it never supplies
+/// a home of its own.
 #[derive(Clone, Debug)]
 pub struct TemplatesHome(pub PathBuf);
 
@@ -194,6 +195,12 @@ fn production_families_with_broker(
     };
     fragments.extend(read_fragments(Arc::clone(&deps.pool)));
     fragments.extend(close_and_landing);
+    if let Some(home) = deps.services.get::<TemplatesHome>() {
+        fragments.push(Fragment {
+            slot: Slot::HubIdentity,
+            family: Box::new(super::in_process::machine::MachineIdTool(home.0.clone())),
+        });
+    }
     fragments.push(Fragment {
         slot: Slot::HubProjects,
         family: Box::new(gobby_projects::projects::hub_tools(
@@ -259,12 +266,7 @@ fn production_families_with_broker(
         deps.services,
         inventory,
     ));
-    families.push(Box::new(
-        gobby_pipelines::mcp::PipelineDefinitionTools::new(Arc::new(
-            gobby_pipelines::store::PipelineStore::from_shared_pool(Arc::clone(&deps.pool)),
-        )),
-    ));
-    families.push(Box::new(pipeline_executions::family(deps)));
+    families.extend(pipeline_executions::families(deps));
     if let Some(home) = deps.services.get::<TemplatesHome>() {
         families.push(gobby_templates::mcp::family(
             Arc::clone(&deps.pool),
@@ -328,6 +330,8 @@ fn production_families_with_broker(
     }
     #[cfg(unix)]
     families.push(merge_family(deps, Arc::clone(&ai_services.resolver)));
+    #[cfg(unix)]
+    deps.services.insert(Arc::clone(&ai_services.resolver));
     deps.services.insert(ai_services);
     let memory = deps
         .services

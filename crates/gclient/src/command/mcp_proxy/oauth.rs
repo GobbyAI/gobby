@@ -64,7 +64,7 @@ pub(super) async fn auth(
     }
 
     listener.verify().await?;
-    let key = gobby_core::local_token::read_api_key_for(&context.gobby_home).ok();
+    let key = context.daemon_api_key();
     let client = OperatorClient::new(url.as_str(), key.as_deref().map(str::trim))?;
     let project = if global {
         None

@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:1eb84debc8cf5c97dc6c0291d572a228c02d5125"
+    "head:b6f755b283764e6737c1dff68a9f2eab34be0e42"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -2550,6 +2550,16 @@
           "default": null,
           "description": "URL for Qdrant server (Docker-managed)."
         },
+        "gobby-daemon.node_release_manifest_max_bytes": {
+          "type": "integer",
+          "namespace": "gobby-daemon",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1048576,
+          "description": "Maximum bytes accepted for a node release manifest"
+        },
         "gobby-tasks.enabled": {
           "type": "boolean",
           "namespace": "gobby-tasks",
@@ -3165,6 +3175,16 @@
           "machineExport": false,
           "default": 9950,
           "description": "Default additionalContext character limit for hook injection. Claude Code / Agent SDK hard-truncates at 10K; keep the default slightly below that. Raise a provider override when its CLI limit grows."
+        },
+        "hooks.agy_acp_guard_timeout_ms": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30000,
+          "description": "AGY ACP receipt deadline in milliseconds, leaving time for the guard to deny."
         },
         "hooks.blocking_call_reserve": {
           "type": "number",
@@ -4481,6 +4501,16 @@
           "default": true,
           "description": "Enable memory JSONL backup and restore tools"
         },
+        "memory_backup.restore_max_bytes": {
+          "type": "integer",
+          "namespace": "memory_backup",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 134217728,
+          "description": "Maximum JSONL backup upload size in bytes for native memory restore"
+        },
         "merge_resolution.candidates": {
           "type": [
             "string"
@@ -4581,6 +4611,16 @@
           "machineExport": true,
           "default": 65536,
           "description": "Maximum bytes accepted for a node enrollment response"
+        },
+        "node.service_command_timeout_seconds": {
+          "type": "integer",
+          "namespace": "node",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": true,
+          "default": 15,
+          "description": "Maximum seconds for one node setup service manager command"
         },
         "node_checkouts.marker_max_bytes": {
           "type": "integer",
@@ -7070,26 +7110,6 @@
           "machineExport": false,
           "default": "~/.gobby/worktrees",
           "description": "Base directory for git worktrees (survives reboots, unlike /tmp)."
-        },
-        "gobby-daemon.node_release_manifest_max_bytes": {
-          "type": "integer",
-          "namespace": "gobby-daemon",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": 1048576,
-          "description": "Maximum bytes accepted for a node release manifest"
-        },
-        "node.service_command_timeout_seconds": {
-          "type": "integer",
-          "namespace": "node",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": true,
-          "default": 15,
-          "description": "Maximum seconds for one node setup service manager command"
         },
         "ai.generation.endpoints.{endpoint}.{field}": {
           "type": "object",

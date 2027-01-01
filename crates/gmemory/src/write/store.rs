@@ -3,11 +3,12 @@
 use std::{
     collections::{BTreeSet, HashMap},
     convert::Infallible,
+    sync::Arc,
 };
 
 use gobby_core::{
     embedding_generation::{EmbeddingGenerationState, ProjectionSourceKind},
-    postgres_pool::{LockTarget, Transaction},
+    postgres_pool::{LockTarget, Pool, Transaction},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -363,12 +364,7 @@ impl MemoryStore {
         records: &[Value],
         scope: Option<RestoreScope>,
     ) -> Result<(usize, Vec<(Uuid, Restored)>)> {
-        let state = EmbeddingGenerationState::new(self.shared_pool());
-        self.pool()
-            .transaction(None, async |tx| {
-                restore_in(tx, &state, records, scope).await
-            })
-            .await
+        restore_backup_records(self.shared_pool(), records, scope).await
     }
 }
 
@@ -677,6 +673,18 @@ impl<'a> Incoming<'a> {
     fn text(&self, field: &str) -> Option<&'a str> {
         self.record[field].as_str()
     }
+}
+
+pub(crate) async fn restore_backup_records(
+    pool: Arc<Pool>,
+    records: &[Value],
+    scope: Option<RestoreScope>,
+) -> Result<(usize, Vec<(Uuid, Restored)>)> {
+    let state = EmbeddingGenerationState::new(Arc::clone(&pool));
+    pool.fenced_transaction(None, async |tx| {
+        restore_in(tx, &state, records, scope).await
+    })
+    .await
 }
 
 async fn restore_in(

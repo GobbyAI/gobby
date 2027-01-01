@@ -171,7 +171,7 @@ pub async fn expose(
     let limit = services.limits.lock;
     let held = lock::acquire(&services.home, "datastores expose", limit, cancel).await?;
 
-    let path = services.home.join("bootstrap.yaml");
+    let path = gobby_core::bootstrap::runtime_bootstrap_path(&services.home);
     let previous = read_regular_bootstrap(&path).map_err(|error| error.to_string())?;
     if previous.is_empty() {
         return Err(format!(
@@ -215,7 +215,7 @@ async fn set_binding(
     binding: [Option<Yaml>; 2],
     cancel: &CancelSignal,
 ) -> Result<(), String> {
-    let path = services.home.join("bootstrap.yaml");
+    let path = gobby_core::bootstrap::runtime_bootstrap_path(&services.home);
     let lock = bootstrap_file::lock(&path, services.limits.lock, cancel).await?;
     let current = read_regular_bootstrap(&path).map_err(|error| error.to_string())?;
     let mut next = current.clone();

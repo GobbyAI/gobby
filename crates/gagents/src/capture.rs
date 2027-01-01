@@ -82,6 +82,14 @@ pub trait RunTerminal: Send + Sync {
         bound: Option<&'a TerminalIncarnation>,
     ) -> BoxFut<'a, Result<Held<Option<CapturedOutput>>, EffectFailure>>;
 
+    /// Quiesces a provider thread for the bound terminal before stopping its pane.
+    fn quiesce<'a>(
+        &'a self,
+        _bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<(), EffectFailure>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Stops the terminal, settling the stop within `deadline` at the effect boundary. One
     /// stop per bound attempt runs at a time: while an earlier one can still take effect, the
     /// call dispatches nothing and answers that stop's outcome.
@@ -320,6 +328,7 @@ async fn admit(
             // Another writer's ending clears the request time. The terminal is still stopped
             // then, and that ending stands.
             requested_at: None,
+            terminal_attempt: None,
         },
         incarnation: locked.as_ref().map(TerminalIncarnation::from),
     };
@@ -399,6 +408,10 @@ pub(crate) async fn stop_recorded_guarded(
         }
         captured = Some(output.text);
     }
+    terminal
+        .quiesce(bound)
+        .await
+        .map_err(|failure| StopFailure::Stop(Some(failure)))?;
     // Presence is read before the run row is held, so a host that writes the run while it
     // answers cannot wait on this call's own lock; only an unconfirmed stop reads it again
     // inside the hold.
@@ -558,26 +571,13 @@ pub async fn terminate_run(
     sessions: StatusSink,
     request: &RunTermination<'_>,
 ) -> Result<EndedRun, StopFailure> {
-    let (ended, _) = stop_and_end_run(pool, terminal, sessions, request, None).await?;
-    Ok(ended)
-}
-
-/// [`terminate_run`] with the `composed` result of the run's own exit, which also returns what
-/// the ending stored.
-pub(crate) async fn stop_and_end_run(
-    pool: &Pool,
-    terminal: &dyn RunTerminal,
-    sessions: StatusSink,
-    request: &RunTermination<'_>,
-    composed: Option<&ComposedResult>,
-) -> Result<(EndedRun, StoredEnding), StopFailure> {
     let (stopped, attempt) = stop_attempt(pool, terminal, &request.intent).await?;
-    let (ended, stored) = end_bound_run(
+    let (ended, _) = end_bound_run(
         pool,
         sessions,
         request,
         &stopped,
-        composed,
+        None,
         Some(&attempt.admitted),
         attempt
             .incarnation
@@ -589,22 +589,12 @@ pub(crate) async fn stop_and_end_run(
     if matches!(ended.status, RunStatus::Pending | RunStatus::Running) {
         return Err(StopFailure::CaptureConflict);
     }
-    Ok((ended, stored))
+    Ok(ended)
 }
 
-/// Ends a run whose caller has no terminal to stop, in one transaction.
-pub(crate) async fn end_stopped_run(
-    pool: &Pool,
-    sessions: StatusSink,
-    request: &RunTermination<'_>,
-    stopped: &StoppedTerminal,
-    composed: Option<&ComposedResult>,
-) -> Result<(EndedRun, StoredEnding), StopFailure> {
-    end_admitted_run(pool, sessions, request, stopped, composed, None).await
-}
-
-/// [`end_stopped_run`], which with `admitted` leaves the run as it is once it is another
-/// instance, reporting its stored status with `ended_here` false.
+/// Ends a run whose caller has no terminal to stop, in one transaction. With `admitted` it
+/// leaves the run as it is once it is another instance, reporting its stored status with
+/// `ended_here` false.
 pub(crate) async fn end_admitted_run(
     pool: &Pool,
     sessions: StatusSink,
@@ -852,9 +842,10 @@ async fn end_run(
         TerminalAction::Fail => (
             RunStatus::Error,
             Some(error),
-            request
-                .terminal_reason
-                .filter(|_| admission.classified_provider_error),
+            request.terminal_reason.filter(|_| {
+                matches!(admission.binding, EndBinding::Sweep { .. })
+                    || admission.classified_provider_error
+            }),
         ),
         TerminalAction::Timeout => (RunStatus::Timeout, Some(error), None),
         TerminalAction::Cancel => (RunStatus::Cancelled, None, intent.reason),

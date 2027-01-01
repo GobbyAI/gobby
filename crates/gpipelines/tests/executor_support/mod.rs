@@ -737,6 +737,8 @@ pub struct Sessions {
     pub active: Option<SessionRecord>,
     /// While set, that session is not registered yet.
     pub hidden: AtomicBool,
+    /// Model successful closure in subsequent active-session lookups.
+    pub closed_is_inactive: AtomicBool,
     pub fail_find_active: bool,
     pub active_lookups: Mutex<Vec<(String, String)>>,
     pub fail_register: bool,
@@ -809,7 +811,12 @@ impl PipelineSessions for Sessions {
         let result = if self.fail_find_active {
             Err("synthetic lookup failure".to_owned())
         } else {
-            Ok(self.active.filter(|_| !self.hidden.load(Ordering::SeqCst)))
+            Ok(self.active.filter(|session| {
+                !self.hidden.load(Ordering::SeqCst)
+                    && (!self.closed_is_inactive.load(Ordering::SeqCst)
+                        || self.fail_close
+                        || !self.closed.lock().unwrap().contains(&session.id))
+            }))
         };
         Box::pin(async move { result })
     }

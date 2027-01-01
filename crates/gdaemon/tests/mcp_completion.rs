@@ -718,6 +718,28 @@ fn a_native_call_runs_the_op_first_then_after_then_offload_in_the_dispatch_proje
     );
 }
 
+/// Only the public config reads are stored under the global project: the large result of
+/// another tool without a dispatch project is answered as an envelope that names no row.
+#[test]
+fn a_large_result_without_a_dispatch_project_is_not_stored() {
+    let hub = Hub::start();
+    let result = hub.runtime.block_on(async {
+        let Step::Result(mut decided) = allow("large_tool") else {
+            unreachable!("allow is a result");
+        };
+        decided["dispatch_project_id"] = Json::Null;
+        let worker = Worker::new([Step::Result(decided), after_ran()]);
+        Gateway::new(&worker, &hub.pool, None)
+            .call("large_tool")
+            .await
+    });
+    let result = result.expect("the caller session resolves");
+    assert_eq!(
+        (&result["offloaded"], &result["result_id"], hub.stored()),
+        (&json!(true), &Json::Null, vec![])
+    );
+}
+
 /// A large result Python classifies failed runs the after phase and stays inline, with
 /// nothing stored. An argument refusal carrying a schema runs the after phase, stays
 /// inline, and latches its lease once, after completion has answered.
