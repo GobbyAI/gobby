@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::parser::CliFormat;
@@ -10,28 +10,39 @@ use super::render_blocks::{
     ContentKey, block, classify_role, content_key, pair_result, process_block, skip_render,
 };
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RenderedBlock {
     #[serde(rename = "type")]
     pub kind: String,
     pub content: Value,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub tool_calls: Option<Vec<Value>>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub tool_name: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub server_name: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub source: Option<Value>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub raw: Option<Value>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub source_line: Option<usize>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub block_type: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RenderedMessage {
     pub id: String,
     pub role: String,
     pub timestamp: String,
     pub content: String,
     pub content_blocks: Vec<RenderedBlock>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub model: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub usage: Option<TokenUsage>,
 }
 

@@ -60,6 +60,16 @@ const PENDING_INTERACTION: &[OwnerKey] = &[
 
 /// Production claims are contributed by the cuts that transfer ownership.
 pub const OWNER_TABLE: &[OwnerRow] = &[
+    OwnerRow {
+        keys: &[OwnerKey::Start(StartEntry::McpConnections)],
+        family: "mcp-operations",
+        cut: crate::mcp::runtime::external_owner,
+    },
+    OwnerRow {
+        keys: &[OwnerKey::PeriodicStep(natives::MCP_OAUTH_KEEPALIVE_STEP)],
+        family: "mcp-operations",
+        cut: crate::mcp::runtime::external_owner,
+    },
     // The terminal-host cut activates the native monitor once the worker retires it.
     OwnerRow {
         keys: &[crate::session_liveness::OWNER],
@@ -116,6 +126,14 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: crate::periodic::natives::dream_retention::FAMILY,
         cut: crate::periodic::natives::dream_retention::owner_cut_active,
     },
+    #[cfg(unix)]
+    OwnerRow {
+        keys: &[OwnerKey::CronHandler(
+            crate::cron_runtime::memory_dream::HANDLER,
+        )],
+        family: "cron",
+        cut: |ctx| dream_reconcile_cut(ctx) && crate::cron_runtime::scheduler_cut(ctx),
+    },
     // Native Memory HTTP reserves dream reconciliation for its request gate.
     OwnerRow {
         keys: &[OwnerKey::Recovery(RecoverySlot::MemoryDreamReconcile)],
@@ -128,6 +146,13 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         )],
         family: "agents",
         cut: crate::completion_delivery::native::cut_active,
+    },
+    // Dormant (#27256): the worker reaps orphaned runners and leftover sandbox roots until the
+    // agents cut activates the registered native step.
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::SandboxReaping)],
+        family: "agents",
+        cut: |_| false,
     },
     OwnerRow {
         keys: &[OwnerKey::Recovery(RecoverySlot::PipelineRecovery)],

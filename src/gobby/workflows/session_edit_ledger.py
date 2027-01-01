@@ -8,7 +8,10 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from gobby.workflows.checkout_fingerprint import path_fingerprints
-from gobby.workflows.checkout_task_attribution import checkout_task_at_start
+from gobby.workflows.checkout_task_attribution import (
+    CHECKOUT_MAPS_VARIABLE,
+    checkout_task_at_start,
+)
 
 logger = logging.getLogger(__name__)
 _MutationResult = TypeVar("_MutationResult")
@@ -152,6 +155,7 @@ class SessionEditLedger(ABC):
                 "claimed_tasks",
                 "task_tool_bindings",
                 "task_tool_turn",
+                CHECKOUT_MAPS_VARIABLE,
                 "session_edited_files",
                 "session_dirty_files",
                 "session_dirty_file_checkouts",

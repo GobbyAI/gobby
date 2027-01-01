@@ -1,6 +1,9 @@
 //! Dormant start and completion for native task-tool bindings.
 
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 
 use chrono::{DateTime, NaiveDateTime};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
@@ -12,16 +15,17 @@ use gobby_sessions::execution_chain::{
     structured_exec_results,
 };
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::super::claimed_tasks::isoformat_utc;
 use super::super::normalize_task_checkout_root;
 use super::{
-    BINDINGS, HookEvent, SELECTIONS, SessionSource, TURN, continuation_alias, execution_id,
-    is_true, matching_binding, named_bindings, py_str, truthy,
+    BINDINGS, CHECKOUT_MAPS, HookEvent, SELECTIONS, SessionSource, TURN, continuation_alias,
+    execution_id, is_true, matching_binding, named_bindings, py_str, truthy,
 };
-use crate::evidence::receipt::background_job_receipt;
+use crate::evidence::{hex, receipt::background_job_receipt};
 
 const CLAIMED: &str = "claimed_tasks";
 
@@ -104,7 +108,8 @@ pub async fn start(
             Ok(facts) => facts,
             Err(outcome) => return Ok(outcome),
         };
-        mutate_in(txn, session_id, &[BINDINGS, CLAIMED], false, |variables| {
+        let keys = [BINDINGS, CHECKOUT_MAPS, CLAIMED];
+        mutate_in(txn, session_id, &keys, false, |variables| {
             start_in(variables, event, &facts)
         })
         .await
@@ -143,7 +148,8 @@ pub async fn begin_turn(
             Ok(facts) => facts,
             Err(outcome) => return Ok(outcome),
         };
-        mutate_in(txn, session_id, &[TURN, CLAIMED], false, |variables| {
+        let keys = [TURN, CHECKOUT_MAPS, CLAIMED];
+        mutate_in(txn, session_id, &keys, false, |variables| {
             (
                 BindingStart::Accepted,
                 begin_turn_in(variables, event, &facts),
@@ -240,11 +246,12 @@ pub(super) fn begin_turn_in(
         return false;
     };
     let selected = selection_at(variables, event.timestamp);
+    let checkouts = checkout_tasks(variables, selected, facts);
     let turn = json!({
         "turn_id": turn,
         "started_at": epoch_seconds(event.timestamp),
         "selection_count": selection_count(variables),
-        "checkout_tasks": checkout_tasks(variables, selected, facts)
+        "checkout_tasks": share_checkout_map(variables, checkouts)
     });
     variables.insert(TURN.into(), turn);
     true
@@ -296,6 +303,23 @@ fn checkout_tasks(
             (root.clone(), json!(task))
         })
         .collect()
+}
+
+/// Store a checkout map under its content key, unless an equal one is there, and return the value
+/// that refers to it. An empty map stays inline.
+fn share_checkout_map(variables: &mut Map<String, Value>, checkouts: Map<String, Value>) -> Value {
+    if checkouts.is_empty() {
+        return Value::Object(checkouts);
+    }
+    // Rows come from the database in any order.
+    let sorted: BTreeMap<_, _> = checkouts.iter().collect();
+    let key = hex(&Sha256::digest(json!(sorted).to_string()));
+    let maps = variables.entry(CHECKOUT_MAPS).or_insert_with(|| json!({}));
+    if !maps.is_object() {
+        *maps = json!({});
+    }
+    maps[&key] = Value::Object(checkouts);
+    Value::String(key)
 }
 
 fn plan_start(variables: &Map<String, Value>, event: &HookEvent) -> StartPlan {
@@ -381,15 +405,15 @@ fn apply_start(
         }
         StartPlan::Insert { key, anonymous } => (key, anonymous),
     };
-    let selected = selection_at(variables, event.timestamp);
-    let checkout_tasks = checkout_tasks(variables, selected, facts);
+    let selected = selection_at(variables, event.timestamp).map(str::to_owned);
+    let checkouts = checkout_tasks(variables, selected.as_deref(), facts);
     let mut call = json!({
         "started_at": epoch_seconds(event.timestamp),
         "task_id": selected,
         "tool_name": event.data.get("tool_name").map_or_else(String::new, py_str),
         "pending": true,
         "fences_switch": fences_switch(event),
-        "checkout_tasks": checkout_tasks
+        "checkout_tasks": share_checkout_map(variables, checkouts)
     });
     if event.source == SessionSource::Codex
         && let Some(outer) = event

@@ -41,11 +41,51 @@ use super::surface::{GatewayMount, McpTransport};
 
 /// Dispatch and registry operations share the explicitly supplied backend. The default
 /// composer leaves this extension absent until external native routing is enabled.
-pub(crate) fn attach_external(tools: NativeTools, extensions: &Extensions) -> NativeTools {
+pub(crate) fn attach_external(tools: NativeTools, extensions: &mut Extensions) -> NativeTools {
     match extensions.get::<ExternalBackend>() {
-        Some(backend) => tools.with_external(backend),
+        Some(backend) => {
+            use gobby_obs::status::{ExternalMcpStatus, InternalMcpStatus};
+
+            let registry = tools.registry();
+            let native: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+                registry
+                    .servers()
+                    .map(|(name, _)| {
+                        (
+                            name.to_owned(),
+                            registry
+                                .tools(name)
+                                .map(|tool| tool.name().to_owned())
+                                .collect(),
+                        )
+                    })
+                    .collect();
+            let status: Arc<dyn ExternalMcpStatus> = backend.clone();
+            extensions.insert(status);
+            let owner = backend.clone();
+            extensions.insert(InternalMcpStatus(Box::new(move || {
+                let mut tools = native.clone();
+                if let Some(worker) = owner.worker_inventory() {
+                    for (server, entries) in worker.iter() {
+                        tools
+                            .entry(server.clone())
+                            .or_default()
+                            .extend(entries.keys().cloned());
+                    }
+                }
+                tools
+                    .into_iter()
+                    .map(|(name, entries)| (name, entries.len() as i64))
+                    .collect()
+            })));
+            tools.with_external(backend)
+        }
         None => tools,
     }
+}
+
+pub(crate) fn external_owner(ctx: &FamilyContext) -> bool {
+    ctx.extension::<ExternalBackend>().is_some()
 }
 
 /// Reads this node's Tailscale MagicDNS name, or none when it cannot be read. It blocks, so

@@ -151,8 +151,9 @@ fn bound_call(root: &str) -> Value {
         "claimed_tasks": {(&task): "#1"},
         "task_selection_history": [{"epoch": "1970-01-01T00:01:40.000000", "task_id": task}],
         "task_tool_bindings": {
-            (format!("claude:{CALL}")): {"started_at": 120.0, "checkout_tasks": {(root): task}},
+            (format!("claude:{CALL}")): {"started_at": 120.0, "checkout_tasks": "map"},
         },
+        "task_tool_checkout_maps": {"map": {(root): task}},
     })
 }
 

@@ -9,7 +9,7 @@ and the compatibility endpoint's dispatch project, and appends one JSON line per
 
 - ``{"event": "op", "phase", "resolve", "server_name", "tool_name"}`` when the op is invoked;
 - ``{"event": "op_reply", "phase", "decision", "server_name", "tool_name",
-  "dispatch_project_id", "ticketed"}`` when it answers;
+  "effective_session_id", "dispatch_project_id", "ticketed"}`` when it answers;
 - ``{"event": "pass", "in_op"}`` when a before-tool pass runs, with ``in_op`` true only for a
   pass the op itself runs, so any other pass (for example one Python's own ``/mcp`` or the
   compatibility endpoint runs) is visible as ``in_op`` false;
@@ -60,6 +60,7 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -99,15 +100,20 @@ def _caller() -> dict[str, Any]:
     }
 
 
-def _probe_registry() -> Any:
+def _ownership_probe(home: Path, server: str, tool: str) -> Callable[[], dict[str, Any]]:
+    def invoke() -> dict[str, Any]:
+        _append(home, {"event": "ownership_probe", "server_name": server, "tool_name": tool})
+        return _caller()
+
+    return invoke
+
+
+def _probe_registry(home: Path) -> Any:
     from gobby.hub.caller_scope import require_machine_owned
     from gobby.hub.node_client import NodeCommandError
     from gobby.mcp_proxy.tools.internal import InternalToolRegistry
 
     registry = InternalToolRegistry(PROBES, "Synthetic probes for the gateway harness")
-
-    def daemon_execution_probe() -> dict[str, Any]:
-        return _caller()
 
     def machine_owned_probe(machine_id: str) -> dict[str, Any]:
         seen = _caller()
@@ -121,7 +127,7 @@ def _probe_registry() -> Any:
         "daemon_execution_probe",
         "Report the daemon-execution flag and the bound caller.",
         {"type": "object", "properties": {}},
-        daemon_execution_probe,
+        _ownership_probe(home, PROBES, "daemon_execution_probe"),
     )
     registry.register(
         "machine_owned_probe",
@@ -152,12 +158,41 @@ async def _replace_target(server_name: str, project_id: Any) -> None:
         raise RuntimeError("the replacement kept the decided id")
 
 
+def _record_worker_connections(home: Path) -> None:
+    from uvicorn import Config
+
+    load = Config.load
+
+    @functools.wraps(load)
+    def load_recording_protocol(config: Config) -> None:
+        load(config)
+        protocol = config.http_protocol_class
+        connection_made = protocol.connection_made
+
+        @functools.wraps(connection_made)
+        def record_connection(self: Any, transport: asyncio.BaseTransport) -> None:
+            _append(home, {"event": "worker_connection"}, BACKEND_LOG)
+            connection_made(self, transport)
+
+        patch.object(protocol, "connection_made", record_connection).start()
+
+    patch.object(Config, "load", load_recording_protocol).start()
+
+
 def _record_backend(home: Path) -> None:
-    """Record incoming MCP and Memory requests and the internal tools the backend runs."""
+    """Record incoming MCP, Memory and WebSocket bridge traffic and internal tool calls."""
     from fastapi import FastAPI
 
     from gobby.mcp_proxy.tools.internal import InternalToolRegistry
     from gobby.runner_init import orchestration
+    from gobby.servers.websocket.native_bridge import BRIDGE_PATH
+
+    if (home / "gw2-count-connections").exists():
+        from gobby.hooks.health_monitor import HealthMonitor
+
+        # Count external connections without the worker's periodic check of itself.
+        patch.object(HealthMonitor, "start", return_value=None).start()
+        _record_worker_connections(home)
 
     original_app = FastAPI.__call__
 
@@ -169,6 +204,8 @@ def _record_backend(home: Path) -> None:
                 {"event": "request", "method": scope["method"], "path": scope["path"]},
                 BACKEND_LOG,
             )
+        elif scope["type"] == "websocket" and scope["path"] == BRIDGE_PATH:
+            _append(home, {"event": "websocket_bridge"}, BACKEND_LOG)
         await original_app(self, scope, receive, send)
 
     patch.object(FastAPI, "__call__", recorded_app).start()
@@ -281,6 +318,7 @@ def install(home: Path) -> None:
                 "decision": reply.get("decision"),
                 "server_name": reply.get("server_name"),
                 "tool_name": reply.get("tool_name"),
+                "effective_session_id": reply.get("effective_session_id"),
                 "dispatch_project_id": reply.get("dispatch_project_id"),
                 "ticketed": "ticket" in reply,
             },
@@ -347,7 +385,15 @@ def install(home: Path) -> None:
     @functools.wraps(original_setup)
     def with_probes(*args: Any, **kwargs: Any) -> Any:
         manager = original_setup(*args, **kwargs)
-        manager.add_registry(_probe_registry())
+        manager.add_registry(_probe_registry(home))
+        mixed = manager.get_registry("gobby-agents")
+        if mixed is not None:
+            mixed.register(
+                "fixture_worker_probe",
+                "Report the bound worker caller from a mixed registry.",
+                {"type": "object", "properties": {}},
+                _ownership_probe(home, "gobby-agents", "fixture_worker_probe"),
+            )
         return manager
 
     patch.object(http, "setup_internal_registries", with_probes).start()

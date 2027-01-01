@@ -12,6 +12,9 @@ use super::super::stops::{FakeNode, HUB, OUTSIDER, OWNER, command};
 use super::*;
 use crate::self_end::{handoff, handoff_rows, own_session};
 
+#[path = "self_results.rs"]
+mod self_results;
+
 /// The tool that ends the run.
 enum Tool<'a> {
     Kill {
@@ -100,7 +103,7 @@ impl<N: NodeCancel + 'static> Daemon<'_, N> {
         grace: Duration,
     ) -> SelfEnd {
         SelfEnd {
-            pool: fixture.armed_pool(CALL),
+            pool: Arc::new(fixture.armed_pool(CALL)),
             terminal: terminal.clone(),
             delivery: tail.clone(),
             claims: tail.clone(),
@@ -366,6 +369,7 @@ fn a_process_that_is_not_the_runs_is_reported_and_never_signalled() {
     fixture.teardown();
 }
 
+/// Python hands the stored ending off again (`src/gobby/agents/run_completion.py:378-417`).
 #[test]
 fn an_own_run_that_already_ended_keeps_its_ending() {
     let (fixture, run) = own_run("error", false);
@@ -378,13 +382,19 @@ fn an_own_run_that_already_ended_keeps_its_ending() {
         node: &node,
         processes: &processes,
     };
+    let stored = ComposedResult {
+        status: "error".to_owned(),
+        error: Some("prior synthetic error".to_owned()),
+        ..clean_exit(RUN).1
+    };
+    let handed = [handed_off(stored, clean_message(RUN), "error")];
     let mut expected = succeeded(ProcessStop::AlreadyDead { pid: PID }.answer());
     expected["noop"] = json!(true);
     expected["status"] = json!("error");
     expected["error"] = json!("prior synthetic error");
     let (answer, steps) = daemon.takes(&fixture, &own_kill(&run, false));
     assert_eq!(answer, expected);
-    assert_eq!(steps, []);
+    assert_eq!(steps, handed);
     let (answer, steps) = daemon.takes(&fixture, &Tool::EndRun(own_session()));
     assert_eq!(
         answer,
@@ -395,7 +405,7 @@ fn an_own_run_that_already_ended_keeps_its_ending() {
             "error": "Self-termination did not complete with success status",
         })
     );
-    assert_eq!(steps, []);
+    assert_eq!(steps, handed);
     assert_eq!(stored_run(&fixture, RUN), before);
     fixture.teardown();
 }
@@ -467,15 +477,22 @@ fn a_nodes_report_during_an_own_remote_stop_leaves_the_success() {
     fixture.teardown();
 }
 
-/// The run is as `before`, except that it now asks to be completed.
+/// The run is as `before`, except that it now asks to be completed, for the attempt `terminal`
+/// was on.
 #[track_caller]
-fn assert_only_asked(fixture: &Fixture, before: &Value) {
+fn assert_only_asked(fixture: &Fixture, [before, terminal]: &[Value; 2]) {
     let mut run = stored_run(fixture, RUN);
     assert_eq!(run["pending_terminal_action"], "complete");
     assert!(run["termination_requested_at"].is_string(), "{run}");
+    let metadata = &run["resume_metadata_json"];
+    let named = &metadata["terminal_intent_attempt"];
+    assert_eq!(metadata, &json!({"terminal_intent_attempt": named}));
+    assert_eq!(named["terminal_id"], terminal["id"]);
+    assert_eq!(named["attempt_generation"], terminal["attempt_generation"]);
     for column in [
         "pending_terminal_action",
         "termination_requested_at",
+        "resume_metadata_json",
         "updated_at",
     ] {
         run[column] = before[column].clone();
@@ -513,7 +530,7 @@ fn an_own_run_its_node_does_not_stop_stays_active_and_can_ask_again() {
             })
         );
         assert_eq!(node.sent(), sent);
-        assert_only_asked(&fixture, &before[0]);
+        assert_only_asked(&fixture, &before);
         assert_eq!(terminal_row(&fixture), before[1]);
         assert_eq!(steps, []);
         let node = Arc::new(FakeNode::new(&fixture, NodeAnswer::Stopped));
@@ -531,7 +548,7 @@ fn an_own_run_its_node_does_not_stop_stays_active_and_can_ask_again() {
 #[test]
 fn a_replaced_remote_terminal_gets_no_second_signal() {
     let (fixture, run) = own_run("running", true);
-    let before = stored_run(&fixture, RUN);
+    let before = [stored_run(&fixture, RUN), terminal_row(&fixture)];
     let respawn = "UPDATE terminals SET attempt_generation = attempt_generation + 1";
     let node = FakeNode::new(&fixture, NodeAnswer::StillRunning)
         .then(NodeAnswer::Stopped)

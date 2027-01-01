@@ -28,6 +28,16 @@ pub type ForwardScreen = fn(&[u8]) -> Option<Response<Body>>;
 /// A boxed future that may borrow from the family or the request state for `'a`.
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Builds a future in this function's own stack frame and moves it to the heap. A dispatcher
+/// that awaits one of many futures otherwise reserves stack for all of them on every poll.
+#[inline(never)]
+pub fn boxed<'a, F>(make: impl FnOnce() -> F) -> BoxFut<'a, F::Output>
+where
+    F: Future + Send + 'a,
+{
+    Box::pin(make())
+}
+
 /// Compare's read point for one GET or HEAD: the ordered forward-only revision values the
 /// family read, compared for equality only. Each value is one the writing transaction
 /// advances under a row lock, so equal points mean no write to the rows the route reads

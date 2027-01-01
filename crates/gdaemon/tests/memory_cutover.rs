@@ -978,7 +978,7 @@ mod cutover {
         assert_eq!(effects, Effects::default());
         assert_eq!(harness.rows().await, rows, "no refused request wrote");
 
-        // A managed browser naming no project reads its verified project's records.
+        // With no project selector, both backends return unscoped records.
         let (status, reply, effects) = harness
             .send_as(&door, Method::GET, RECORDS, &cookie, None)
             .await;
@@ -990,13 +990,26 @@ mod cutover {
             .map(|row| row["id"].as_str().expect("a record id").to_owned())
             .collect();
         ids.sort();
-        assert_eq!(ids, [FIRST, SECOND]);
+        assert_eq!(ids, [FIRST, SECOND, FOREIGN]);
         assert_eq!(effects, Effects::default(), "the native leg answered");
         let (status, reply, effects) = harness
             .send_as(
                 &door,
                 Method::GET,
                 &format!("{RECORDS}/{FOREIGN}"),
+                &cookie,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["id"], json!(FOREIGN));
+        assert_eq!(effects, Effects::default(), "the native leg answered");
+
+        let (status, reply, effects) = harness
+            .send_as(
+                &door,
+                Method::GET,
+                &format!("{RECORDS}/{FOREIGN}?project_id={PROJECT}"),
                 &cookie,
                 None,
             )

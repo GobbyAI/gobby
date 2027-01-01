@@ -3,7 +3,7 @@ use std::io;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::index::{
     TranscriptIndex, build_index_with_clock, check_snapshot, get_or_build_index_with_clock,
@@ -17,7 +17,8 @@ use super::render::{RenderState, RenderedMessage};
 
 const MAX_SPAN_BYTES: u64 = 8 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WindowOrder {
     Head,
     Tail,
@@ -31,13 +32,15 @@ pub struct WindowRequest {
     pub max_span: Option<u64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowResult {
     pub groups: Vec<RenderedMessage>,
     pub returned_count: usize,
     pub total_groups: usize,
     pub parsed_message_count: usize,
     pub degraded: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub degraded_reason: Option<String>,
 }
 

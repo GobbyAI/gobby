@@ -146,6 +146,7 @@ enum Stop {
 #[derive(Debug)]
 struct Pane {
     presence: Mutex<Presence>,
+    quiesce_failure: Mutex<Option<EffectFailure>>,
     stop: Stop,
     stops: Mutex<usize>,
 }
@@ -154,6 +155,7 @@ impl Pane {
     fn new(presence: Presence) -> Self {
         Self {
             presence: Mutex::new(presence),
+            quiesce_failure: Mutex::new(None),
             stop: Stop::Confirmed,
             stops: Mutex::new(0),
         }
@@ -206,6 +208,20 @@ impl RunTerminal for HostPane {
         Box::pin(async move { Ok(Held::Attempt(None)) })
     }
 
+    fn quiesce<'a>(
+        &'a self,
+        _: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<(), EffectFailure>> {
+        Box::pin(async move {
+            self.pane
+                .quiesce_failure
+                .lock()
+                .expect("quiesce reply")
+                .take()
+                .map_or(Ok(()), Err)
+        })
+    }
+
     fn stop<'a>(
         &'a self,
         _: Option<&'a TerminalIncarnation>,
@@ -223,6 +239,44 @@ impl RunTerminal for HostPane {
             }))
         })
     }
+}
+
+#[test]
+fn recovery_quiesces_before_the_stop() {
+    fixture(async |world| {
+        let control = world.control().await;
+        let run = world
+            .run(
+                1,
+                Seed {
+                    terminal: Some(Term {
+                        state: "exited",
+                        presence: Presence::Here,
+                        ..gone()
+                    }),
+                    ..ended()
+                },
+            )
+            .await;
+        let pane = world.panes.lock().expect("panes")[&terminal_of(run)].clone();
+        *pane.quiesce_failure.lock().expect("quiesce reply") = Some(EffectFailure {
+            code: "codex_thread_not_stopped".to_owned(),
+            stage: None,
+        });
+
+        world.once().await;
+        world.assert_recovered(control, "control run").await;
+        assert_eq!(
+            pane.stops(),
+            0,
+            "quiesce refusal must prevent recovery stop"
+        );
+        world.assert_untouched(run, "quiesce refused").await;
+
+        world.once().await;
+        assert_eq!(pane.stops(), 1, "a later quiesce permits recovery stop");
+        world.assert_recovered(run, "stopped and confirmed").await;
+    });
 }
 
 struct World<'a> {

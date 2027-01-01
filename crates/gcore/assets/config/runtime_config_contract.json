@@ -3078,6 +3078,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 1048576,
+      "description": "Maximum bytes accepted for a node release manifest",
+      "key": "gobby-daemon.node_release_manifest_max_bytes",
+      "machineExport": false,
+      "namespace": "gobby-daemon",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": true,
       "description": "Enable gobby-tasks internal MCP server",
       "key": "gobby-tasks.enabled",
@@ -3741,6 +3753,18 @@
       "default": 9950,
       "description": "Default additionalContext character limit for hook injection. Claude Code / Agent SDK hard-truncates at 10K; keep the default slightly below that. Raise a provider override when its CLI limit grows.",
       "key": "hooks.additional_context_limit",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 30000,
+      "description": "AGY ACP receipt deadline in milliseconds, leaving time for the guard to deny.",
+      "key": "hooks.agy_acp_guard_timeout_ms",
       "machineExport": false,
       "namespace": "hooks",
       "secrecy": "none",
@@ -5319,6 +5343,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 134217728,
+      "description": "Maximum JSONL backup upload size in bytes for native memory restore",
+      "key": "memory_backup.restore_max_bytes",
+      "machineExport": false,
+      "namespace": "memory_backup",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": [
         {
           "candidate": "codex/gpt-6-luna",
@@ -5429,6 +5465,18 @@
       "default": 65536,
       "description": "Maximum bytes accepted for a node enrollment response",
       "key": "node.enrollment_max_response_bytes",
+      "machineExport": true,
+      "namespace": "node",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 15,
+      "description": "Maximum seconds for one node setup service manager command",
+      "key": "node.service_command_timeout_seconds",
       "machineExport": true,
       "namespace": "node",
       "secrecy": "none",
@@ -5611,6 +5659,18 @@
       "namespace": "provider_capabilities",
       "secrecy": "none",
       "type": "boolean",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": false,
+      "default": 1000,
+      "description": "Milliseconds that the transcript deliveries of one read may wait in total for a free place in the Python worker's queue, from 0 to 4000. A reply that finds no place is kept and delivered on a later read.",
+      "key": "python_worker.place_wait_ms",
+      "machineExport": false,
+      "namespace": "python_worker",
+      "secrecy": "none",
+      "type": "integer",
       "visibility": "public"
     },
     {

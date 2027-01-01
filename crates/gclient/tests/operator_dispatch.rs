@@ -12,12 +12,13 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 /// Each operator verb, and the second words that another module than the group's own answers.
-const OPERATOR_VERBS: [&[&str]; 33] = [
+const OPERATOR_VERBS: [&[&str]; 34] = [
     &["comms"],
     &["config"],
     &["cron"],
     &["cutover"],
     &["datastores"],
+    &["files"],
     &["health"],
     &["hooks"],
     &["hub-backup"],
@@ -80,6 +81,55 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+#[cfg(unix)]
+#[test]
+fn files_help_and_usage_match_python_without_running_gdaemon() {
+    let gobby = Program::named("gobby");
+    install(&gobby.home.path().join("bin"), "must not run");
+    for recording in [
+        include_str!("../../../tests/contracts/v3/cli_v5b_files_help.json"),
+        include_str!("../../../tests/contracts/v3/cli_v5b_files_unknown_subcommand.json"),
+        include_str!("../../../tests/contracts/v3/cli_v5b_files_migrate_unknown_option.json"),
+    ] {
+        let record: serde_json::Value = serde_json::from_str(recording).expect("recorded CLI");
+        let argv = record["invocation"]["argv"]
+            .as_array()
+            .expect("recorded arguments");
+        let argv: Vec<_> = argv
+            .iter()
+            .map(|arg| arg.as_str().expect("argument"))
+            .collect();
+        let output = gobby.run(&argv);
+        let expected = &record["response"];
+        assert_eq!(
+            output.status.code().map(i64::from),
+            expected["exit"].as_i64(),
+            "{argv:?}"
+        );
+        assert_eq!(
+            text(&output.stdout),
+            expected["stdout"].as_str().expect("stdout"),
+            "{argv:?}"
+        );
+        assert_eq!(
+            text(&output.stderr),
+            expected["stderr"].as_str().expect("stderr"),
+            "{argv:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn files_migrate_delegates_to_the_local_one_shot() {
+    let gobby = Program::named("gobby");
+    install(&gobby.home.path().join("bin"), "dispatched");
+    let output = gobby.run(&["files", "migrate"]);
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(text(&output.stdout), "dispatched files-migrate \n");
+    assert!(output.stderr.is_empty());
+}
+
 #[test]
 fn the_client_name_keeps_the_workspace_verbs() {
     let program = Program::named("gclient");
@@ -98,6 +148,56 @@ fn the_client_name_keeps_the_workspace_verbs() {
     assert!(text(&help.stdout).contains("send-keys"));
     let split = program.run(&["split", "--help"]);
     assert_eq!(split.status.code(), Some(0));
+}
+
+/// Without words both names open the workspace. No stream here is a terminal, as in a pipe or a
+/// script: the workspace waits for its daemon and ends when its input does, which is at once. The
+/// drawn frame is left out, because the input can end before or after it.
+#[test]
+fn both_names_open_the_workspace_without_arguments() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a port");
+    let url = format!("http://{}", listener.local_addr().expect("its address"));
+    drop(listener);
+    let run = |name: &str, pane: Option<&str>| {
+        let program = Program::named(name);
+        std::fs::write(
+            program.home.path().join("bootstrap.yaml"),
+            format!("daemon_url: '{url}'\napi_key: test-token\n"),
+        )
+        .expect("write the bootstrap file");
+        let mut command = Command::new(&program.path);
+        command
+            .current_dir(program.home.path())
+            .env("GOBBY_HOME", program.home.path())
+            .env_remove("GOBBY_PANE_ID");
+        for name in [
+            "GOBBY_DAEMON_URL",
+            "GOBBY_PORT",
+            "GOBBY_DAEMON_PORT",
+            "GOBBY_MANAGED_EXECUTION_BOOTSTRAP",
+            gobby_core::local_token::AGENT_API_TOKEN_ENV,
+        ] {
+            command.env_remove(name);
+        }
+        if let Some(pane) = pane {
+            command.env("GOBBY_PANE_ID", pane);
+        }
+        let output = command.output().expect("run the client");
+        (output.status.code(), text(&output.stderr))
+    };
+    for (pane, code, reason) in [
+        (None, 0, format!("daemon unreachable at {url}")),
+        (
+            Some("test-parent-pane"),
+            1,
+            "gclient cannot run as a child of another gclient process".to_owned(),
+        ),
+    ] {
+        let gclient = run("gclient", pane);
+        assert_eq!(gclient.0, Some(code), "{gclient:?}");
+        assert!(gclient.1.contains(&reason), "{gclient:?}");
+        assert_eq!(run("gobby", pane), gclient);
+    }
 }
 
 #[test]

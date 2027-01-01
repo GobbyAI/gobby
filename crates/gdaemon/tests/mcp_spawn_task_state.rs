@@ -202,7 +202,8 @@ fn transferred(bucket: &str) -> ClaimOutcome {
 }
 
 fn refusal() -> Value {
-    json!({"success": false, "error": "Task #1 is not actionable; refusing to spawn agent"})
+    json!({"success": false, "skipped": true, "task_id": TASK,
+        "error": "Task #1 is not actionable; refusing to spawn agent"})
 }
 
 #[test]

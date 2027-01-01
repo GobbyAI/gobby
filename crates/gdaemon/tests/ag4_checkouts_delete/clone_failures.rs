@@ -23,14 +23,6 @@ impl MachineEffects for FailingCloneEffects {
         Box::pin(async { Err(unexpected_effect()) })
     }
 
-    fn checkout_status(
-        &self,
-        _machine_id: Uuid,
-        _request: CheckoutStatusRequest,
-    ) -> BoxFut<'_, Result<CheckoutStatus, EffectFailure>> {
-        Box::pin(async { Err(unexpected_effect()) })
-    }
-
     fn checkout_read(
         &self,
         _machine_id: Uuid,

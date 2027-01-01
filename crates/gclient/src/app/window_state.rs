@@ -16,6 +16,18 @@ impl<D: Daemon> Workspace<D> {
         self.gobby_home.as_deref()
     }
 
+    pub fn select_bootstrap(&mut self, path: Option<PathBuf>) {
+        self.selected_bootstrap = path;
+    }
+
+    /// Where direct terminal connections read the API key.
+    pub(super) fn bootstrap_path(&self) -> Option<PathBuf> {
+        self.selected_bootstrap.clone().or_else(|| {
+            let home = self.gobby_home.as_deref()?;
+            Some(gobby_core::bootstrap::bootstrap_path_in(home))
+        })
+    }
+
     pub fn set_launch_dir(&mut self, dir: PathBuf) {
         self.launch_dir = Some(dir);
     }

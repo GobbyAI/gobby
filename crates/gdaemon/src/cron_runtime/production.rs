@@ -247,6 +247,8 @@ fn compose(
     .with_authority(authority)
     .with_output_files((*files).clone())
     .with_native_handlers(native_names, ctx.extension());
+    #[cfg(unix)]
+    let binding = binding.with_dream_job(ctx.clone());
     let binding = match ctx.extension::<crate::pipeline_host::PipelineRuntime>() {
         Some(runtime) => binding.with_native_pipeline_control(Arc::clone(&runtime.control)),
         None => binding,

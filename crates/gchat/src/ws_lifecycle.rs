@@ -72,9 +72,6 @@ impl LifecycleCall {
         event: LifecycleEvent,
         data: Value,
     ) -> Option<LifecyclePass> {
-        if !event.is_owned_by_web_chat(&self.session) {
-            return None;
-        }
         let data = match data {
             Value::Object(data) => data,
             _ => Map::new(),

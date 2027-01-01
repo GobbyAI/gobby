@@ -11,6 +11,7 @@
 //! ([`WorkerOps::under_lease`]) is refused at the same two points once that lease was lost.
 //! A bounded writer also refuses a lease that is no longer current.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -99,6 +100,8 @@ pub(crate) struct CompletionObservation {
     pub(crate) dispatched: bool,
 }
 
+pub(crate) type McpInventory = BTreeMap<String, BTreeMap<String, Value>>;
+
 /// A typed client for one exchange generation.
 pub struct WorkerOpClient<C = WorkerLink> {
     client: ExchangeClient<C>,
@@ -108,6 +111,7 @@ pub struct WorkerOpClient<C = WorkerLink> {
     /// The caller's lease, for calls that must not begin once it was lost.
     lease: Option<FenceCapture>,
     handoffs: Arc<Mutex<Vec<Arc<HandoffRequest>>>>,
+    mcp_inventory: Option<Arc<McpInventory>>,
 }
 
 impl<C> Clone for WorkerOpClient<C> {
@@ -119,6 +123,7 @@ impl<C> Clone for WorkerOpClient<C> {
             generation: self.generation,
             lease: self.lease.clone(),
             handoffs: Arc::clone(&self.handoffs),
+            mcp_inventory: self.mcp_inventory.clone(),
         }
     }
 }
@@ -139,7 +144,13 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             generation,
             lease: None,
             handoffs: Arc::default(),
+            mcp_inventory: None,
         }
+    }
+
+    pub(super) fn with_mcp_inventory(mut self, inventory: Option<McpInventory>) -> Self {
+        self.mcp_inventory = inventory.map(Arc::new);
+        self
     }
 
     /// The exchange generation this client calls.
@@ -339,6 +350,22 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         deadline: Instant,
         admission: Admission,
     ) -> Result<Value, (OpError, &'static str)> {
+        self.call_with_place_until(op, params, deadline, deadline, admission, &mut |_| {})
+            .await
+    }
+
+    /// [`Self::call_with_place`], asking for a place only until `place_until`. A call that has
+    /// its place keeps `deadline` for the answer. `waited` learns how long the place took,
+    /// before the try that follows the wait.
+    async fn call_with_place_until(
+        &self,
+        op: &str,
+        params: Value,
+        place_until: Instant,
+        deadline: Instant,
+        admission: Admission,
+        waited: &mut (dyn FnMut(Duration) + Send),
+    ) -> Result<Value, (OpError, &'static str)> {
         loop {
             let answer = self
                 .call_observing(op, params.clone(), deadline, admission, None)
@@ -347,7 +374,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                 return answer;
             }
             let now = Instant::now();
-            if now >= deadline {
+            if now >= place_until {
                 tracing::warn!(
                     target: "gobby.daemon",
                     class = QUEUE_FULL,
@@ -356,7 +383,8 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                 );
                 return answer;
             }
-            tokio::time::sleep_until(deadline.min(now + PLACE_WAIT)).await;
+            tokio::time::sleep_until(place_until.min(now + PLACE_WAIT)).await;
+            waited(now.elapsed());
         }
     }
 
@@ -701,6 +729,15 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
         Some(client)
     }
 
+    pub(crate) fn mcp_inventory(&self) -> Option<Arc<McpInventory>> {
+        let owner = self.attached.borrow();
+        let client = owner.as_ref()?;
+        if client.stop_flag().is_set() || !client.client.is_open() {
+            return None;
+        }
+        client.mcp_inventory.clone()
+    }
+
     pub(crate) fn serves_generation(&self, generation: u64) -> bool {
         self.attached.borrow().as_ref().is_some_and(|client| {
             client.generation() == generation
@@ -730,6 +767,29 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
             Some(client) => client.invoke(op, params, deadline).await,
             None => Err(OpError::NotServing),
         }
+    }
+
+    /// [`Self::invoke`], waiting for a place in a full queue until `place_until`. `waited`
+    /// learns of every wait, and a refusal names the check that made it.
+    pub(crate) async fn invoke_with_place_until(
+        &self,
+        op: &str,
+        params: Value,
+        place_until: Instant,
+        deadline: Instant,
+        waited: &mut (dyn FnMut(Duration) + Send),
+    ) -> Result<Value, (OpError, &'static str)> {
+        let client = self.current().ok_or((OpError::NotServing, "not_serving"))?;
+        client
+            .call_with_place_until(
+                op,
+                params,
+                place_until,
+                deadline,
+                Admission::Admitted,
+                waited,
+            )
+            .await
     }
 
     /// [`WorkerOpClient::invoke_unadmitted`] on the attached generation; with none attached,

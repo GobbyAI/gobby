@@ -13,9 +13,12 @@ use std::time::{Duration, Instant};
 
 use gobby_core::mcp::ToolFamily;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_pipelines::executions::ExecutionStore;
 use gobby_pipelines::executor::{ApprovalManager, BoxFuture, Executor, PipelineLoader};
-use gobby_pipelines::mcp::executions::{ExecutionToolPorts, MachineOwners, PipelineExecutionTools};
+use gobby_pipelines::mcp::executions::{
+    ExecutionControl, ExecutionToolPorts, MachineOwners, PipelineExecutionTools,
+};
 use gobby_pipelines::resolve::{discover, resolve};
 use gobby_pipelines::runs::{ChildRun, MachineOwner, RunControl, RunHost, RunPorts};
 use gobby_pipelines::store::{CreateDefinition, DefinitionSource, ListDefinitions, PipelineStore};
@@ -199,7 +202,7 @@ impl Rig {
             let family = PipelineExecutionTools::new(
                 ExecutionToolPorts {
                     pool: Arc::clone(&hub.pool),
-                    control: Arc::clone(&control),
+                    control: ExecutionControl::Ready(Arc::clone(&control)),
                     owners: Arc::new(Host),
                 },
                 discover(&rows, None),
@@ -385,11 +388,6 @@ fn every_door_answers_a_recorded_call_as_python() {
             let label = format!("{case} {door}");
             let started = rig.executions().len() - before;
             let relayed = rig.fixture.log.relays().len() - relays;
-            if (tool, door) == (ODD, "rest_path") {
-                seen.push((label.clone(), json!("unclaimed"), started, relayed));
-                wanted.push((label, json!("unclaimed"), 0, 1));
-                continue;
-            }
             let runs = usize::from(call[door]["status"] == json!("running"));
             seen.push((label.clone(), outcome(door, &reply), started, relayed));
             wanted.push((label, call[door].clone(), runs, 0));
@@ -402,6 +400,64 @@ fn every_door_answers_a_recorded_call_as_python() {
         .filter(|row| row[2] != CALLER_PROJECT)
         .collect();
     assert_eq!(foreign, Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn native_rest_path_rejects_a_slash_name_without_relaying() {
+    let rig = Rig::start();
+    let before = rig.executions();
+    let relays = rig.fixture.log.relays();
+
+    let (status, body) = rig.call("rest_path", ODD, &json!({}));
+
+    assert_eq!(
+        rig.fixture.log.relays(),
+        relays,
+        "response: {status} {body}"
+    );
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(rig.executions(), before);
+}
+
+#[test]
+fn native_slash_refusal_preserves_admission_and_proxy_paths() {
+    let rig = Rig::start();
+    let before = rig.executions();
+    rig.hub.runtime.block_on(async {
+        let target = format!("/api/mcp/{SERVER}/tools/{}", quote(ODD));
+        let anonymous = send(&rig.fixture, request(&target, &[], &json!({}))).await;
+        assert_eq!(anonymous.0, 401, "{}", anonymous.1);
+        assert!(rig.fixture.log.relays().is_empty());
+
+        let proxy = Fixture::mounted(&rig.hub, GatewayMount::Proxy).await;
+        let worker_reply = json!({"worker": true});
+        for (fixture, raw, upgrade) in [
+            (&proxy, target.clone(), false),
+            (&rig.fixture, format!("{target}-unknown"), false),
+            (&rig.fixture, format!("{target}%00"), false),
+            (&rig.fixture, format!("{target}%FF"), false),
+            (&rig.fixture, target.replace("/tools/", "/tools%2F"), false),
+            (&rig.fixture, "/api/mcp/other/tools/a%2Fb".to_owned(), false),
+            (&rig.fixture, target, true),
+        ] {
+            fixture.route(&format!("POST {raw}"), 409, worker_reply.clone());
+            let relays = fixture.log.relays().len();
+            let mut headers = vec![("host", "localhost".to_owned()), api_key()];
+            if upgrade {
+                headers.extend([
+                    ("connection", "upgrade".to_owned()),
+                    ("upgrade", "websocket".to_owned()),
+                ]);
+            }
+            let response = send(fixture, request(&raw, &headers, &json!({}))).await;
+            assert_eq!(response.0, 409, "{raw}: {}", response.1);
+            assert_eq!(response.1, worker_reply, "{raw}");
+            let recorded = fixture.log.relays();
+            assert_eq!(recorded.len(), relays + 1, "{raw}");
+            assert_eq!(recorded[relays].1, raw);
+        }
+    });
+    assert_eq!(rig.executions(), before);
 }
 
 /// An integer beyond 64 bits reaches the caller as its exact text through every door.

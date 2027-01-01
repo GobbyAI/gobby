@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use gobby_workflows::engine::observers::task_bindings::checkout_map;
 use serde_json::{Map, Value};
 
 use super::store::{Digests, HASHES, OwnedPath, Settled};
@@ -44,7 +45,8 @@ impl FormatterStart {
             .and_then(|calls| calls.get(&self.key));
         if !binding.is_some_and(|call| {
             call["started_at"].as_f64() == Some(started)
-                && call["checkout_tasks"][root].as_str() == Some(&self.task)
+                && checkout_map(variables, call).and_then(|map| map.get(root)?.as_str())
+                    == Some(&self.task)
                 && call["abandoned"] != true
         }) || crate::hook_edit_owners::checkout_task(variables, root, started)
             != Some(&self.task)

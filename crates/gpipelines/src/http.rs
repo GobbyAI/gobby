@@ -408,7 +408,7 @@ fn definition(row: PipelineDefinitionRow) -> Value {
     json!({"status": "success", "definition": row_json(row)})
 }
 
-fn row_json(row: PipelineDefinitionRow) -> Value {
+pub fn row_json(row: PipelineDefinitionRow) -> Value {
     let source = match row.source {
         DefinitionSource::Installed => "installed",
         DefinitionSource::Custom => "custom",

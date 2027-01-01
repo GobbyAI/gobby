@@ -29,6 +29,10 @@ const MEMORY_COLLECTION: &str = "memories";
 const TOOL_COLLECTION: &str = "tool_embeddings";
 const QDRANT_KEY: &str = "databases.qdrant.api_key";
 
+#[cfg(all(test, unix))]
+#[path = "tool_rebuild_inventory_tests.rs"]
+mod tool_rebuild_inventory_tests;
+
 pub(in crate::serve) fn install(context: &FamilyContext, extensions: &mut Extensions) {
     if let Some(consumer) = context.extension::<ServingConsumer>() {
         extensions.insert_shared(consumer.slot());

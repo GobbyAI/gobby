@@ -42,7 +42,7 @@ fn is_line_boundary(c: char) -> bool {
 
 /// Python's `str.splitlines`: a boundary ends a line, `\r\n` is one boundary, and a final
 /// boundary does not start an empty line.
-pub(super) fn py_splitlines(text: &str) -> Vec<&str> {
+pub(crate) fn py_splitlines(text: &str) -> Vec<&str> {
     let mut lines = Vec::new();
     let mut start = 0;
     let mut chars = text.char_indices().peekable();

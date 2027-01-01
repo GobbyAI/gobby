@@ -2,7 +2,7 @@
 
 mod lending;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
 
 use gobby_core::family::FamilyContext;
@@ -14,6 +14,7 @@ use gobby_ingress::adapter_execution::AdapterExecutionPort;
 use gobby_ingress::pending_tool_context::PendingToolContexts as IngressPendingContexts;
 use gobby_sessions::SessionServices;
 use gobby_sessions::mutate::StatusSink;
+use gobby_terminals::composer_ledger::ComposerLedger;
 use gobby_workflows::engine::compiled::HubRuleSource;
 use gobby_workflows::engine::driver::{DriverError, RuleDriver};
 use gobby_workflows::engine::eval_context::RuleConfig;
@@ -57,6 +58,8 @@ pub struct PolicySeams {
     pub activation: Arc<dyn SessionActivation>,
     /// The served tools a rule's inline call runs on. The default, empty slot serves none.
     pub inline_tools: NativeToolsSlot,
+    /// The composer states both passes read. `None` answers unavailable.
+    pub composer: Option<Arc<tokio::sync::Mutex<ComposerLedger>>>,
 }
 
 /// The gateway's tool registrations as a rule pass reads them: each tool's `read_only` flag, and
@@ -132,6 +135,31 @@ impl RunTermination for UnboundRunTermination {
             }
             Err(DriverError::SeamUnavailable)
         })
+    }
+}
+
+/// The hook door's run ender, which can be bound after the rule pass was built. Until then it is
+/// [`UnboundRunTermination`].
+#[derive(Clone, Default)]
+pub struct RunTerminationSlot {
+    bound: Arc<OnceLock<Arc<dyn RunTermination>>>,
+    unbound: Arc<UnboundRunTermination>,
+}
+
+impl RunTerminationSlot {
+    /// Binds the ender. The first fill stays; a later one changes nothing.
+    pub fn fill(&self, ender: Arc<dyn RunTermination>) {
+        // A second fill is refused by design, so its returned value carries nothing.
+        let _ = self.bound.set(ender);
+    }
+}
+
+impl RunTermination for RunTerminationSlot {
+    fn fail<'a>(&'a self, run_id: &'a str, error: &'a str) -> BoxFut<'a, Result<(), DriverError>> {
+        match self.bound.get() {
+            Some(ender) => ender.fail(run_id, error),
+            None => self.unbound.fail(run_id, error),
+        }
     }
 }
 
@@ -256,6 +284,7 @@ pub(super) fn rule_pass_with_commands(
         pending_tool_contexts,
         activation,
         inline_tools,
+        composer,
     } = seams;
     let definitions = crate::hook_definition_reads::hook_definition_reads(Arc::clone(&pool));
     // A step handler's `when` reads sessions and tasks in the step check's own transaction,
@@ -350,6 +379,7 @@ pub(super) fn rule_pass_with_commands(
         activation: Arc::clone(&activation),
         admission: Arc::clone(&admission),
         scope,
+        composer: composer.clone(),
         pool,
         hub,
         host,
@@ -363,6 +393,7 @@ pub(super) fn rule_pass_with_commands(
             driver,
             tools: registrations,
             activation,
+            composer,
         },
     }
 }

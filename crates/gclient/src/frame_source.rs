@@ -353,7 +353,7 @@ mod direct {
             Err(FrameError::DirectUnavailable)
         }
 
-        pub async fn from_gobby_home(
+        pub async fn from_bootstrap(
             _: &Path,
             _: &AttachLocator,
             _: u16,

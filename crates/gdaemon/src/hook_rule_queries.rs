@@ -1,8 +1,15 @@
 //! Owner reads for the dormant native hook rule pass.
 
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gobby_agents::runs::store::HubRuns;
+use gobby_agents::runs::{RunReadError, RunRowRead};
+use gobby_core::deployment::resolve_user_path;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
@@ -14,6 +21,7 @@ use gobby_sessions::variables::{effective_agent_role, effective_agent_role_in};
 use gobby_tasks::detail::{read_rule_task, read_rule_task_in};
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference, resolve_task_reference_with};
 use gobby_templates::read_named_agent_definition_in;
+use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead};
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, InvalidDefinition, MessageRecord,
@@ -29,6 +37,7 @@ use gobby_workflows::engine::pass::{
 use gobby_workflows::evidence::{EvidenceReadUnavailable, SessionTranscript, TranscriptScope};
 use gobby_workflows::seams::{CheckoutReads, NodeCheckoutBackend};
 use serde_json::{Map, Value};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::hook_definition_reads::{NameSource, record};
@@ -78,6 +87,8 @@ pub struct HookRuleHost {
 pub struct HookRuleSessionQueries<'a> {
     pool: &'a Pool,
     scope: ProjectScope,
+    local_project_context: bool,
+    composer: Option<&'a Mutex<ComposerLedger>>,
     host: Option<HookRuleHost>,
 }
 
@@ -86,8 +97,59 @@ impl<'a> HookRuleSessionQueries<'a> {
         Self {
             pool,
             scope,
+            local_project_context: false,
+            composer: None,
             host: None,
         }
+    }
+
+    /// Lend the ledger the composer states are read from. Without it they answer unavailable,
+    /// where Python's unbound ledger answers `unknown`: here another process owns the terminals,
+    /// so the rule must refuse instead of judging a state nobody read.
+    pub(crate) fn with_composer(mut self, ledger: Option<&'a Mutex<ComposerLedger>>) -> Self {
+        self.composer = ledger;
+        self
+    }
+
+    /// The session `reference` names from the requested project within this pass's scope.
+    /// `any_project` answers a session of another project too.
+    async fn find(
+        &self,
+        reference: &str,
+        project_id: Option<&str>,
+        any_project: bool,
+    ) -> Result<Option<SessionRecord>, HelperError> {
+        let requested = project_id
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| HelperError::Exception)?;
+        let project = match self.scope {
+            ProjectScope::Unconfined => requested,
+            ProjectScope::Confined(admitted) => {
+                if requested.is_some_and(|requested| requested != admitted) {
+                    return Ok(None);
+                }
+                Some(admitted)
+            }
+        };
+        self.pool
+            .transaction(None, async |txn| {
+                if !any_project {
+                    return scoped_session(txn, reference, project).await;
+                }
+                match resolve_session_ref(txn, reference, project).await? {
+                    SessionReference::Found(id) => session_record(txn, id, None).await,
+                    _ => Ok(None),
+                }
+            })
+            .await
+            .map_err(|_| HelperError::Exception)
+    }
+
+    /// Allow project paths only after admitting the caller as local to this host.
+    pub fn with_local_project_context(mut self, admitted: bool) -> Self {
+        self.local_project_context = admitted;
+        self
     }
 
     /// Answers the checkout and session folder reads on `host`.
@@ -151,27 +213,15 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         reference: &'a str,
         project_id: Option<&'a str>,
     ) -> QueryFuture<'a, Option<SessionRecord>> {
-        Box::pin(async move {
-            let requested = project_id
-                .map(Uuid::parse_str)
-                .transpose()
-                .map_err(|_| HelperError::Exception)?;
-            let project = match self.scope {
-                ProjectScope::Unconfined => requested,
-                ProjectScope::Confined(admitted) => {
-                    if requested.is_some_and(|requested| requested != admitted) {
-                        return Ok(None);
-                    }
-                    Some(admitted)
-                }
-            };
-            self.pool
-                .transaction(None, async |txn| {
-                    scoped_session(txn, reference, project).await
-                })
-                .await
-                .map_err(|_| HelperError::Exception)
-        })
+        Box::pin(self.find(reference, project_id, false))
+    }
+
+    fn named_session<'a>(
+        &'a mut self,
+        reference: &'a str,
+        project_id: Option<&'a str>,
+    ) -> QueryFuture<'a, Option<SessionRecord>> {
+        Box::pin(self.find(reference, project_id, true))
     }
 
     fn has_pending_messages<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
@@ -209,16 +259,80 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         })
     }
 
+    /// `session_id` is an answer of this host, which may name another project's session.
+    #[cfg(unix)]
+    fn live_terminal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let id = Uuid::parse_str(session_id).map_err(|_| HelperError::Exception)?;
+            let row = self
+                .pool
+                .transaction(None, async |txn| {
+                    session_rows(txn, SessionSelector::SessionIds(&[id]), RowLock::None).await
+                })
+                .await
+                .map_err(|_: TransactionError| HelperError::Exception)?
+                .pop();
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let terminal = crate::terminal_tools::terminal_for_session(
+                self.pool,
+                session_id,
+                Some(row.project_id),
+                &row.session_type,
+                row.terminal_context.as_ref(),
+                true,
+            )
+            .await
+            .map_err(|_| HelperError::Exception)?;
+            Ok(terminal.map(|terminal| terminal.id.to_string()))
+        })
+    }
+
+    #[cfg(not(unix))]
     fn live_terminal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
         unavailable()
     }
 
-    fn composer<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, String> {
-        unavailable()
+    fn composer<'a>(&'a mut self, terminal_id: &'a str) -> QueryFuture<'a, String> {
+        let Some(ledger) = self.composer else {
+            return unavailable();
+        };
+        Box::pin(async move {
+            let state = match ledger.lock().await.read_for_delivery(terminal_id) {
+                ComposerRead::Empty => "empty",
+                ComposerRead::Draft { .. } => "draft",
+                ComposerRead::Held { .. } => "held",
+                ComposerRead::Blocked(_) => "unknown",
+            };
+            Ok(state.to_owned())
+        })
     }
 
     fn agent_run<'a>(&'a mut self, run_id: &'a str) -> QueryFuture<'a, Option<AgentRunRecord>> {
-        pooled!(self.pool, agent_run, run_id)
+        Box::pin(async move {
+            let id = Uuid::parse_str(run_id).map_err(|_| HelperError::Exception)?;
+            self.pool
+                .read_snapshot(async |tx| {
+                    let Some(run) = HubRuns.run_row(tx, id).await? else {
+                        return Ok::<_, RunReadError>(None);
+                    };
+                    if let ProjectScope::Confined(project) = self.scope {
+                        let Some(child) = run.child_session_id else {
+                            return Ok(None);
+                        };
+                        if session_record(tx, child, Some(project)).await?.is_none() {
+                            return Ok(None);
+                        }
+                    }
+                    Ok(Some(AgentRunRecord {
+                        agent_name: run.agent_name,
+                        child_session_id: run.child_session_id.map(|id| id.to_string()),
+                    }))
+                })
+                .await
+                .map_err(|_| HelperError::Exception)
+        })
     }
 
     fn message<'a>(&'a mut self, message_id: &'a str) -> QueryFuture<'a, Option<MessageRecord>> {
@@ -229,7 +343,15 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         &'a mut self,
         path: &'a str,
     ) -> QueryFuture<'a, Option<Map<String, Value>>> {
-        Box::pin(reads::project_context(path))
+        if !self.local_project_context {
+            return unavailable();
+        }
+        let path = path.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || local_project_context(Path::new(&path)))
+                .await
+                .map_err(|_| HelperError::Exception)?
+        })
     }
 
     fn assigned_run_checkout<'a>(
@@ -252,6 +374,40 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         };
         pooled!(self.pool, predecessor_folder_readable, caller, folder, host)
     }
+}
+
+fn local_project_context(path: &Path) -> Result<Option<Map<String, Value>>, HelperError> {
+    let resolved = resolve_user_path(path);
+    let Some(root) = resolved
+        .ancestors()
+        .find(|root| root.join(".gobby/project.json").exists())
+    else {
+        return Ok(None);
+    };
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let Ok(file) = options.open(root.join(".gobby/project.json")) else {
+        return Ok(None);
+    };
+    let Ok(metadata) = file.metadata() else {
+        return Ok(None);
+    };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    // Read the opened file's observed length even if another process keeps appending.
+    if file.take(metadata.len()).read_to_end(&mut bytes).is_err() {
+        return Ok(None);
+    }
+    // Python propagates decoding errors before spawn project selection can use the parent.
+    let contents = std::str::from_utf8(&bytes).map_err(|_| HelperError::Exception)?;
+    let Ok(context) = serde_json::from_str::<Map<String, Value>>(contents) else {
+        return Ok(None);
+    };
+    Ok(Some(reads::project_context_fields(root, context)))
 }
 
 /// Task helper host for one pass.

@@ -33,15 +33,13 @@ pub(super) async fn in_scope<F: Future>(fence: Option<FenceCapture>, work: F) ->
 
 impl ChatRuntime {
     /// Queue a hidden turn for a live chat identity. Wakes waiting for the same
-    /// turn coalesce. Before preparing a provider, confirm there is still mail.
+    /// turn coalesce into the newest one, so a retired admission cannot take a fresh
+    /// wake with it. Before preparing a provider, confirm there is still mail.
     pub fn queue_web_chat_wake_with_admission(
         &self,
         target: TurnIdentity,
         admission: WebChatWakeAdmission,
     ) -> bool {
-        if !admission.is_current() {
-            return false;
-        }
         let Ok(executor) = tokio::runtime::Handle::try_current() else {
             return false;
         };
@@ -50,16 +48,18 @@ impl ChatRuntime {
         };
         let mut intake = {
             let mut state = self.state();
-            if !state.wake_target_is_current(&target) {
+            // Checked under the lock, so a retired wake never replaces a fresh one.
+            if !admission.is_current() || !state.wake_target_is_current(&target) {
                 return false;
             }
-            if state.web_chat_wakes.insert(target.clone(), true).is_some() {
+            let queued = state.web_chat_wakes.insert(target.clone(), Some(admission));
+            if queued.is_some() {
                 return true;
             }
             state.intake_closed.subscribe()
         };
         let reopen = self.preparation_handle();
-        executor.spawn(in_scope(admission.fence.clone(), async move {
+        executor.spawn(async move {
             while let Some(runtime) = reopen() {
                 let lock = runtime.configuration_lock(&ConfigTarget::Conversation(
                     target.conversation_id.clone(),
@@ -96,11 +96,12 @@ impl ChatRuntime {
                             _ = finished.changed() => {},
                         }
                     }
-                    WakeWork::Ready => {
+                    WakeWork::Ready(admission) => {
+                        let fence = admission.fence.clone();
                         let pending = tokio::select! {
                             biased;
                             _ = intake.changed() => break,
-                            pending = admission.has_pending() => pending,
+                            pending = in_scope(fence.clone(), admission.has_pending()) => pending,
                         };
                         if !pending || !runtime.state().wake_target_is_current(&target) {
                             continue;
@@ -119,14 +120,17 @@ impl ChatRuntime {
                             injected_context: None,
                         };
                         let mut delivery = TurnDelivery::new(Arc::new(HiddenOutput), None);
-                        delivery.hidden_wake = Some(admission.clone());
+                        delivery.hidden_wake = Some(admission);
                         let caller = Caller::Internal {
                             family: "agents",
                             on_behalf: None,
                         };
-                        let (_, finished) = runtime
-                            .admit_preparation(&host, request, delivery, &caller, None, lock)
-                            .await;
+                        let (_, finished) = in_scope(
+                            fence,
+                            runtime
+                                .admit_preparation(&host, request, delivery, &caller, None, lock),
+                        )
+                        .await;
                         drop(guard);
                         drop(runtime);
                         tokio::select! {
@@ -140,7 +144,7 @@ impl ChatRuntime {
             if let Some(runtime) = reopen() {
                 runtime.state().web_chat_wakes.remove(&target);
             }
-        }));
+        });
         true
     }
 }
@@ -148,17 +152,13 @@ impl ChatRuntime {
 enum WakeWork {
     Pending(watch::Receiver<Option<Result<(), String>>>),
     Active(watch::Receiver<()>),
-    Ready,
+    Ready(WebChatWakeAdmission),
 }
 
 fn next_wake_work(runtime: &ChatRuntime, target: &TurnIdentity) -> Option<WakeWork> {
     let mut state = runtime.state();
     if !state.wake_target_is_current(target)
-        || !state
-            .web_chat_wakes
-            .get(target)
-            .copied()
-            .unwrap_or_default()
+        || !matches!(state.web_chat_wakes.get(target), Some(Some(_)))
     {
         state.web_chat_wakes.remove(target);
         return None;
@@ -174,8 +174,8 @@ fn next_wake_work(runtime: &ChatRuntime, target: &TurnIdentity) -> Option<WakeWo
     {
         return Some(WakeWork::Active(active.finished.clone()));
     }
-    state.web_chat_wakes.insert(target.clone(), false);
-    Some(WakeWork::Ready)
+    let admission = state.web_chat_wakes.insert(target.clone(), None);
+    admission.flatten().map(WakeWork::Ready)
 }
 
 struct HiddenOutput;

@@ -222,6 +222,24 @@ async fn evaluate_agent_missing_and_no_step_envelopes() -> Result<()> {
 }
 
 #[tokio::test]
+async fn evaluate_agent_answers_an_unstored_default() -> Result<()> {
+    let project_queries = ProjectQueries::default();
+    let fixture = open_inventory_fixture(None, &project_queries).await?;
+    let evaluated = fixture
+        .registry
+        .call(SERVER, TOOL, operator(), json!({"name": "default"}))
+        .await?;
+    let item = json!({
+        "layer": "structure",
+        "level": "info",
+        "code": "NO_STEP_WORKFLOW",
+        "message": "Agent 'default' has no step workflow",
+    });
+    assert_eq!(evaluated, empty_evaluation("default", true, item));
+    Ok(())
+}
+
+#[tokio::test]
 async fn evaluate_agent_lints_top_level_inline_and_handlers_without_execution() -> Result<()> {
     let project_queries = ProjectQueries::default();
     let fixture = open_inventory_fixture(None, &project_queries).await?;

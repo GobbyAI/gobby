@@ -3,7 +3,7 @@
 //! log paths. A relaunch reuses it unchanged, so the second daemon runs on the same home, the
 //! same run database and the same ports as the first.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -12,7 +12,7 @@ use std::process::{Child, Command, Stdio};
 
 use serde_json::json;
 
-use super::{FullDaemonError, io_error};
+use super::{FullDaemon, FullDaemonError, io_error};
 
 /// The backend bootstrap the argv runs unless the builder chose another, relative to the
 /// repository root.
@@ -27,6 +27,17 @@ pub(super) struct LaunchSpec {
     working_dir: PathBuf,
     stdout_log: PathBuf,
     stderr_log: PathBuf,
+}
+
+impl FullDaemon {
+    /// The value the harness's own launch gives the variable `name`, for a test whose product code
+    /// starts the next daemon. It can be a secret: never print it.
+    pub fn launch_variable(&self, name: &str) -> Option<&OsStr> {
+        let launch = self.launch.as_ref()?;
+        // As in `spawn`, the last entry of a name counts.
+        let (_, value) = launch.environment.iter().rfind(|(key, _)| key == name)?;
+        Some(value)
+    }
 }
 
 impl LaunchSpec {

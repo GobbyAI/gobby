@@ -1,11 +1,12 @@
 //! Provision one managed datastore from the assets deployed by the operator CLI.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
 
-use gobby_core::bootstrap::DatastoreMode;
+use gobby_core::bootstrap::{DatastoreMode, runtime_bootstrap_path};
+use gobby_core::degradation::{redact_database_diagnostic, redact_terminal_output};
 use gobby_core::durable_file::FileLock;
 use gobby_core::files_home::held_folder::HeldFolder;
 use gobby_core::local_api_key::publish_bootstrap_expecting;
@@ -13,7 +14,10 @@ use serde_yaml::{Mapping, Value};
 
 use crate::bootstrap_file;
 
-use super::{CancelSignal, Docker, Profile, Services, compose, environment, lock};
+use super::{
+    CancelSignal, Docker, DockerError, Invocation, Profile, ProviderEnvironment, Services, compose,
+    environment, lock,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub enum InstallTarget {
@@ -22,11 +26,85 @@ pub enum InstallTarget {
 }
 
 impl Services {
+    /// Persists and applies the restart policy for the managed local stack.
+    pub async fn set_restart_policy(
+        &self,
+        enabled: bool,
+        cancel: &CancelSignal,
+    ) -> Result<(), String> {
+        let services = self.home.join("services");
+        let _lock = lock::acquire(
+            &self.home,
+            "managed-services restart policy",
+            self.limits.lock,
+            cancel,
+        )
+        .await?;
+        let home = HeldFolder::hold(&self.home).map_err(|error| error.to_string())?;
+        let (_, bootstrap) = read_bootstrap_at(&runtime_bootstrap_path(&self.home))?;
+        let directory = self.install_assets(&home, &services)?;
+        if cancel.is_cancelled() {
+            return Err("Interrupted before saving the managed restart policy".into());
+        }
+        compose::write_restart_policy(&directory, enabled)?;
+
+        let saved =
+            |cause: &str| format!("Restart policy was saved but could not be applied: {cause}");
+        let docker = Docker::find(&self.environment).ok_or_else(|| saved("Docker not found"))?;
+        let policy = if enabled { "unless-stopped" } else { "no" };
+        let output = docker
+            .run(Invocation {
+                context: "managed-services docker update",
+                args: [
+                    "update",
+                    "--restart",
+                    policy,
+                    "gobby-postgres",
+                    "services-falkordb-1",
+                    "services-qdrant-1",
+                ]
+                .map(OsString::from)
+                .to_vec(),
+                directory: &services,
+                environment: &self.environment,
+                overlay: ProviderEnvironment::new(),
+                limit: self.limits.stop,
+                cancel,
+            })
+            .await
+            .map_err(|error| match error {
+                DockerError::Protected(text) => saved(&text),
+                DockerError::TimedOut => saved("Docker update timed out"),
+                DockerError::Interrupted => saved("Docker update was interrupted"),
+                DockerError::Failed(error) => saved(&format!("Docker update failed: {error}")),
+            })?;
+        if output.code != 0 {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let reason = if stderr.trim().is_empty() {
+                &stdout
+            } else {
+                &stderr
+            };
+            let reason = redact_database_diagnostic(
+                reason,
+                bootstrap.database_url.as_deref().unwrap_or_default(),
+            );
+            let detail = compose::printable(&redact_terminal_output(&reason));
+            let mut status = format!("Docker update exited with status {}", output.code);
+            if !detail.is_empty() {
+                status.push_str(": ");
+                status.push_str(&detail);
+            }
+            return Err(saved(&status));
+        }
+        Ok(())
+    }
+
     /// Checks the managed-install prerequisites before the client deploys any assets.
     pub async fn install_preflight(&self) -> Result<(), String> {
-        self.check_install_docker().await?;
-        let home = HeldFolder::hold(&self.home).map_err(|error| error.to_string())?;
-        read_bootstrap(&home).map(|_| ())
+        read_bootstrap_at(&runtime_bootstrap_path(&self.home))?;
+        self.check_install_docker().await
     }
 
     /// Installs one service and returns its lock for any final configuration publication.
@@ -37,15 +115,8 @@ impl Services {
     ) -> Result<lock::ServicesLock, String> {
         self.check_install_docker().await?;
         let services = self.home.join("services");
-        if self.assets != services {
-            return Err(
-                "Managed install assets must be in the Gobby home services directory".into(),
-            );
-        }
         let home = HeldFolder::hold(&self.home).map_err(|error| error.to_string())?;
-        let directory = home
-            .folder(OsStr::new("services"))
-            .map_err(|error| error.to_string())?;
+        let directory = self.install_assets(&home, &services)?;
         let lock = lock::acquire(
             &self.home,
             "managed-services install",
@@ -56,12 +127,18 @@ impl Services {
         let docker = Docker::find(&self.environment)
             .ok_or("Docker executable is unavailable; install Docker and retry")?;
 
-        let bootstrap_path = self.home.join("bootstrap.yaml");
+        let bootstrap_path = runtime_bootstrap_path(&self.home);
+        let (bootstrap_parent, bootstrap_name) = bootstrap_location(&bootstrap_path)?;
+        let selected_parent = (bootstrap_parent != self.home)
+            .then(|| HeldFolder::hold(bootstrap_parent))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let bootstrap_dir = selected_parent.as_ref().unwrap_or(&home);
         let (runtime, postgres_url) = match target {
             InstallTarget::Postgres => {
                 let bootstrap_lock =
                     bootstrap_file::lock(&bootstrap_path, self.limits.lock, cancel).await?;
-                let (document, bootstrap) = read_bootstrap(&home)?;
+                let (document, bootstrap) = read_bootstrap(bootstrap_dir, bootstrap_name)?;
                 let runtime =
                     environment::postgres_runtime(&bootstrap, &bootstrap_path, &self.assets)?;
                 if cancel.is_cancelled() {
@@ -71,7 +148,7 @@ impl Services {
                 (runtime, bootstrap.database_url)
             }
             InstallTarget::Qdrant { port } => {
-                let (_, bootstrap) = read_bootstrap(&home)?;
+                let (_, bootstrap) = read_bootstrap(bootstrap_dir, bootstrap_name)?;
                 let runtime = environment::resolve_qdrant_install(
                     &bootstrap,
                     &bootstrap_path,
@@ -104,16 +181,45 @@ impl Services {
         Ok(lock)
     }
 
-    async fn check_install_docker(&self) -> Result<(), String> {
+    pub(super) async fn check_install_docker(&self) -> Result<(), String> {
         match compose::install_refusal(&self.environment, &self.home, self.limits.query).await {
             Some(reason) => Err(reason),
             None => Ok(()),
         }
     }
+
+    pub(super) fn install_assets(
+        &self,
+        home: &HeldFolder,
+        services: &Path,
+    ) -> Result<HeldFolder, String> {
+        if self.assets != services {
+            return Err(
+                "Managed install assets must be in the Gobby home services directory".into(),
+            );
+        }
+        home.folder(OsStr::new("services"))
+            .map_err(|error| error.to_string())
+    }
 }
 
-fn read_bootstrap(home: &HeldFolder) -> Result<(Mapping, environment::Bootstrap), String> {
-    let mut file = home.open(OsStr::new("bootstrap.yaml"))
+fn bootstrap_location(path: &Path) -> Result<(&Path, &OsStr), String> {
+    path.parent()
+        .zip(path.file_name())
+        .ok_or_else(|| "invalid bootstrap path".into())
+}
+
+pub(super) fn read_bootstrap_at(path: &Path) -> Result<(Mapping, environment::Bootstrap), String> {
+    let (directory, name) = bootstrap_location(path)?;
+    let directory = HeldFolder::hold(directory).map_err(|error| error.to_string())?;
+    read_bootstrap(&directory, name)
+}
+
+fn read_bootstrap(
+    directory: &HeldFolder,
+    name: &OsStr,
+) -> Result<(Mapping, environment::Bootstrap), String> {
+    let mut file = directory.open(name)
         .map_err(|_| "Local bootstrap must name an existing files_home. Run `gobby install --files-home <absolute-dir>`.")?;
     let metadata = file
         .metadata()

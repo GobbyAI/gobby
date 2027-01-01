@@ -13,9 +13,14 @@ use gobby_core::child::{CancelSignal, ProviderEnvironment};
 pub mod compose;
 pub mod docker_guard;
 pub mod environment;
+mod falkordb;
 mod install;
 pub mod lock;
 
+pub use falkordb::{
+    FALKOR_INSTALL_PORT, FalkorInstallConfig, FalkorInstallOutcome,
+    validate_falkordb_install_password,
+};
 pub use install::InstallTarget;
 
 use docker_guard::{Docker, DockerError, Invocation};
@@ -83,7 +88,7 @@ impl Services {
         require_schema_owner: bool,
         cancel: &CancelSignal,
     ) -> Result<String, String> {
-        let bootstrap = Bootstrap::read(&self.home)
+        let bootstrap = Bootstrap::read(&gobby_core::bootstrap::runtime_bootstrap_path(&self.home))
             .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
         if bootstrap.datastore_mode == DatastoreMode::Remote {
             return Ok(format!(

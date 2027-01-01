@@ -85,6 +85,8 @@ mod native_tools;
 pub mod oauth;
 pub(crate) mod operations;
 pub mod preflight;
+#[cfg(all(test, unix))]
+pub(crate) mod projection_inventory_fixture;
 pub mod proxy_backend;
 mod py_text;
 pub mod registry;
@@ -109,4 +111,5 @@ pub mod surface;
 pub mod task_close_candidate;
 pub(crate) mod tool_discovery;
 pub mod variable_doors;
+mod worker_ingress;
 pub mod ws_call;

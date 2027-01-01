@@ -26,6 +26,7 @@ from fastapi import FastAPI
 
 import gobby
 from gobby.agents.constants import GOBBY_AGENT_API_TOKEN, IDENTITY_ENV_VARS
+from gobby.config.bootstrap import BootstrapConfigError, load_bootstrap
 from gobby.providers.version_gate import AGY_UNPUBLISHED_REASON, peek_agy_support
 from gobby.runner import main, run_gobby
 from gobby.runner_backend import supervisor_write_token
@@ -533,6 +534,105 @@ async def test_a_marked_start_provisions_break_glass_before_serving(
 
     assert present_at_serve == [True]
     assert credential.stat().st_mode & 0o077 == 0
+
+
+@UNIX_MARKED_START
+@pytest.mark.parametrize("selection", ["native", "legacy", "default"])
+async def test_worker_bootstrap_selection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selection: str
+) -> None:
+    home = tmp_path / "state"
+    config_dir = tmp_path / "config"
+    home.mkdir()
+    config_dir.mkdir()
+    monkeypatch.setenv("GOBBY_HOME", str(home))
+    monkeypatch.delenv("GOBBY_BOOTSTRAP_PATH", raising=False)
+    monkeypatch.setattr("gobby.utils.local_token._daemon_bootstrap", None)
+    monkeypatch.setattr(RuntimeLeaseView, "bind", lambda _self: None)
+
+    selected = config_dir / "alternate.yaml"
+    for path, database in (
+        (selected, "selected"),
+        (config_dir / "bootstrap.yaml", "sibling"),
+        (home / "bootstrap.yaml", "default"),
+    ):
+        path.write_text(
+            f"database_url: postgresql://localhost/{database}\nfiles_home: {tmp_path / 'files'}\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o600)
+
+    if selection == "native":
+        monkeypatch.setenv("GOBBY_BOOTSTRAP_PATH", str(selected))
+    calls: list[tuple[str, str | None, bool, bool]] = []
+
+    async def record_worker(
+        _boot: WorkerBoot,
+        *,
+        config_path: Path | None = None,
+        verbose: bool = False,
+        lease: RuntimeLeaseView | None = None,
+    ) -> None:
+        assert lease is not None
+        calls.append(
+            (
+                lease.database_url,
+                load_bootstrap(str(config_path) if config_path else None).database_url,
+                (home / "break_glass").is_file(),
+                (config_dir / "break_glass").is_file(),
+            )
+        )
+
+    monkeypatch.setattr("gobby.worker.channel.serve_worker", record_worker)
+    await run_gobby(
+        config_path=None if selection == "default" else selected,
+        worker=WorkerBoot(
+            channel_fd=UNUSED_DESCRIPTOR, fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL
+        ),
+    )
+
+    expected_database, state_home, config_home = {
+        "native": ("selected", True, False),
+        "legacy": ("sibling", False, True),
+        "default": ("default", True, False),
+    }[selection]
+    url = f"postgresql://localhost/{expected_database}"
+    assert calls == [(url, url, state_home, config_home)]
+
+
+@UNIX_MARKED_START
+@pytest.mark.parametrize("unsafe", ["mode", "symlink"])
+async def test_worker_refuses_unsafe_selected_bootstrap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unsafe: str
+) -> None:
+    monkeypatch.setenv("GOBBY_HOME", str(tmp_path))
+    monkeypatch.setattr(RuntimeLeaseView, "bind", lambda _self: None)
+
+    async def stub_worker(_boot: WorkerBoot, **_kwargs: object) -> None:
+        pass
+
+    monkeypatch.setattr("gobby.worker.channel.serve_worker", stub_worker)
+    canonical = tmp_path / "bootstrap.yaml"
+    canonical.write_text(
+        f"database_url: postgresql://localhost/gobby\nfiles_home: {tmp_path / 'files'}\n",
+        encoding="utf-8",
+    )
+    canonical.chmod(0o600)
+    selected = tmp_path / "alternate.yaml"
+    if unsafe == "mode":
+        selected.write_bytes(canonical.read_bytes())
+        selected.chmod(0o644)
+    else:
+        selected.symlink_to(canonical)
+    monkeypatch.setenv("GOBBY_BOOTSTRAP_PATH", str(selected))
+
+    with pytest.raises(BootstrapConfigError, match="permissions|cannot (read|open)"):
+        await run_gobby(
+            config_path=selected,
+            worker=WorkerBoot(
+                channel_fd=UNUSED_DESCRIPTOR, fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL
+            ),
+        )
 
 
 async def test_a_marked_start_passes_the_http_version_gate_outside_test_mode(

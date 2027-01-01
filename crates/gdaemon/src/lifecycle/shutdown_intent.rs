@@ -371,6 +371,18 @@ pub fn close_slot(slot: &MarkerSlot, stop_id: u64) -> bool {
     pending
 }
 
+/// Whether no marker, or a stop's marker of any age, is in `home`. A marker that cannot be read
+/// or decoded may be a restart's.
+#[cfg(unix)]
+pub(crate) async fn stop_is_final(home: &Path) -> bool {
+    match tokio::fs::read(home.join(ACTIVE_MARKER)).await {
+        Ok(bytes) => {
+            serde_json::from_slice::<Value>(&bytes).is_ok_and(|record| record["intent"] == "stop")
+        }
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 const ACTIVE_MARKER: &str = "shutdown_intent_active.json";
 const SOURCE_MARKER: &str = "shutdown_source.json";
 

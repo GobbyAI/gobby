@@ -10,6 +10,7 @@ use gobby_core::admission::{Admission, Caller};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
+use gobby_daemon::completion_delivery::RevokeRun;
 use gobby_daemon::node_commands::CONTRACT_VERSION;
 use gobby_daemon::nodes::prompt_delivery_failure::{
     PromptFailureLanes, PromptFailureServices, serve,
@@ -355,6 +356,115 @@ async fn unproven_prompt_failure_stop_retains_the_exact_workspace_hold() -> Resu
     assert_eq!(
         fixture.effects.0.lock().unwrap().as_slice(),
         [Effect::Completion(RUN)],
+    );
+    Ok(())
+}
+
+async fn invalid_prompt_metadata_leaves_workspace_held(
+    fixture: &Fixture,
+    metadata: Value,
+    with_terminal: bool,
+) -> Result<bool> {
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET resume_metadata_json = $2 WHERE id = $1",
+            &[&RUN, &metadata],
+        )
+        .await?;
+    if !with_terminal {
+        client
+            .execute(
+                "UPDATE agent_runs SET terminal_id = NULL, pid = NULL WHERE id = $1",
+                &[&RUN],
+            )
+            .await?;
+        client
+            .execute("DELETE FROM terminals WHERE id = $1", &[&TERM])
+            .await?;
+    }
+    drop(client);
+
+    let effects = fixture.effects.0.clone();
+    let revoke: RevokeRun = Arc::new(move |run_id| {
+        let effects = effects.clone();
+        Box::pin(async move {
+            effects.lock().unwrap().push(Effect::Revoke(run_id));
+            Ok(())
+        })
+    });
+    let services = PromptFailureServices {
+        revoke: Some(&revoke),
+        ..fixture.services()
+    };
+    let response = submit(failure(RUN), Some(&services)).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let client = fixture.pool.get().await?;
+    let row = client
+        .query_one(
+            "SELECT status, resume_metadata_json, completed_at IS NULL
+             FROM agent_runs WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    assert_eq!(row.get::<_, String>(0), "running");
+    assert_eq!(row.get::<_, Value>(1), metadata);
+    assert!(row.get::<_, bool>(2));
+    if with_terminal {
+        let terminal = client
+            .query_one("SELECT state FROM terminals WHERE id = $1", &[&TERM])
+            .await?;
+        assert_eq!(terminal.get::<_, String>(0), "live");
+    }
+    drop(client);
+
+    let held = fixture
+        .pool
+        .fenced_transaction(None, async |tx| {
+            gobby_agents::remote_stop::run_workspace_held_in(tx, RUN).await
+        })
+        .await?;
+    assert!(fixture.effects.0.lock().unwrap().is_empty());
+    Ok(held)
+}
+
+#[tokio::test]
+async fn prompt_failure_preserves_unreadable_metadata_hold_with_terminal() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    assert!(invalid_prompt_metadata_leaves_workspace_held(&fixture, json!("{"), true).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_preserves_unreadable_metadata_hold_without_terminal() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    assert!(invalid_prompt_metadata_leaves_workspace_held(&fixture, json!("{"), false).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_preserves_non_object_metadata_hold_with_terminal() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    assert!(
+        invalid_prompt_metadata_leaves_workspace_held(&fixture, json!(["unknown"]), true).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_preserves_non_object_metadata_hold_without_terminal() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    assert!(
+        invalid_prompt_metadata_leaves_workspace_held(&fixture, json!(["unknown"]), false).await?
     );
     Ok(())
 }

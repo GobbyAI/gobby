@@ -63,7 +63,8 @@ macro_rules! contract {
                 let host = Host::new();
                 let mut reads =
                     HookRuleSessionQueries::new(&pool, ProjectScope::Confined(uuid(PROJECT)))
-                        .with_host(host.reads());
+                        .with_host(host.reads())
+                        .with_local_project_context(true);
                 $check(&mut reads, &pool, &host).await;
             });
         }

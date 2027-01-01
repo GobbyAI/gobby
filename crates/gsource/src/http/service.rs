@@ -79,6 +79,9 @@ async fn dispatch(
             .map(|(_, value)| value.as_str())
     };
     let path = parts.uri.path();
+    if super::admission::is_merge_operator(&parts.method, path) {
+        return super::operator_merge::serve(checkouts, local, caller, parts, body).await;
+    }
     let project = selector("project_id").filter(|value| !value.is_empty());
     let project_id = project.and_then(|id| Uuid::parse_str(id).ok());
     let machine = if path == STATUS {

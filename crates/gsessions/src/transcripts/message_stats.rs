@@ -1,17 +1,18 @@
 use std::collections::HashSet;
 
 use gobby_core::admission::py_strip;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::parser::CliFormat;
 use super::protocol::{ParsedMessage, TranscriptRecord};
 use super::render_blocks::skip_render;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MessageStats {
     pub message_count: usize,
     pub turn_count: usize,
     pub tool_call_count: usize,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub last_assistant_content: Option<String>,
 }
 

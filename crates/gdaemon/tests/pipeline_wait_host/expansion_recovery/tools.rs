@@ -5,11 +5,12 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gobby_agents::completion_wait::CompletionWaiter;
-use gobby_core::family::Extensions;
+use gobby_core::family::{ConfigEpoch, Extensions, config_channel};
 use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -21,12 +22,19 @@ use gobby_daemon::mcp::intercept::NativeTools;
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::pipeline_host::{CompletionReads, PipelineToolHost};
-use gobby_pipelines::executor::{ToolHost, ToolReply};
+use gobby_pipelines::executions::ExecutionStatus;
+use gobby_pipelines::executor::{
+    ApprovalManager, BoxFuture, CommandRunner, ExecOutcome, ExecRequest, ExecuteRequest, Executor,
+    ToolCall, ToolCallFailure, ToolHost, ToolReply,
+};
+use gobby_pipelines::{model, render::StepRenderer};
 use gobby_plans::expansion_runs::{self, ExpansionStatus};
 use gobby_tasks::closure::{
     ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
 };
-use gobby_tasks::mcp::{OPS_SERVER, compose};
+use gobby_tasks::mcp::{OPS_SERVER, compose, expansion_candidate_fragments};
+use gobby_templates::decode_definition_yaml;
+use gobby_workflows::templates::Templates;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -47,7 +55,7 @@ const NO_SESSION: &str = "No session context available. Ensure session_id is set
 const LIMIT: Duration = Duration::from_secs(10);
 
 /// Lets every close pass.
-struct Allowing;
+pub(super) struct Allowing;
 
 impl ClosureEvaluator for Allowing {
     fn evaluate<'a>(
@@ -711,6 +719,115 @@ fn a_pipeline_step_reaches_each_tool() -> Result<()> {
     Ok(())
 }
 
+struct NoCommands;
+
+impl CommandRunner for NoCommands {
+    fn run(&self, _: ExecRequest) -> BoxFuture<'_, ExecOutcome> {
+        panic!("the contract expansion fixture must not execute a command")
+    }
+}
+
+struct ExpansionPipelineTools {
+    native: PipelineToolHost,
+    qa_requests: AtomicUsize,
+}
+
+impl ToolHost for ExpansionPipelineTools {
+    fn call(&self, call: ToolCall) -> BoxFuture<'_, Result<ToolReply, ToolCallFailure>> {
+        if call.server == "gobby-agents" && call.tool == "spawn_agent" {
+            self.qa_requests.fetch_add(1, Ordering::Relaxed);
+            return Box::pin(async { Ok(ToolReply::Value(json!({"success": true}))) });
+        }
+        self.native.call(call)
+    }
+}
+
+#[test]
+fn a_contract_expansion_pipeline_reaches_qa_after_native_validation() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    let definition = decode_definition_yaml(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../src/gobby/install/shared/workflows/pipelines/expand-task.yaml",
+    )))
+    .map_err(anyhow::Error::msg)?;
+    let definition = model::normalize(definition)?;
+    let pool = pool(&fixture);
+    let waiter = Arc::new(CompletionWaiter::default());
+    let (runtime, _) = runtime(&pool, &waiter);
+    let config = config_channel(ConfigEpoch::unpublished()).1;
+    let mut fragments =
+        candidate_fragments(Arc::clone(&pool), runtime, Arc::new(Allowing), MACHINE);
+    fragments.extend(expansion_candidate_fragments(
+        Arc::clone(&pool),
+        Arc::new(Allowing),
+        config,
+    ));
+    let native = definition["steps"]
+        .as_array()
+        .context("pipeline steps")?
+        .iter()
+        .filter_map(|step| {
+            let mcp = &step["mcp"];
+            let tool = mcp["tool"].as_str()?;
+            (mcp["server"] == OPS_SERVER).then(|| (ToolKey::new(OPS_SERVER, tool), Backend::Native))
+        });
+    let policy = Arc::new(CountingPolicy(Arc::default())) as Arc<dyn PreDispatch>;
+    let entry = Arc::new(CallEntry::new(
+        Arc::new(
+            NativeTools::new(
+                ToolRegistry::new(compose(fragments))?,
+                BackendTable::new(native, Some(policy))?,
+                Arc::new(NoSessions),
+            )
+            .with_machine(Some(MACHINE.to_string())),
+        ),
+        Arc::new(Registry::new()),
+        Arc::new(NoUpstream),
+    ));
+    let tools = Arc::new(ExpansionPipelineTools {
+        native: PipelineToolHost::new(
+            entry,
+            Arc::clone(&pool),
+            Arc::new(Launchers::new(Some(api_key_launcher()))),
+        ),
+        qa_requests: AtomicUsize::new(0),
+    });
+    let executor = Executor::new(
+        fixture.store(),
+        StepRenderer::new(Some(Arc::new(Templates::new()))).with_env(Vec::new()),
+        Arc::new(ApprovalManager::new(fixture.store())),
+        Arc::new(NoCommands),
+        FIRST,
+    )
+    .with_tool_host(tools.clone())
+    .with_wait_host(Arc::new(super::super::host(
+        &waiter,
+        CompletionReads::native(pool),
+    )));
+    let inputs =
+        super::super::object(json!({"task_id": "#1", "plan_file": PLAN_PATH, "wait_timeout": 30}));
+    let mut request = ExecuteRequest::new(definition, inputs, PROJECT, LauncherScope::unbound());
+    request.session_id = Some(FIRST);
+    let result = fixture.run(executor.execute(request))?;
+    assert_eq!(result.status, ExecutionStatus::Completed);
+    let outputs = result.outputs_json.context("pipeline outputs")?;
+    assert_eq!(outputs["status"], "completed", "{outputs}");
+    assert_eq!(
+        outputs["validation"]["compiled"]["valid"], true,
+        "{outputs}"
+    );
+    assert_eq!(outputs["validation"]["applied"]["valid"], true, "{outputs}");
+    assert_eq!(outputs["coverage"]["ok"], true, "{outputs}");
+    assert_eq!(
+        outputs["created_task_ids"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(tools.qa_requests.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
 #[test]
 fn unknown_targets_are_refused_without_a_write() -> Result<()> {
     let fixture = fixture();
@@ -781,6 +898,130 @@ fn a_task_that_leaves_the_project_before_the_write_gets_no_run() -> Result<()> {
         fixture
             .query("SELECT 1 FROM completion_subscribers", &[])
             .is_empty()
+    );
+    Ok(())
+}
+
+/// Starts an expansion of `#1` beside `fixture`'s open transaction and returns once a
+/// statement waits for a lock that transaction holds.
+fn start_behind(
+    fixture: &Fixture,
+    tools: Tools,
+) -> Result<tokio::task::JoinHandle<std::result::Result<Value, ToolError>>> {
+    let blocker: i32 = fixture.query("SELECT pg_backend_pid()", &[])[0].get(0);
+    let registry = tools.registry;
+    let start = fixture.spawn(async move {
+        registry
+            .call(
+                OPS_SERVER,
+                START,
+                context(Some(FIRST), PROJECT),
+                json!({"task_id": "#1", "plan_file": PLAN_PATH}),
+            )
+            .await
+    });
+
+    let blocked = fixture.run(async {
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                let waiting: bool = tools
+                    .pool
+                    .transaction(None, async |tx| {
+                        tx.query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                             WHERE $1 = ANY(pg_blocking_pids(pid))) AS waiting",
+                            &[&blocker],
+                        )
+                        .await?
+                        .try_get(0)
+                        .map_err(gobby_core::postgres_pool::TransactionError::from)
+                    })
+                    .await?;
+                if waiting {
+                    return Ok::<_, gobby_core::postgres_pool::TransactionError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    });
+    if !matches!(blocked, Ok(Ok(()))) {
+        fixture.sql("ROLLBACK");
+        anyhow::bail!("start never waited for the held lock: {blocked:?}");
+    }
+    Ok(start)
+}
+
+#[test]
+fn stale_sweep_checks_the_parent_again_under_its_lock() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    let id = run(&fixture, "running", 60, false);
+    let before = row(&fixture, id);
+    let tools = Tools::new(&fixture)?;
+
+    // Admission still reads the old project, because the move is not committed yet.
+    fixture.sql("BEGIN");
+    fixture.query(
+        "UPDATE tasks SET project_id = $1 WHERE id = $2",
+        &[&OTHER_PROJECT, &ROOT],
+    );
+    let start = start_behind(&fixture, tools)?;
+    fixture.sql("COMMIT");
+
+    let answer = fixture.run(start)?.expect("the tool answers");
+    assert_eq!(
+        row(&fixture, id),
+        before,
+        "stale sweep wrote after the parent left the admitted project"
+    );
+    assert_eq!(answer["error"], "Expansion task not found", "{answer}");
+    assert_eq!(fixture.query("SELECT id FROM expansion_runs", &[]).len(), 1);
+    assert!(
+        fixture
+            .query("SELECT 1 FROM completion_subscribers", &[])
+            .is_empty()
+    );
+    Ok(())
+}
+
+/// Apply locks the parent before the run, so the sweep must too. The start itself still passes.
+#[test]
+fn stale_sweep_locks_the_parent_before_the_run_and_the_start_is_accepted() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    let id = run(&fixture, "running", 60, false);
+    let tools = Tools::new(&fixture)?;
+
+    fixture.sql("BEGIN");
+    fixture.query(
+        "SELECT id FROM expansion_runs WHERE id = $1 FOR UPDATE",
+        &[&id],
+    );
+    let start = start_behind(&fixture, tools)?;
+    let unlocked = fixture.query(
+        "SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED",
+        &[&ROOT],
+    );
+    fixture.sql("COMMIT");
+
+    let answer = fixture.run(start)?.expect("the tool answers");
+    assert!(
+        unlocked.is_empty(),
+        "the sweep waited for the run without holding its parent"
+    );
+    assert_eq!(answer["reused"], false, "{answer}");
+    assert_ne!(run_id(&answer), id);
+    let swept = fixture.query(
+        "SELECT status, error FROM expansion_runs WHERE id = $1",
+        &[&id],
+    );
+    assert_eq!(swept[0].get::<_, String>(0), "failed");
+    assert_eq!(
+        swept[0].get::<_, String>(1),
+        "Expansion run exceeded stale timeout (30m)"
     );
     Ok(())
 }

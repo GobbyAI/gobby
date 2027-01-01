@@ -331,14 +331,20 @@ impl Maintenance {
     }
 
     async fn handle_stalled(&self, execution: &PipelineExecution) -> Result<bool> {
-        let message = if execution.status == ExecutionStatus::Pending {
-            Some("Heartbeat: pipeline execution never started")
+        let (owner, message) = if execution.status == ExecutionStatus::Pending {
+            (None, Some("Heartbeat: pipeline execution never started"))
         } else {
             let Some(session_id) = execution.session_id else {
                 return Ok(false);
             };
-            (!self.execution_owner_is_live(session_id).await?)
-                .then_some("Heartbeat: execution stalled with no alive agents")
+            let owner = self.store.stalled_execution_owner(session_id).await?;
+            let live = owner.active_children
+                || pipeline_session_is_live(
+                    owner.status.as_deref(),
+                    owner.agent_depth.unwrap_or_default(),
+                );
+            let message = (!live).then_some("Heartbeat: execution stalled with no alive agents");
+            (Some(owner), message)
         };
         let status = if message.is_some() {
             ExecutionStatus::Failed
@@ -348,29 +354,15 @@ impl Maintenance {
         let outputs = message.map(|error| json!({"error": error}).to_string());
         let updated = self
             .store
-            .update_stalled_execution_status(
-                execution.id,
+            .update_observed_stalled_execution(
+                execution,
                 status,
-                execution.status,
-                execution.updated_at,
                 outputs.as_deref(),
                 message,
+                owner.as_ref(),
             )
             .await?;
         Ok(updated.is_some() && status == ExecutionStatus::Failed)
-    }
-
-    async fn execution_owner_is_live(&self, session_id: Uuid) -> Result<bool> {
-        let row = self.lease.pool().get().await?.query_one(
-            "SELECT s.status, s.agent_depth, EXISTS (
-                 SELECT 1 FROM agent_runs WHERE parent_session_id = $1 AND status IN ('pending', 'running')
-             ) FROM (SELECT $1::uuid AS id) owner LEFT JOIN sessions s ON s.id = owner.id",
-            &[&session_id],
-        ).await?;
-        let status = row.try_get(0)?;
-        let depth: Option<i32> = row.try_get(1)?;
-        let active_children: bool = row.try_get(2)?;
-        Ok(active_children || pipeline_session_is_live(status, depth.unwrap_or_default()))
     }
 
     async fn claim_candidates(&self) -> Result<Vec<(Uuid, Uuid)>> {

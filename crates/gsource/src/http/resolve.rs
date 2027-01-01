@@ -36,13 +36,28 @@ const FIRST_LOCAL_PROJECT: &str = "\
 
 /// The checkouts the family reads: the hub pool, as the daemon on `machine_id`.
 pub(crate) struct Checkouts {
+    #[cfg(unix)]
+    pub(super) merge_resolver: Option<crate::merge::MergeResolverSlot>,
     pub(super) pool: Arc<Pool>,
     pub(super) machine_id: String,
 }
 
 impl Checkouts {
+    #[cfg(unix)]
+    pub(crate) fn with_merge_resolver(
+        mut self,
+        resolver: Option<crate::merge::MergeResolverSlot>,
+    ) -> Self {
+        self.merge_resolver = resolver;
+        self
+    }
     pub(crate) fn new(pool: Arc<Pool>, machine_id: String) -> Self {
-        Self { pool, machine_id }
+        Self {
+            pool,
+            machine_id,
+            #[cfg(unix)]
+            merge_resolver: None,
+        }
     }
 
     /// The first checkout-owning project on this machine, `None` when no project owns one, or

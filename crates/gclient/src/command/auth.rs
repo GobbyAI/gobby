@@ -1,6 +1,7 @@
 //! Dormant native operator verbs for the installed user's credentials and API keys.
 
 mod keys;
+pub(super) use keys::node_upload_request;
 
 use uuid::Uuid;
 

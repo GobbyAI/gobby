@@ -6,13 +6,22 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, ensure};
+use gobby_core::family::{ConfigEpoch, Extensions, config_channel};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::hook_runtime::policy::{
-    PolicySeams, UnboundRunTermination, adapter_execution, rule_pass,
+use gobby_daemon::front_door::hook_execution::RulePass;
+use gobby_daemon::front_door::hook_runtime::hook_extensions::{
+    HookExtensionInputs, hook_extensions,
 };
+use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
+use gobby_daemon::front_door::hook_runtime::policy::{
+    PolicySeams, RunTerminationSlot, adapter_execution, rule_pass,
+};
+use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
+use gobby_ingress::adapter_execution::AdapterExecutionPort;
+use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::hub_enforcement::RunTermination;
 use serde_json::{Value, json};
@@ -88,7 +97,7 @@ fn unrewritten_call_is_admitted_and_ends_nothing() -> Result<()> {
     Ok(())
 }
 
-/// Until TERM-HOST binds a run ender (#26036), the door carries `UnboundRunTermination`. It fails
+/// Until TERM-HOST binds a run ender (#26036), the door carries an empty slot. It fails
 /// closed: the third and fourth identical refusals still refuse, every refusal's count is stored,
 /// the run stays active, and the run gets one fixed log line that names nothing from the call.
 #[test]
@@ -111,7 +120,7 @@ fn unbound_run_termination_keeps_refusing_and_leaves_the_run_active() -> Result<
         .with_writer(move || writer.clone())
         .finish();
     let decisions = tracing::subscriber::with_default(subscriber, || {
-        deliver(&hub, Arc::new(UnboundRunTermination::default()), 4)
+        deliver(&hub, Arc::new(RunTerminationSlot::default()), 4)
     })?;
 
     assert_eq!(
@@ -152,6 +161,64 @@ fn unbound_run_termination_keeps_refusing_and_leaves_the_run_active() -> Result<
     Ok(())
 }
 
+/// The door's pass ends runs through the slot that `hook_extensions` publishes, so an ender bound
+/// after the door was built gets the third refusal. The first binding stays.
+#[test]
+fn an_ender_bound_after_the_door_was_built_ends_the_run() -> Result<()> {
+    let hub = seeded_hub()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = Extensions::new();
+    extensions.insert(hub.transcripts.clone());
+    let inputs = HookExtensionInputs {
+        pool: Arc::clone(&hub.pool),
+        hub: uuid(HUB)?,
+        home: hub.home.clone(),
+        user_home: Some(hub.home.clone()),
+        environment: Vec::new(),
+        observer: ObserverHost {
+            user_home: hub.home.clone(),
+            archive_dir: hub.home.join("fixture-transcript-archive"),
+            transcript_permits: Arc::clone(hub.transcripts.permits()),
+            config,
+            native_failures: Default::default(),
+        },
+        tools: NativeToolsSlot::default(),
+        coordinator: Arc::new(SessionCoordinator::default()),
+    };
+    let _door = runtime.block_on(hook_extensions(inputs, &mut extensions));
+    // A pooled connection stays tied to this runtime, which would leave it idle.
+    drop(runtime);
+    let pass = extensions.get::<RulePass>().context("the door's pass")?;
+    let pass = RulePass {
+        driver: Arc::clone(&pass.driver),
+        tools: Arc::clone(&pass.tools),
+        activation: Arc::clone(&pass.activation),
+        composer: pass.composer.clone(),
+    };
+    let port = adapter_execution(context(&hub, &Arc::default(), &Arc::default(), pass)?);
+    assert_eq!(decisions(&hub, &port, BLOCKED, 2)?, ["deny", "deny"]);
+
+    let slot = extensions
+        .get::<RunTerminationSlot>()
+        .context("the door publishes its run ender's slot")?;
+    let (first, second) = (Arc::new(Endings::new(&hub)), Arc::new(Endings::new(&hub)));
+    slot.fill(Arc::clone(&first) as Arc<dyn RunTermination>);
+    slot.fill(Arc::clone(&second) as Arc<dyn RunTermination>);
+    assert_eq!(decisions(&hub, &port, BLOCKED, 1)?, ["deny"]);
+
+    let ended: Vec<_> = first
+        .seen()
+        .into_iter()
+        .map(|ending| (ending.run_id, ending.count))
+        .collect();
+    assert_eq!(ended, [(RUN.to_owned(), Some(3))]);
+    assert_eq!(second.seen(), [], "a later binding changes nothing");
+    Ok(())
+}
+
 /// A hub whose session runs as a spawned, autonomous run on a step that blocks one MCP target.
 fn seeded_hub() -> Result<Hub> {
     let hub = Hub::new(Some(HUB))?;
@@ -185,19 +252,29 @@ fn deliver(hub: &Hub, runs: Arc<dyn RunTermination>, times: usize) -> Result<Vec
         PolicySeams { runs, ..seams(hub) },
     );
     let port = adapter_execution(context(hub, &Arc::default(), &Arc::default(), passes.hook)?);
+    decisions(hub, &port, ALLOWED, times)
+}
+
+/// Delivers a call of `tool` `times` times and gives each permission decision.
+fn decisions(
+    hub: &Hub,
+    port: &AdapterExecutionPort,
+    tool: &str,
+    times: usize,
+) -> Result<Vec<String>> {
     let call = json!({
         "session_id": EXTERNAL,
         "cwd": hub.project_dir,
         "machine_id": HUB,
         "hook_event_name": "PreToolUse",
         "tool_name": "mcp__gobby__call_tool",
-        "tool_input": {"server_name": MCP_SERVER, "tool_name": ALLOWED, "arguments": {}},
+        "tool_input": {"server_name": MCP_SERVER, "tool_name": tool, "arguments": {}},
     });
     (0..times)
         .map(|_| {
             let delivery =
                 Delivery::claude("pre-tool-use", EpochScope::Local, call.clone()).header(SESSION);
-            let outcome = run(&port, &delivery)?
+            let outcome = run(port, &delivery)?
                 .map_err(|error| anyhow!("the call delivery failed: {error:?}"))?;
             ensure!(outcome.evaluated, "the composed pass evaluated the call");
             Ok(outcome

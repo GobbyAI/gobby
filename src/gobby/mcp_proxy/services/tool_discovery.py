@@ -129,6 +129,7 @@ async def get_tool_schema(
     project_id: str | None = None,
     scope: str | None = None,
     server_id: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Get full schema for a specific tool.
 
@@ -146,14 +147,16 @@ async def get_tool_schema(
                 "success": False,
                 "error": f"Server '{server_name}' not found in project scope {project_id}",
             }
-        return await _external_tool_schema(service, pinned.id, server_name, tool_name)
+        return await _external_tool_schema(
+            service, pinned.id, pinned.name, tool_name, project_id, session_id
+        )
     if service._is_proxy_namespace(server_name):
         resolved = service._resolve_server_for_tool(tool_name)
         if resolved:
             return cast(
                 "dict[str, Any]",
                 await service.get_tool_schema(
-                    resolved, tool_name, project_id=project_id, scope=scope
+                    resolved, tool_name, project_id=project_id, scope=scope, session_id=session_id
                 ),
             )
         return {
@@ -190,12 +193,32 @@ async def get_tool_schema(
         if suggestion:
             error_msg += f". Did you mean '{suggestion}'?"
         return {"success": False, "error": error_msg}
-    return await _external_tool_schema(service, config.id, server_name, tool_name)
+    return await _external_tool_schema(
+        service, config.id, config.name, tool_name, project_id, session_id
+    )
 
 
 async def _external_tool_schema(
-    service: Any, server_id: str, server_name: str, tool_name: str
+    service: Any,
+    server_id: str,
+    server_name: str,
+    tool_name: str,
+    project_id: str,
+    session_id: str | None,
 ) -> dict[str, Any]:
+    owner = service._native_external_owner
+    if owner is not None:
+        caller = await asyncio.to_thread(service._get_effective_session_id, session_id)
+        return cast(
+            "dict[str, Any]",
+            await owner.get_tool_schema(
+                server_id=server_id,
+                server_name=server_name,
+                tool_name=tool_name,
+                session_id=caller,
+                project_id=project_id,
+            ),
+        )
     try:
         tool_info = await service._mcp_manager.get_tool_info(server_id, tool_name)
         return {"success": True, "tool": cast("dict[str, Any]", tool_info)}

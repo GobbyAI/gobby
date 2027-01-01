@@ -150,7 +150,7 @@ async fn spawn(
     let spec = ChildSpec::new(daemon.as_os_str(), &context.cwd)
         .args(["serve"])
         .env(
-            std::env::vars_os().collect(),
+            super::inherited_environment(),
             EnvPolicy::Inherit {
                 remove: CHILD_ENV_REMOVE,
                 overlay,

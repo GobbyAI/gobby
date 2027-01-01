@@ -125,6 +125,9 @@ async fn execute<C: Borrow<OperatorClient>>(
         Some("doc") => doc::run(args, client).await,
         Some("enable") => mutate::toggle(args, client, true).await,
         Some("disable") => mutate::toggle(args, client, false).await,
+        Some(verb @ ("install" | "remove" | "update")) => {
+            Ok(lifecycle::run(verb, rest, client).await)
+        }
         Some("meta") => mutate::meta(args, client).await,
         Some("hub") => Ok(hubs::run(rest, client).await),
         Some("search") => Ok(hubs::search(rest, client).await),
@@ -136,6 +139,8 @@ async fn execute<C: Borrow<OperatorClient>>(
         None => Err(usage_error(GROUP_USAGE, "gobby skills", "Missing command.")),
     }
 }
+
+mod lifecycle;
 
 struct ListOptions<'a> {
     category: Option<&'a str>,

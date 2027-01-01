@@ -36,7 +36,13 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
             &arguments,
             || gobby_core::activation::refusal("postgres", false),
             confirm,
-            |args| capture_native(context.gdaemon()?.path(), args),
+            |args| {
+                capture_native(
+                    context.gdaemon()?.path(),
+                    context.config_path.as_deref(),
+                    args,
+                )
+            },
         )
     })
     .await
@@ -293,9 +299,12 @@ fn confirm(question: &str) -> Result<bool, CommandError> {
 
 pub(super) fn capture_native(
     path: &Path,
+    config_path: Option<&Path>,
     arguments: &[&str],
 ) -> Result<OperatorOutput, CommandError> {
-    let output = Command::new(path)
+    let mut command = Command::new(path);
+    super::gdaemon_exec::set_config_path(&mut command, config_path);
+    let output = command
         .args(arguments)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

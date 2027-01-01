@@ -30,6 +30,8 @@ pub use matcher::{
 pub(crate) use prompt::pane_fingerprint;
 pub use prompt::{DetectedPrompt, PromptDetector, PromptKind};
 pub use quota::{ProviderQuotaExhaustion, capacity_pane_message, detect_provider_quota};
+#[cfg(unix)]
+pub(crate) use regions::py_splitlines;
 pub use stall::{StallClassification, StallClassifier, StallRunState, StallStatus};
 
 /// The pane window an attention answer is fingerprinted over, on the hub and on a node, as

@@ -207,7 +207,6 @@ impl HostPorts for Fake {
                 source_session_id: None,
                 history: LaunchHistory::None,
                 system_prompt_override: self.system_prompt_override.lock().unwrap().clone(),
-                agy_hook_proof: None,
             })
         })
     }

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use gobby_core::json::{COMPACT, Json, dumps};
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use gobby_core::tool_results::config::resolve;
@@ -40,6 +41,13 @@ use native_after::{ArmedNativeAfter, NativeAfterFailure, NativeAfterOutcome};
 
 /// The error code of a dispatch that ran with a pair other than the authorized one.
 pub const DISPATCH_SCOPE_MISMATCH: &str = "DISPATCH_SCOPE_MISMATCH";
+
+/// The reads every caller may make with the same answer. Only their large results are stored
+/// under the global project when the call has no dispatch project; Python stores every one.
+const PUBLIC_READS: [(&str, &str); 2] = [
+    ("gobby-config", "get_config_schema"),
+    ("gobby-config", "get_config_values"),
+];
 
 /// One dispatched call as completion sees it.
 pub struct CompletionInput<'a> {
@@ -178,23 +186,54 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
         None
     }
 
+    async fn prepare_reply(&self, input: &CompletionInput<'_>) -> Option<Value> {
+        ReplyPreparation::prepare(
+            &self.pool,
+            ReplyPreparation {
+                context: input.context,
+                call: input.fin,
+                project_id: input.scope.dispatch_project_id(),
+                session_id: input.scope.session_id(),
+                offload: input.offload,
+                intent: input.intent,
+                result: &input.result,
+                form: input.form,
+            },
+        )
+        .await
+    }
+}
+
+/// Reply shaping after the call path has verified the dispatch project and session.
+pub(super) struct ReplyPreparation<'a> {
+    pub context: &'a CallContext,
+    pub call: &'a CanonicalCall,
+    pub project_id: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub offload: bool,
+    pub intent: Option<&'a str>,
+    pub result: &'a Value,
+    pub form: ResultForm,
+}
+
+impl ReplyPreparation<'_> {
     /// The chunks of the stored result that match `intent`, best first.
     async fn matches(
-        &self,
+        pool: &Pool,
         result_id: &str,
         intent: &str,
         limit: usize,
     ) -> Result<Vec<IntentMatch>, StoreError> {
-        let client = self.pool.get().await.map_err(TransactionError::from)?;
+        let client = pool.get().await.map_err(TransactionError::from)?;
         intent_matches(&**client, result_id, intent, limit).await
     }
 
     /// The envelope that replaces `input`'s successful result, or `None` when it stays
     /// inline: `_maybe_offload_sync` after its classification, storing in the scope's
     /// dispatch project and session.
-    async fn offload(&self, input: &CompletionInput<'_>) -> Option<Value> {
-        let (server, tool) = (input.fin.server.as_str(), input.fin.tool.as_str());
-        let client = match self.pool.get().await {
+    async fn offload(pool: &Pool, input: &Self) -> Option<Value> {
+        let (server, tool) = (input.call.server.as_str(), input.call.tool.as_str());
+        let client = match pool.get().await {
             Ok(client) => client,
             Err(_) => {
                 tracing::warn!(%server, %tool, "offload store unreachable; result inline");
@@ -210,7 +249,7 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
         };
         // The save checks out its own connection, so this one goes back first.
         drop(client);
-        let result = Json::from(&input.result);
+        let result = Json::from(input.result);
         let envelope = match decide(&cfg, server, tool, &result, input.form, false) {
             OffloadDecision::Inline => return None,
             OffloadDecision::TooLarge(serialized) => {
@@ -219,11 +258,16 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             }
             OffloadDecision::Store(serialized) => {
                 let total = serialized.text.chars().count();
-                let saved = match input.scope.dispatch_project_id() {
+                let project_id = input.project_id.or_else(|| {
+                    PUBLIC_READS
+                        .contains(&(server, tool))
+                        .then_some(GLOBAL_PROJECT_ID)
+                });
+                let saved = match project_id {
                     Some(project_id) => {
                         let request = SaveRequest {
                             project_id,
-                            session_id: input.scope.session_id(),
+                            session_id: input.session_id,
                             server_name: server,
                             tool_name: tool,
                             content: &serialized.text,
@@ -231,20 +275,24 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
                             total_chars: total,
                             chunk_chars: cfg.chunk_chars,
                         };
-                        save(&self.pool, &request).await
+                        save(pool, &request).await
                     }
                     None => Err(StoreError::EmptyProject),
                 };
                 match saved {
                     Ok(stored) => {
                         let matches = match bounded_intent(input.intent) {
-                            Some(intent) => self
-                                .matches(&stored.result_id, &intent, cfg.intent_match_limit)
-                                .await
-                                .inspect_err(|_| {
-                                    tracing::warn!(%server, %tool, "intent search failed");
-                                })
-                                .ok(),
+                            Some(intent) => Self::matches(
+                                pool,
+                                &stored.result_id,
+                                &intent,
+                                cfg.intent_match_limit,
+                            )
+                            .await
+                            .inspect_err(|_| {
+                                tracing::warn!(%server, %tool, "intent search failed");
+                            })
+                            .ok(),
                             None => None,
                         };
                         build_envelope(
@@ -275,10 +323,10 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             .ok()
     }
 
-    async fn prepare_reply(&self, input: &CompletionInput<'_>) -> Option<Value> {
-        let failed = classify_raw_tool_result(&input.result).status == ToolOutcomeStatus::Failed;
+    pub(super) async fn prepare(pool: &Pool, input: Self) -> Option<Value> {
+        let failed = classify_raw_tool_result(input.result).status == ToolOutcomeStatus::Failed;
         let offloaded = if input.offload && !failed {
-            self.offload(input).await
+            Self::offload(pool, &input).await
         } else {
             None
         };
@@ -286,7 +334,7 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             if let Some(envelope) = &offloaded {
                 budget.publish_reply(envelope, false);
             } else {
-                publish_inline_reply(budget, &input.result, input.form);
+                publish_inline_reply(budget, input.result, input.form);
             }
         }
         offloaded

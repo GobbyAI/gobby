@@ -74,6 +74,16 @@ impl Host<'_, '_> {
         if remaining.is_zero() {
             return Answer::Held;
         }
+        if !matches!(
+            tokio::time::timeout(remaining, port.quiesce(Some(terminal))).await,
+            Ok(Ok(()))
+        ) {
+            return Answer::Held;
+        }
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            return Answer::Held;
+        }
         match tokio::time::timeout(
             remaining,
             port.stop(Some(terminal), remaining.min(HOST_DEADLINE)),

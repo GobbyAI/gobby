@@ -26,16 +26,24 @@ use crate::{
         check_pack_restore_root,
         restore::{Placed, refuse_link},
     },
+    hub_backup::{
+        integrity::open_exclusive_binary,
+        inventory::check_volume_archive,
+        volumes::{BYTES_LIMIT, restore::RECOVERY},
+    },
     postgres_backup::{Database, PostgresBackup, RestoreOptions},
 };
 
 use super::{
-    ArchiveError, Locations,
+    ArchiveError, Locations, VolumeRole,
     members::{
         Area, CONTROL_NAMES, Member, control_name, member_name, read_members, unsafe_member,
     },
     require_claim,
 };
+
+/// The most that is read into memory of a configuration file, archived or installed.
+pub(super) const METADATA_LIMIT: u64 = 1024 * 1024;
 
 /// Validated member locations in a private, anonymous decoded copy of the input.
 #[derive(Debug)]
@@ -89,6 +97,47 @@ impl UnpackPlan {
 
     pub fn has_docker_volumes(&self) -> bool {
         self.has_area(Area::Docker)
+    }
+
+    /// Reads every Docker volume of the archive to its end. Refuses a volume that Gobby does not
+    /// have and content that a restore must not extract.
+    pub fn check_docker_volumes(&self) -> Result<Vec<VolumeRole>, ArchiveError> {
+        let mut roles = Vec::new();
+        for member in self.docker_volumes() {
+            let role = VolumeRole::ALL
+                .into_iter()
+                .find(|role| !member.directory && member.relative.as_str() == role.file_name())
+                .ok_or_else(|| unsafe_member(&member.name, "it is not a Docker volume of Gobby"))?;
+            let label = format!("Docker volume member {}", member_name(&member.name));
+            check_volume_archive(self.reader(member), &label, RECOVERY, BYTES_LIMIT)?;
+            roles.push(role);
+        }
+        Ok(roles)
+    }
+
+    /// Writes the checked archive of one volume to a new private file.
+    pub(super) fn stage_docker_volume(&self, role: VolumeRole, path: &Path) -> io::Result<()> {
+        let member = self
+            .docker_volumes()
+            .find(|member| member.relative.as_str() == role.file_name())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let mut file = open_exclusive_binary(path)?;
+        io::copy(&mut self.reader(member), &mut file)?;
+        file.sync_all()
+    }
+
+    fn docker_volumes(&self) -> impl Iterator<Item = &Member> {
+        self.members
+            .iter()
+            .filter(|member| member.area == Area::Docker)
+    }
+
+    fn reader(&self, member: &Member) -> MemberReader<'_> {
+        MemberReader {
+            file: &self.archive,
+            offset: member.offset,
+            remaining: member.size,
+        }
     }
 
     /// A full dry preflight of destinations already validated by the archive plan.
@@ -316,7 +365,7 @@ impl UnpackPlan {
         Ok(merged)
     }
 
-    fn metadata_bytes(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+    pub(super) fn metadata_bytes(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
         let Some(member) = self
             .members
             .iter()
@@ -324,13 +373,14 @@ impl UnpackPlan {
         else {
             return Ok(None);
         };
-        let mut bytes = Vec::new();
-        MemberReader {
-            file: &self.archive,
-            offset: member.offset,
-            remaining: member.size,
+        if member.size > METADATA_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the archived {name} is too large"),
+            ));
         }
-        .read_to_end(&mut bytes)?;
+        let mut bytes = Vec::new();
+        self.reader(member).read_to_end(&mut bytes)?;
         Ok(Some(bytes))
     }
 
@@ -507,11 +557,7 @@ impl UnpackPlan {
                 placed.directory(files, &RelPath::new(parent)?)?;
             }
             placed.check_file(files, relative)?;
-            let data = MemberReader {
-                file: &self.archive,
-                offset: member.offset,
-                remaining: member.size,
-            };
+            let data = self.reader(member);
             let written = if area == Area::Files {
                 files.write_stream(relative, data, member.size, &cancel)?
             } else {

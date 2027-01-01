@@ -18,8 +18,8 @@ use axum::http::{HeaderValue, Request as HttpRequest, Uri};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use gobby_core::activation;
-use gobby_core::bootstrap::read_daemon_endpoint_at;
-use gobby_core::daemon_url::{daemon_url, local_daemon_url};
+use gobby_core::bootstrap::{read_daemon_endpoint_at, runtime_bootstrap_path};
+use gobby_core::daemon_url::{daemon_url_for_runtime, local_daemon_url};
 use gobby_core::pid_file::{CheckedDaemonIdentity, ProcessPresence, read_checked_daemon};
 use http_body_util::Full;
 use serde::Serialize;
@@ -103,7 +103,9 @@ fn perform(options: &Options) -> Outcome {
         return refused("home_unavailable");
     };
     // Only a request needs the key, and `message` refuses without one.
-    let credential = gobby_core::local_token::read_api_key_at(&home).unwrap_or_default();
+    let credential =
+        gobby_core::local_token::read_bootstrap_api_key(&runtime_bootstrap_path(&home))
+            .unwrap_or_default();
     let Some(address) = daemon_address(&home) else {
         return refused(NOT_LOOPBACK);
     };
@@ -142,9 +144,9 @@ fn perform(options: &Options) -> Outcome {
 /// The daemon's local address, chosen as `gobby stop` chooses it: a configured address gives
 /// the port only on loopback, and otherwise `bootstrap.yaml` does.
 fn daemon_address(home: &Path) -> Option<SocketAddr> {
-    let endpoint = read_daemon_endpoint_at(&home.join("bootstrap.yaml")).ok()?;
-    let port =
-        loopback_address(&daemon_url().ok()?).map_or(endpoint.port, |address| address.port());
+    let endpoint = read_daemon_endpoint_at(&runtime_bootstrap_path(home)).ok()?;
+    let port = loopback_address(&daemon_url_for_runtime().ok()?)
+        .map_or(endpoint.port, |address| address.port());
     loopback_address(&local_daemon_url(&endpoint.host, port))
 }
 

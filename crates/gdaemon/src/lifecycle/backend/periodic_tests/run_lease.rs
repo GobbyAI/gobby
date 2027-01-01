@@ -33,6 +33,7 @@ const LOST: &str = "lost lease";
 
 const COMMS: &str = "comms-messages";
 const COMMS_FILES: &str = "comms-message-attachment-files";
+const COMMS_OLD: &str = "comms-old-attachments";
 const DEFINITIONS: &str = "soft-deleted-definition-purge";
 const UNHEALTHY: &str = "unhealthy-agents";
 const IN_DOUBT_OP: &str = "terminal_spawns_in_doubt";
@@ -265,9 +266,16 @@ fn with_bound_steps(test: impl FnOnce(&mut Fixture<'_>) -> Result<()>) -> Result
     let entries: Vec<_> = NATIVE_STEPS
         .iter()
         .filter(|entry| {
-            entry.step == COMMS_FILES || STEPS.iter().any(|(step, ..)| *step == entry.step)
+            [COMMS_FILES, COMMS_OLD].contains(&entry.step)
+                || STEPS.iter().any(|(step, ..)| *step == entry.step)
         })
         .copied()
+        // Dormant in production: only this fixture switches these cuts on.
+        .map(|entry| match entry.step {
+            COMMS_OLD => entry.cut("CP-WAVE5-CUT", |_, _| true),
+            "compact-workflow-prune" => entry.cut("CP-WAVE4-CUT", |_, _| true),
+            _ => entry,
+        })
         .collect();
     let families: BTreeSet<_> = entries.iter().filter_map(|entry| entry.family).collect();
     let fence = WriteFence::new(TOKEN, 1);
@@ -712,6 +720,67 @@ fn comms_retention_uses_one_age_and_the_configured_batch_limit() -> Result<()> {
         assert_eq!(orphans.iter().filter(|orphan| orphan.is_file()).count(), 1);
         run(30)?;
         assert!(orphans.iter().all(|orphan| !orphan.exists()));
+        Ok(())
+    })
+}
+
+/// The step sweeps on its own: no message step runs first, and it deletes no message.
+#[cfg(unix)]
+#[test]
+fn comms_old_attachments_sweeps_alone_and_only_under_its_lease() -> Result<()> {
+    with_bound_steps(|fixture| {
+        let orphan = fixture.storage.join("orphan.txt");
+        let young = fixture.storage.join("young.txt");
+        let retained = fixture.storage.join("old.txt");
+        for path in [&orphan, &young] {
+            std::fs::write(path, b"attachment fixture")?;
+        }
+        for path in [&orphan, &retained] {
+            age_attachment(path)?;
+        }
+
+        fixture.pool.revoke_fence();
+        let lost = fixture.runtime.block_on(fixture.begin(COMMS_OLD)?);
+        assert!(!lost.ok, "the step ran without its lease");
+        let error = lost.error.context("the loss is reported")?;
+        assert!(error.contains("stale deployment authority"), "{error}");
+        assert!(orphan.is_file(), "a file was removed without the lease");
+
+        fixture.pool.rebind_fence(WriteFence::new(TOKEN, 1));
+        let swept = fixture.runtime.block_on(fixture.begin(COMMS_OLD)?);
+        assert!(swept.ok, "{:?}", swept.error);
+        assert!(!orphan.exists(), "the aged orphan is removed");
+        assert!(young.is_file(), "a young file stays");
+        assert!(retained.is_file(), "a file that a row names stays");
+        assert_eq!(fixture.rows(COMMS)?, 1, "no message is deleted");
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn comms_old_attachments_uses_the_configured_age_and_batch_limit() -> Result<()> {
+    with_bound_steps(|fixture| {
+        let orphans = [fixture.storage.join("one"), fixture.storage.join("two")];
+        for orphan in &orphans {
+            std::fs::write(orphan, b"old unreferenced attachment")?;
+            age_attachment(orphan)?;
+        }
+        let mut left = Vec::new();
+        for days in [50, 30, 30] {
+            let epoch = ConfigEpoch {
+                revision: days,
+                active_values: Arc::new(serde_json::Map::from_iter([
+                    ("communications.retention_days".to_owned(), days.into()),
+                    ("communications.retention_batch_limit".to_owned(), 1.into()),
+                ])),
+            };
+            let run = fixture.begin_with_epoch(COMMS_OLD, epoch)?;
+            let result = fixture.runtime.block_on(run);
+            assert!(result.ok, "{:?}", result.error);
+            left.push(orphans.iter().filter(|orphan| orphan.is_file()).count());
+        }
+        assert_eq!(left, [2, 1, 0], "kept by age, then one file per run");
         Ok(())
     })
 }

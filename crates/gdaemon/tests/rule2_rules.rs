@@ -2,6 +2,7 @@
 
 #![cfg(unix)]
 
+mod operator_file_verbs;
 mod validation;
 
 use anyhow::{Context, Result};

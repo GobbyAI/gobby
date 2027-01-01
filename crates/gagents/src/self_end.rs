@@ -10,6 +10,7 @@
 //! under that lock, and the ending stores only while the run is still the one admitted.
 //! A managed terminal that is not proven gone keeps the run open. A run without one, or one
 //! that keeps its terminal, ends as a success even when its process could not be stopped.
+//! When another writer ends the run first, that ending stands and is handed off as stored.
 //!
 //! An admitted ending runs in a job of [`SelfEndJobs`], so it finishes when the caller goes away.
 //!
@@ -44,7 +45,7 @@ use crate::runs::store::HubRuns;
 use crate::runs::{AgentRunRow, RunReadError, RunRowRead, RunStatus, TerminalAction};
 use crate::structured_end::{ClaimRelease, settle};
 use crate::termination::{
-    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent,
+    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent, bind_intent,
     status_from_stored, store_intent, stored_text,
 };
 use crate::termination_execution::Refusal;
@@ -61,7 +62,7 @@ const CHANGED: &str = "agent run changed before its termination was recorded";
 
 /// What ending the caller's run needs from the daemon.
 pub struct SelfEnd {
-    pub pool: Pool,
+    pub pool: Arc<Pool>,
     pub terminal: Arc<dyn RunTerminal>,
     pub delivery: Arc<dyn CompletionDelivery>,
     pub claims: Arc<dyn ClaimRelease>,
@@ -213,11 +214,7 @@ pub async fn end_agent_run(
             return json!({"success": false, "error": error, "error_code": "invalid_handoff"});
         }
     };
-    let run = match execution
-        .pool
-        .transaction(None, async |tx| lookup(tx, caller).await)
-        .await
-    {
+    let run = match read_end_run(&execution.pool, caller).await {
         Ok(Ok(run)) => run,
         Ok(Err(answer)) => return answer,
         Err(_) => return json!({"success": false, "error": "agent run lookup failed"}),
@@ -310,6 +307,21 @@ async fn end_own_run(
             "self_end_interrupted",
         ))
     })
+}
+
+/// Read the run authorized by the trusted tool context for collecting exit facts.
+///
+/// The end operation checks the binding again before it stores the handoff.
+///
+/// # Errors
+///
+/// Returns a storage error when the caller's run cannot be read.
+pub async fn read_end_run(
+    pool: &Pool,
+    caller: Caller,
+) -> Result<Result<AgentRunRow, Value>, RunReadError> {
+    pool.transaction(None, async |tx| lookup(tx, caller).await)
+        .await
 }
 
 /// The job's work. `None` when the caller went away before anything was recorded.
@@ -537,6 +549,7 @@ async fn lock(
         started_at,
         child_session: Some(Some(child)),
         requested_at: Some(row.get("termination_requested_at")),
+        terminal_attempt: None,
     };
     let here = run.machine_id == execution.machine_id;
     let way = match closing {
@@ -544,14 +557,9 @@ async fn lock(
             let IntentOutcome::Recorded(state) = store_intent(tx, intent).await? else {
                 return changed();
             };
-            let requested_at: Option<SystemTime> = tx
-                .query_one(
-                    "SELECT termination_requested_at FROM agent_runs WHERE id = $1",
-                    &[&run.id],
-                )
-                .await?
-                .get(0);
-            admitted.requested_at = Some(requested_at);
+            bind_intent(tx, run.id).await?;
+            // Another writer's ending clears the request time. The terminal is still stopped.
+            admitted.requested_at = None;
             let running = match terminal.state {
                 State::Exited => None,
                 State::Pending | State::Live | State::Orphaned => Some(state),
@@ -562,6 +570,7 @@ async fn lock(
             if !matches!(store_intent(tx, intent).await?, IntentOutcome::Recorded(_)) {
                 return changed();
             }
+            bind_intent(tx, run.id).await?;
             // Its node may already have stopped the run when another request is stored.
             admitted.requested_at = None;
             Way::Node(TerminalIncarnation::from(terminal))
@@ -623,7 +632,7 @@ async fn finish(
                     execution.terminal.as_ref(),
                     intent,
                     state,
-                    Some(&admitted),
+                    &admitted,
                     Some(&bound),
                 )
                 .await
@@ -684,8 +693,12 @@ async fn finish(
     if matches!(ended.status, RunStatus::Pending | RunStatus::Running) {
         return Err(StopFailure::CaptureConflict);
     }
-    // Another writer ended it first: its ending stands, and nothing is released or delivered.
-    if !ended.ended_here && closed.is_some() {
+    // An ending stored by another writer stands, and is handed off as Python does.
+    let has_ended = matches!(
+        ended.status,
+        RunStatus::Success | RunStatus::Error | RunStatus::Timeout | RunStatus::Cancelled
+    );
+    if !has_ended && closed.is_some() {
         return Err(StopFailure::NotActive {
             status: ended.status,
         });
@@ -703,7 +716,10 @@ async fn finish(
     if let Some(reason) = stored.terminal_reason.as_ref().or(composed) {
         answer["terminal_reason"] = json!(reason);
     }
-    if ended.ended_here {
+    if !ended.ended_here && closed.is_none() {
+        answer["noop"] = json!(true);
+    }
+    if has_ended {
         settle(
             execution.claims.as_ref(),
             execution.delivery.as_ref(),
@@ -714,8 +730,6 @@ async fn finish(
             message,
         )
         .await;
-    } else {
-        answer["noop"] = json!(true);
     }
     Ok(Ended {
         status: ended.status,

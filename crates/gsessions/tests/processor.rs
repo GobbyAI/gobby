@@ -38,7 +38,9 @@ use gobby_sessions::processor::{
 use gobby_sessions::tail_cursor::{
     CursorError, TailCursor, TurnObservation, TurnObserver, lifecycle_interrupt_from_lines,
 };
-use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
+use gobby_sessions::transcript_mirror::{
+    Effect, MirrorError, MirrorStart, PassWaits, TranscriptMirror,
+};
 use gobby_sessions::transcript_processing::ModelWindows;
 use gobby_sessions::transcripts::index::get_or_build_index;
 use gobby_sessions::transcripts::parser::CliFormat;
@@ -88,6 +90,8 @@ struct FakeHost {
     mirror: Option<FakeMirror>,
     mirror_trace: Option<Arc<Mutex<Vec<Value>>>>,
     fail_speech: bool,
+    /// How far the wall clock has moved on.
+    clock_ahead: Mutex<Option<TimeDelta>>,
 }
 
 /// Context windows keyed `provider/model`.
@@ -217,7 +221,11 @@ impl ProcessorHost for FakeHost {
     }
 
     fn wall_clock(&self) -> DateTime<Utc> {
-        self.clock.unwrap_or_else(Utc::now)
+        let now = self.clock.unwrap_or_else(Utc::now);
+        self.clock_ahead
+            .lock()
+            .unwrap()
+            .map_or(now, |ahead| now + ahead)
     }
 
     fn reads_quota(&self, provider: &str, signal: &QuotaSignal) -> bool {
@@ -698,12 +706,16 @@ async fn processor_local_failure_does_not_stop_second_session() {
 
 /// Every saved index below `dir`, wherever its writer keeps it.
 fn index_sidecars(dir: &Path) -> Vec<PathBuf> {
+    files_ending(dir, ".gobby-index.json")
+}
+
+fn files_ending(dir: &Path, suffix: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
-            found.extend(index_sidecars(&path));
-        } else if path.to_string_lossy().ends_with(".gobby-index.json") {
+            found.extend(files_ending(&path, suffix));
+        } else if path.to_string_lossy().ends_with(suffix) {
             found.push(path);
         }
     }
@@ -3247,15 +3259,42 @@ async fn a_replaced_transcript_is_history_until_it_is_read_again() {
 #[derive(Default)]
 struct FakeMirror {
     trace: Arc<Mutex<Vec<Value>>>,
-    floor: u64,
+    start: Mutex<Option<MirrorStart>>,
+    /// The start cannot be read yet, as before a restarted daemon knows its chats.
+    start_unknown: Mutex<bool>,
     delivery: HashMap<String, Result<bool, MirrorError>>,
     fail_mirror: Option<String>,
     fail_hold: Option<String>,
+    /// Messages that can be neither mirrored nor held, with the hold's answer.
+    stuck: Mutex<HashMap<String, MirrorError>>,
+    /// A message whose delivery never answers, and the signal that it was asked for.
+    unanswered: Mutex<Option<String>>,
+    asked: tokio::sync::Notify,
+    /// How many more sends, holds and ledger retries do not reach the owner.
+    refusing: Arc<AtomicUsize>,
+    /// The start read never answers.
+    start_silent: Mutex<bool>,
+    /// What the pass had waited before each call. Every call adds 1 ms.
+    waits: Arc<Mutex<Vec<Duration>>>,
 }
 
 impl FakeMirror {
     fn record(&self, call: Value) {
+        let waits = PassWaits::current();
+        self.waits.lock().unwrap().push(waits.spent());
+        waits.add(Duration::from_millis(1));
         self.trace.lock().unwrap().push(call);
+    }
+
+    fn admit(&self) -> Result<(), MirrorError> {
+        let fewer = |left: usize| left.checked_sub(1);
+        match self
+            .refusing
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, fewer)
+        {
+            Ok(_) => Err(MirrorError::SeamUnavailable),
+            Err(_) => Ok(()),
+        }
     }
 }
 
@@ -3269,6 +3308,15 @@ impl TranscriptMirror for FakeMirror {
     ) -> Effect<'a, ()> {
         Box::pin(async move {
             self.record(json!(["mirror", session_id, message_id, content, metadata]));
+            let unanswered = self.unanswered.lock().unwrap().as_deref() == Some(message_id);
+            if unanswered {
+                self.asked.notify_one();
+                std::future::pending::<()>().await;
+            }
+            if self.stuck.lock().unwrap().contains_key(message_id) {
+                return Err(MirrorError::Failed("synthetic delivery failure".into()));
+            }
+            self.admit()?;
             mirror_result(&self.fail_mirror, message_id)
         })
     }
@@ -3276,14 +3324,24 @@ impl TranscriptMirror for FakeMirror {
     fn retry_transcript_deliveries<'a>(&'a self, session_id: &'a str) -> Effect<'a, ()> {
         Box::pin(async move {
             self.record(json!(["retry", session_id]));
-            Ok(())
+            self.admit()
         })
     }
 
-    fn transcript_mirror_start_offset<'a>(&'a self, session_id: &'a str) -> Effect<'a, u64> {
+    fn transcript_mirror_start_offset<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> Effect<'a, Option<MirrorStart>> {
         Box::pin(async move {
             self.record(json!(["floor", session_id]));
-            Ok(self.floor)
+            let silent = *self.start_silent.lock().unwrap();
+            if silent {
+                std::future::pending::<()>().await;
+            }
+            if *self.start_unknown.lock().unwrap() {
+                return Err(MirrorError::SeamUnavailable);
+            }
+            Ok(*self.start.lock().unwrap())
         })
     }
 
@@ -3296,6 +3354,10 @@ impl TranscriptMirror for FakeMirror {
     ) -> Effect<'a, ()> {
         Box::pin(async move {
             self.record(json!(["hold", session_id, message_id, content, metadata]));
+            if let Some(error) = self.stuck.lock().unwrap().get(message_id) {
+                return Err(error.clone());
+            }
+            self.admit()?;
             mirror_result(&self.fail_hold, message_id)
         })
     }
@@ -3310,6 +3372,15 @@ impl TranscriptMirror for FakeMirror {
             self.delivery.get(message_id).cloned().unwrap_or(Ok(false))
         })
     }
+}
+
+/// The start of an attachment made when the transcript held `offset` bytes.
+fn attached_at(offset: usize) -> Option<MirrorStart> {
+    Some(MirrorStart {
+        offset: u64::try_from(offset).unwrap(),
+        expired: false,
+        kept_for: TimeDelta::days(30),
+    })
 }
 
 fn mirror_result(failure: &Option<String>, key: &str) -> Result<(), MirrorError> {
@@ -3385,6 +3456,88 @@ impl MirrorFixture {
 
     fn take_trace(&self) -> Vec<Value> {
         std::mem::take(&mut *self.host.mirror_trace.as_ref().unwrap().lock().unwrap())
+    }
+
+    /// A session attached to its chat when the transcript held `history`.
+    fn attached(history: &str) -> Self {
+        let mirror = FakeMirror {
+            start: Mutex::new(attached_at(history.len())),
+            ..FakeMirror::default()
+        };
+        Self::new(history, Some(mirror), false)
+    }
+
+    fn mirror(&self) -> &FakeMirror {
+        self.host.mirror.as_ref().unwrap()
+    }
+
+    /// The chat is attached anew, at the transcript's present size.
+    fn attach_now(&self) {
+        *self.mirror().start.lock().unwrap() = attached_at(self.size());
+    }
+
+    fn know_start(&self, known: bool) {
+        *self.mirror().start_unknown.lock().unwrap() = !known;
+    }
+
+    fn expire_start(&self) {
+        let mut start = self.mirror().start.lock().unwrap();
+        start.as_mut().unwrap().expired = true;
+    }
+
+    fn stick(&self, id: &str, answer: MirrorError) {
+        let mut stuck = self.mirror().stuck.lock().unwrap();
+        stuck.insert(assistant_id(id), answer);
+    }
+
+    fn unstick(&self) {
+        self.mirror().stuck.lock().unwrap().clear();
+    }
+
+    fn size(&self) -> usize {
+        usize::try_from(fs::metadata(&self.path).unwrap().len()).unwrap()
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.dir.path().join("cache")
+    }
+
+    /// The mirror and hold calls of two passes, which reach the end of every transcript here.
+    async fn poll(&self, processor: &Processor) -> Vec<Value> {
+        self.take_trace();
+        for _ in 0..2 {
+            observed(processor.process(SESSION, false).await, "poll");
+        }
+        let trace = self.take_trace();
+        mirror_block_calls(&trace).into_iter().cloned().collect()
+    }
+
+    /// Two passes that cannot read the start: each fails, sends nothing and moves nothing.
+    async fn poll_without_start(&self, processor: &Processor) {
+        self.know_start(false);
+        self.take_trace();
+        fs::create_dir_all(self.cache()).unwrap();
+        let files = || -> Vec<_> {
+            let paths = position_files(&self.cache()).into_iter();
+            paths.map(|path| fs::read(path).unwrap()).collect()
+        };
+        let (state, saved) = (processor.state(SESSION), files());
+        for _ in 0..2 {
+            let pass = processor.process(SESSION, false).await;
+            assert!(pass.is_err(), "a pass without a start fails: {pass:?}");
+        }
+        assert!(mirror_block_calls(&self.take_trace()).is_empty());
+        assert_eq!(processor.state(SESSION), state);
+        assert_eq!(files(), saved, "the saved position");
+        self.know_start(true);
+    }
+
+    /// The offset of the saved mirror position.
+    fn position(&self) -> usize {
+        let files = position_files(&self.cache());
+        assert_eq!(files.len(), 1, "one saved mirror position");
+        let saved: Value = serde_json::from_slice(&fs::read(&files[0]).unwrap()).unwrap();
+        usize::try_from(saved["offset"].as_u64().unwrap()).unwrap()
     }
 }
 
@@ -3495,11 +3648,11 @@ async fn processor_mirror_retries_ordered_blocks() {
     let between = mirror_record("assistant", "between", &["Between floors"])
         + &mirror_record("user", "next-question", &["Next"]);
     // Exercise both sides of max(registration floor, attachment floor).
-    for attachment_floor in [0, u64::try_from(older.len() + between.len()).unwrap()] {
+    for start in [None, attached_at(older.len() + between.len())] {
         let fixture = MirrorFixture::new(
             &older,
             Some(FakeMirror {
-                floor: attachment_floor,
+                start: Mutex::new(start),
                 ..FakeMirror::default()
             }),
             false,
@@ -3515,7 +3668,7 @@ async fn processor_mirror_retries_ordered_blocks() {
         ));
         let id = assistant_id("new");
         let mut expected = Vec::new();
-        if attachment_floor == 0 {
+        if start.is_none() {
             let id = assistant_id("between");
             expected.push(block_call("mirror", &id, &id, 0, "Between floors"));
         }
@@ -3529,7 +3682,7 @@ async fn processor_mirror_retries_ordered_blocks() {
     let fixture = MirrorFixture::new(
         "",
         Some(FakeMirror {
-            floor: u64::MAX,
+            start: Mutex::new(attached_at(usize::MAX)),
             ..FakeMirror::default()
         }),
         false,
@@ -3740,6 +3893,159 @@ async fn processor_mirror_hold_failure_stops_later_holds() {
             json!(["broadcast", SESSION, id, true]),
         ]
     );
+}
+
+/// The sends and holds of a trace, and the ledger retries between them.
+fn delivery_calls(trace: Vec<Value>) -> Vec<Value> {
+    trace
+        .into_iter()
+        .filter(|call| matches!(call[0].as_str(), Some("mirror" | "hold" | "retry")))
+        .collect()
+}
+
+/// A reply whose send and hold both missed the owner is kept. The next pass sends it once,
+/// after the ledger retry, and needs no new transcript line for that.
+#[tokio::test]
+async fn a_reply_refused_twice_is_sent_once_by_the_next_pass() {
+    let mirror = FakeMirror::default();
+    let refusing = mirror.refusing.clone();
+    let fixture = MirrorFixture::new("", Some(mirror), false);
+    let processor = fixture.register().await;
+    let id = assistant_id("kept");
+    let first = format!("{id}#0");
+    let pass = async |label: &str| {
+        observed(processor.process(SESSION, false).await, label);
+        delivery_calls(fixture.take_trace())
+    };
+
+    refusing.store(usize::MAX, Ordering::SeqCst);
+    fixture.append(&mirror_record("assistant", "kept", &["first", "second"]));
+    fixture.append(&mirror_record("user", "close-kept", &["Continue"]));
+    let retry = json!(["retry", SESSION]);
+    assert_eq!(
+        pass("the owner refuses everything").await,
+        [
+            retry.clone(),
+            block_call("mirror", &id, &first, 0, "first"),
+            block_call("hold", &id, &first, 0, "first"),
+        ]
+    );
+
+    refusing.store(0, Ordering::SeqCst);
+    assert_eq!(
+        pass("the owner answers again").await,
+        [
+            retry.clone(),
+            block_call("mirror", &id, &first, 0, "first"),
+            block_call("mirror", &id, &id, 1, "second"),
+        ]
+    );
+    assert_eq!(pass("nothing is left").await, [retry]);
+}
+
+/// A later reply waits behind one that did not reach the owner, also when the owner can be
+/// reached again before the pass ends. So the chat gets both in transcript order.
+#[tokio::test]
+async fn a_later_reply_does_not_overtake_a_kept_one() {
+    let mirror = FakeMirror::default();
+    let refusing = mirror.refusing.clone();
+    let fixture = MirrorFixture::new("", Some(mirror), false);
+    let processor = fixture.register().await;
+    let earlier = assistant_id("earlier");
+    let retry = json!(["retry", SESSION]);
+    let refused = [
+        retry.clone(),
+        sent("earlier"),
+        block_call("hold", &earlier, &earlier, 0, "Text of earlier"),
+    ];
+
+    for (id, label) in [
+        ("earlier", "the owner is away"),
+        ("later", "the owner comes back in mid-pass"),
+    ] {
+        refusing.store(refused.len(), Ordering::SeqCst);
+        fixture.append(&reply(id));
+        observed(processor.process(SESSION, false).await, label);
+        assert_eq!(delivery_calls(fixture.take_trace()), refused, "{label}");
+    }
+
+    observed(processor.process(SESSION, false).await, "an answered pass");
+    assert_eq!(
+        delivery_calls(fixture.take_trace()),
+        [retry, sent("earlier"), sent("later")]
+    );
+}
+
+/// Control: a reply kept for one attachment never reaches a chat attached after it.
+#[tokio::test]
+async fn a_kept_reply_does_not_reach_a_later_attachment() {
+    let history = mirror_record("assistant", "history", &["Before the first chat"])
+        + &mirror_record("user", "history-question", &["Question"]);
+    let start = history.len();
+    let id = assistant_id("old");
+    for (kept_under, attached_later, delivered) in [(0, None, false), (start, Some(start), true)] {
+        let mirror = FakeMirror::default();
+        let refusing = mirror.refusing.clone();
+        let fixture = MirrorFixture::new(&history, Some(mirror), false);
+        let processor = fixture.register().await;
+        *fixture.mirror().start.lock().unwrap() = attached_at(kept_under);
+        // Two passes reach the end of the history.
+        for _ in 0..2 {
+            observed(processor.process(SESSION, false).await, "history");
+        }
+        fixture.take_trace();
+
+        refusing.store(usize::MAX, Ordering::SeqCst);
+        fixture.append(&mirror_record("assistant", "old", &["for the first chat"]));
+        fixture.append(&mirror_record("user", "close-old", &["Continue"]));
+        observed(processor.process(SESSION, false).await, "a refused pass");
+        let hold = block_call("hold", &id, &id, 0, "for the first chat");
+        assert!(fixture.take_trace().contains(&hold), "the hold was refused");
+
+        let end = usize::try_from(fs::metadata(&fixture.path).unwrap().len()).unwrap();
+        *fixture.mirror().start.lock().unwrap() = attached_at(attached_later.unwrap_or(end));
+        refusing.store(0, Ordering::SeqCst);
+        let retry = json!(["retry", SESSION]);
+        let first = if delivered {
+            let send = block_call("mirror", &id, &id, 0, "for the first chat");
+            vec![retry.clone(), send]
+        } else {
+            vec![retry.clone()]
+        };
+        for (label, expected) in [("first pass", first), ("second pass", vec![retry])] {
+            observed(processor.process(SESSION, false).await, label);
+            assert_eq!(
+                delivery_calls(fixture.take_trace()),
+                expected,
+                "{label}, kept under {kept_under}, attached later at {attached_later:?}"
+            );
+        }
+    }
+}
+
+/// Every mirror call of a pass sees the waits of the calls before it, and the next pass
+/// starts without them.
+#[tokio::test]
+async fn the_mirror_calls_of_one_pass_share_their_waits() {
+    let mirror = FakeMirror::default();
+    let waits = mirror.waits.clone();
+    let fixture = MirrorFixture::new("", Some(mirror), false);
+    let processor = fixture.register().await;
+    for id in ["one", "two"] {
+        fixture.append(&mirror_record("assistant", id, &["first", "second"]));
+        fixture.append(&mirror_record(
+            "user",
+            &format!("close-{id}"),
+            &["Continue"],
+        ));
+        waits.lock().unwrap().clear();
+        observed(processor.process(SESSION, false).await, "a pass");
+        let seen = std::mem::take(&mut *waits.lock().unwrap());
+        assert!(seen.len() >= 4, "recovery, floor and both blocks: {seen:?}");
+        let each_after_the_last: Vec<_> =
+            (0..seen.len() as u64).map(Duration::from_millis).collect();
+        assert_eq!(seen, each_after_the_last);
+    }
 }
 
 /// Ruling 1e3ff273's replay proof for the mirror's delivery rows: a first start mirrors
@@ -3986,7 +4292,7 @@ fn stale_index_replay_repeats_no_token_event() -> anyhow::Result<()> {
 async fn stale_index_replay_mirrors_nothing_again() {
     let history = mirror_record("assistant", "history", &["Before the first start"])
         + &mirror_record("user", "history-question", &["Question"]);
-    let fixture = MirrorFixture::new(&history, Some(FakeMirror::default()), false);
+    let fixture = MirrorFixture::attached(&history);
     let cache = fixture.dir.path().join("cache");
     let passes = async |processor: &Processor, label: &str| {
         // Two passes reach the end of every transcript here.
@@ -4272,4 +4578,555 @@ async fn an_index_of_the_older_version_is_rebuilt_without_sending_again() {
         !events.contains("Hidden text"),
         "the hidden prompt reaches no event"
     );
+}
+
+// The saved mirror position: a restart loses no reply of an attached chat and sends no old one.
+
+/// The saved mirror positions below `dir`. A held reply keeps the index itself back.
+fn position_files(dir: &Path) -> Vec<PathBuf> {
+    files_ending(dir, ".gobby-index.json.mirror")
+}
+
+/// Makes every saved position below `dir` unusable in the way `case` names.
+fn spoil_positions(dir: &Path, case: &str) {
+    for path in position_files(dir) {
+        let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        match case {
+            "missing" => {
+                fs::remove_file(&path).unwrap();
+                continue;
+            }
+            "corrupt" => {
+                fs::write(&path, "{").unwrap();
+                continue;
+            }
+            "of another file" => saved["inode"] = json!(0),
+            "beyond the end" => saved["offset"] = json!(u64::MAX),
+            _ => panic!("unknown case {case}"),
+        }
+        fs::write(&path, saved.to_string()).unwrap();
+    }
+}
+
+const SPOILED: [&str; 4] = ["missing", "corrupt", "of another file", "beyond the end"];
+
+/// An assistant reply that the next question closes.
+fn reply(id: &str) -> String {
+    mirror_record("assistant", id, &[&format!("Text of {id}")])
+        + &mirror_record("user", &format!("{id}-question"), &["Next"])
+}
+
+/// The call that mirrors `reply(id)`.
+fn sent(id: &str) -> Value {
+    let key = assistant_id(id);
+    block_call("mirror", &key, &key, 0, &format!("Text of {id}"))
+}
+
+/// A record that continues the open assistant group with a new text block.
+fn tool_then_text(id: &str, text: &str) -> String {
+    format!(
+        "{}\n",
+        json!({
+            "type": "assistant",
+            "timestamp": "2026-01-02T03:04:05Z",
+            "message": {"id": id, "role": "assistant", "content": [
+                {"type": "tool_use", "id": format!("{id}-read"), "name": "Read",
+                 "input": {"file_path": "notes.txt"}},
+                {"type": "text", "text": text},
+            ]},
+        })
+    )
+}
+
+#[tokio::test]
+async fn text_written_while_no_processor_runs_is_mirrored_once() {
+    let fixture = MirrorFixture::attached(&reply("history"));
+    let first = fixture.register().await;
+    assert!(fixture.poll(&first).await.is_empty());
+    drop(first);
+
+    fixture.append(&reply("down"));
+    let restarted = fixture.register().await;
+    assert_eq!(fixture.poll(&restarted).await, [sent("down")]);
+    drop(restarted);
+
+    let again = fixture.register().await;
+    assert!(fixture.poll(&again).await.is_empty());
+}
+
+/// The mirror calls of one turn of two records, with or without a restart between them.
+async fn turn_across(restart: bool) -> Vec<Value> {
+    let fixture = MirrorFixture::attached(&reply("history"));
+    let mut processor = fixture.register().await;
+    fixture.append(&mirror_record("assistant", "open", &["First half"]));
+    let mut calls = fixture.poll(&processor).await;
+    if restart {
+        drop(processor);
+        processor = fixture.register().await;
+    }
+    fixture.append(&tool_then_text("rest", "Second half"));
+    fixture.append(&mirror_record("user", "close", &["Next"]));
+    calls.extend(fixture.poll(&processor).await);
+    calls
+}
+
+#[tokio::test]
+async fn an_open_reply_keeps_its_texts_and_keys_across_a_restart() {
+    let whole = turn_across(false).await;
+    let texts: Vec<_> = whole.iter().map(|call| call[3].clone()).collect();
+    assert_eq!(texts, ["First half", "Second half"]);
+    assert_eq!(turn_across(true).await, whole);
+}
+
+#[tokio::test]
+async fn a_partly_delivered_reply_keeps_its_keys_across_a_restart() {
+    let one_record = mirror_record("assistant", "parts", &["One", "Two", "Three"]);
+    let three_records = mirror_record("assistant", "parts", &["One"])
+        + &tool_then_text("two", "Two")
+        + &tool_then_text("three", "Three");
+    let id = assistant_id("parts");
+    let middle = format!("{id}#1");
+    let whole = [
+        block_call("mirror", &id, &format!("{id}#0"), 0, "One"),
+        block_call("mirror", &id, &middle, 1, "Two"),
+        block_call("mirror", &id, &id, 2, "Three"),
+    ];
+    for (label, records) in [("one record", one_record), ("three records", three_records)] {
+        let fixture = MirrorFixture::attached(&reply("history"));
+        let failure = MirrorError::Failed("synthetic hold failure".into());
+        let stuck = &fixture.mirror().stuck;
+        stuck.lock().unwrap().insert(middle.clone(), failure);
+        let first = fixture.register().await;
+        fixture.append(&records);
+        fixture.append(&mirror_record("user", "close", &["Next"]));
+        let calls = fixture.poll(&first).await;
+        assert!(calls.contains(&whole[0]), "{label}: first text");
+        drop(first);
+
+        fixture.unstick();
+        let restarted = fixture.register().await;
+        let calls = fixture.poll(&restarted).await;
+        assert!(calls.contains(&whole[1]), "{label}: stuck text");
+        for call in &calls {
+            assert!(whole.contains(call), "{label}: changed call {call}");
+        }
+        assert!(fixture.poll(&restarted).await.is_empty(), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_reply_that_cannot_be_handed_over_is_kept_until_it_can() {
+    for restart in [false, true] {
+        let history = reply("history");
+        let fixture = MirrorFixture::attached(&history);
+        fixture.stick("stuck", MirrorError::Failed("hold failure".into()));
+        let mut processor = fixture.register().await;
+        fixture.append(&reply("stuck"));
+        for _ in 0..3 {
+            let calls = fixture.poll(&processor).await;
+            assert!(calls.contains(&sent("stuck")), "each pass tries it again");
+        }
+        fixture.append(&reply("later"));
+        let mut calls = fixture.poll(&processor).await;
+        calls.extend(fixture.poll(&processor).await);
+        let later = calls.iter().filter(|call| **call == sent("later")).count();
+        assert_eq!(later, 1, "a later reply arrives, once");
+        assert_eq!(fixture.position(), history.len());
+
+        if restart {
+            drop(processor);
+            processor = fixture.register().await;
+            let calls = fixture.poll(&processor).await;
+            assert!(calls.contains(&sent("stuck")), "the index stays before it");
+        }
+        fixture.unstick();
+        let calls = fixture.poll(&processor).await;
+        assert!(calls.contains(&sent("stuck")), "restart: {restart}");
+        assert_eq!(fixture.position(), fixture.size());
+        assert!(fixture.poll(&processor).await.is_empty());
+    }
+}
+
+/// A session's end drops a flush that takes too long. The replies the flush had read stay due.
+#[tokio::test]
+async fn a_dropped_pass_loses_no_reply() {
+    let fixture = MirrorFixture::attached(&reply("history"));
+    let processor = fixture.register().await;
+    fixture.append(&(reply("slow") + &reply("later")));
+    *fixture.mirror().unanswered.lock().unwrap() = Some(assistant_id("slow"));
+    for pass in ["reading", "retrying"] {
+        tokio::select! {
+            result = processor.process(SESSION, false) => panic!("{pass}: {result:?}"),
+            () = fixture.mirror().asked.notified() => {}
+        }
+    }
+
+    *fixture.mirror().unanswered.lock().unwrap() = None;
+    assert_eq!(
+        fixture.poll(&processor).await,
+        [sent("slow"), sent("later")]
+    );
+    assert_eq!(fixture.position(), fixture.size());
+    assert!(fixture.poll(&processor).await.is_empty());
+}
+
+/// A registration asks the mirror's owner nothing, so a silent owner holds up no hook.
+#[tokio::test]
+async fn a_registration_does_not_wait_for_the_start() {
+    let fixture = MirrorFixture::attached(&reply("history"));
+    *fixture.mirror().start_silent.lock().unwrap() = true;
+    let registration = tokio::time::timeout(Duration::from_secs(5), fixture.register()).await;
+    assert!(
+        registration.is_ok(),
+        "the registration waited for the start"
+    );
+}
+
+/// Passes that cannot read the start leave everything to the first one that can, for the first
+/// pass of a registration and for a later one.
+#[tokio::test]
+async fn a_pass_without_a_start_moves_nothing() {
+    for first_pass in [true, false] {
+        let fixture = MirrorFixture::attached(&reply("history"));
+        let processor = fixture.register().await;
+        if !first_pass {
+            fixture.poll(&processor).await;
+        }
+        fixture.append(&reply("live"));
+        fixture.poll_without_start(&processor).await;
+        assert_eq!(fixture.poll(&processor).await, [sent("live")]);
+        assert_eq!(fixture.position(), fixture.size());
+        assert!(fixture.poll(&processor).await.is_empty());
+    }
+}
+
+/// Control: the first pass takes the start of an attachment made after the registration.
+#[tokio::test]
+async fn an_attachment_before_the_first_pass_gets_no_earlier_text() {
+    let fixture = MirrorFixture::new(&reply("history"), Some(FakeMirror::default()), false);
+    let processor = fixture.register().await;
+    fixture.append(&reply("earlier"));
+    fixture.attach_now();
+    fixture.append(&reply("later"));
+    assert_eq!(fixture.poll(&processor).await, [sent("later")]);
+}
+
+/// A reply that no pass could read without the start holds the saved position at its own
+/// beginning once it cannot be handed over.
+#[tokio::test]
+async fn a_reply_read_before_the_start_is_known_survives_a_second_restart() {
+    let history = reply("history");
+    let fixture = MirrorFixture::attached(&history);
+    let first = fixture.register().await;
+    fixture.poll(&first).await;
+    drop(first);
+
+    fixture.append(&reply("down"));
+    let second = fixture.register().await;
+    fixture.poll_without_start(&second).await;
+    fixture.stick("down", MirrorError::Failed("hold failure".into()));
+    assert!(fixture.poll(&second).await.contains(&sent("down")));
+    assert_eq!(fixture.position(), history.len());
+    drop(second);
+
+    fixture.unstick();
+    let third = fixture.register().await;
+    assert_eq!(fixture.poll(&third).await, [sent("down")]);
+}
+
+/// A turn cannot complete without the start, and its reply belongs to the chat it was written
+/// for.
+#[tokio::test]
+async fn a_chat_attached_while_the_start_is_unknown_gets_no_earlier_reply() {
+    let fixture = MirrorFixture::attached(&reply("history"));
+    drop(fixture.register().await);
+    fixture.append(&mirror_record("assistant", "before", &["Text of before"]));
+    fixture.know_start(false);
+    let processor = fixture.register().await;
+    let turn_end = processor.complete_turn(SESSION, Some("Text of before"));
+    let turn_end = turn_end.await;
+    assert!(turn_end.is_err(), "the turn stays open: {turn_end:?}");
+    // Ends the reply before the attachment. Otherwise the later reply would be merged into it
+    // and take its place in the transcript, which is before the start.
+    fixture.append(&mirror_record("user", "close-before", &["Continue"]));
+    fixture.attach_now();
+    fixture.know_start(true);
+    fixture.append(&reply("after"));
+    assert_eq!(fixture.poll(&processor).await, [sent("after")]);
+}
+
+#[tokio::test]
+async fn a_refused_reply_is_passed() {
+    let fixture = MirrorFixture::attached(&reply("history"));
+    fixture.stick("refused", MirrorError::Refused);
+    let first = fixture.register().await;
+    fixture.append(&reply("refused"));
+    let calls = fixture.poll(&first).await;
+    let tried = calls.iter().filter(|call| **call == sent("refused"));
+    assert_eq!(tried.count(), 1, "a final refusal is not tried again");
+    assert_eq!(fixture.position(), fixture.size());
+
+    fixture.append(&reply("later"));
+    assert_eq!(fixture.poll(&first).await, [sent("later")]);
+    drop(first);
+    let restarted = fixture.register().await;
+    assert!(fixture.poll(&restarted).await.is_empty());
+}
+
+/// The rows of later replies are deleted after the retention time, and with them the proof that
+/// they were sent. A reply that is still stuck then is given up before anything is replayed.
+#[tokio::test]
+async fn a_reply_stuck_for_the_whole_retention_time_is_given_up() {
+    let failed = || MirrorError::Failed("hold failure".into());
+    for (restart, answer, passed) in [
+        (false, failed(), true),
+        (true, failed(), true),
+        // The chat's channel never comes up, so the reply after it waits as well.
+        (false, MirrorError::SeamUnavailable, false),
+        (true, MirrorError::SeamUnavailable, false),
+    ] {
+        let fixture = MirrorFixture::attached(&reply("history"));
+        fixture.stick("stuck", answer);
+        let mut processor = fixture.register().await;
+        fixture.append(&reply("stuck"));
+        fixture.append(&reply("later"));
+        let calls = fixture.poll(&processor).await;
+        assert_eq!(calls.contains(&sent("later")), passed);
+
+        let later = |days| *fixture.host.clock_ahead.lock().unwrap() = Some(TimeDelta::days(days));
+        later(29);
+        let calls = fixture.poll(&processor).await;
+        assert!(calls.contains(&sent("stuck")), "it is tried until then");
+        assert!(!calls.contains(&sent("later")), "sent before or waiting");
+        later(30);
+        fixture.expire_start();
+        if restart {
+            drop(processor);
+            fixture.unstick();
+            processor = fixture.register().await;
+            let calls = fixture.poll(&processor).await;
+            assert!(calls.is_empty(), "nothing is replayed after the limit");
+        } else {
+            fixture.poll(&processor).await;
+            fixture.unstick();
+            assert!(fixture.poll(&processor).await.is_empty());
+        }
+        assert_eq!(fixture.position(), fixture.size(), "restart: {restart}");
+        fixture.append(&reply("after"));
+        assert_eq!(fixture.poll(&processor).await, [sent("after")]);
+    }
+}
+
+#[tokio::test]
+async fn a_crash_before_the_save_repeats_the_same_call() {
+    let fixture = MirrorFixture::attached(&reply("history"));
+    let first = fixture.register().await;
+    fixture.poll(&first).await;
+    let index = index_snapshot(&fixture.cache()).unwrap();
+    let positions: Vec<_> = position_files(&fixture.cache())
+        .into_iter()
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect();
+    fixture.append(&reply("live"));
+    assert_eq!(fixture.poll(&first).await, [sent("live")]);
+    drop(first);
+
+    rewind_index(&fixture.cache(), &index).unwrap();
+    for (path, bytes) in positions {
+        fs::write(path, bytes).unwrap();
+    }
+    let restarted = fixture.register().await;
+    assert_eq!(fixture.poll(&restarted).await, [sent("live")]);
+}
+
+/// An attachment starts at the transcript's present size, whatever was saved before it: with a
+/// pass between the attachment and the restart, without one, and beside an older position.
+#[tokio::test]
+async fn an_attachment_sends_no_earlier_text_after_a_restart() {
+    for case in ["a pass ran", "no pass ran", "an older position"] {
+        let fixture = MirrorFixture::attached(&reply("history"));
+        let first = fixture.register().await;
+        if case == "an older position" {
+            fixture.poll(&first).await;
+        }
+        fixture.append(&reply("earlier"));
+        fixture.attach_now();
+        if case == "a pass ran" {
+            assert!(fixture.poll(&first).await.is_empty(), "{case}");
+        }
+        drop(first);
+        fixture.append(&reply("later"));
+        let restarted = fixture.register().await;
+        assert_eq!(fixture.poll(&restarted).await, [sent("later")], "{case}");
+    }
+}
+
+#[tokio::test]
+async fn an_attachment_to_an_empty_transcript_starts_at_its_beginning() {
+    let fixture = MirrorFixture::attached("");
+    drop(fixture.register().await);
+    fixture.append(&reply("first"));
+    let restarted = fixture.register().await;
+    assert_eq!(fixture.poll(&restarted).await, [sent("first")]);
+}
+
+#[tokio::test]
+async fn an_unusable_position_falls_back_to_the_attachment() {
+    for case in SPOILED {
+        let fixture = MirrorFixture::attached(&reply("history"));
+        let first = fixture.register().await;
+        fixture.poll(&first).await;
+        drop(first);
+        fixture.append(&reply("down"));
+        spoil_positions(&fixture.cache(), case);
+        let restarted = fixture.register().await;
+        assert_eq!(fixture.poll(&restarted).await, [sent("down")], "{case}");
+    }
+}
+
+/// Without a start that proves what the chat may see, the mirror begins at the file's end.
+#[tokio::test]
+async fn an_unproven_start_mirrors_nothing_old() {
+    let expired = SPOILED.map(|case| (case, true));
+    for (case, start) in expired
+        .into_iter()
+        .chain([("missing", false), ("kept", false)])
+    {
+        let fixture = MirrorFixture::attached(&reply("history"));
+        let first = fixture.register().await;
+        fixture.poll(&first).await;
+        drop(first);
+        fixture.append(&reply("down"));
+        if case != "kept" {
+            spoil_positions(&fixture.cache(), case);
+        }
+        if start {
+            fixture.expire_start();
+        } else {
+            *fixture.mirror().start.lock().unwrap() = None;
+        }
+        let label = format!("position {case}, start {start}");
+        let restarted = fixture.register().await;
+        assert!(fixture.poll(&restarted).await.is_empty(), "{label}");
+        fixture.append(&reply("after"));
+        assert_eq!(fixture.poll(&restarted).await, [sent("after")], "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_shortened_transcript_drops_the_position() {
+    let fixture = MirrorFixture::attached("");
+    let first = fixture.register().await;
+    fixture.append(&reply("one"));
+    fixture.append(&reply("two"));
+    fixture.poll(&first).await;
+    fs::write(&fixture.path, reply("new")).unwrap();
+    assert!(
+        fixture.poll(&first).await.is_empty(),
+        "a replaced transcript is history"
+    );
+    drop(first);
+    let restarted = fixture.register().await;
+    assert!(fixture.poll(&restarted).await.is_empty());
+    fixture.append(&reply("after"));
+    assert_eq!(fixture.poll(&restarted).await, [sent("after")]);
+}
+
+#[tokio::test]
+async fn a_held_reply_is_handed_over() {
+    let id = assistant_id("held");
+    let mirror = FakeMirror {
+        start: Mutex::new(attached_at(0)),
+        fail_mirror: Some(id.clone()),
+        ..FakeMirror::default()
+    };
+    let fixture = MirrorFixture::new("", Some(mirror), false);
+    let first = fixture.register().await;
+    fixture.append(&reply("held"));
+    let hold = block_call("hold", &id, &id, 0, "Text of held");
+    assert_eq!(fixture.poll(&first).await, [sent("held"), hold]);
+    drop(first);
+    let restarted = fixture.register().await;
+    assert!(
+        fixture.poll(&restarted).await.is_empty(),
+        "the store retries it"
+    );
+}
+
+#[tokio::test]
+async fn a_later_attachment_gets_nothing_from_before_it() {
+    let fixture = MirrorFixture::new(&reply("history"), Some(FakeMirror::default()), false);
+    let first = fixture.register().await;
+    fixture.append(&reply("unattached"));
+    fixture.poll(&first).await;
+    drop(first);
+    fixture.attach_now();
+    let restarted = fixture.register().await;
+    assert!(fixture.poll(&restarted).await.is_empty());
+    fixture.append(&reply("after"));
+    assert_eq!(fixture.poll(&restarted).await, [sent("after")]);
+}
+
+#[tokio::test]
+async fn a_readers_index_leaves_the_position_alone() {
+    let fixture = MirrorFixture::attached(&reply("history"));
+    let first = fixture.register().await;
+    fixture.poll(&first).await;
+    drop(first);
+    fixture.append(&reply("down"));
+    let session = SESSION.to_string();
+    get_or_build_index(&fixture.path, &fixture.cache(), CliFormat::Claude, &session).unwrap();
+    let restarted = fixture.register().await;
+    assert_eq!(fixture.poll(&restarted).await, [sent("down")]);
+}
+
+#[tokio::test]
+async fn a_processor_without_a_mirror_keeps_no_position() {
+    let fixture = MirrorFixture::attached(&reply("history"));
+    let first = fixture.register().await;
+    fixture.poll(&first).await;
+    drop(first);
+    assert_eq!(fixture.position(), fixture.size());
+
+    let host = Arc::new(FakeHost {
+        roots: Some(vec![fixture.dir.path().to_path_buf()]),
+        ..FakeHost::default()
+    });
+    host.own(SESSION, Some(fixture.path.clone()), "claude");
+    for label in ["a leftover position is removed", "none is written"] {
+        fixture.append(&reply("unmirrored"));
+        let processor = Processor::new(host.clone(), fixture.cache());
+        observed(
+            processor.register(SESSION, &fixture.path, "claude").await,
+            label,
+        );
+        assert!(observed(processor.process(SESSION, false).await, label));
+        assert!(position_files(&fixture.cache()).is_empty(), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_saved_position_holds_no_text() {
+    let fixture = MirrorFixture::attached(&reply("history"));
+    fixture.stick("stuck", MirrorError::Failed("private failure".into()));
+    let processor = fixture.register().await;
+    fixture.append(&reply("stuck"));
+    fixture.poll(&processor).await;
+    let files = position_files(&fixture.cache());
+    assert_eq!(files.len(), 1, "one saved mirror position");
+    let saved: BTreeMap<String, Value> =
+        serde_json::from_slice(&fs::read(&files[0]).unwrap()).unwrap();
+    let fields: Vec<_> = saved.keys().map(String::as_str).collect();
+    assert_eq!(fields, ["device", "held_since", "inode", "offset"]);
+    for field in ["device", "inode", "offset"] {
+        assert!(saved[field].is_u64(), "{field}");
+    }
+    let since: DateTime<Utc> = serde_json::from_value(saved["held_since"].clone()).unwrap();
+    assert!(since <= Utc::now());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&files[0]).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }

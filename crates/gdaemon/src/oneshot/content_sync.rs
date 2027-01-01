@@ -180,14 +180,14 @@ pub(super) async fn open_hub(url: &str) -> Result<Arc<Pool>, String> {
     Ok(pool)
 }
 
-fn database_url(home: &Path) -> Result<String, String> {
+pub(super) fn database_url(home: &Path) -> Result<String, String> {
     if let Ok(url) = std::env::var("GOBBY_DATABASE_URL")
         && !url.trim().is_empty()
     {
         return Ok(url);
     }
     // The error could quote the file, which holds the password.
-    postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"))
+    postgres_database_url_from_bootstrap_file(&gobby_core::bootstrap::runtime_bootstrap_path(home))
         .map_err(|_| "bootstrap.yaml cannot be read")?
         .ok_or_else(|| "bootstrap.yaml has no database_url".into())
 }
@@ -481,7 +481,7 @@ async fn refresh_daemon(home: &Path, stored: &[Stored]) {
     if stored.is_empty() {
         return;
     }
-    let bootstrap = home.join("bootstrap.yaml");
+    let bootstrap = gobby_core::bootstrap::runtime_bootstrap_path(home);
     let Some(url) = daemon_url_at(&bootstrap)
         .ok()
         .and_then(|base| reqwest::Url::parse(&format!("{base}/api/mcp/refresh")).ok())

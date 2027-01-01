@@ -3028,6 +3028,15 @@ async fn a_panicking_tool_answers_the_error_code_pythons_classifier_gives_its_me
 
 #[test]
 fn direct_mcp_discovery_calls_follow_the_family_selector() -> anyhow::Result<()> {
+    // The in-process front door and discovery futures share the test thread's stack.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(check_direct_mcp_discovery_family_selector)?
+        .join()
+        .expect("the discovery fixture thread did not panic")
+}
+
+fn check_direct_mcp_discovery_family_selector() -> anyhow::Result<()> {
     use crate::common::rest_fixture::Hub;
     use crate::mcp_rest::discovery::discovery_vectors::{
         LOCAL, POINT, Vectors, catalog, checkout, hit,

@@ -1,6 +1,7 @@
 pub(crate) mod admission;
 mod graph_reads;
 mod query;
+pub(crate) mod restore_upload;
 pub(crate) mod writes;
 
 use std::sync::{Arc, OnceLock};
@@ -44,6 +45,9 @@ pub(crate) enum Row {
 /// The record row a method and path name, if any. A first segment that names another
 /// memory route is a literal, never a record id, whatever the method.
 pub(crate) fn record_row(method: &Method, path: &str) -> Option<Row> {
+    if restore_upload::claims(method, path) {
+        return None;
+    }
     let read = *method == Method::GET;
     match path {
         PREFIX if read => return Some(Row::List),

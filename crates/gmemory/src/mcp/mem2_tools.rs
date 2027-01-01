@@ -5,6 +5,7 @@ use std::sync::Arc;
 use gobby_core::{
     family::FamilyContext,
     mcp::{ToolCaller, ToolContext, ToolError},
+    route_family::boxed,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
@@ -120,13 +121,15 @@ impl Mem2Tools {
                 } = parse(arguments)?;
                 match self.store() {
                     Some(store) => Some(
-                        crossrefs::related_in(
-                            &store,
-                            dispatch.as_deref(),
-                            &memory_id,
-                            limit,
-                            min_similarity,
-                        )
+                        boxed(|| {
+                            crossrefs::related_in(
+                                &store,
+                                dispatch.as_deref(),
+                                &memory_id,
+                                limit,
+                                min_similarity,
+                            )
+                        })
                         .await,
                     ),
                     None => None,
@@ -135,9 +138,10 @@ impl Mem2Tools {
             "search_knowledge_graph" => {
                 let Search { query, limit } = parse(arguments)?;
                 match self.store() {
-                    Some(store) => {
-                        Some(reads::search_in(&store, dispatch.as_deref(), &query, limit).await)
-                    }
+                    Some(store) => Some(
+                        boxed(|| reads::search_in(&store, dispatch.as_deref(), &query, limit))
+                            .await,
+                    ),
                     None => None,
                 }
             }
@@ -181,8 +185,8 @@ impl Mem2Tools {
     /// Only the declared arguments reach the shared maintenance entry point.
     async fn maintenance(&self, tool: &str, arguments: Value) -> Option<Value> {
         match &self.maintenance {
-            Some(service) => service.invoke_tool(tool, &arguments).await,
-            None => maintenance_tool_fixture(&self.family, tool, &arguments).await,
+            Some(service) => boxed(|| service.invoke_tool(tool, &arguments)).await,
+            None => boxed(|| maintenance_tool_fixture(&self.family, tool, &arguments)).await,
         }
     }
 }

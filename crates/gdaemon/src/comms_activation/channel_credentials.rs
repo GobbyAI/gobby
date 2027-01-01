@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use gobby_comms::attachments::{TELEGRAM_AGENT_TARGET_STARTS, TELEGRAM_AGENT_TARGETS};
 use gobby_comms::channels::ChannelError;
 use gobby_comms::model::ChannelConfig;
 use gobby_runtime::secret_write::normalize_secret_name;
@@ -206,7 +207,34 @@ pub(super) fn replaced(
             sent.insert(key.clone(), value.clone());
         }
     }
+    keep_starts(&stored.config_json, &mut sent);
     Ok(sent)
+}
+
+/// Keeps the stored transcript start of each target the request leaves alone. The daemon alone
+/// writes starts, so one in the request is dropped.
+fn keep_starts(stored: &Map<String, Value>, sent: &mut Map<String, Value>) {
+    sent.remove(TELEGRAM_AGENT_TARGET_STARTS);
+    let target = |config: &Map<String, Value>, conversation: &str| {
+        config
+            .get(TELEGRAM_AGENT_TARGETS)?
+            .get(conversation)
+            .cloned()
+    };
+    let starts = stored.get(TELEGRAM_AGENT_TARGET_STARTS);
+    let kept: Map<_, _> = starts
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(conversation, _)| {
+            let before = target(stored, conversation);
+            before.is_some() && before == target(sent, conversation)
+        })
+        .map(|(conversation, start)| (conversation.clone(), start.clone()))
+        .collect();
+    if !kept.is_empty() {
+        sent.insert(TELEGRAM_AGENT_TARGET_STARTS.to_owned(), kept.into());
+    }
 }
 
 /// Refuses an update after which a default secret applies that did not apply before.

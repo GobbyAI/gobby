@@ -15,8 +15,7 @@ use uuid::Uuid;
 
 use crate::capture::{
     EndAdmission, EndBinding, EndedRun, RunTerminal, RunTermination, StopEffect, StopFailure,
-    StoppedTerminal, TerminalIncarnation, end_admitted_run, end_watchdog_run,
-    stop_recorded_guarded,
+    StoppedTerminal, TerminalIncarnation, end_bound_run, end_watchdog_run, stop_recorded_guarded,
 };
 use crate::messaging::admission::DefinitionSource;
 use crate::node_cancel::{CallerUser, NodeSignal, NodeStop, Reach};
@@ -25,7 +24,7 @@ use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::relaunch::{RelaunchError, reap};
 use crate::runs::{AgentRunRow, RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    Admitted, CaptureState, IntentOutcome, TerminationIntent, idle_termination_lock,
+    Admitted, CaptureState, IntentOutcome, TerminationIntent, bind_intent, idle_termination_lock,
     status_from_stored, store_intent, stored_text,
 };
 use crate::termination_authority::{caller_may_terminate_in, not_owned_refusal};
@@ -374,8 +373,11 @@ struct Remote {
 struct Recorded {
     state: CaptureState,
     admitted: Admitted,
-    /// The attempt the host calls are bound to; `None` when the terminal exited.
-    host: Option<TerminalIncarnation>,
+    /// The attempt read under the lock, which the host calls and the ending are bound to;
+    /// `None` without a terminal.
+    incarnation: Option<TerminalIncarnation>,
+    /// The terminal had exited under the lock, so the host is not called.
+    exited: bool,
     counters: [i32; 2],
 }
 
@@ -493,7 +495,21 @@ async fn execute(
             } else if open && !request.stop {
                 kept
             } else {
-                end(execution, &ending, &stopped, &target.admitted, request).await?
+                let admitted = &target.admitted;
+                // Bound to the run alone, as Python's `kill_agent`
+                // (`src/gobby/agents/kill.py:388`), which never reads the terminal's attempt.
+                // Python replaces an attempt only while its terminal is pending without a host
+                // terminal (`src/gobby/storage/terminal_settlement.py:530`), and ends the run
+                // then too.
+                end(
+                    execution,
+                    &ending,
+                    &stopped,
+                    admitted,
+                    EndBinding::Run,
+                    request,
+                )
+                .await?
             };
             return Ok(Ok(StoppedRun {
                 ended,
@@ -502,20 +518,20 @@ async fn execute(
         }
         Locked::Recorded(recorded) => *recorded,
     };
-    let stopped = match &recorded.host {
-        Some(bound) => {
+    let stopped = match &recorded.incarnation {
+        Some(bound) if !recorded.exited => {
             stop_recorded_guarded(
                 execution.pool,
                 execution.terminal,
                 &intent,
                 recorded.state,
-                Some(&recorded.admitted),
+                &recorded.admitted,
                 Some(bound),
                 still_eligible,
             )
             .await
         }
-        None => Ok((
+        _ => Ok((
             StoppedTerminal {
                 effect: StopEffect::AlreadyAbsent,
                 captured: None,
@@ -533,13 +549,14 @@ async fn execute(
         result => result?,
     };
     let ending = ending(recorded.counters, execution.held_terminals);
+    let binding = recorded
+        .incarnation
+        .as_ref()
+        .map_or(EndBinding::Run, EndBinding::Terminal);
     let ended = if request.idle_reason.is_some() {
         let admission = EndAdmission {
             run: Some(&recorded.admitted),
-            binding: recorded
-                .host
-                .as_ref()
-                .map_or(EndBinding::Run, EndBinding::Terminal),
+            binding,
             classified_provider_error: request.provider.is_some()
                 && request.action == TerminalAction::Fail,
             check_eligibility: !dispatched,
@@ -558,34 +575,38 @@ async fn execute(
         }
         hand_out(execution, run.id, ended?, request).await?
     } else {
-        end(execution, &ending, &stopped, &recorded.admitted, request).await?
+        let admitted = &recorded.admitted;
+        end(execution, &ending, &stopped, admitted, binding, request).await?
     };
     Ok(Ok(without_process(ended)))
 }
 
 /// Stores the ending of a stopped run and hands it out, unless the run is no longer the one
-/// `admitted` names. A run that another writer ended keeps its ending.
+/// `admitted` names, or its terminal the attempt `binding` names. A run that another writer
+/// ended keeps its ending.
 async fn end(
     execution: Execution<'_>,
     ending: &RunTermination<'_>,
     stopped: &StoppedTerminal,
     admitted: &Admitted,
+    binding: EndBinding<'_>,
     request: Request<'_>,
 ) -> Result<EndedRun, StopFailure> {
-    let (ended, _) = end_admitted_run(
+    let (ended, _) = end_bound_run(
         execution.pool,
         execution.sessions.clone(),
         ending,
         stopped,
         None,
         Some(admitted),
+        binding,
     )
     .await?;
     hand_out(execution, ending.intent.run_id, ended, request).await
 }
 
-/// Hands out a stored ending. A run still active was not ended because it changed since it was
-/// admitted.
+/// Hands out a stored ending. A run still active was not ended because it, or its terminal's
+/// attempt, changed since it was admitted.
 async fn hand_out(
     execution: Execution<'_>,
     run_id: Uuid,
@@ -774,6 +795,7 @@ async fn lock(
                 started_at,
                 child_session: Some(child),
                 requested_at: Some(row.get("termination_requested_at")),
+                terminal_attempt: None,
             },
             status,
             parked,
@@ -784,18 +806,21 @@ async fn lock(
             session_pid: process::session_pid(context.as_ref()),
         }))
     };
-    let host = match (terminal_id, terminal) {
+    let (incarnation, exited) = match (terminal_id, terminal) {
         _ if !request.close_terminal => return Ok(by_process()),
-        (Some(_), Some(terminal)) => match terminal.state {
-            State::Exited => None,
-            State::Pending | State::Live => Some(TerminalIncarnation::from(&terminal)),
-            State::Orphaned => return Ok(by_process()),
-        },
-        (None, None) if request.idle_reason.is_some() && startup.is_none() => None,
+        (Some(_), Some(terminal)) => {
+            let exited = match terminal.state {
+                State::Exited => true,
+                State::Pending | State::Live => false,
+                State::Orphaned => return Ok(by_process()),
+            };
+            (Some(TerminalIncarnation::from(&terminal)), exited)
+        }
+        (None, None) if request.idle_reason.is_some() && startup.is_none() => (None, false),
         _ => return Ok(by_process()),
     };
     if !active {
-        return Ok(if host.is_none() {
+        return Ok(if exited || incarnation.is_none() {
             Locked::Finished { status, parked }
         } else {
             by_process()
@@ -804,13 +829,7 @@ async fn lock(
     let IntentOutcome::Recorded(state) = store_intent(tx, intent).await? else {
         return Ok(Locked::Conflict);
     };
-    let requested_at: Option<SystemTime> = tx
-        .query_one(
-            "SELECT termination_requested_at FROM agent_runs WHERE id = $1",
-            &[&run.id],
-        )
-        .await?
-        .get(0);
+    let requested_at = bind_intent(tx, run.id).await?;
     Ok(Locked::Recorded(Box::new(Recorded {
         state,
         admitted: Admitted {
@@ -818,8 +837,10 @@ async fn lock(
             started_at,
             child_session: Some(child),
             requested_at: Some(requested_at),
+            terminal_attempt: None,
         },
-        host,
+        incarnation,
+        exited,
         counters,
     })))
 }

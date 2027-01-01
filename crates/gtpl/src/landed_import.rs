@@ -24,7 +24,7 @@ use crate::{
 };
 
 mod rules;
-pub use rules::upsert_landed_rule_file;
+pub use rules::{OperatorRuleImport, import_operator_rules, upsert_landed_rule_file};
 
 pub use crate::agent_store::lock_agent_definition_names as lock_landed_definition_names;
 

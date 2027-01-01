@@ -365,10 +365,11 @@ fn a_task_turn_freezes_the_claimed_owner_of_each_registered_checkout() -> Result
     )?;
     run(effects(&fixture, &ports).bind_task_turn(binding(HUB, "codex")?, &event))??;
     let variables = fixture.variables()?;
+    let checkouts = variables
+        .get("task_tool_turn")
+        .and_then(|turn| turn.get("checkout_tasks")?.as_str());
     assert_eq!(
-        variables
-            .get("task_tool_turn")
-            .and_then(|turn| turn.get("checkout_tasks")),
+        checkouts.and_then(|key| variables.get("task_tool_checkout_maps")?.get(key)),
         Some(&json!({OWNED_ROOT: TASK, FOREIGN_ROOT: null})),
         "{variables:?}"
     );

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
+use super::admission::SendFailure;
 use super::attachments::{self, AttachmentDraft};
 
 mod completion;
@@ -484,7 +485,7 @@ impl Mailbox {
     pub(crate) async fn persist_and_dispatch(
         &self,
         messages: &[Message],
-    ) -> Result<Vec<WakeOutcome>, DomainError> {
+    ) -> Result<Vec<WakeOutcome>, SendFailure> {
         self.persist_and_dispatch_with_attachment(messages, None)
             .await
     }
@@ -494,7 +495,7 @@ impl Mailbox {
         &self,
         messages: &[Message],
         attachment: Option<&AttachmentDraft<'_>>,
-    ) -> Result<Vec<WakeOutcome>, DomainError> {
+    ) -> Result<Vec<WakeOutcome>, SendFailure> {
         Ok(self
             .persist_and_dispatch_inner(messages, attachment, None)
             .await?
@@ -506,7 +507,7 @@ impl Mailbox {
         messages: &[Message],
         attachment: Option<&AttachmentDraft<'_>>,
         back_fence: Option<BackFence<'_>>,
-    ) -> Result<Option<Vec<WakeOutcome>>, DomainError> {
+    ) -> Result<Option<Vec<WakeOutcome>>, SendFailure> {
         self.persist_and_dispatch_observed(messages, attachment, back_fence, None)
             .await
     }
@@ -517,7 +518,7 @@ impl Mailbox {
         attachment: Option<&AttachmentDraft<'_>>,
         back_fence: Option<BackFence<'_>>,
         mut notice: Option<&mut NoticeWakeProgress>,
-    ) -> Result<Option<Vec<WakeOutcome>>, DomainError> {
+    ) -> Result<Option<Vec<WakeOutcome>>, SendFailure> {
         let persisted = self
             .pool
             .transaction(None, async |tx| {
@@ -571,12 +572,13 @@ impl Mailbox {
                         })
                         .collect();
                 }
-                self.dispatch_mailbox_wakes_observed(messages, notice)
-                    .await
-                    .map(Some)
+                Ok(Some(
+                    self.dispatch_mailbox_wakes_observed(messages, notice)
+                        .await?,
+                ))
             }
             Err(PersistError::BackSuperseded) => Ok(None),
-            Err(PersistError::Database(error)) => Err(DomainError::internal(error)),
+            Err(PersistError::Database(error)) => Err(SendFailure::Database(error)),
         }
     }
 

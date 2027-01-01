@@ -49,6 +49,9 @@ pub const BACKEND_PORT_OFFSET: u16 = 100;
 
 const BOOTSTRAP_FILENAME: &str = "bootstrap.yaml";
 
+/// The selected runtime file passed to a native child process.
+pub const BOOTSTRAP_PATH_ENV: &str = "GOBBY_BOOTSTRAP_PATH";
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct HubDatabaseBootstrap {
     pub mode: RunMode,
@@ -160,7 +163,19 @@ impl Default for DaemonEndpoint {
 /// `~/.gobby`. Returns `None` when neither `GOBBY_HOME` nor the home
 /// directory can be determined.
 pub fn bootstrap_path() -> Option<PathBuf> {
-    crate::gobby_home().ok().map(|h| h.join(BOOTSTRAP_FILENAME))
+    crate::gobby_home()
+        .ok()
+        .map(|home| bootstrap_path_in(&home))
+}
+
+pub fn bootstrap_path_in(home: &Path) -> PathBuf {
+    home.join(BOOTSTRAP_FILENAME)
+}
+
+/// Runtime selection for native children. Account-owned bootstrap readers use
+/// `bootstrap_path` or `bootstrap_path_in` independently.
+pub fn runtime_bootstrap_path(home: &Path) -> PathBuf {
+    std::env::var_os(BOOTSTRAP_PATH_ENV).map_or_else(|| bootstrap_path_in(home), PathBuf::from)
 }
 
 /// Read the daemon endpoint from the default bootstrap path.
@@ -186,7 +201,22 @@ pub fn read_daemon_endpoint_at(path: &Path) -> anyhow::Result<DaemonEndpoint> {
     let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&contents) else {
         return Ok(DaemonEndpoint::default());
     };
+    parse_daemon_endpoint(&yaml)
+}
 
+pub fn read_selected_daemon_endpoint(path: &Path) -> anyhow::Result<DaemonEndpoint> {
+    let contents = std::fs::read_to_string(path)
+        .map_err(|error| anyhow::anyhow!("cannot read selected bootstrap: {error}"))?;
+    let yaml = serde_yaml::from_str::<serde_yaml::Value>(&contents)
+        .map_err(|_| anyhow::anyhow!("selected bootstrap is not valid YAML"))?;
+    anyhow::ensure!(
+        yaml.is_mapping() || yaml.is_null(),
+        "bootstrap must be a mapping"
+    );
+    parse_daemon_endpoint(&yaml)
+}
+
+fn parse_daemon_endpoint(yaml: &serde_yaml::Value) -> anyhow::Result<DaemonEndpoint> {
     let port = yaml
         .get("daemon_port")
         .and_then(|v| v.as_u64())

@@ -665,6 +665,7 @@
         "hooks": {
           "adapter_timeout": 26.0,
           "additional_context_limit": 9950,
+          "agy_acp_guard_timeout_ms": 30000,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
           "codex_thread_action_timeout_ms": 5000,
@@ -835,7 +836,8 @@
         },
         "memory_backup": {
           "backup_path": ".gobby/memories.jsonl",
-          "enabled": true
+          "enabled": true,
+          "restore_max_bytes": 134217728
         },
         "merge_resolution": {
           "candidates": [
@@ -1918,6 +1920,7 @@
         "hooks": {
           "adapter_timeout": 26.0,
           "additional_context_limit": 9950,
+          "agy_acp_guard_timeout_ms": 30000,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
           "codex_thread_action_timeout_ms": 5000,
@@ -2088,7 +2091,8 @@
         },
         "memory_backup": {
           "backup_path": ".gobby/memories.jsonl",
-          "enabled": true
+          "enabled": true,
+          "restore_max_bytes": 134217728
         },
         "merge_resolution": {
           "candidates": [

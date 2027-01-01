@@ -15,6 +15,7 @@ pub mod index_sidecar;
 mod index_sidecar_codec;
 pub(crate) mod last_messages;
 pub mod message_stats;
+pub(crate) mod mirror_position;
 pub mod normalize;
 pub mod observations;
 pub mod parser;

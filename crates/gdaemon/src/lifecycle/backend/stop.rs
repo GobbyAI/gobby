@@ -165,18 +165,18 @@ impl BackendSupervisor {
                 .stop_worker_and_exchange(stop, requests, backend, markers, pulse, in_flight)
                 .await;
         }
-        let mut chat = std::pin::pin!(self.retire_serving_chat(Some(stop.budget), false));
+        let mut serving = std::pin::pin!(self.retire_serving_runtimes(Some(stop.budget), false));
         let result = {
             let mut worker = std::pin::pin!(
                 self.stop_worker_and_exchange(stop, requests, backend, markers, pulse, in_flight)
             );
             tokio::select! {
                 biased;
-                () = &mut chat => return worker.await,
+                () = &mut serving => return worker.await,
                 result = &mut worker => result,
             }
         };
-        pulse.through(None, chat).await;
+        pulse.through(None, serving).await;
         result
     }
 
@@ -327,16 +327,16 @@ impl BackendSupervisor {
         if stop.request.intent != StopIntent::Stop {
             return self.stop_without_worker_inner(stop, pulse).await;
         }
-        let mut chat = std::pin::pin!(self.retire_serving_chat(Some(stop.budget), false));
+        let mut serving = std::pin::pin!(self.retire_serving_runtimes(Some(stop.budget), false));
         let result = {
             let mut worker = std::pin::pin!(self.stop_without_worker_inner(stop, pulse));
             tokio::select! {
                 biased;
-                () = &mut chat => return worker.await,
+                () = &mut serving => return worker.await,
                 result = &mut worker => result,
             }
         };
-        pulse.through(result, chat).await;
+        pulse.through(result, serving).await;
         result
     }
 

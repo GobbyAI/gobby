@@ -104,7 +104,7 @@ fn an_identity_change_during_listener_inspection_gets_no_shutdown() -> anyhow::R
             let (claim, identity) = holder(home.path())?;
             let (listener, context, port) = daemon(home.path()).await?;
             let pid_file = home.path().join("gobby.pid");
-            let (_, client) = local_daemon(&context).map_err(anyhow::Error::msg)?;
+            let (_, client) = local_daemon(&context, false).map_err(anyhow::Error::msg)?;
             let mut output = OperatorOutput::default();
             let options = Options::default();
             let mut request = std::pin::pin!(request_stop(

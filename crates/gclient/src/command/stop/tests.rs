@@ -30,6 +30,7 @@ const CREDENTIAL: &str = "stop-fixture-credential";
 
 fn context(home: &Path, daemon_url: String) -> OperatorContext {
     OperatorContext {
+        config_path: None,
         cwd: home.to_path_buf(),
         gobby_home: home.to_path_buf(),
         bin_dir: home.join("bin"),

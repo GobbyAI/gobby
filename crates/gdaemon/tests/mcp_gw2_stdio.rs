@@ -725,6 +725,7 @@ pub(super) fn configure_proxy_hooks(home: &std::path::Path) -> Result<(), String
     let mut bootstrap: Value = serde_json::from_str(&gobby_runtime::json::dumps(&yaml))
         .map_err(|_| "convert the seeded fixture bootstrap to JSON".to_string())?;
     bootstrap["front_door"]["routes"]["hooks"] = json!("proxy");
+    bootstrap["front_door"]["routes"]["memory"] = json!("proxy");
     std::fs::write(path, bootstrap.to_string())
         .map_err(|error| format!("write fixture hooks route override: {error}"))
 }

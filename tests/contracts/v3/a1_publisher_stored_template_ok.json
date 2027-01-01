@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:f0bbc871e5101fea3a314012e25f9de2b0d8324c"
+    "head:f88fd3bd422f156b67ce9f627e27c571e05e4c72"
   ],
   "ledger_key": "HTTP GET /api/config/template",
   "request": {

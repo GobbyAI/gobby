@@ -15,6 +15,7 @@ const STARTUP_PROGRESS: &str = "/api/admin/startup-progress";
 
 fn context(home: &Path, daemon_url: &str) -> OperatorContext {
     OperatorContext {
+        config_path: None,
         cwd: home.to_path_buf(),
         gobby_home: home.to_path_buf(),
         bin_dir: home.join("bin"),
