@@ -74,7 +74,7 @@ pub use entry::{
 #[cfg(all(unix, feature = "memory-recovery-fixture"))]
 pub use entry::{run_memory_coordination_fixture, run_memory_recovery_fixture};
 #[cfg(any(unix, windows))]
-pub(crate) use mcp_runtime::{install_mcp_runtime, pipeline_runtime_owner};
+pub(crate) use mcp_runtime::install_mcp_runtime;
 #[cfg(all(test, unix))]
 use owned::{Doors, Owner, serve_owned};
 #[cfg(all(test, unix))]

@@ -45,6 +45,7 @@ use crate::mcp::intercept::NativeTools;
 use crate::mcp::registry_hook::pipeline_executions::{NativeKeys, StartupDefinitions};
 use crate::mcp::registry_hook::{ServeDeps, production_registry};
 use crate::mcp::routing::Backend;
+use crate::pipeline_host::recovery::cut_active;
 use crate::serve::admin_ports::{Dirs, build};
 use crate::serve::backend_table;
 use crate::serve::mcp_runtime::{GatewayMount, McpBindHost};
@@ -254,6 +255,7 @@ fn mounted_pipeline_registers_recovery_with_the_pre_admission_cutoff() -> Result
                     "serve startup must register one pipeline recovery callback"
                 );
                 assert!(context.extension::<PipelineRuntime>().is_some());
+                assert!(cut_active(&context));
                 let output = recovery[0]
                     .step
                     .run(
@@ -325,6 +327,7 @@ fn mounted_pipeline_publishes_to_the_serving_broker() -> Result<()> {
             assert!(proxy_tools.registry().tool(server, &exposed).is_none());
             assert!(proxy.extension::<PipelineRuntime>().is_none());
             assert!(proxy.extension::<PipelineExecutions>().is_none());
+            assert!(!cut_active(&proxy));
             let (context, stop) = fixture.start(&pool).await?;
             let result = async {
                 let native = context.extension::<NativeTools>().context("Native tools")?;

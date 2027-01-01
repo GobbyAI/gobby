@@ -94,7 +94,8 @@ async fn install_runtime(
     Ok(parts)
 }
 
-pub(crate) fn pipeline_runtime_owner(
+#[cfg(test)]
+fn pipeline_runtime_owner(
     activation: &[ActivationEntry<FrontDoorState>],
     recovery_cut: bool,
 ) -> Result<bool, StartFailure> {
