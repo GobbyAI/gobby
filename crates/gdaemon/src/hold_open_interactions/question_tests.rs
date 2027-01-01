@@ -149,6 +149,68 @@ impl QuestionComms for Chat {
     }
 }
 
+/// A choice pressed on the last question `chat` was sent.
+async fn press(chat: &Chat, controller: &TelegramQuestionController, index: usize) -> Result<bool> {
+    let value = {
+        let sent = chat.sent.lock().unwrap();
+        let keyboard = &sent.last().context("a question")?["inline_keyboard"];
+        keyboard[0][index]["value"].clone()
+    };
+    let press = message(
+        Direction::Inbound,
+        "callback",
+        json!({
+            "callback_action": "ask_user_question",
+            "callback_status": "ok",
+            "callback_value": value,
+            "chat_id": "4200",
+        }),
+    );
+    Ok(controller.handle("questions", &press).await?)
+}
+
+/// One attached chat for lanes that another module composes.
+pub(crate) struct AttachedChat {
+    chat: Arc<Chat>,
+    pub(crate) controller: Arc<TelegramQuestionController>,
+}
+
+impl AttachedChat {
+    pub(crate) const SESSION: Uuid = SESSION;
+
+    pub(crate) fn new() -> Self {
+        let chat = Arc::new(Chat::default());
+        let controller = Arc::new(TelegramQuestionController::new(chat.clone()));
+        Self { chat, controller }
+    }
+
+    /// Asks a terminal question through `lane` and presses "Right" if the chat is sent it.
+    /// Gives the number of questions sent and what the hook gets back.
+    pub(crate) async fn ask(
+        &self,
+        lane: &dyn Interactions,
+        pool: &Pool,
+    ) -> Result<(usize, Option<Value>)> {
+        let input = input();
+        let proof = InteractionAuthority::new(IngressAuthority::Native(pool.capture_fence()));
+        let admission = HoldAdmission {
+            authority: Some(&proof),
+            deadline: tokio::time::Instant::now() + BOUND,
+            write_timeout: BOUND,
+        };
+        let asked = lane.terminal_question(SESSION, Hook::Permission, CALL, &input, admission);
+        tokio::pin!(asked);
+        let answer = tokio::select! {
+            answer = &mut asked => answer?,
+            () = self.chat.asked.notified() => {
+                ensure!(press(&self.chat, &self.controller, 1).await?, "the press is taken");
+                timeout(BOUND, asked).await.context("the question still waits")??
+            }
+        };
+        Ok((self.chat.sent.lock().unwrap().len(), answer))
+    }
+}
+
 /// The store's schema with a lease the pool is bound to, and the controller over [`Chat`].
 struct Rig {
     db: Fixture,
@@ -249,22 +311,7 @@ impl Rig {
 
     /// The operator pressing the button of option `index`.
     async fn press(&self, index: usize) -> Result<bool> {
-        let value = {
-            let sent = self.chat.sent.lock().unwrap();
-            let keyboard = &sent.last().context("a question")?["inline_keyboard"];
-            keyboard[0][index]["value"].clone()
-        };
-        let press = message(
-            Direction::Inbound,
-            "callback",
-            json!({
-                "callback_action": "ask_user_question",
-                "callback_status": "ok",
-                "callback_value": value,
-                "chat_id": "4200",
-            }),
-        );
-        Ok(self.controller.handle("questions", &press).await?)
+        press(&self.chat, &self.controller, index).await
     }
 }
 

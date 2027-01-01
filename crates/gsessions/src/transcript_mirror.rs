@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use chrono::TimeDelta;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 
@@ -26,6 +27,10 @@ pub enum MirrorError {
     /// The bound owner refused or failed the effect; the text carries no transcript content.
     #[error("transcript mirror failed: {0}")]
     Failed(String),
+    /// The owner read the message's stored row and will never take the message: the row belongs
+    /// to another session or key.
+    #[error("transcript mirror refused the message")]
+    Refused,
 }
 
 impl MirrorError {
@@ -40,6 +45,7 @@ impl MirrorError {
             Self::SeamUnavailable => "seam_unavailable",
             Self::QueueFull => "queue_full",
             Self::Failed(_) => "failed",
+            Self::Refused => "refused",
         }
     }
 }
@@ -82,6 +88,19 @@ impl PassWaits {
 /// A mirror effect or observation.
 pub type Effect<'a, T> = BoxFut<'a, Result<T, MirrorError>>;
 
+/// Where a session's present attachment to a chat begins in its transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorStart {
+    /// The transcript's size when the session was attached.
+    pub offset: u64,
+    /// The attachment is older than sent messages are kept, so a reply from its first days could
+    /// be sent again.
+    pub expired: bool,
+    /// How long sent messages are kept. A reply that could not be handed over for that long is
+    /// given up, because the replies after it could be sent again.
+    pub kept_for: TimeDelta,
+}
+
 /// The mirror owner's effects, in Python's call shape. A replayed delivery is a no-op.
 pub trait TranscriptMirror: Send + Sync {
     fn mirror_session_message<'a>(
@@ -94,7 +113,17 @@ pub trait TranscriptMirror: Send + Sync {
 
     fn retry_transcript_deliveries<'a>(&'a self, session_id: &'a str) -> Effect<'a, ()>;
 
-    fn transcript_mirror_start_offset<'a>(&'a self, session_id: &'a str) -> Effect<'a, u64>;
+    /// The start of the session's attachment, or `None` without a known one.
+    fn transcript_mirror_start_offset<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> Effect<'a, Option<MirrorStart>>;
+
+    /// How long sent messages are kept, for replies that wait while the session has no known
+    /// attachment. `None` keeps them waiting.
+    fn kept_for(&self) -> Option<TimeDelta> {
+        None
+    }
 
     fn hold_transcript_message<'a>(
         &'a self,
@@ -137,7 +166,10 @@ impl TranscriptMirror for Unbound {
         unavailable()
     }
 
-    fn transcript_mirror_start_offset<'a>(&'a self, _session_id: &'a str) -> Effect<'a, u64> {
+    fn transcript_mirror_start_offset<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> Effect<'a, Option<MirrorStart>> {
         unavailable()
     }
 
