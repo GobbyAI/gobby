@@ -441,7 +441,15 @@ mod tests {
         )?;
         fs::set_permissions(&bootstrap, Permissions::from_mode(0o600))?;
 
-        let result = prove_oneshot_at(Some(bootstrap), None, None, None, None).await;
+        let result = prove_oneshot_at(
+            Some(fixture.path().to_owned()),
+            Some(bootstrap),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
 
         assert_eq!(result, Err("pipelines".to_owned()));
         Ok(())
