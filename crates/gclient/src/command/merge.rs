@@ -122,7 +122,11 @@ async fn execute(
     let cwd = cwd
         .to_str()
         .ok_or_else(|| CommandError::usage("checkout path must be UTF-8"))?;
-    let client = OperatorClient::for_local_listener(&context.daemon_url()?, &context.gobby_home)?;
+    let client = OperatorClient::for_local_listener(
+        &context.daemon_url()?,
+        &context.gobby_home,
+        &context.bootstrap_path(),
+    )?;
     if args.verb == "status" {
         let path = ["api", "source-control", "merge", "operator", "pending"];
         let reply = client
