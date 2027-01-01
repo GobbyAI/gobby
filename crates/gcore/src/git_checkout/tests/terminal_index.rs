@@ -282,6 +282,30 @@ async fn terminal_recovery_prepare_protects_the_existing_record() -> anyhow::Res
     Ok(())
 }
 
+#[tokio::test]
+async fn terminal_recovery_prepare_refuses_an_identical_new_staged_inode() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let staged = prepare_staged_index(&fixture).await?;
+    let plan = recovery_plan(&staged.original_tip, staged.imported.checkpoint());
+    let protected = |path: &std::path::Path| fixture.protected_metadata_fixture(path);
+    prepare_recovery(&fixture, &staged, &plan).await?;
+    let journal = fixture
+        .worktree_metadata()
+        .join(".gobby-terminal-publication");
+    let path = journal.join("staged-index");
+    let original = File::open(&path)?;
+    let replacement = tempfile::NamedTempFile::new_in(&journal)?;
+    fs::write(replacement.path(), &staged.bytes)?;
+    let replacement = replacement.persist(&path)?;
+
+    assert_ne!(original.metadata()?.ino(), replacement.metadata()?.ino());
+    let result = staged.held.reopen_terminal_recovery(&plan, &protected);
+    assert!(matches!(result, Err(TerminalIndexError::Unavailable)));
+    assert_eq!(fs::read(path)?, staged.bytes);
+    assert!(journal.join("pending.json").try_exists()?);
+    Ok(())
+}
+
 async fn prepare_recovery(
     fixture: &Fixture,
     staged: &StagedIndex,

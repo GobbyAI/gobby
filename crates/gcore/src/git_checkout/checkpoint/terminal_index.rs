@@ -10,6 +10,7 @@ use std::path::Path;
 use gix_lock::File as IndexLock;
 use gix_lock::acquire::Fail;
 use rustix::fs::{AtFlags, renameat, unlinkat};
+use serde::{Deserialize, Serialize};
 
 use super::super::STATUS_TIMEOUT;
 use super::super::snapshot::{INDEX_CAP, self_contained_index};
@@ -22,10 +23,10 @@ const INDEX: &str = "index";
 
 /// The authoritative index observed before the private view is staged.
 pub struct TerminalIndexOriginal {
-    own: File,
+    pub(super) own: File,
     view: File,
-    tip: CheckpointCommit,
-    index: Option<IndexFile>,
+    pub(super) tip: CheckpointCommit,
+    pub(super) index: Option<IndexFile>,
 }
 
 /// The installed index and its corresponding recovery evidence.
@@ -69,7 +70,7 @@ impl From<TerminalBranchError> for TerminalIndexError {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 struct IndexPermissions {
     owner: (u32, u32),
     mode: u32,
@@ -95,8 +96,8 @@ impl IndexPermissions {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct IndexStamp {
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+pub(super) struct IndexStamp {
     identity: (u64, u64),
     changed: (i64, i64),
     modified: (i64, i64),
@@ -105,7 +106,7 @@ struct IndexStamp {
 }
 
 impl IndexStamp {
-    fn read(file: &File) -> io::Result<Self> {
+    pub(super) fn read(file: &File) -> io::Result<Self> {
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > INDEX_CAP {
             return Err(unavailable());
@@ -120,11 +121,11 @@ impl IndexStamp {
     }
 }
 
-struct IndexFile {
+pub(super) struct IndexFile {
     // Keep the inode allocated while the token or receipt is held.
     file: File,
-    stamp: IndexStamp,
-    bytes: Vec<u8>,
+    pub(super) stamp: IndexStamp,
+    pub(super) bytes: Vec<u8>,
 }
 
 impl CheckpointView {
@@ -161,25 +162,16 @@ impl CheckpointView {
         imported: &ImportedCheckpointObjects,
         protected: &dyn Fn(&Path) -> bool,
     ) -> Result<TerminalIndexReceipt, TerminalIndexError> {
-        let view = self.index_view()?;
-        if !same_directory(&view, &original.view) || !imported.still_names_store(held) {
-            return Err(TerminalIndexError::Unavailable);
-        }
-        let staged = read_index(&view)?.ok_or(TerminalIndexError::Unavailable)?;
-        self.require_index_format(&staged.bytes)?;
-        self.verify_index_checkpoint(&original.tip, imported.checkpoint())
+        let staged = self
+            .verified_staged_index(held, &original, imported)
             .await?;
-        if !same_directory(&view, &self.index_view()?) {
-            return Err(TerminalIndexError::Unavailable);
-        }
-        confirm_index(&view, &staged)?;
 
         let (path, own) = self.protected_index(held, protected)?;
         if !same_directory(&own, &original.own) {
             return Err(TerminalIndexError::Unavailable);
         }
         let reference = format!("refs/heads/{}", self.checkout.current_branch());
-        let branch = self.lock_published_terminal_tip(
+        let branch = self.lock_terminal_tip(
             held,
             TerminalBranchUpdate::new(&reference, imported.checkpoint()),
             protected,
@@ -261,7 +253,7 @@ impl CheckpointView {
             .map_err(|_| TerminalIndexError::RestoreUncertain)
     }
 
-    fn protected_index<'a>(
+    pub(super) fn protected_index<'a>(
         &self,
         held: &'a HeldCheckoutGit,
         protected: &dyn Fn(&Path) -> bool,
@@ -276,6 +268,27 @@ impl CheckpointView {
 
     fn index_view(&self) -> io::Result<File> {
         crate::held_directory::open(self.checkout.snapshot.path())
+    }
+
+    pub(super) async fn verified_staged_index(
+        &self,
+        held: &HeldCheckoutGit,
+        original: &TerminalIndexOriginal,
+        imported: &ImportedCheckpointObjects,
+    ) -> Result<IndexFile, TerminalIndexError> {
+        let view = self.index_view()?;
+        if !same_directory(&view, &original.view) || !imported.still_names_store(held) {
+            return Err(TerminalIndexError::Unavailable);
+        }
+        let staged = read_index(&view)?.ok_or(TerminalIndexError::Unavailable)?;
+        self.require_index_format(&staged.bytes)?;
+        self.verify_index_checkpoint(&original.tip, imported.checkpoint())
+            .await?;
+        if !same_directory(&view, &self.index_view()?) {
+            return Err(TerminalIndexError::Unavailable);
+        }
+        confirm_index(&view, &staged)?;
+        Ok(staged)
     }
 
     fn require_index_format(&self, bytes: &[u8]) -> Result<(), TerminalIndexError> {
@@ -354,7 +367,7 @@ fn confirm_index(directory: &File, index: &IndexFile) -> io::Result<()> {
     Ok(())
 }
 
-fn require_index_match(
+pub(super) fn require_index_match(
     directory: &File,
     expected: Option<&IndexFile>,
 ) -> Result<(), TerminalIndexError> {
@@ -370,7 +383,7 @@ fn require_index_match(
     }
 }
 
-fn lock_index(path: &Path) -> Result<IndexLock, TerminalIndexError> {
+pub(super) fn lock_index(path: &Path) -> Result<IndexLock, TerminalIndexError> {
     IndexLock::acquire_to_update_resource(path.join(INDEX), Fail::Immediately, None)
         .map_err(|_| TerminalIndexError::Unavailable)
 }

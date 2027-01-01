@@ -144,7 +144,7 @@ impl CheckpointView {
         require_head(&own, update.reference).map_err(|_| TerminalBranchError::CommitUncertain)
     }
 
-    pub(super) fn lock_published_terminal_tip<'a>(
+    pub(super) fn lock_terminal_tip<'a>(
         &self,
         held: &'a HeldCheckoutGit,
         update: TerminalBranchUpdate<'a>,
