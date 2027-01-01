@@ -182,16 +182,21 @@ pub struct TranscriptPage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TranscriptTokenEvent {
+    #[serde(deserialize_with = "Option::deserialize")]
     pub message_id: Option<String>,
     pub source: String,
     pub origin: TranscriptOrigin,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub model: Option<String>,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_creation_tokens: i64,
     pub cache_read_tokens: i64,
     pub event_at: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub context_window: Option<i32>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub metadata: Option<Map<String, Value>>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub api_calls: Option<i32>,
 }

@@ -40,6 +40,7 @@ pub struct WindowResult {
     pub total_groups: usize,
     pub parsed_message_count: usize,
     pub degraded: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub degraded_reason: Option<String>,
 }
 

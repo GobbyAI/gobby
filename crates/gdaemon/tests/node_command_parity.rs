@@ -190,6 +190,28 @@ fn transcript_commands_round_trip() {
             let decoded: Value = serde_json::from_str(&encoded).expect("encoded frame");
             assert_eq!(&decoded, frame, "{name} {kind}");
         }
+        if name == "transcript.process" {
+            let mut missing_model = reply.clone();
+            missing_model["result"]["transcript_page"]["token_events"][0]
+                .as_object_mut()
+                .expect("token event")
+                .remove("model");
+            assert!(
+                round_trip_json("reply", &missing_model.to_string()).is_err(),
+                "processing accepted a token event without model"
+            );
+        }
+        if name == "transcript.window" {
+            let mut missing_reason = reply.clone();
+            missing_reason["result"]["transcript_window"]
+                .as_object_mut()
+                .expect("transcript window")
+                .remove("degraded_reason");
+            assert!(
+                round_trip_json("reply", &missing_reason.to_string()).is_err(),
+                "window accepted a reply without degraded_reason"
+            );
+        }
         if name == "transcript.search" {
             let mut exhausted = reply.clone();
             exhausted["result"]["resume_group"] = Value::Null;

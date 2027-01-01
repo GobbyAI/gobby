@@ -16,12 +16,19 @@ pub struct RenderedBlock {
     #[serde(rename = "type")]
     pub kind: String,
     pub content: Value,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub tool_calls: Option<Vec<Value>>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub tool_name: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub server_name: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub source: Option<Value>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub raw: Option<Value>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub source_line: Option<usize>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub block_type: Option<String>,
 }
 
@@ -33,7 +40,9 @@ pub struct RenderedMessage {
     pub timestamp: String,
     pub content: String,
     pub content_blocks: Vec<RenderedBlock>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub model: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub usage: Option<TokenUsage>,
 }
 
