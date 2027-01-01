@@ -176,7 +176,15 @@ fn the_native_config_and_machine_reads_answer_every_case_as_python_does() {
     proxy.teardown();
 
     let daemon = harness(true);
-    let native = comparable(answers(&daemon), true);
+    let native = answers(&daemon);
+    // On the complete answers, before anything is taken out of them.
+    for (case, _, answer) in &native {
+        assert!(
+            !answer.to_string().contains(PLAINTEXT),
+            "{case} shows the secret"
+        );
+    }
+    let native = comparable(native, true);
     assert_eq!(python_reads(&daemon), 0, "Python ran a Native read");
     assert_eq!(native.len(), python.len());
     let differing: Vec<String> = native
@@ -205,12 +213,6 @@ fn the_native_config_and_machine_reads_answer_every_case_as_python_does() {
         let values = result(&format!("get_config_values by agent, secret {case}"));
         let shown = values["secret_set"][SECRET_KEY]["desired"] == true;
         assert_eq!(shown, set, "{case}");
-    }
-    for (case, _, answer) in &native {
-        assert!(
-            !answer.to_string().contains(PLAINTEXT),
-            "{case} shows the secret"
-        );
     }
     daemon.teardown();
 }
