@@ -360,13 +360,11 @@ async fn unproven_prompt_failure_stop_retains_the_exact_workspace_hold() -> Resu
     Ok(())
 }
 
-async fn assert_invalid_prompt_metadata_preserves_hold(
+async fn invalid_prompt_metadata_leaves_workspace_held(
+    fixture: &Fixture,
     metadata: Value,
     with_terminal: bool,
-) -> Result<()> {
-    let Some(fixture) = Fixture::new().await? else {
-        return Ok(());
-    };
+) -> Result<bool> {
     let client = fixture.pool.get().await?;
     client
         .execute(
@@ -427,27 +425,44 @@ async fn assert_invalid_prompt_metadata_preserves_hold(
             gobby_agents::remote_stop::run_workspace_held_in(tx, RUN).await
         })
         .await?;
-    assert!(held, "invalid metadata must keep the workspace held");
     assert!(fixture.effects.0.lock().unwrap().is_empty());
-    Ok(())
+    Ok(held)
 }
 
 #[tokio::test]
 async fn prompt_failure_preserves_unreadable_metadata_hold_with_terminal() -> Result<()> {
-    assert_invalid_prompt_metadata_preserves_hold(json!("{"), true).await
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    assert!(invalid_prompt_metadata_leaves_workspace_held(&fixture, json!("{"), true).await?);
+    Ok(())
 }
 
 #[tokio::test]
 async fn prompt_failure_preserves_unreadable_metadata_hold_without_terminal() -> Result<()> {
-    assert_invalid_prompt_metadata_preserves_hold(json!("{"), false).await
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    assert!(invalid_prompt_metadata_leaves_workspace_held(&fixture, json!("{"), false).await?);
+    Ok(())
 }
 
 #[tokio::test]
 async fn prompt_failure_preserves_non_object_metadata_hold_with_terminal() -> Result<()> {
-    assert_invalid_prompt_metadata_preserves_hold(json!(["unknown"]), true).await
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    assert!(invalid_prompt_metadata_leaves_workspace_held(&fixture, json!(["unknown"]), true).await?);
+    Ok(())
 }
 
 #[tokio::test]
 async fn prompt_failure_preserves_non_object_metadata_hold_without_terminal() -> Result<()> {
-    assert_invalid_prompt_metadata_preserves_hold(json!(["unknown"]), false).await
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    assert!(
+        invalid_prompt_metadata_leaves_workspace_held(&fixture, json!(["unknown"]), false).await?
+    );
+    Ok(())
 }
