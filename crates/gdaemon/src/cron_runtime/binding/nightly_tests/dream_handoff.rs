@@ -686,13 +686,9 @@ async fn native_nightly_dream_keeps_its_system_job_in_sync() -> Result<()> {
         &changed,
     )
     .await?;
-    let repaired = Jobs::get(
-        &legacy_db.client,
-        legacy_db.other_project,
-        existing.id.parse()?,
-    )
-    .await?
-    .context("adopted legacy job remains under its original project")?;
+    let repaired = Jobs::get(&legacy_db.client, legacy_db.other_project, &existing.id)
+        .await?
+        .context("adopted legacy job remains under its original project")?;
     assert!(repaired.is_system);
     assert!(repaired.enabled);
     assert!(repaired.next_run_at.is_some());
