@@ -103,6 +103,13 @@ containers() {
     done
 }
 last() { for value do :; done; printf '%s' "$value"; }
+# Somebody removes the volume and creates another one of that name.
+replace() {
+    /bin/mv "$FIXTURE_ROOT/volumes/$1" "$FIXTURE_ROOT/removed"
+    /bin/rm -f "$FIXTURE_ROOT/labels/$1"
+    /bin/mkdir "$FIXTURE_ROOT/volumes/$1"
+    printf 'foreign\n' > "$FIXTURE_ROOT/volumes/$1/data"
+}
 case "$1" in
 info) exit 0 ;;
 image)
@@ -126,6 +133,14 @@ volume)
             [ -f "$file" ] || continue
             [ "label=$(cat "$file")" = "$name" ] && printf '%s\n' "${file##*/}"
         done
+        if [ -f "$FIXTURE_ROOT/unheld" ]; then
+            # Docker removes no volume that a container refers to, a stopped one included.
+            volume=$(cat "$FIXTURE_ROOT/unheld")
+            if ! cat "$FIXTURE_ROOT/created"/*/volume 2>/dev/null | grep -qx "$volume"; then
+                rm "$FIXTURE_ROOT/unheld"
+                replace "$volume"
+            fi
+        fi
         exit 0
     fi
     if [ "$2" = create ]; then
@@ -158,14 +173,50 @@ stop)
     for id do rm -f "$FIXTURE_ROOT/running/$id"; done
     exit 0
     ;;
-start)
-    [ ! -f "$FIXTURE_ROOT/start-fails" ] || exit 70
-    : > "$FIXTURE_ROOT/running/$2"
+create)
+    previous=''
+    for arg do
+        if [ "$previous" = --name ]; then name=$arg; fi
+        previous=$arg
+        case "$arg" in
+        type=volume,src=*) volume=${arg#type=volume,src=}; volume=${volume%%,*} ;;
+        esac
+    done
+    mkdir -p "$FIXTURE_ROOT/created/$name" "$FIXTURE_ROOT/volumes/$volume"
+    printf '%s\n' "$volume" > "$FIXTURE_ROOT/created/$name/volume"
+    : > "$FIXTURE_ROOT/helpers/$name"
+    count=0
+    for arg do
+        count=$((count + 1))
+        printf '%s' "$arg" > "$FIXTURE_ROOT/created/$name/$count"
+    done
+    printf '%s\n' "$name"
     exit 0
+    ;;
+start)
+    if [ "$2" = --attach ]; then
+        created="$FIXTURE_ROOT/created/$3"
+        [ -d "$created" ] || exit 1
+        rm "$FIXTURE_ROOT/helpers/$3"
+        set --
+        count=1
+        while [ -f "$created/$count" ]; do
+            # The substitution drops trailing newlines, which the scripts have.
+            value=$(cat "$created/$count"; printf x)
+            set -- "$@" "${value%x}"
+            count=$((count + 1))
+        done
+        rm -r "$created"
+    else
+        [ ! -f "$FIXTURE_ROOT/start-fails" ] || exit 70
+        : > "$FIXTURE_ROOT/running/$2"
+        exit 0
+    fi
     ;;
 rm)
     [ ! -f "$FIXTURE_ROOT/rm-fails" ] || exit 1
-    rm -f "$FIXTURE_ROOT/helpers/$(last "$@")"
+    name=$(last "$@")
+    rm -rf "$FIXTURE_ROOT/helpers/$name" "$FIXTURE_ROOT/created/$name"
     exit 0
     ;;
 inspect | container)
@@ -208,6 +259,7 @@ for arg do
     esac
 done
 [ -n "$volume" ] || exit 61
+printf 'mounts %s\n' "$volume" >> "$FIXTURE_ROOT/calls"
 for id in $(containers "$volume"); do
     [ "$id" = intruder ] || [ ! -f "$FIXTURE_ROOT/running/$id" ] || exit 68
 done
@@ -246,14 +298,10 @@ if [ -f "$FIXTURE_ROOT/intrudes" ] && [ "$(cat "$FIXTURE_ROOT/intrudes")" = "$vo
     : > "$FIXTURE_ROOT/running/intruder"
 fi
 if [ -f "$FIXTURE_ROOT/replaced" ] && [ "$(cat "$FIXTURE_ROOT/replaced")" = "$volume" ]; then
-    # Somebody removes the volume after this script and creates another one of that name.
     /bin/rm "$FIXTURE_ROOT/replaced"
     /bin/sh -c "$script" fixture "$@"
     code=$?
-    /bin/mv "$FIXTURE_ROOT/volumes/$volume" "$FIXTURE_ROOT/removed"
-    /bin/rm -f "$FIXTURE_ROOT/labels/$volume"
-    /bin/mkdir "$FIXTURE_ROOT/volumes/$volume"
-    printf 'foreign\n' > "$FIXTURE_ROOT/volumes/$volume/data"
+    replace "$volume"
     exit "$code"
 fi
 exec /bin/sh -c "$script" fixture "$@"
@@ -511,7 +559,7 @@ fn volumes_travel_under_python_member_names_while_their_services_are_stopped() -
         serde_json::json!(["gobby_falkordb_data", "gobby_qdrant_data"])
     );
     let packed = machine.calls()?;
-    let order = ["stop ", "run ", "start "].map(|call| packed.find(call));
+    let order = ["stop ", "mounts ", "start aaaa"].map(|call| packed.find(call));
     assert!(order.is_sorted() && order[0].is_some(), "{packed}");
     assert_eq!(machine.running()?, 2);
 
@@ -530,7 +578,7 @@ fn volumes_travel_under_python_member_names_while_their_services_are_stopped() -
     }
     let restored = machine.calls()?;
     let restored = &restored[packed.len()..];
-    let order = ["pull alpine", "stop ", "run ", "start "].map(|call| restored.find(call));
+    let order = ["pull alpine", "stop ", "mounts ", "start aaaa"].map(|call| restored.find(call));
     assert!(order.is_sorted() && order[0].is_some(), "{restored}");
     assert_eq!(machine.running()?, 2);
     Ok(())
@@ -661,10 +709,8 @@ fn a_lost_client_keeps_the_service_down_until_its_container_is_gone() -> anyhow:
         let (_, after) = calls
             .split_once("rm -f gobby-volume-restore-")
             .with_context(|| format!("the container was left alone: {calls}"))?;
-        let mount = format!("src={FALKORDB},");
-        let touched = after
-            .lines()
-            .any(|call| call.starts_with("run ") && call.contains(&mount));
+        let mounts = format!("mounts {FALKORDB}");
+        let touched = after.lines().any(|call| call == mounts);
         assert_eq!(touched, removable, "{after}");
         if removable {
             assert_eq!(tree(&machine.volume(FALKORDB))?, newer);
@@ -708,7 +754,9 @@ fn services_that_were_stopped_stay_stopped() -> anyhow::Result<()> {
     assert!(
         !calls
             .lines()
-            .any(|call| call.starts_with("start ") || call.starts_with("stop ")),
+            .any(|call| ["start aaaa", "start bbbb", "stop "]
+                .iter()
+                .any(|service| call.starts_with(service))),
         "{calls}"
     );
     Ok(())
@@ -870,9 +918,9 @@ fn an_archived_compose_file_names_only_new_or_own_volumes() -> anyhow::Result<()
     Ok(())
 }
 
-/// Somebody else gets the archived name of the graph volume in the way that `fault` names. That
-/// volume stays as it is, and only `runs` containers ever mounted the name.
-fn a_volume_of_somebody_else_is_left_alone(fault: &str, runs: usize) -> anyhow::Result<()> {
+/// Unpacks an archive whose volume names are new here, while somebody else wants the name of the
+/// graph volume in the way that `fault` names.
+fn contested_unpack(fault: &str) -> anyhow::Result<(Machine, Output)> {
     let machine = Machine::new()?;
     let (archive, _) = older_archive(&machine)?;
     let compose = machine.home.join("services/docker-compose.yml");
@@ -883,8 +931,13 @@ fn a_volume_of_somebody_else_is_left_alone(fault: &str, runs: usize) -> anyhow::
     }
     fs::remove_file(machine.docker().join("calls"))?;
     machine.fault(fault, FALKORDB)?;
-
     let output = machine.unpack(&archive)?;
+    Ok((machine, output))
+}
+
+/// The volume of somebody else stays as it is, and only `runs` containers ever used the name.
+fn a_volume_of_somebody_else_is_left_alone(fault: &str, runs: usize) -> anyhow::Result<()> {
+    let (machine, output) = contested_unpack(fault)?;
     let shown = text(&output);
     assert_eq!(output.status.code(), Some(4), "{shown}");
     assert!(
@@ -896,11 +949,11 @@ fn a_volume_of_somebody_else_is_left_alone(fault: &str, runs: usize) -> anyhow::
         [(PathBuf::from("data"), Some(b"foreign\n".to_vec()))]
     );
     let calls = machine.calls()?;
-    let mount = format!("src={FALKORDB},");
-    let mounted = calls
-        .lines()
-        .filter(|call| call.starts_with("run ") && call.contains(&mount));
-    assert_eq!(mounted.count(), runs, "{calls}");
+    let mounts = format!("mounts {FALKORDB}");
+    let used = calls.lines().filter(|call| *call == mounts).count();
+    assert_eq!(used, runs, "{calls}");
+    let helpers = fs::read_dir(machine.docker().join("helpers"))?.count();
+    assert_eq!(helpers, 0, "{calls}");
     assert_eq!(
         fs::read(machine.volume(QDRANT).join("data"))?,
         b"qdrant data\n"
@@ -917,6 +970,20 @@ fn a_volume_that_somebody_else_creates_first_is_left_alone() -> anyhow::Result<(
 #[test]
 fn a_volume_that_is_replaced_before_the_swap_is_left_alone() -> anyhow::Result<()> {
     a_volume_of_somebody_else_is_left_alone("replaced", 1)
+}
+
+#[test]
+fn nobody_can_replace_a_volume_between_its_check_and_its_use() -> anyhow::Result<()> {
+    let (machine, output) = contested_unpack("unheld")?;
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(
+        fs::read(machine.volume(FALKORDB).join("data"))?,
+        b"falkordb data\n"
+    );
+    let labels = "volume ls --quiet --filter label=";
+    let calls = machine.calls()?;
+    assert!(calls.contains(labels), "{calls}");
+    Ok(())
 }
 
 #[test]
