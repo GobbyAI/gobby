@@ -768,37 +768,67 @@ async fn operator_cron_park_and_wake_preserve_system_row_identity() -> Result<()
     };
     let case = Case::http("toggle_system_row")?;
     case.seed(&db).await?;
-    let row = db.client.query_one(
-        "UPDATE cron_jobs SET enabled = true, schedule_type = 'cron', cron_expr = '0 3 * * *', \
+    let row = db
+        .client
+        .query_one(
+            "UPDATE cron_jobs SET enabled = true, schedule_type = 'cron', cron_expr = '0 3 * * *', \
          timezone = 'UTC', next_run_at = now() + interval '1 hour' \
          WHERE project_id = $1 RETURNING id, name",
-        &[&case.project],
-    ).await?;
+            &[&case.project],
+        )
+        .await?;
     let id: Uuid = row.get("id");
     let name: String = row.get("name");
     let family = family(&db)?;
-    let browser = Caller::Browser { user_id: Uuid::new_v4().to_string() };
+    let browser = Caller::Browser {
+        user_id: Uuid::new_v4().to_string(),
+    };
     let by_name = format!("/api/cron/jobs/by-name?name={}", name.replace(':', "%3A"));
     let park = format!("/api/cron/jobs/{id}/park");
     let wake = format!("/api/cron/jobs/{id}/wake");
-    let found = send(&family, request(Method::GET, &by_name, &Value::Null, Some(Caller::BreakGlass))?).await?;
+    let found = send(
+        &family,
+        request(
+            Method::GET,
+            &by_name,
+            &Value::Null,
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
     assert_eq!(found.status, StatusCode::OK);
     assert_eq!(found.json()?["job"]["id"], id.to_string());
 
     let before = snapshot(&db).await?;
-    for (method, path) in [(Method::GET, &by_name), (Method::POST, &park), (Method::POST, &wake)] {
-        let reply = send(&family, request(method, path, &Value::Null, Some(browser.clone()))?).await?;
+    for (method, path) in [
+        (Method::GET, &by_name),
+        (Method::POST, &park),
+        (Method::POST, &wake),
+    ] {
+        let reply = send(
+            &family,
+            request(method, path, &Value::Null, Some(browser.clone()))?,
+        )
+        .await?;
         assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path}");
     }
     check_unchanged(&db, &before).await?;
 
-    let parked = send(&family, request(Method::POST, &park, &Value::Null, Some(Caller::BreakGlass))?).await?;
+    let parked = send(
+        &family,
+        request(Method::POST, &park, &Value::Null, Some(Caller::BreakGlass))?,
+    )
+    .await?;
     assert_eq!(parked.status, StatusCode::OK);
     let parked = parked.json()?;
     assert_eq!(parked["job"]["id"], id.to_string());
     assert_eq!(parked["job"]["enabled"], true);
     assert_eq!(parked["job"]["next_run_at"], Value::Null);
-    let woken = send(&family, request(Method::POST, &wake, &Value::Null, Some(Caller::BreakGlass))?).await?;
+    let woken = send(
+        &family,
+        request(Method::POST, &wake, &Value::Null, Some(Caller::BreakGlass))?,
+    )
+    .await?;
     assert_eq!(woken.status, StatusCode::OK);
     let woken = woken.json()?;
     assert_eq!(woken["job"]["id"], id.to_string());
@@ -820,10 +850,25 @@ async fn operator_cron_create_accepts_handler_and_history_accepts_zero_limit() -
     let public = send(&family, case.request()?).await?;
     case.assert_status(&public);
     let operator_create = "/api/cron/operator/jobs";
-    let browser = Caller::Browser { user_id: Uuid::new_v4().to_string() };
-    let forbidden = send(&family, request(Method::POST, operator_create, &body, Some(browser))?).await?;
+    let browser = Caller::Browser {
+        user_id: Uuid::new_v4().to_string(),
+    };
+    let forbidden = send(
+        &family,
+        request(Method::POST, operator_create, &body, Some(browser))?,
+    )
+    .await?;
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
-    let created = send(&family, request(Method::POST, operator_create, &body, Some(Caller::BreakGlass))?).await?;
+    let created = send(
+        &family,
+        request(
+            Method::POST,
+            operator_create,
+            &body,
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
     assert_eq!(created.status, StatusCode::OK);
     let created = created.json()?;
     let job = &created["job"];
@@ -832,7 +877,16 @@ async fn operator_cron_create_accepts_handler_and_history_accepts_zero_limit() -
     assert_eq!(job["action_config"], body["action_config"]);
     assert_eq!(job["is_system"], false);
     let operator_runs = format!("/api/cron/operator/jobs/{id}/runs?limit=0");
-    let history = send(&family, request(Method::GET, &operator_runs, &Value::Null, Some(Caller::BreakGlass))?).await?;
+    let history = send(
+        &family,
+        request(
+            Method::GET,
+            &operator_runs,
+            &Value::Null,
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
     assert_eq!(history.status, StatusCode::OK);
     let history = history.json()?;
     assert_eq!(history["job"]["id"], id);
