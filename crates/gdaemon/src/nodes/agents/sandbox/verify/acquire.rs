@@ -10,7 +10,7 @@ use gobby_core::child::{
 };
 use gobby_core::held_directory;
 use rustix::fs::{
-    AtFlags, Dir, FileType, Mode, OFlags, chmodat, fchmod, mkdirat, openat, statat, unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, chmodat, fchmod, fstat, mkdirat, openat, statat, unlinkat,
 };
 use rustix::io::Errno;
 use serde_json::{Value, json};
@@ -163,16 +163,22 @@ fn stage_and_promote(
         .and_then(|()| Ok(require_held(held, root)?))
         .and_then(|()| acquire(&staging))
         .and_then(|()| Ok(require_held(held, root)?))
+        .and_then(|()| staging.require_at(held, &staging.path))
         .and_then(|()| finish_staging(&staging.path, node))
         .and_then(|()| Ok(require_held(held, root)?))
-        .and_then(|()| promote(held, &staging.path, root, previous));
+        .and_then(|()| promote(held, &staging, root, previous));
     if let Err(error) = &result
         && error.is::<NpmCleanupUnconfirmed>()
     {
         return result
             .with_context(|| format!("kept managed SRT staging at {}", staging.path.display()));
     }
-    let cleanup = remove_tree(held, &staging.path).context("clean managed SRT staging directory");
+    // A directory that took the staging name is not ours to delete.
+    let cleanup = match staging.is_at(held, &staging.path) {
+        Ok(true) => remove_tree(held, &staging.path),
+        other => other.map(drop),
+    }
+    .context("clean managed SRT staging directory");
     result.and(cleanup)?;
     Ok(require_held(held, root)?)
 }
@@ -196,6 +202,27 @@ impl Staging {
             path: path.to_path_buf(),
             directory: Arc::new(directory),
         })
+    }
+
+    /// Whether `path`'s file name in the held install directory is still this directory.
+    fn is_at(&self, held: &File, path: &Path) -> io::Result<bool> {
+        let own = fstat(&self.directory)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        match statat(held, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(named) => Ok((own.st_dev, own.st_ino) == (named.st_dev, named.st_ino)),
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn require_at(&self, held: &File, path: &Path) -> Result<()> {
+        ensure!(
+            self.is_at(held, path)
+                .context("inspect the managed SRT staging directory")?,
+            "managed SRT staging directory changed at {}",
+            path.display()
+        );
+        Ok(())
     }
 }
 
@@ -271,7 +298,7 @@ fn finish_staging(staging: &Path, node: &Path) -> Result<()> {
     Ok(())
 }
 
-fn promote(held: &File, staging: &Path, root: &Path, previous: &Path) -> Result<()> {
+fn promote(held: &File, staging: &Staging, root: &Path, previous: &Path) -> Result<()> {
     let existing =
         held_entry(held, root).context("inspect the existing managed SRT installation")?;
     if existing.is_some() {
@@ -279,13 +306,32 @@ fn promote(held: &File, staging: &Path, root: &Path, previous: &Path) -> Result<
         rename_install(held, root, previous)
             .context("move the old managed SRT installation aside")?;
     }
-    if let Err(error) = rename_install(held, staging, root) {
+    if let Err(error) = publish(held, staging, root) {
         restore_previous(held, previous, root).with_context(|| {
-            format!("restore the previous managed SRT installation after promotion failed: {error}")
+            format!(
+                "restore the previous managed SRT installation after promotion failed: {error:#}"
+            )
         })?;
         return Err(error).context("publish the staged managed SRT installation");
     }
     remove_tree(held, previous).context("clean the previous managed SRT installation")
+}
+
+fn publish(held: &File, staging: &Staging, root: &Path) -> Result<()> {
+    staging.require_at(held, &staging.path)?;
+    rename_install(held, &staging.path, root)?;
+    confirm_published(held, staging, root)
+}
+
+/// Fail unless the verified staging directory is what got published. Anything else is moved back
+/// to the staging name, so the previous installation can return.
+fn confirm_published(held: &File, staging: &Staging, root: &Path) -> Result<()> {
+    let confirmed = staging.require_at(held, root);
+    if confirmed.is_err() && held_entry(held, root)?.is_some() {
+        rename_install(held, root, &staging.path)
+            .context("withdraw an unverified managed SRT installation")?;
+    }
+    confirmed
 }
 
 fn restore_previous(held: &File, previous: &Path, root: &Path) -> io::Result<()> {

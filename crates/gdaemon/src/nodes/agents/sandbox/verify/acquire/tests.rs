@@ -110,10 +110,11 @@ fn failed_publish_restores_the_previous_tree() -> Result<()> {
     let previous = home.0.path().join(".previous");
     fs::create_dir(&root)?;
     fs::write(root.join("runner.mjs"), b"// earlier runner\n")?;
-    let missing_staging = home.0.path().join("missing-staging");
-
     let held = held_directory::open(home.0.path())?;
-    let failure = promote(&held, &missing_staging, &root, &previous).unwrap_err();
+    let staging = Staging::create(&held, home.0.path())?;
+    fs::remove_dir(&staging.path)?;
+
+    let failure = promote(&held, &staging, &root, &previous).unwrap_err();
 
     assert!(failure.to_string().contains("publish the staged"));
     assert_eq!(fs::read(root.join("runner.mjs"))?, b"// earlier runner\n");
@@ -273,12 +274,12 @@ fn publication_stays_in_the_held_directory_after_its_name_is_taken() -> Result<(
     let home = Home(tempfile::tempdir()?);
     let parent = home.0.path().join("srt");
     let moved = home.0.path().join("moved");
-    let staging = parent.join("staging");
     let root = parent.join("install");
-    fs::create_dir_all(&staging)?;
+    fs::create_dir(&parent)?;
     let held = held_directory::open(&parent)?;
+    let staging = Staging::create(&held, &parent)?;
     fs::rename(&parent, &moved)?;
-    fs::create_dir_all(&staging)?;
+    fs::create_dir_all(&staging.path)?;
     let foreign = parent.join(".previous");
     fs::create_dir(&foreign)?;
     fs::write(foreign.join("sentinel"), b"foreign\n")?;
@@ -303,10 +304,11 @@ fn failed_publication_restores_the_held_backup_after_its_name_is_taken() -> Resu
     fs::create_dir_all(&root)?;
     fs::write(root.join("runner.mjs"), b"// earlier runner\n")?;
     let held = held_directory::open(&parent)?;
+    let staging = Staging::create(&held, &parent)?;
+    fs::remove_dir(&staging.path)?;
     fs::rename(&parent, &moved)?;
     fs::create_dir_all(&root)?;
 
-    let staging = parent.join("missing");
     let result = promote(&held, &staging, &root, &parent.join(".previous"));
 
     assert!(result.is_err());
@@ -396,5 +398,26 @@ fn cleanup_keeps_a_directory_that_replaced_staging() -> Result<()> {
             .is_file(),
         "cleanup removed a directory that replaced the staging directory"
     );
+    Ok(())
+}
+
+#[test]
+fn directory_swapped_in_during_publication_is_withdrawn() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let root = home.0.path().join("install");
+    let held = held_directory::open(home.0.path())?;
+    let staging = Staging::create(&held, home.0.path())?;
+    fs::rename(&staging.path, home.0.path().join("moved-staging"))?;
+    fs::create_dir(&root)?;
+    fs::write(root.join("sentinel"), b"foreign\n")?;
+
+    let failure = confirm_published(&held, &staging, &root).unwrap_err();
+
+    assert!(
+        failure.to_string().contains("staging directory changed"),
+        "{failure:#}"
+    );
+    assert!(!root.exists(), "an unverified tree stayed published");
+    assert!(staging.path.join("sentinel").is_file());
     Ok(())
 }
