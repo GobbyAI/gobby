@@ -584,6 +584,9 @@ mod oneshot_project_init;
 #[path = "oneshot_provider_hook_settings.rs"]
 mod oneshot_provider_hook_settings;
 
+#[cfg(unix)]
+mod oneshot_srt_install;
+
 #[path = "oneshot_start_proof.rs"]
 mod oneshot_start_proof;
 
