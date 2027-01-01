@@ -217,7 +217,9 @@ fn production_families_with_broker(
         family: gobby_obs::hub_stats::family(Arc::clone(&deps.pool), HUB_DESCRIPTION),
     });
     let mut families = compose(fragments);
-    families.push(Box::new(super::in_process::cron::CronTools(Arc::clone(&deps.pool))));
+    families.push(Box::new(super::in_process::cron::CronTools(Arc::clone(
+        &deps.pool,
+    ))));
     families.push(Box::new(
         super::registry::management::tools::ManagementTools(
             super::registry::management::Service::for_tools(Arc::clone(&deps.pool), deps.services),
