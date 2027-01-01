@@ -291,8 +291,11 @@ async fn create_answers_the_named_workspace_and_announces_only_a_new_row() -> Re
     assert_eq!(same, made["workspace"]);
     assert_eq!(desk.sequence(), Some(before + 1));
     assert_eq!(
-        desk.tool("create_workspace", json!({"name": "Away", "node": "remote"}))
-            .await?,
+        desk.tool(
+            "create_workspace",
+            json!({"name": "Away", "node": "remote"})
+        )
+        .await?,
         refusal(
             "invalid_op",
             "Workspace ops on node 9 (remote) run on that node"
@@ -365,7 +368,10 @@ async fn renames_answer_and_announce_the_renamed_row() -> Result<()> {
         .await?,
         refusal("invalid_op", "Workspace name 'Second' is taken")
     );
-    assert!(desk.heard().await?.is_empty(), "a refusal publishes nothing");
+    assert!(
+        desk.heard().await?.is_empty(),
+        "a refusal publishes nothing"
+    );
     Ok(())
 }
 
@@ -519,7 +525,10 @@ async fn pane_layout_changes_answer_and_announce_their_tabs() -> Result<()> {
     ] {
         assert_eq!(desk.tool(tool, arguments).await?, expected);
     }
-    assert!(desk.heard().await?.is_empty(), "a refusal publishes nothing");
+    assert!(
+        desk.heard().await?.is_empty(),
+        "a refusal publishes nothing"
+    );
     Ok(())
 }
 
@@ -607,7 +616,10 @@ async fn focus_is_stored_silently_as_a_hint_and_requested_by_a_select() -> Resul
     assert_eq!(hinted[0]["focused_tab_id"], json!(TAB));
     assert_eq!(hinted[1]["focused_pane_id"], json!(RIGHT));
     let selected = desk
-        .socket("workspace.select", json!({"workspace": WORKSPACE, "tab": TAB}))
+        .socket(
+            "workspace.select",
+            json!({"workspace": WORKSPACE, "tab": TAB}),
+        )
         .await?;
     assert_eq!(selected[1]["focused_pane_id"], json!(RIGHT));
     let onto = desk
@@ -662,7 +674,10 @@ async fn an_operation_sweeps_dead_panes_first_and_refuses_a_spawn_in_flight() ->
         )
         .await?;
     let renamed = desk
-        .done("rename_workspace_item", json!({"ref": TAB, "name": "Swept"}))
+        .done(
+            "rename_workspace_item",
+            json!({"ref": TAB, "name": "Swept"}),
+        )
         .await?;
     assert_eq!(renamed["tab"]["layout"], leaf(LEFT));
     let heard = desk.heard().await?;
@@ -710,7 +725,10 @@ async fn an_operation_sweeps_dead_panes_first_and_refuses_a_spawn_in_flight() ->
         ("swap_panes", json!({"pane": LEFT, "other": PYTHON_PANE})),
         ("rebalance_tab", json!({"tab": TAB, "rows": 24})),
         ("move_tab", json!({"tab": TAB, "position": 1})),
-        ("move_pane", json!({"pane": PYTHON_PANE, "tab": TAB, "beside": LEFT})),
+        (
+            "move_pane",
+            json!({"pane": PYTHON_PANE, "tab": TAB, "beside": LEFT}),
+        ),
     ] {
         assert_eq!(desk.tool(tool, arguments).await?, busy, "{tool}");
     }
