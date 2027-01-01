@@ -102,6 +102,60 @@ async fn catalog_refuses_a_malformed_daemon_envelope() {
         .contains("Pipeline catalog request failed in daemon: invalid response:"));
 }
 
+#[cfg(unix)]
+fn offline_catalog(program: &OperatorProgram) {
+    project(program);
+    let rows = json!({"definitions": [
+        row("global-row", None, true, "global-fixture"),
+        row("project-row", Some(PROJECT), true, "project-fixture"),
+        row("disabled-row", Some(PROJECT), false, "project-fixture"),
+    ]});
+    program.install_gdaemon(&format!(
+        "test \"$#\" -eq 3 && test \"$1\" = pipeline-catalog && test \"$2\" = --project-id && test \"$3\" = {PROJECT} || exit 41\ncat <<'CATALOG'\n{rows}\nCATALOG"
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn catalog_lists_project_definitions_when_the_daemon_is_unreachable() {
+    let program = OperatorProgram::new();
+    offline_catalog(&program);
+    let socket = tokio::net::TcpSocket::new_v4().expect("create fixture socket");
+    socket.bind("127.0.0.1:0".parse().expect("loopback address")).expect("reserve fixture port without listening");
+    let address = format!("http://{}", socket.local_addr().expect("bound address"));
+    let output = program
+        .run(&address, Some(TOKEN), &["pipelines", "list", "--tag", "project-fixture", "--json"])
+        .await;
+    assert_exit(&output, 0);
+    let parsed: Value = serde_json::from_slice(&output.stdout).expect("offline catalog JSON");
+    assert_eq!(parsed, json!({"count": 1, "pipelines": [{
+        "name": PIPELINE, "description": "synthetic pipeline fixture", "is_project": true,
+        "path": "db:/project-row", "step_count": 1,
+    }]}));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn catalog_lists_definitions_after_the_daemon_drops_the_reply() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let program = OperatorProgram::new();
+    offline_catalog(&program);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("fixture listener");
+    let address = format!("http://{}", listener.local_addr().expect("bound address"));
+    let unanswered = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept catalog request");
+        let mut stream = BufReader::new(stream);
+        let mut request = String::new();
+        stream.read_line(&mut request).await.expect("read request line");
+        request
+    });
+    let output = program.run(&address, Some(TOKEN), &["pipelines", "list"]).await;
+    assert_eq!(unanswered.await.expect("request capture"), format!("GET {DEFINITIONS}?enabled=true&project_id={PROJECT} HTTP/1.1\r\n"));
+    assert_exit(&output, 0);
+    assert_eq!(text(&output.stdout), format!("Found 1 pipeline(s):\n\n  {PIPELINE} (1 steps) [project]\n    synthetic pipeline fixture\n"));
+}
+
 #[tokio::test]
 async fn run_resolves_disabled_project_scope_before_parsing_inputs() {
     let daemon = MockDaemon::start(TOKEN).await;
