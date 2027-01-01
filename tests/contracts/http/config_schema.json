@@ -3160,6 +3160,16 @@
           "default": 9950,
           "description": "Default additionalContext character limit for hook injection. Claude Code / Agent SDK hard-truncates at 10K; keep the default slightly below that. Raise a provider override when its CLI limit grows."
         },
+        "hooks.agy_acp_guard_timeout_ms": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30000,
+          "description": "AGY ACP receipt deadline in milliseconds, leaving time for the guard to deny."
+        },
         "hooks.blocking_call_reserve": {
           "type": "number",
           "namespace": "hooks",
@@ -4474,6 +4484,16 @@
           "machineExport": false,
           "default": true,
           "description": "Enable memory JSONL backup and restore tools"
+        },
+        "memory_backup.restore_max_bytes": {
+          "type": "integer",
+          "namespace": "memory_backup",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 134217728,
+          "description": "Maximum JSONL backup upload size in bytes for native memory restore"
         },
         "merge_resolution.candidates": {
           "type": [

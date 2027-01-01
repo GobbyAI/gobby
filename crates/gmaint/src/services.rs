@@ -88,7 +88,7 @@ impl Services {
         require_schema_owner: bool,
         cancel: &CancelSignal,
     ) -> Result<String, String> {
-        let bootstrap = Bootstrap::read(&self.home)
+        let bootstrap = Bootstrap::read(&gobby_core::bootstrap::runtime_bootstrap_path(&self.home))
             .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
         if bootstrap.datastore_mode == DatastoreMode::Remote {
             return Ok(format!(

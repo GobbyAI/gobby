@@ -11302,6 +11302,10 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   recording's cleanup fake leaves that run pending. Spawn confirmation and
   recovery protection retain the recorded outcomes.
 
+  Session-end settlement accepts readable legacy metadata without a remote-stop
+  marker. An undecodable resume-metadata string keeps the run held because it
+  may conceal a remote stop.
+
   | Recording row | Native observation and reason |
   | --- | --- |
   | `absent-live` | The second absence records a workspace hold. Absence supplies no process-group evidence. |
