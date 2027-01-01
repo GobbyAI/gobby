@@ -212,8 +212,11 @@ impl<'a> Uses<'a> {
         let (base, name, item) = match expr {
             Expr::Var(node) => return self.names.get(node.id)?.unsafe_value.clone(),
             Expr::BinOp(node) => {
-                return match (&node.op, self.truth(&node.left)?) {
-                    (BinOpKind::ScAnd, false) => self.unsafe_value(&node.left),
+                // Read once: a chain nests on its left side, so a second read doubles per link.
+                let left = self.unsafe_value(&node.left);
+                let truth = left.is_none() && self.value(&node.left)?.is_true();
+                return match (&node.op, truth) {
+                    (BinOpKind::ScAnd, false) => left,
                     (BinOpKind::ScAnd, true) | (BinOpKind::ScOr, false) => {
                         self.unsafe_value(&node.right)
                     }

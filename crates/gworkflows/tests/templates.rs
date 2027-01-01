@@ -198,8 +198,11 @@ fn rule_mode_allows_an_unsafe_attribute_only_where_python_does() {
             "{source}"
         );
     }
+    let chain = format!("{{{{ (text.__class__{}) | int }}}}", " and 1".repeat(63));
     let mut wrong = Vec::new();
     for (source, attribute, owner) in [
+        // 64 operands: each is read once, so the walk ends.
+        (chain.as_str(), "__class__", "str"),
         ("{{ text.__class__ | int }}", "__class__", "str"),
         ("{{ text.__class__ < 1 }}", "__class__", "str"),
         (
