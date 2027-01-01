@@ -159,9 +159,9 @@ impl MemoryStore {
         Arc::clone(&self.pool)
     }
 
-    /// The daemon's shared text-generation service, when serve registered one.
-    pub(crate) fn text_generation(&self) -> Option<Arc<gobby_ai::llm::TextGenerationService>> {
-        crate::serve_handles::text_generation(&self.context)
+    /// The service of graph extraction, when serve registered one.
+    pub(crate) fn graph_generation(&self) -> Option<Arc<gobby_ai::llm::TextGenerationService>> {
+        crate::serve_handles::graph_generation(&self.context)
     }
 
     /// The embedding serving slot, when serve registered one.

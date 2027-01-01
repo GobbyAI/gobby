@@ -191,8 +191,33 @@ impl Maintenance {
                     .await.map_err(StoreError::from)?.map(Memory::from_row).transpose()?
             };
             if let Some(memory) = memory {
-                let outcome = self.process_memory(&run, &memory, Arc::new(guard)).await?;
-                processed += usize::from(outcome.status.completed());
+                let outcome = self
+                    .process_memory(&run, &memory, Arc::new(guard))
+                    .await
+                    .inspect_err(|error| {
+                        tracing::warn!(
+                            memory_id = %id,
+                            error_class = crate::mcp::surface::class(error),
+                            "Graph queue entry failed"
+                        );
+                    })?;
+                if outcome.status.completed() {
+                    processed += 1;
+                } else {
+                    // The text after a colon may come from a store or a prompt.
+                    let mut classes: Vec<_> = outcome
+                        .errors
+                        .iter()
+                        .filter_map(|error| error.split(':').next())
+                        .collect();
+                    classes.dedup();
+                    tracing::warn!(
+                        memory_id = %id,
+                        status = outcome.status.key(),
+                        error_class = classes.join(", "),
+                        "Graph queue entry failed"
+                    );
+                }
             }
         }
         Ok(processed)

@@ -15,8 +15,12 @@ use crate::mcp_gw2_harness::create_rule;
 
 #[path = "memory_serve/backend_change.rs"]
 mod backend_change;
+#[path = "memory_serve/graph_queue.rs"]
+mod graph_queue;
 #[path = "memory_serve/maintenance_tools.rs"]
 mod maintenance_tools;
+#[path = "memory_serve/python_dream.rs"]
+mod python_dream;
 #[path = "memory_serve/read_tools.rs"]
 mod read_tools;
 
@@ -282,19 +286,23 @@ fn start_memory_serve(
     tools: &[&str],
     seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
 ) -> GatewayHarness {
-    GatewayHarness::start_with_native_tools(
-        HarnessOptions {
-            configure: Some(Box::new(move |context| {
-                let backend = if native { "native" } else { "proxy" };
-                write_fixture_route(context.home, "memory", Some(backend))?;
-                seed(context)
-            })),
-            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
-            native_mount: true,
-            ..HarnessOptions::default()
-        },
-        tools,
-    )
+    GatewayHarness::start_with_native_tools(memory_options(native, seed), tools)
+}
+
+fn memory_options(
+    native: bool,
+    seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
+) -> HarnessOptions {
+    HarnessOptions {
+        configure: Some(Box::new(move |context| {
+            let backend = if native { "native" } else { "proxy" };
+            write_fixture_route(context.home, "memory", Some(backend))?;
+            seed(context)
+        })),
+        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+        native_mount: true,
+        ..HarnessOptions::default()
+    }
 }
 
 #[test]
