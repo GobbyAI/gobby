@@ -678,9 +678,13 @@ impl Capture<'_> {
             return Ok(true);
         }
         if output.code == 1
-            && ["Error: No such object: ", "Error: No such container: "]
-                .iter()
-                .any(|prefix| output.stderr.trim_ascii() == format!("{prefix}{name}").as_bytes())
+            && [
+                "Error: No such object: ",
+                "Error: No such container: ",
+                "Error response from daemon: No such container: ",
+            ]
+            .iter()
+            .any(|prefix| output.stderr.trim_ascii() == format!("{prefix}{name}").as_bytes())
         {
             return Ok(false);
         }
