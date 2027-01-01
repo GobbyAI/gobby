@@ -546,6 +546,11 @@ impl SessionActivation for ActivationReconcile {
             let body = self
                 .reconcile_body(event, session_id, project, hook_scope, deadline)
                 .await;
+            if let Ok(ReconcileOutcome { reason, .. }) = &body
+                && !matches!(reason, ReconcileReason::Repaired | ReconcileReason::Current)
+            {
+                tracing::info!(target: "gobby.hooks", %session_id, ?reason, "Session activation incomplete");
+            }
             first.and(body.map(|_| ()))
         })
     }

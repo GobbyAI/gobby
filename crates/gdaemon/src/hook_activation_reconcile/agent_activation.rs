@@ -8,7 +8,10 @@ use gobby_agents::activation::{ActivationError, ActivationOutcome};
 use gobby_agents::session_start_activation::{
     VerifiedSessionStartActivation, reconcile_session_start_activation_until,
 };
-use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
+use gobby_core::{
+    postgres_pool::Pool, route_family::BoxFut, session_variables::SessionVariableError,
+};
+use gobby_templates::FencedReadError;
 
 use super::{DefaultAgentActivation, SessionStartActivation, VerifiedSessionStart};
 use crate::agent_workspaces::AgentWorkspaceBinding;
@@ -38,10 +41,44 @@ impl DefaultAgentActivation for DefinitionAgentActivation {
                 machine_id: start.machine_id,
                 source: start.source,
             };
-            reconcile_session_start_activation_until(&self.pool, &self.workspace, input, deadline)
-                .await
-                .map(answer)
+            let result = reconcile_session_start_activation_until(
+                &self.pool,
+                &self.workspace,
+                input,
+                deadline,
+            )
+            .await;
+            // The reconcile body treats both alike, so only this line tells them apart.
+            match &result {
+                Ok(Some(ActivationOutcome::Held { status, .. })) => {
+                    tracing::warn!(session_id = %start.session_id, status, "Session activation held");
+                }
+                Err(error) => {
+                    let kind = error_kind(error);
+                    tracing::warn!(session_id = %start.session_id, kind, "Session activation failed");
+                }
+                Ok(_) => {}
+            }
+            result.map(answer)
         })
+    }
+}
+
+/// The error's kind alone: its text may carry stored values.
+fn error_kind(error: &ActivationError) -> &'static str {
+    match error {
+        ActivationError::Variables(SessionVariableError::Transaction(_)) => "transaction",
+        ActivationError::Variables(SessionVariableError::Decode(_)) => "variables_decode",
+        ActivationError::Variables(SessionVariableError::Undeclared(_)) => "variables_undeclared",
+        ActivationError::Definition(FencedReadError::Busy) => "definition_busy",
+        ActivationError::Definition(FencedReadError::Failed) => "definition_read",
+        ActivationError::Definition(FencedReadError::Invalid) => "definition_invalid",
+        ActivationError::DefinitionPin(_) => "definition_pin",
+        ActivationError::DefinitionConfig(_) => "definition_config",
+        ActivationError::Rows(_) => "rows",
+        ActivationError::Changes(_) => "changes",
+        ActivationError::Workspace(_) => "workspace",
+        ActivationError::WorkspaceRollback { .. } => "workspace_rollback",
     }
 }
 
