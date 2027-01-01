@@ -952,6 +952,96 @@ async fn a_remote_row_reaches_its_node_before_a_project_is_asked_for() -> Result
     Ok(())
 }
 
+/// A machine of another user, whose worktree ids no answer to the owner may name.
+const FOREIGN: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7a14";
+
+/// A delete by id prefix sees only the rows its caller may see: another user's rows neither
+/// hide the caller's row nor reach the answer. Rows of two projects stay ambiguous, as in
+/// Python (`storage/worktrees.py:226`). The caller's rows are on a machine without a live
+/// node, so no call deletes anything.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_by_prefix_sees_only_the_callers_rows() -> Result<()> {
+    const NOBODYS: &str = "7c3d1e90-5b2a-4f61-8d47-c";
+    const SHARED: &str = "7c3d1e90-5b2a-4f61-8d47-a";
+    const EVERY: &str = "7c3d1e90-5b2a-4f61-8d47";
+    const MINE: &str = "7c3d1e90-5b2a-4f61-8d47-a00000000003";
+    const MINE_ELSEWHERE: &str = "7c3d1e90-5b2a-4f61-8d47-b00000000001";
+
+    let fixture = Fixture::open(OWNER).await?;
+    seed_other_rows(&fixture).await?;
+    let url = fixture.database.url().to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let id = |text: &str| text.parse::<Uuid>();
+        let mut db = connect_readwrite_without_grant(&url)?;
+        db.execute(
+            "INSERT INTO machines(id, hostname, owner_user_id) VALUES ($1, 'mcp-caller-foreign', $2)",
+            &[&id(FOREIGN)?, &id(STRANGER)?],
+        )?;
+        for (worktree, project, machine) in [
+            ("7c3d1e90-5b2a-4f61-8d47-a00000000001", PROJECT, FOREIGN),
+            ("7c3d1e90-5b2a-4f61-8d47-a00000000002", PROJECT, FOREIGN),
+            (MINE, PROJECT, REMOTE),
+            (MINE_ELSEWHERE, OTHER_PROJECT, REMOTE),
+            ("7c3d1e90-5b2a-4f61-8d47-c00000000001", PROJECT, FOREIGN),
+            ("7c3d1e90-5b2a-4f61-8d47-c00000000002", PROJECT, FOREIGN),
+        ] {
+            db.execute(
+                "INSERT INTO worktrees(id, project_id, machine_id, branch_name, worktree_path) \
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    &id(worktree)?,
+                    &id(project)?,
+                    &id(machine)?,
+                    &worktree,
+                    &format!("/nonexistent/{worktree}"),
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .await??;
+
+    let in_project = context(
+        Some(ToolCaller::ApiKey {
+            user_id: OWNER.into(),
+        }),
+        Some(SESSION),
+        Some(PROJECT),
+    );
+    for (place, caller) in [
+        ("outside projects", outside_projects()),
+        ("in a project", in_project),
+    ] {
+        let delete = async |reference: &str| {
+            let arguments = json!({"worktree_id": reference});
+            fixture
+                .native(&caller, "gobby-worktrees", "delete_worktree", &arguments)
+                .await
+        };
+        let missing = format!("Worktree '{NOBODYS}' not found");
+        assert_eq!(
+            delete(NOBODYS).await,
+            Ok(json!({"success": false, "error": missing})),
+            "another user's rows, {place}"
+        );
+        assert_eq!(
+            delete(SHARED).await,
+            delete(MINE).await,
+            "the caller's one row, {place}"
+        );
+        let ambiguous = format!(
+            "Ambiguous worktree reference '{EVERY}' matches: {MINE}, {MINE_ELSEWHERE}. Pass the full worktree UUID to disambiguate."
+        );
+        assert_eq!(
+            delete(EVERY).await,
+            Ok(json!({"success": false, "error": ambiguous})),
+            "the caller's two rows, {place}"
+        );
+    }
+    Ok(())
+}
+
 /// The oracles differ where the caller decides: the owner and another user on an owned
 /// machine, and break-glass and the owner on a stranger's, so an answer cannot match by
 /// accident of a missing row. The delete tools name the seeded row here, and the refused
