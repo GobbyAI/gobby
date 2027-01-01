@@ -14,6 +14,10 @@ use uuid::Uuid;
 use super::{Monitor, TerminalProbe};
 
 pub(crate) mod binding;
+#[cfg(test)]
+mod events;
+#[cfg(test)]
+mod observer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexThreadSeatRead {
@@ -198,17 +202,36 @@ pub(super) async fn release_not_loaded(
     seat: &CodexThreadSeatSnapshot,
     tui_birth: Result<f64, ProbeError>,
 ) -> anyhow::Result<bool> {
+    let CodexWorkerEvidence::Live { process, .. } = seat.worker else {
+        return Ok(false);
+    };
+    let Ok(worker_pid) = i32::try_from(process.pid) else {
+        return Ok(false);
+    };
     if seat.machine_id != monitor.machine_id
         || seat.state != CodexThreadState::NotLoaded
-        || !matches!(seat.worker, CodexWorkerEvidence::Live { .. })
         || !matches!(tui_birth, Ok(birth) if (birth - seat.tui.create_time).abs() < 1.0)
     {
         return Ok(false);
     }
+    let machine = seat.machine_id.to_string();
     monitor
         .pool
         .transaction(None, async |tx| -> anyhow::Result<bool> {
             if !lock_current_seat(tx, seat).await? {
+                return Ok(false);
+            }
+            if tx
+                .query_opt(
+                    "SELECT 1 FROM codex_thread_hosts
+                     WHERE machine_id = $1 AND external_id = $2
+                       AND host_pid = $3 AND host_create_time = $4
+                     FOR SHARE",
+                    &[&machine, &seat.thread_id, &worker_pid, &process.create_time],
+                )
+                .await?
+                .is_none()
+            {
                 return Ok(false);
             }
             tx.execute(
