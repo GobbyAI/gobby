@@ -8,6 +8,7 @@ here proves a backup is restorable, it only makes one.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -73,7 +74,6 @@ _QDRANT_TIMEOUT_SECONDS = 120
 
 _FALKORDB_RDB_PATH = "/var/lib/falkordb/data/dump.rdb"
 
-_REDIS_LASTSAVE = "LASTSAVE"
 _REDIS_BGSAVE = "BGSAVE"
 _REDIS_INFO_PERSISTENCE = "INFO persistence"
 _REDIS_GRAPH_LIST = "GRAPH.LIST"
@@ -601,9 +601,13 @@ def dump_falkordb(
     container: str = FALKORDB_CONTAINER,
 ) -> tuple[list[ArtifactRecord], dict[str, object]]:
     """Force a fresh RDB save and copy it out of the FalkorDB container."""
-    previous_save = _falkordb_lastsave(container)
+    before = _parse_redis_info(_redis_cli(container, "INFO"))
+    run_id = before.get("run_id")
+    save_number = _parse_int(before.get("rdb_saves", ""), what="FalkorDB rdb_saves") + 1
+    if not run_id or before.get("rdb_bgsave_in_progress") != "0":
+        raise click.ClickException("FalkorDB backup requires an idle persistence process")
     _redis_cli(container, _REDIS_BGSAVE)
-    _await_falkordb_bgsave(container, previous_save)
+    _await_falkordb_bgsave(container, save_number)
 
     graphs = sorted(
         line.strip()
@@ -616,42 +620,60 @@ def dump_falkordb(
     destination = _prepare_artifact_path(backup_root, FALKORDB_DUMP_RELPATH)
     _copy_from_container(f"{container}:{_FALKORDB_RDB_PATH}", destination)
 
+    # Redis counts writes since the save fork. An intervening save could clear that
+    # counter or replace the file during the copy, so require the same save and process.
+    after = _parse_redis_info(_redis_cli(container, "INFO"))
+    if (
+        after.get("run_id") != run_id
+        or after.get("rdb_saves") != str(save_number)
+        or after.get("rdb_changes_since_last_save") != "0"
+        or after.get("rdb_bgsave_in_progress") != "0"
+        or after.get("rdb_last_bgsave_status") != "ok"
+    ):
+        raise click.ClickException("FalkorDB changed during backup. Retry when writes stop.")
+
     artifacts = [_artifact_record("falkordb-rdb", backup_root, FALKORDB_DUMP_RELPATH)]
     return artifacts, {"graphs": graphs, "graph_inventory": graph_inventory, "dbsize": dbsize}
 
 
 def _falkordb_graph_counts(container: str, graph: str) -> dict[str, int]:
-    graph_arg = shlex.quote(graph)
-    node_query = shlex.quote("MATCH (n) RETURN count(n)")
-    edge_query = shlex.quote("MATCH ()-[r]->() RETURN count(r)")
     nodes = _parse_graph_count(
-        _redis_cli(container, f"GRAPH.QUERY {graph_arg} {node_query} --compact"),
+        _redis_cli(container, _graph_count_request(graph, "MATCH (n) RETURN count(n)")),
         graph=graph,
         metric="nodes",
     )
     edges = _parse_graph_count(
-        _redis_cli(container, f"GRAPH.QUERY {graph_arg} {edge_query} --compact"),
+        _redis_cli(container, _graph_count_request(graph, "MATCH ()-[r]->() RETURN count(r)")),
         graph=graph,
         metric="edges",
     )
     return {"nodes": nodes, "edges": edges}
 
 
+def _graph_count_request(graph: str, query: str) -> str:
+    return f"--json GRAPH.RO_QUERY {shlex.quote(graph)} {shlex.quote(query)}"
+
+
 def _parse_graph_count(payload: str, *, graph: str, metric: str) -> int:
-    for line in payload.splitlines():
-        try:
-            return int(line.strip())
-        except ValueError:
-            continue
-    raise click.ClickException(f"FalkorDB graph inventory returned no {metric} count for {graph}")
+    message = f"FalkorDB returned an invalid {metric} count for {graph}"
+    try:
+        reply = json.loads(payload)
+    except json.JSONDecodeError as error:
+        raise click.ClickException(message) from error
+    match reply:
+        case [[str()], [[int() as count]], list() as stats]:
+            if type(count) is int and 0 <= count < 2**64 and all(isinstance(s, str) for s in stats):
+                return count
+    raise click.ClickException(message)
 
 
-def _await_falkordb_bgsave(container: str, previous_save: int) -> None:
+def _await_falkordb_bgsave(container: str, save_number: int) -> None:
     deadline = time.monotonic() + FALKORDB_BGSAVE_TIMEOUT_SECONDS
     while True:
         fields = _parse_redis_info(_redis_cli(container, _REDIS_INFO_PERSISTENCE))
-        current_save = _falkordb_lastsave(container)
-        if fields.get("rdb_bgsave_in_progress") == "0" and current_save > previous_save:
+        if fields.get("rdb_saves") != str(save_number):
+            raise click.ClickException("FalkorDB changed during backup. Retry when writes stop.")
+        if fields.get("rdb_bgsave_in_progress") == "0":
             status = fields.get("rdb_last_bgsave_status", "")
             if status != "ok":
                 raise click.ClickException(
@@ -663,10 +685,6 @@ def _await_falkordb_bgsave(container: str, previous_save: int) -> None:
                 f"FalkorDB BGSAVE did not complete within {FALKORDB_BGSAVE_TIMEOUT_SECONDS} seconds"
             )
         time.sleep(FALKORDB_BGSAVE_POLL_SECONDS)
-
-
-def _falkordb_lastsave(container: str) -> int:
-    return _parse_int(_redis_cli(container, _REDIS_LASTSAVE), what="FalkorDB LASTSAVE")
 
 
 def _redis_cli(container: str, request: str) -> str:

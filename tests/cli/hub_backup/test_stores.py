@@ -690,7 +690,6 @@ class _FalkorRunner:
     def __init__(
         self,
         *,
-        lastsave: Sequence[int],
         persistence: Sequence[str],
         graphs: str = "social\nmemory\n",
         dbsize: str = "4",
@@ -698,7 +697,6 @@ class _FalkorRunner:
         writes_during_capture: int = 0,
     ) -> None:
         self.commands: list[list[str]] = []
-        self._lastsave = [str(value) for value in lastsave]
         self._persistence = list(persistence)
         self._graphs = graphs
         self._dbsize = dbsize
@@ -729,10 +727,10 @@ class _FalkorRunner:
                     "rdb_last_bgsave_status:ok\n"
                 ).encode(),
             )
-        if request.endswith("LASTSAVE"):
-            return _completed(args, stdout=self._pop(self._lastsave).encode() + b"\n")
         if request.endswith("INFO persistence"):
-            return _completed(args, stdout=self._pop(self._persistence).encode())
+            return _completed(
+                args, stdout=f"{self._pop(self._persistence)}rdb_saves:{self._saves}\r\n".encode()
+            )
         if request.endswith("BGSAVE"):
             self._saves += 1
             return _completed(args, stdout=b"Background saving started\n")
@@ -770,7 +768,6 @@ def test_dump_falkordb_polls_bgsave_to_completion_and_copies_rdb(
     tmp_path: Path,
 ) -> None:
     runner = _FalkorRunner(
-        lastsave=[100, 100, 200],
         persistence=[_BGSAVE_RUNNING, _BGSAVE_DONE],
     )
     monkeypatch.setattr(subprocess, "run", runner)
@@ -804,9 +801,7 @@ def test_dump_falkordb_polls_bgsave_to_completion_and_copies_rdb(
 def test_dump_falkordb_rejects_writes_during_capture(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    runner = _FalkorRunner(
-        lastsave=[100, 200], persistence=[_BGSAVE_DONE], writes_during_capture=1
-    )
+    runner = _FalkorRunner(persistence=[_BGSAVE_DONE], writes_during_capture=1)
     monkeypatch.setattr(subprocess, "run", runner)
 
     with pytest.raises(click.ClickException, match="changed during backup"):
@@ -817,7 +812,7 @@ def test_dump_falkordb_authenticates_with_in_container_password_env(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    runner = _FalkorRunner(lastsave=[100, 200], persistence=[_BGSAVE_DONE])
+    runner = _FalkorRunner(persistence=[_BGSAVE_DONE])
     monkeypatch.setattr(subprocess, "run", runner)
     _patch_sleep(monkeypatch)
 
@@ -833,7 +828,7 @@ def test_dump_falkordb_routes_every_command_to_selected_container(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    runner = _FalkorRunner(lastsave=[100, 200], persistence=[_BGSAVE_DONE])
+    runner = _FalkorRunner(persistence=[_BGSAVE_DONE])
     monkeypatch.setattr(subprocess, "run", runner)
     _patch_sleep(monkeypatch)
 
@@ -850,7 +845,7 @@ def test_dump_falkordb_rejects_failed_bgsave_status(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    runner = _FalkorRunner(lastsave=[100, 200], persistence=[_BGSAVE_FAILED])
+    runner = _FalkorRunner(persistence=[_BGSAVE_FAILED])
     monkeypatch.setattr(subprocess, "run", runner)
     _patch_sleep(monkeypatch)
 
@@ -865,7 +860,7 @@ def test_dump_falkordb_times_out_when_bgsave_never_finishes(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    runner = _FalkorRunner(lastsave=[100], persistence=[_BGSAVE_RUNNING])
+    runner = _FalkorRunner(persistence=[_BGSAVE_RUNNING])
     monkeypatch.setattr(subprocess, "run", runner)
     monkeypatch.setattr(stores, "FALKORDB_BGSAVE_TIMEOUT_SECONDS", 0)
     _patch_sleep(monkeypatch)
