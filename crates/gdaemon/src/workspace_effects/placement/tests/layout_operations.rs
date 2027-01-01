@@ -78,6 +78,7 @@ impl Desk {
                     "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Elsewhere');
                      INSERT INTO machines (id, ref, hostname, owner_user_id)
                          VALUES ('{REMOTE}', 9, 'remote', '{USER}');
+                     UPDATE machines SET ref = 1 WHERE id = '{MACHINE}';
                      INSERT INTO workspaces (id, machine_id, ref, name)
                          VALUES ('{SECOND}', '{MACHINE}', 2, 'Second'),
                                 ('{REMOTE_WORKSPACE}', '{REMOTE}', 1, 'Remote');
@@ -250,11 +251,20 @@ impl Desk {
     }
 }
 
+/// The event `rows` are announced with. A tool reply names a pane's unset role as null;
+/// an event leaves it out.
 fn event(kind: &str, workspace: Uuid, project: Option<Uuid>, rows: Value) -> Value {
     let mut event = json!({"kind": kind, "workspace_id": workspace, "project_id": project,
         "workspace": null, "tabs": [], "panes": []});
     for (name, value) in rows.as_object().into_iter().flatten() {
         event[name.as_str()] = value.clone();
+    }
+    for pane in event["panes"].as_array_mut().into_iter().flatten() {
+        if let Some(pane) = pane.as_object_mut()
+            && pane.get("role") == Some(&Value::Null)
+        {
+            pane.remove("role");
+        }
     }
     event
 }
@@ -279,7 +289,7 @@ async fn create_answers_the_named_workspace_and_announces_only_a_new_row() -> Re
         .done("create_workspace", json!({"name": "Third"}))
         .await?;
     assert_eq!(made["workspace"]["name"], "Third");
-    assert_eq!(made["workspace"]["ref"], 3);
+    assert_eq!(made["workspace"]["ref"], 0, "the lowest free ref");
     assert_eq!(desk.sequence(), Some(before + 1));
     let again = desk
         .done("create_workspace", json!({"name": "Third"}))
@@ -316,7 +326,7 @@ async fn renames_answer_and_announce_the_renamed_row() -> Result<()> {
         .clone();
     assert_eq!(workspace["name"], "Renamed");
     let tab = desk
-        .done("rename_workspace_item", json!({"ref": "1:1", "name": "T"}))
+        .done("rename_workspace_item", json!({"ref": "1:1:1", "name": "T"}))
         .await?["tab"]
         .clone();
     assert_eq!((&tab["id"], &tab["title"]), (&json!(TAB), &json!("T")));
@@ -325,6 +335,7 @@ async fn renames_answer_and_announce_the_renamed_row() -> Result<()> {
         .await?["pane"]
         .clone();
     assert_eq!((&pane["id"], &pane["label"]), (&json!(RIGHT), &json!("P")));
+    assert_eq!(pane.get("role"), Some(&Value::Null));
     assert_eq!(
         desk.heard().await?,
         [
@@ -372,6 +383,67 @@ async fn renames_answer_and_announce_the_renamed_row() -> Result<()> {
         desk.heard().await?.is_empty(),
         "a refusal publishes nothing"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_selects_the_machine_of_a_lone_ref_or_a_name_only() -> Result<()> {
+    let desk = Desk::new().await?;
+    for reference in [json!(WORKSPACE), json!("1:1")] {
+        let found = desk
+            .done(
+                "get_workspace",
+                json!({"workspace": reference, "node": "remote"}),
+            )
+            .await?;
+        assert_eq!(found["workspace"]["id"], json!(WORKSPACE));
+        assert_eq!(found["panes"][0].get("role"), Some(&Value::Null));
+    }
+    let renamed = desk
+        .done(
+            "rename_workspace_item",
+            json!({"ref": TAB, "name": "T", "node": "remote"}),
+        )
+        .await?;
+    assert_eq!(renamed["tab"]["title"], "T");
+
+    for (reference, node, expected) in [
+        (
+            "1",
+            "remote",
+            refusal(
+                "invalid_op",
+                "Workspace ops on node 9 (remote) run on that node",
+            ),
+        ),
+        (
+            "Fixture",
+            "9",
+            refusal("not_found", "Workspace 'Fixture' not found"),
+        ),
+        (
+            "Fixture",
+            "absent",
+            refusal("not_found", "Node 'absent' not found"),
+        ),
+    ] {
+        for (tool, arguments) in [
+            (
+                "get_workspace",
+                json!({"workspace": reference, "node": node}),
+            ),
+            (
+                "rename_workspace_item",
+                json!({"ref": reference, "name": "N", "node": node}),
+            ),
+        ] {
+            assert_eq!(
+                desk.tool(tool, arguments).await?,
+                expected,
+                "{tool} {reference}"
+            );
+        }
+    }
     Ok(())
 }
 

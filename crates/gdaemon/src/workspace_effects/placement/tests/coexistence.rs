@@ -264,7 +264,13 @@ async fn joint_workspace_routes_share_the_restored_read_service() -> Result<()> 
     assert_eq!(ws["type"], "workspace_snapshot");
     assert_eq!(ws["workspace"], mcp["workspace"]);
     assert_eq!(ws["tabs"], mcp["tabs"]);
-    assert_eq!(ws["panes"], mcp["panes"]);
+    // A tool reply names a pane's unset role as null; the socket leaves it out.
+    let mut panes = ws["panes"].clone();
+    for pane in panes.as_array_mut().into_iter().flatten() {
+        assert_eq!(pane.get("role"), None);
+        pane["role"] = serde_json::Value::Null;
+    }
+    assert_eq!(panes, mcp["panes"]);
     assert_eq!(ws["snapshot"], lease.inventory_snapshot());
     assert!(ws["snapshot"]["seq"].as_u64().is_some_and(|seq| seq > 0));
     assert_label_event(&broker, &read, &ws).await?;
