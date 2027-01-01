@@ -127,8 +127,13 @@ fn find_job(name: &str, system: bool) -> CronExchange {
     )
 }
 
+fn find_project(id: &str) -> CronExchange {
+    CronExchange::new("GET", format!("/api/projects/{id}"), 200, json!({"id": id}))
+}
+
 #[tokio::test]
 async fn add_replays_python_handler_job_creation() {
+    let project = "c5a00000-0000-4000-8000-000000000005";
     let mut create = CronExchange::new(
         "POST",
         "/api/cron/operator/jobs",
@@ -136,7 +141,7 @@ async fn add_replays_python_handler_job_creation() {
         json!({"status": "success", "job": job(MUTATION_JOB, "cli-v5a-job")}),
     );
     create.body = Some(json!({
-        "project_id": "c5a00000-0000-4000-8000-000000000005",
+        "project_id": project,
         "name": "cli-v5a-job",
         "schedule_type": "interval",
         "cron_expr": null,
@@ -146,7 +151,7 @@ async fn add_replays_python_handler_job_creation() {
         "action_config": {"handler": "cli-v5a-absent"},
         "description": null,
     }));
-    let (received, expected) = replay_operator_cron("add", &[create]).await;
+    let (received, expected) = replay_operator_cron("add", &[find_project(project), create]).await;
     assert_eq!(received, expected);
 }
 
@@ -282,7 +287,8 @@ async fn wake_replays_python_system_job_receipt() {
 
 #[tokio::test]
 async fn add_replays_python_invalid_action_config() {
-    let (received, expected) = replay_operator_cron("add_invalid_config", &[]).await;
+    let project = find_project("c5a00000-0000-4000-8000-000000000001");
+    let (received, expected) = replay_operator_cron("add_invalid_config", &[project]).await;
     assert_eq!(received, expected);
 }
 
@@ -467,24 +473,31 @@ async fn edit_matches_python_invalid_schedule_refusal() {
 
 #[tokio::test]
 async fn add_refuses_unknown_explicit_project_before_create() {
-    let arguments = [
-        "add",
-        "-n",
-        "fixture",
-        "-s",
-        "24h",
-        "-t",
-        "handler",
-        "-c",
-        "{}",
-        "-p",
-        "unknown-project",
-    ]
-    .map(str::to_owned);
-    let exchanges = [CronExchange::new("GET", "/api/projects", 200, json!([]))];
-    let output = run_operator_cron(&arguments, &exchanges).await;
-    assert_eq!(output.requests, expected_requests(&exchanges));
-    assert_eq!(output.exit, 1);
-    assert!(output.stdout.is_empty());
-    assert_eq!(output.stderr, "Project not found: unknown-project\n");
+    let unknown_id = "c5a00000-0000-4000-8000-000000000099";
+    for (selector, lookup) in [
+        (
+            "unknown-project",
+            CronExchange::new("GET", "/api/projects", 200, json!([])),
+        ),
+        (
+            unknown_id,
+            CronExchange::new(
+                "GET",
+                format!("/api/projects/{unknown_id}"),
+                404,
+                json!({"detail": "Project not found"}),
+            ),
+        ),
+    ] {
+        let arguments = [
+            "add", "-n", "fixture", "-s", "24h", "-t", "handler", "-c", "{}", "-p", selector,
+        ]
+        .map(str::to_owned);
+        let exchanges = [lookup];
+        let output = run_operator_cron(&arguments, &exchanges).await;
+        assert_eq!(output.requests, expected_requests(&exchanges));
+        assert_eq!(output.exit, 1);
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, format!("Project not found: {selector}\n"));
+    }
 }

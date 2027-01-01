@@ -295,16 +295,17 @@ async fn add(
         Ok(value) => value,
         Err(output) => return Ok(output),
     };
-    let project = match client
-        .resolve_project(
-            cwd,
-            options.value("--project").filter(|value| !value.is_empty()),
-        )
-        .await
-    {
-        Ok(project) => project.unwrap_or_default(),
-        Err(error) if error.message.starts_with("unknown project: ") => String::new(),
-        Err(error) => return Err(error),
+    let project = match options.value("--project").filter(|value| !value.is_empty()) {
+        Some(reference) => match explicit_project(cwd, client, reference).await? {
+            Some(project) => project,
+            None => {
+                return Ok(refused(format!(
+                    "Project not found: {}\n",
+                    escape_terminal_text(reference)
+                )))
+            }
+        },
+        None => client.resolve_project(cwd, None).await?.unwrap_or_default(),
     };
     let config = match action_config(config) {
         Ok(config) => config,
@@ -329,9 +330,7 @@ async fn add(
             Some(&Value::Object(data)),
         )
         .await?;
-    let body = reply
-        .into_json()
-        .map_err(|error| schedule_error(error, schedule))?;
+    let body = schedule_reply(reply, Some(schedule))?;
     let job = response_object(&body, "job")?;
     job_output(job, options.has("--json"), || {
         let schedule = if job["schedule_type"] == "interval" {
@@ -345,6 +344,43 @@ async fn add(
             text(job, "name")?
         ))
     })
+}
+
+async fn explicit_project(
+    cwd: &Path,
+    client: &OperatorClient,
+    reference: &str,
+) -> Result<Option<String>, CommandError> {
+    let Ok(id) = Uuid::parse_str(reference) else {
+        return match client.resolve_project(cwd, Some(reference)).await {
+            Err(error) if error.message.starts_with("unknown project: ") => Ok(None),
+            result => result,
+        };
+    };
+    let canonical = id.to_string();
+    let reply = client
+        .request(
+            Method::GET,
+            &["api", "projects", &canonical],
+            &[],
+            None,
+            None,
+        )
+        .await?;
+    if reply.status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let body = reply.into_json()?;
+    if body["id"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        != Some(id)
+    {
+        return Err(CommandError::connection(
+            "invalid project ID in daemon response",
+        ));
+    }
+    Ok(Some(canonical))
 }
 
 async fn edit(
@@ -397,10 +433,7 @@ async fn edit(
             escape_terminal_text(&target.label)
         )));
     }
-    let body = reply.into_json().map_err(|error| match schedule {
-        Some(schedule) => schedule_error(error, schedule),
-        None => error,
-    })?;
+    let body = schedule_reply(reply, schedule)?;
     let job = response_object(&body, "job")?;
     job_output(job, options.has("--json"), || {
         Ok(format!(
@@ -593,12 +626,16 @@ fn apply_schedule(data: &mut Map<String, Value>, schedule: &str) -> Result<(), C
     Ok(())
 }
 
-fn schedule_error(error: CommandError, schedule: &str) -> CommandError {
-    if error.message.to_ascii_lowercase().contains("invalid cron") {
-        invalid_schedule(schedule)
-    } else {
-        error
+fn schedule_reply(reply: OperatorReply, schedule: Option<&str>) -> Result<Value, CommandError> {
+    if let Some(schedule) = schedule {
+        if reply.status == StatusCode::BAD_REQUEST
+            && reply.body.as_ref().and_then(|body| body["detail"].as_str())
+                == Some("Invalid cron schedule")
+        {
+            return Err(invalid_schedule(schedule));
+        }
     }
+    reply.into_json()
 }
 
 fn invalid_schedule(schedule: &str) -> CommandError {
