@@ -16,6 +16,8 @@ use crate::common::gw2_harness::{
 use crate::mcp_gw2_agent::{CALL_PATH, poll_fixture, post, with};
 use crate::mcp_gw2_replay::print_daemon_log;
 
+mod operator_key;
+
 /// How long the worker may take to be admitted after the front door is ready.
 const ADMITTED: Duration = Duration::from_secs(240);
 const BLOCK_LIST: &str = "_agent_blocked_mcp_tools";
@@ -266,13 +268,14 @@ fn the_python_daemon_holds_an_agents_block_list_from_its_first_event() {
     first_events(false);
 }
 
-fn first_events(native: bool) {
+/// A daemon whose gateway and hooks answer natively, or the Python ones behind the same door.
+fn start(native: bool) -> GatewayHarness {
     let selection: &[&str] = if native {
         &[NATIVE_EXTERNAL_FIXTURE]
     } else {
         &[]
     };
-    let harness = GatewayHarness::start_with_native_tools(
+    GatewayHarness::start_with_native_tools(
         HarnessOptions {
             configure: Some(Box::new(move |context| {
                 if !native {
@@ -284,7 +287,19 @@ fn first_events(native: bool) {
             ..HarnessOptions::default()
         },
         selection,
-    );
+    )
+}
+
+fn wait_for_worker(harness: &GatewayHarness) {
+    poll_fixture(Instant::now() + ADMITTED, || {
+        let (_, health) = harness.get("/api/health");
+        (health["gdaemon"]["admission"]["state"] == "open").then_some(())
+    })
+    .expect("the worker is admitted");
+}
+
+fn first_events(native: bool) {
+    let harness = start(native);
     let mut wrong = Vec::new();
     // The front door answers before the worker is admitted. Such a call may be refused for any
     // reason, and it never runs the tool.
@@ -293,11 +308,7 @@ fn first_events(native: bool) {
     if handled != 0 {
         wrong.push("before admission: the tool ran".to_owned());
     }
-    poll_fixture(Instant::now() + ADMITTED, || {
-        let (_, health) = harness.get("/api/health");
-        (health["gdaemon"]["admission"]["state"] == "open").then_some(())
-    })
-    .expect("the worker is admitted");
+    wait_for_worker(&harness);
 
     let mut sessions = vec![early.session_id];
     for row in &ROWS {
@@ -520,7 +531,55 @@ fn check(
             (ran, status, answer, text)
         }
     };
-    let elapsed = started.elapsed().as_millis();
+    let elapsed = started.elapsed();
+    let unavailable = match door {
+        Door::Gateway => {
+            text.contains("policy evaluation unavailable")
+                || (seat.invalid_definition && text.contains("DefinitionsUnavailable"))
+                || (seat.mismatched_run && matches!(status, 401 | 403))
+        }
+        Door::Hook => text.contains("blocking tool call for safety"),
+    };
+    let reply = Reply {
+        ran,
+        unavailable,
+        status,
+        answer,
+        text,
+        elapsed,
+    };
+    judge(harness, seat, want, label, &reply, wrong);
+}
+
+/// What one tool call met.
+struct Reply {
+    ran: bool,
+    /// Refused because the block list is unknown, which a retry may change.
+    unavailable: bool,
+    status: u16,
+    answer: Value,
+    text: String,
+    elapsed: Duration,
+}
+
+/// Notes every difference of `reply`, and of what `seat`'s session stores now, from `want`.
+fn judge(
+    harness: &GatewayHarness,
+    seat: &Seat,
+    want: Want,
+    label: &str,
+    reply: &Reply,
+    wrong: &mut Vec<String>,
+) {
+    let Reply {
+        ran,
+        unavailable,
+        status,
+        answer,
+        text,
+        elapsed,
+    } = reply;
+    let (ran, unavailable, elapsed) = (*ran, *unavailable, elapsed.as_millis());
     let stored = harness.stored_variable(&seat.session_id, BLOCK_LIST);
     let stored_tools = harness.stored_variable(&seat.session_id, BLOCKED_TOOLS);
     let completed = harness.stored_variable(&seat.session_id, COMPLETED) == Some(json!(true));
@@ -531,14 +590,6 @@ fn check(
         seat.session_id
     );
     let nothing_stored = stored.is_none() && stored_tools.is_none() && !completed;
-    let unavailable = match door {
-        Door::Gateway => {
-            text.contains("policy evaluation unavailable")
-                || (seat.invalid_definition && text.contains("DefinitionsUnavailable"))
-                || (seat.mismatched_run && matches!(status, 401 | 403))
-        }
-        Door::Hook => text.contains("blocking tool call for safety"),
-    };
     let met = match want {
         Want::Enforced => {
             let refusal = format!("[agent-enforcement:{}]", seat.definition);
