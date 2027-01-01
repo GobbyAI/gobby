@@ -106,6 +106,9 @@ impl StuckOwner {
     pub(crate) async fn start() -> Result<(Self, CommsLease)> {
         let home = tempfile::tempdir()?;
         let root = home.path().canonicalize()?;
+        // The owner takes only a private attachment folder.
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(root.join("comms_attachments"))?;
         let pool = Arc::new(Pool::build(
             "postgresql://fixture@127.0.0.1:1/fixture",
             PoolSettings {
