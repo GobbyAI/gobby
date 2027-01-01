@@ -5,7 +5,7 @@
 use std::num::NonZeroU64;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use gobby_core::git_checkout::{CheckpointCommit, CheckpointRef, CheckpointView, HeldCheckoutGit};
 use gobby_core::postgres_pool::Pool;
 use tokio::task::block_in_place;
