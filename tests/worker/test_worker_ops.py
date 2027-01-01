@@ -332,6 +332,7 @@ def test_op_table_at_this_head() -> None:
     assert isinstance(ops.OPS, MappingProxyType)
     assert set(ops.OPS) == {
         "mcp_tool_policy",
+        "mcp_internal_inventory",
         "release_composer",
         "finalize_resume_handoff",
         "consume_and_schedule_handoff_compact_continuation",
