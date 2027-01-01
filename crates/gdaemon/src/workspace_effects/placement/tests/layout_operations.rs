@@ -76,7 +76,7 @@ impl Desk {
             .get()
             .await?
             .batch_execute(&format!(
-                    "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Elsewhere');
+                "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Elsewhere');
                      INSERT INTO machines (id, ref, hostname, owner_user_id)
                          VALUES ('{REMOTE}', 9, 'remote', '{USER}');
                      UPDATE machines SET ref = 1 WHERE id = '{MACHINE}';
@@ -91,10 +91,10 @@ impl Desk {
                                  '{}', 'Side'),
                                 ('{OTHER_TAB}', '{WORKSPACE}', 3, '{OTHER_PROJECT}', 2,
                                  '{}', NULL);",
-                    leaf(SIDE),
-                    leaf(OTHER),
-                ))
-                .await?;
+                leaf(SIDE),
+                leaf(OTHER),
+            ))
+            .await?;
         fixture
             .pool
             .transaction(None, async |tx| {
