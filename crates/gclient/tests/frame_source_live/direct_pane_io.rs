@@ -125,31 +125,51 @@ async fn client(home: &Path, args: &[&str]) -> Output {
     output
 }
 
-async fn capture_until(home: &Path, reference: &str, needle: &str) {
+/// Waits on the control socket until the pane holds `needle` `count` times. The host refuses a
+/// capture while the pane still prints, and gclient does not name that refusal.
+async fn wait_for_output(home: &Path, host_terminal_id: &str, needle: &str, count: usize) {
+    let mut control = control_connection_at(home);
     timeout(Duration::from_secs(5), async {
         loop {
-            let output = client(home, &["capture-pane", reference, "--direct"]).await;
-            assert!(
-                output.status.success(),
-                "direct capture refused: {}",
-                String::from_utf8_lossy(&output.stderr)
+            send_control(
+                &mut control,
+                &json!({"method": "snapshot", "id": "settled", "host_terminal_id": host_terminal_id,
+                    "mode": "text"}),
             );
-            if String::from_utf8_lossy(&output.stdout).contains(needle) {
-                return;
+            let reply = recv_response_with_id(&mut control, "settled");
+            if reply["ok"] == true {
+                let text = reply["text"].as_str().expect("snapshot text");
+                if text.matches(needle).count() >= count {
+                    return;
+                }
+            } else {
+                assert_eq!(reply["error"], "capture_invalidated", "{reply}");
             }
             sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("PTY output visible in direct capture");
+    .expect("PTY output visible in the host snapshot");
+}
+
+async fn assert_captures(home: &Path, reference: &str, needle: &str) {
+    let output = client(home, &["capture-pane", reference, "--direct"]).await;
+    assert!(
+        output.status.success(),
+        "direct capture refused: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains(needle), "{text}");
 }
 
 #[tokio::test]
 async fn both_reference_forms_capture_and_write_without_a_daemon() {
     let host = TestHost::spawn(&[]).await;
     let home = host.socket_dir();
-    let (epoch, _) = spawn_native_terminal_with_id(home, TERMINAL);
+    let (epoch, host_terminal_id) = spawn_native_terminal_with_id(home, TERMINAL);
     install_refs(home, &epoch, TERMINAL);
+    wait_for_output(home, &host_terminal_id, "GCLIENT-NATIVE-READY", 1).await;
     for (reference, marker) in [(LOCAL_REF, "numeric-direct"), (TERMINAL, "uuid-direct")] {
         if reference == TERMINAL {
             std::fs::remove_file(home.join("direct-pane-refs.json")).unwrap();
@@ -157,7 +177,7 @@ async fn both_reference_forms_capture_and_write_without_a_daemon() {
             assert!(!refused.status.success());
             assert!(String::from_utf8_lossy(&refused.stderr).contains("local pane map"));
         }
-        capture_until(home, reference, "GCLIENT-NATIVE-READY").await;
+        assert_captures(home, reference, "GCLIENT-NATIVE-READY").await;
         let output = client(
             home,
             &["send-keys", reference, marker, "--direct", "--enter"],
@@ -169,7 +189,9 @@ async fn both_reference_forms_capture_and_write_without_a_daemon() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stderr).contains(TERMINAL));
-        capture_until(home, reference, marker).await;
+        // The terminal echoes the line, then cat prints it.
+        wait_for_output(home, &host_terminal_id, marker, 2).await;
+        assert_captures(home, reference, marker).await;
     }
     // A subscriber joining after the commands gets the host's ordered write events.
     let mut control = control_connection_at(home);
