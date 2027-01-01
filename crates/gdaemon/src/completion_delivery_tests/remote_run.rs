@@ -52,13 +52,14 @@ async fn startup_recovers_foreign_reconcile_completion_after_admission_closes() 
     let worker = rig([]);
     let (delivery, stop) =
         completion_delivery(attached(&worker), Rereads::default().read(), recovered());
+    let mut extensions = Extensions::new();
+    extensions.insert(stop.native.clone());
     stop.stop().await;
     assert_eq!(
         delivery.deliver_completion(ending()).await,
         Err(CompletionRefusal::AdmissionClosed)
     );
     let inbox = Arc::new(NodeReportInbox::new());
-    let mut extensions = Extensions::new();
     extensions.insert(delivery);
     extensions.insert_shared(Arc::clone(&inbox));
     extensions.insert_shared(Arc::new(HubNodes {
@@ -94,7 +95,10 @@ async fn startup_recovers_foreign_reconcile_completion_after_admission_closes() 
         clock: None,
     };
     let cut = entry.cut.context("reconcile requires its cut")?;
-    assert!(!(cut.active)(cut.id, &native_context));
+    assert!(
+        !(cut.active)(cut.id, &native_context),
+        "a completion port without native startup recovery cannot activate reconcile"
+    );
     let job = (entry.construct)(&native_context)?;
     let reported = inbox
         .submit(
