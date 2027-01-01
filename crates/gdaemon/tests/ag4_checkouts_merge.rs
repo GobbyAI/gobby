@@ -616,7 +616,16 @@ async fn merge_worktree_matches_python_for_builtin_union() -> Result<()> {
             let bytes = std::fs::read(target.join("tracked.txt"))?;
             git(&target, &["reset", "--hard", head.trim()])?;
             let reply = fixture.merge(json!({"worktree_id": WORKTREE})).await;
-            assert_eq!(reply["result"]["success"], true, "{reply}");
+            let result = &reply["result"];
+            let error = &result["structuredContent"];
+            let message = result["message"]
+                .as_str()
+                .or_else(|| error["message"].as_str());
+            assert_eq!(
+                result["success"], true,
+                "native union failure: incoming={incoming} code={} class={} error={} message={message:?}",
+                result["code"], error["class"], result["error"],
+            );
             assert_eq!(git(&target, &["rev-parse", "HEAD:tracked.txt"])?, expected);
             assert_eq!(std::fs::read(target.join("tracked.txt"))?, bytes);
         } else {
