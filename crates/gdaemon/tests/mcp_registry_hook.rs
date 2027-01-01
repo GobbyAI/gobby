@@ -485,6 +485,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         .collect();
     let mut listed = RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec();
     listed.extend(pipeline_tools.map(str::to_owned));
+    listed.extend(execution_tools.map(str::to_owned));
     listed.extend(agent_definition_tools());
     assert_eq!(workflows, listed);
     let routed: BTreeMap<ToolKey, Backend> = BackendTable::compiled_default(&registry)
