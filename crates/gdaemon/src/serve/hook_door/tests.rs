@@ -314,7 +314,25 @@ impl PeriodicInboxFixture {
         Self::new_for_group(home, pool, DRAIN).await
     }
 
+    /// For rows that replay hooks: a replay has three times its default limit. On a busy machine
+    /// one that nothing holds up took 4 s and more, and was cut at the default of 5 s.
+    async fn new_for_replays(home: &Path, pool: Arc<Pool>) -> Result<Self> {
+        let mut epoch = ConfigEpoch::unpublished();
+        Arc::make_mut(&mut epoch.active_values)
+            .insert("hooks.hook_inbox_barrier_budget_seconds".into(), json!(15));
+        Self::configured(home, pool, DRAIN, epoch).await
+    }
+
     async fn new_for_group(home: &Path, pool: Arc<Pool>, group: &str) -> Result<Self> {
+        Self::configured(home, pool, group, ConfigEpoch::unpublished()).await
+    }
+
+    async fn configured(
+        home: &Path,
+        pool: Arc<Pool>,
+        group: &str,
+        epoch: ConfigEpoch,
+    ) -> Result<Self> {
         let fence = WriteFence::new(DEPLOYMENT, 1);
         pool.transaction::<_, TransactionError, _>(None, async |tx| {
             tx.execute(
@@ -327,7 +345,9 @@ impl PeriodicInboxFixture {
         })
         .await?;
         pool.rebind_fence(fence.clone());
-        let inputs = test_inputs_on(home, pool);
+        let mut inputs = test_inputs_on(home, pool);
+        let (_publisher, config) = config_channel(epoch);
+        inputs.observer.config = config;
         let hub = inputs.hub;
         fs::write(home.join("machine_id"), hub.to_string())?;
         let inbox = home.join("hooks/inbox");

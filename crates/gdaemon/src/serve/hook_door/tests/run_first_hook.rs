@@ -172,7 +172,7 @@ fn replayed_after(
         )?;
         seed(&pool, named.0, stored).await?;
         pool.get().await?.batch_execute(change).await?;
-        let fixture = PeriodicInboxFixture::new(home.path(), Arc::clone(&pool)).await?;
+        let fixture = PeriodicInboxFixture::new_for_replays(home.path(), Arc::clone(&pool)).await?;
         let envelope = envelope(fixture.hub, &checkout, named, CONVERSATION, launch_id);
         fs::write(
             fixture.inbox.join(format!("{ENVELOPE}.json")),
