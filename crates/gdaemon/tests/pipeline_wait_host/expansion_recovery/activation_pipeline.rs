@@ -138,6 +138,8 @@ fn expansion_annotation_grants_no_plan_access_outside_the_registered_checkout() 
 
 fn apply_model_pipeline(fixture: &Fixture, checkout: &Path, affected_file: &str) -> Result<Uuid> {
     seed_checkout(fixture, checkout)?;
+    // A start binds the root's registered plan, which would compile without the model.
+    fixture.query("DELETE FROM plans", &[]);
     init_sources(checkout)?;
     fixture.query(
         "INSERT INTO prompts (id, name, content, scope, project_id)
