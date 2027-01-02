@@ -180,7 +180,17 @@ impl Harness {
     }
 
     fn seed_step(&self) -> Result<()> {
-        Self::seed_step_in(&self.hub)
+        Self::seed_step_in(&self.hub)?;
+        // This harness has no session activation, so the seed stores the block lists that an
+        // activated session holds.
+        connect_readwrite_without_grant(self.hub.database.url())?.execute(
+            r#"UPDATE session_variables
+               SET variables = variables
+                   || '{"_agent_blocked_tools": [], "_agent_blocked_mcp_tools": []}'::jsonb
+               WHERE session_id = $1::text::uuid"#,
+            &[&SESSION],
+        )?;
+        Ok(())
     }
 
     fn seed_step_in(hub: &Hub) -> Result<()> {

@@ -5,6 +5,7 @@
 use anyhow::Result;
 use gobby_core::admission::AgentClaims;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use serde_json::json;
 
 use crate::hook_execution::{HUB, Hub, NODE, PROJECT, SESSION};
 
@@ -15,6 +16,8 @@ pub(super) const FOREIGN_RUN: &str = "27171000-0000-4000-8000-000000000002";
 const FOREIGN_CHILD: &str = "27171000-0000-4000-8000-000000000003";
 /// A run id no row carries.
 const UNKNOWN_RUN: &str = "27171000-0000-4000-8000-000000000004";
+/// The definition that [`SESSION`]'s run is named after.
+const DEFINITION: &str = "fixture-successor-seat";
 
 /// One term of the lineage negated, or none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +71,8 @@ impl Break {
 }
 
 /// Records [`PREDECESSOR`] and, unless [`SESSION`] already names a run, a live run on the hub
-/// whose child is [`SESSION`] and which [`SESSION`] names back; then a foreign live pair.
+/// whose child is [`SESSION`] and which [`SESSION`] names back; then a foreign live pair. The
+/// recorded run is named after an enabled definition, so its session can be activated.
 /// Returns the id of [`SESSION`]'s run.
 pub(super) fn seed(hub: &Hub) -> Result<String> {
     hub.session(
@@ -95,14 +99,26 @@ pub(super) fn seed(hub: &Hub) -> Result<String> {
     let run = match existing {
         Some(run) => run,
         None => {
+            admin.execute(
+                "INSERT INTO agent_definitions (id, name, enabled, source, tags, definition_json)
+                 VALUES (gen_random_uuid(), $1, true, 'installed', '[]'::jsonb, $2)",
+                &[
+                    &DEFINITION,
+                    &json!({
+                        "name": DEFINITION,
+                        "prompts": {"agent": "Synthetic successor seat."},
+                        "workflows": {"rule_selectors": {"include": ["tag:default"]}},
+                    }),
+                ],
+            )?;
             let run: String = admin
                 .query_one(
-                    "INSERT INTO agent_runs (id, machine_id, parent_session_id,
-                                             child_session_id, provider, prompt, status)
+                    "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                             agent_name, provider, prompt, status)
                      VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid,
-                             $3::text::uuid, 'claude', 'fixture', 'running')
+                             $3::text::uuid, $4, 'claude', 'fixture', 'running')
                      RETURNING id::text",
-                    &[&HUB, &PREDECESSOR, &SESSION],
+                    &[&HUB, &PREDECESSOR, &SESSION, &DEFINITION],
                 )?
                 .get(0);
             admin.execute(

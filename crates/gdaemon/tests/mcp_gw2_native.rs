@@ -1034,11 +1034,13 @@ fn a_native_call_naming_an_unrelated_session_is_refused_and_runs_no_tool() {
         &headers,
         &call_body(TASKS, GET_TASK, TASK_REF),
     );
-    assert_ne!(
-        called.1["success"],
-        json!(true),
-        "unrelated session: {}",
-        called.1
+    assert_eq!(
+        called,
+        (
+            401,
+            json!({"error": "Request rejected", "code": "identity_mismatch"})
+        ),
+        "unrelated session"
     );
     assert_no_tool_run(&harness, &start, "an unrelated session");
     harness.teardown();
@@ -1054,11 +1056,10 @@ fn a_cleared_panes_native_call_whose_successor_is_on_another_machine_runs_no_too
 
     let start = before(&harness);
     let called = call(&harness, &agent, "other-machine", (TASKS, GET_TASK));
-    assert_ne!(
-        called.1["success"],
-        json!(true),
-        "other machine: {}",
-        called.1
+    assert_eq!(
+        called,
+        (403, json!({"detail": "Invalid agent run identity"})),
+        "other machine"
     );
     assert_no_tool_run(&harness, &start, "a successor on another machine");
     harness.teardown();
@@ -1087,7 +1088,11 @@ fn a_cleared_panes_native_call_without_a_live_mutual_link_runs_no_tool() {
 
         let start = before(&harness);
         let called = call(&harness, &agent, "no-link", (TASKS, GET_TASK));
-        assert_ne!(called.1["success"], json!(true), "{case}: {}", called.1);
+        assert_eq!(
+            called,
+            (403, json!({"detail": "Invalid agent run identity"})),
+            "{case}"
+        );
         assert_no_tool_run(&harness, &start, case);
         harness.teardown();
     }

@@ -126,9 +126,9 @@ fn a_cleared_panes_native_update_is_its_successors() {
 #[test]
 fn a_native_update_for_a_session_the_run_does_not_own_changes_nothing() {
     let harness = writer_harness();
-    let refused = |headers: &[(&'static str, String)], case: &str| {
-        let answer = update(&harness, headers, case);
-        assert_ne!(answer.1["success"], json!(true), "{case}: {}", answer.1);
+    let run_refusal = || (403, json!({"detail": "Invalid agent run identity"}));
+    let refused = |headers: &[(&'static str, String)], case: &str, refusal: (u16, Value)| {
+        assert_eq!(update(&harness, headers, case), refusal, "{case}");
         assert_eq!(title(&harness), SEEDED_TITLE, "{case}");
         assert_eq!(updates(&harness), Vec::<Option<String>>::new(), "{case}");
     };
@@ -139,6 +139,10 @@ fn a_native_update_for_a_session_the_run_does_not_own_changes_nothing() {
     refused(
         &with(agent.headers(), "x-gobby-session-id", &other.session_id),
         "an unrelated session",
+        (
+            401,
+            json!({"error": "Request rejected", "code": "identity_mismatch"}),
+        ),
     );
 
     let agent = harness.agent_session(SEED_PROJECT_ID);
@@ -147,7 +151,7 @@ fn a_native_update_for_a_session_the_run_does_not_own_changes_nothing() {
         "UPDATE agent_runs SET status = 'completed' WHERE id = $1::text::uuid",
         &[&agent.run_id],
     );
-    refused(&agent.headers(), "an ended run");
+    refused(&agent.headers(), "an ended run", run_refusal());
 
     let agent = harness.agent_session(SEED_PROJECT_ID);
     let successor = harness.clear(&agent);
@@ -156,10 +160,18 @@ fn a_native_update_for_a_session_the_run_does_not_own_changes_nothing() {
         "UPDATE sessions SET project_id = $1::text::uuid WHERE id = $2::text::uuid",
         &[&OTHER_PROJECT, &successor],
     );
-    refused(&agent.headers(), "a successor in another project");
+    refused(
+        &agent.headers(),
+        "a successor in another project",
+        run_refusal(),
+    );
 
     let agent = harness.agent_session(SEED_PROJECT_ID);
     let_write(&harness, &clear_onto_another_machine(&harness, &agent));
-    refused(&agent.headers(), "a successor on another machine");
+    refused(
+        &agent.headers(),
+        "a successor on another machine",
+        run_refusal(),
+    );
     harness.teardown();
 }

@@ -794,13 +794,17 @@ fn a_session_the_hook_did_not_prove_fails_a_required_call() -> Result<()> {
     assert_eq!(door.ran()?, Vec::<&str>::new(), "a rule's argument");
 
     // The run was minted for `SESSION` and is now bound to `OTHER`, which the hook speaks for.
+    // This harness has no session activation, so `OTHER` stores the block lists that an
+    // activated session holds.
     let hub = claude_hub()?;
     hub.session(OTHER, "claude-external-2", HUB, "claude", PROJECT)?;
     connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
-        "INSERT INTO agent_runs
+        r#"INSERT INTO agent_runs
              (id, machine_id, parent_session_id, child_session_id, provider, prompt, status)
          VALUES ('{RUN}', '{HUB}', '{SESSION}', '{OTHER}', 'claude', 'Fixture run', 'running');
-         UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{OTHER}';"
+         UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{OTHER}';
+         INSERT INTO session_variables (session_id, variables)
+         VALUES ('{OTHER}', '{{"_agent_blocked_tools": [], "_agent_blocked_mcp_tools": []}}');"#
     ))?;
     queue(&hub, "before_tool", json!([required(QUEUED)]))?;
     let door = Door::open(&hub)?;

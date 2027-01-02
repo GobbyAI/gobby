@@ -379,7 +379,7 @@ fn seat(harness: &GatewayHarness, row: &Row, label: &str) -> Seat {
     );
     let invalid_definition = row.definition == Definition::Invalid;
     let seat = if row.spawned {
-        let agent = harness.agent_session(SEED_PROJECT_ID);
+        let agent = harness.nameless_agent_session(SEED_PROJECT_ID);
         Seat {
             headers: agent.headers(),
             hook_headers: hook_headers(harness, row.caller, agent.headers(), &agent.session_id),

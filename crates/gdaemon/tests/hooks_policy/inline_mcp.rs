@@ -162,14 +162,17 @@ fn claude_hub() -> Result<Hub> {
     Ok(hub)
 }
 
-/// Adds the session `OTHER`, and a running agent run between it and `SESSION`.
+/// Adds the session `OTHER`, and a running agent run between it and `SESSION`. This harness has
+/// no session activation, so the child stores the block lists that an activated session holds.
 fn agent_run(hub: &Hub, parent: &str, child: &str) -> Result<()> {
     hub.session(OTHER, "claude-external-2", HUB, "claude", PROJECT)?;
     connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
-        "INSERT INTO agent_runs
+        r#"INSERT INTO agent_runs
              (id, machine_id, parent_session_id, child_session_id, provider, prompt, status)
          VALUES ('{RUN}', '{HUB}', '{parent}', '{child}', 'claude', 'Fixture run', 'running');
-         UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{child}';"
+         UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{child}';
+         INSERT INTO session_variables (session_id, variables)
+         VALUES ('{child}', '{{"_agent_blocked_tools": [], "_agent_blocked_mcp_tools": []}}');"#
     ))?;
     Ok(())
 }

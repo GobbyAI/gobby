@@ -147,6 +147,7 @@ fn native_cron_mcp_refuses_foreign_reads_and_agent_mutation() {
     const FOREIGN: &str = "437a0000-0000-4000-8000-000000000002";
     const RUN: &str = "437a0000-0000-4000-8000-000000000003";
     const CHILD: &str = "437a0000-0000-4000-8000-000000000004";
+    const DEFINITION: &str = "synthetic-cron-seat";
 
     let Some(url) = test_hub() else { return };
     let daemon = super::start_seeded(|context| {
@@ -176,10 +177,26 @@ fn native_cron_mcp_refuses_foreign_reads_and_agent_mutation() {
         &[&SESSION, &CHILD, &MACHINE, &PROJECT],
     )
     .expect("seed the parent and child sessions");
+    // The caller run is named after an enabled definition, so the daemon can set its session up.
     db.execute(
-        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider, status, prompt)
-         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4::text::uuid, 'codex', 'running', 'fixture')",
-        &[&RUN, &MACHINE, &SESSION, &CHILD],
+        "INSERT INTO agent_definitions (id, name, enabled, source, tags, definition_json)
+         VALUES (gen_random_uuid(), $1, true, 'installed', '[]'::jsonb, $2)",
+        &[
+            &DEFINITION,
+            &json!({
+                "name": DEFINITION,
+                "prompts": {"agent": "Synthetic cron seat."},
+                "workflows": {"rule_selectors": {"include": ["tag:default"]}},
+            }),
+        ],
+    )
+    .expect("seed the caller run's definition");
+    db.execute(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, agent_name, provider,
+                                 status, prompt)
+         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4::text::uuid, $5, 'codex',
+                 'running', 'fixture')",
+        &[&RUN, &MACHINE, &SESSION, &CHILD, &DEFINITION],
     )
     .expect("seed the active caller run");
     db.execute(

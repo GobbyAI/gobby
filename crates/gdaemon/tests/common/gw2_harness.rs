@@ -841,9 +841,33 @@ impl GatewayHarness {
         fs::read(&path).expect("read the daemon's capability signing key")
     }
 
-    /// A spawned agent in `project_id`: its session and its running agent run, bound to each
-    /// other as a spawn binds them, and the run's agent token.
+    /// A spawned agent in `project_id`, its run named after an enabled definition that sets no
+    /// block list. The daemon sets the session up from that definition on its first call.
     pub fn agent_session(&self, project_id: &str) -> AgentSession {
+        const DEFINITION: &str = "synthetic-gateway-agent";
+        let agent = self.nameless_agent_session(project_id);
+        // A session without a definition runs the rules tagged `default`, so this one selects them.
+        let body = json!({
+            "name": DEFINITION,
+            "prompts": {"agent": "Synthetic gateway seat."},
+            "workflows": {"rule_selectors": {"include": ["tag:default"]}},
+        });
+        self.execute(
+            "INSERT INTO agent_definitions (id, name, enabled, source, tags, definition_json)
+             SELECT gen_random_uuid(), $1::text, true, 'installed', '[]'::jsonb, $2::jsonb
+             WHERE NOT EXISTS (SELECT 1 FROM agent_definitions WHERE name = $1::text)",
+            &[&DEFINITION, &body],
+        );
+        self.execute(
+            "UPDATE agent_runs SET agent_name = $1 WHERE id = $2::text::uuid",
+            &[&DEFINITION, &agent.run_id],
+        );
+        agent
+    }
+
+    /// A spawned agent in `project_id`: its session and its running agent run, bound to each
+    /// other as a spawn binds them, and the run's agent token. The run names no agent.
+    pub fn nameless_agent_session(&self, project_id: &str) -> AgentSession {
         let session_id = self.active_session(project_id);
         let run_id = uuid::Uuid::new_v4().to_string();
         self.execute(
