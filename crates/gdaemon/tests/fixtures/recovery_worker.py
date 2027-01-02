@@ -78,6 +78,7 @@ SERVED = (
     TERMINAL_FOCUS,
     RESTART_NOTICE,
     "spawn_web_terminal",
+    "mcp_internal_inventory",
     DRAIN,
     CLASSIFY,
     READY,
@@ -386,6 +387,11 @@ async def spawn_web_terminal(
         "terminal_theme": terminal_theme,
     }
     return await _worker().answer("spawn_web_terminal", params, {"success": True})
+
+
+def mcp_internal_inventory() -> dict[str, dict[str, dict[str, Any]]]:
+    """Report the synthetic worker's empty inventory during native MCP startup."""
+    return {}
 
 
 # The real ops' names and param specs, each served by this module's function for that op.
