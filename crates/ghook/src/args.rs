@@ -47,6 +47,14 @@ pub(crate) struct Args {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Register an AGY ACP PreToolUse receipt in a managed launch.
+    #[command(hide = true)]
+    AgyAcpGuard {
+        #[arg(long)]
+        receipt_socket: std::path::PathBuf,
+        #[arg(long)]
+        deadline_ms: u64,
+    },
     /// Print the embedded schema identity.
     SchemaIdentity {
         #[arg(long)]

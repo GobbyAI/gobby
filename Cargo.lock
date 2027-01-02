@@ -3189,7 +3189,6 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -3202,7 +3201,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.190"
+version = "0.1.191"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3217,15 +3216,18 @@ dependencies = [
  "gobby-terminal",
  "libc",
  "ratatui",
+ "rcgen",
  "reqwest",
  "serde",
  "serde_json",
  "serde_stacker",
  "sha1",
  "sha2 0.10.9",
+ "shell-words",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "toml",
  "toml_edit",
@@ -3239,7 +3241,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.167"
+version = "1.9.168"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3378,6 +3380,8 @@ dependencies = [
  "flate2",
  "form_urlencoded",
  "futures-util",
+ "gix-lock",
+ "gix-validate",
  "gobby-test-support",
  "hmac 0.13.0",
  "httpdate",
@@ -3402,6 +3406,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "sha1-checked",
  "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.18",
@@ -3450,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.219"
+version = "0.4.220"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3471,6 +3476,7 @@ dependencies = [
  "glob",
  "gobby-agents",
  "gobby-ai",
+ "gobby-assets",
  "gobby-chat",
  "gobby-client",
  "gobby-code",
@@ -3509,6 +3515,7 @@ dependencies = [
  "num-bigint",
  "postgres",
  "rand 0.8.6",
+ "rawzip",
  "rcgen",
  "regex",
  "reqwest",
@@ -3521,6 +3528,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sse-stream",
+ "tar",
  "tempfile",
  "thiserror 2.0.18",
  "time",
@@ -3541,7 +3549,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.130"
+version = "0.9.131"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3616,7 +3624,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.94"
+version = "0.1.95"
 dependencies = [
  "anyhow",
  "clap",
@@ -3870,17 +3878,21 @@ dependencies = [
  "crc32fast",
  "fancy-regex 0.11.0",
  "flate2",
+ "futures-util",
  "gobby-core",
  "gobby-test-support",
  "lzma-rust2",
+ "percent-encoding",
  "pulldown-cmark",
  "rawzip",
+ "reqwest",
  "rustix",
  "ruzstd",
  "schemars",
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tempfile",
  "tokio",
  "tokio-postgres",
  "tracing",
@@ -3905,6 +3917,7 @@ dependencies = [
  "serde_json",
  "shlex",
  "tempfile",
+ "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
  "uuid",
@@ -3968,7 +3981,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.71"
+version = "0.1.72"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -6716,12 +6729,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
  "webpki-roots 1.0.6",
 ]
@@ -8851,6 +8866,19 @@ dependencies = [
  "indexmap",
  "wasm-encoder",
  "wasmparser",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

@@ -760,3 +760,187 @@ async fn check_recovered_run_now() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn operator_cron_park_and_wake_preserve_system_row_identity() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = Case::http("toggle_system_row")?;
+    case.seed(&db).await?;
+    let row = db
+        .client
+        .query_one(
+            "UPDATE cron_jobs SET enabled = true, schedule_type = 'cron', cron_expr = '0 3 * * *', \
+         timezone = 'UTC', next_run_at = now() + interval '1 hour' \
+         WHERE project_id = $1 RETURNING id, name",
+            &[&case.project],
+        )
+        .await?;
+    let id: Uuid = row.get("id");
+    let name: String = row.get("name");
+    let family = family(&db)?;
+    let browser = Caller::Browser {
+        user_id: Uuid::new_v4().to_string(),
+    };
+    let by_name = format!("/api/cron/jobs/by-name?name={}", name.replace(':', "%3A"));
+    let park = format!("/api/cron/jobs/{id}/park");
+    let wake = format!("/api/cron/jobs/{id}/wake");
+    let found = send(
+        &family,
+        request(
+            Method::GET,
+            &by_name,
+            &Value::Null,
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
+    assert_eq!(found.status, StatusCode::OK);
+    assert_eq!(found.json()?["job"]["id"], id.to_string());
+
+    let before = snapshot(&db).await?;
+    for (method, path) in [
+        (Method::GET, &by_name),
+        (Method::POST, &park),
+        (Method::POST, &wake),
+    ] {
+        let reply = send(
+            &family,
+            request(method, path, &Value::Null, Some(browser.clone()))?,
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    check_unchanged(&db, &before).await?;
+
+    let parked = send(
+        &family,
+        request(Method::POST, &park, &Value::Null, Some(Caller::BreakGlass))?,
+    )
+    .await?;
+    assert_eq!(parked.status, StatusCode::OK);
+    let parked = parked.json()?;
+    assert_eq!(parked["job"]["id"], id.to_string());
+    assert_eq!(parked["job"]["enabled"], true);
+    assert_eq!(parked["job"]["next_run_at"], Value::Null);
+    let woken = send(
+        &family,
+        request(Method::POST, &wake, &Value::Null, Some(Caller::BreakGlass))?,
+    )
+    .await?;
+    assert_eq!(woken.status, StatusCode::OK);
+    let woken = woken.json()?;
+    assert_eq!(woken["job"]["id"], id.to_string());
+    assert_eq!(woken["job"]["enabled"], true);
+    assert!(woken["job"]["next_run_at"].is_string(), "{woken}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_cron_create_accepts_handler_and_history_accepts_zero_limit() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = Case::http("create_handler_action_refused")?;
+    case.seed(&db).await?;
+    let mut body = case.fixture["request"]["body"].clone();
+    body["schedule_type"] = json!("cron");
+    let family = family(&db)?;
+    let public = send(&family, case.request()?).await?;
+    case.assert_status(&public);
+    let operator_create = "/api/cron/operator/jobs";
+    let browser = Caller::Browser {
+        user_id: Uuid::new_v4().to_string(),
+    };
+    let forbidden = send(
+        &family,
+        request(Method::POST, operator_create, &body, Some(browser.clone()))?,
+    )
+    .await?;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    let api_key = Caller::ApiKey {
+        user_id: Uuid::new_v4().to_string(),
+        machine_id: Uuid::new_v4().to_string(),
+        key_id: Uuid::new_v4().to_string(),
+    };
+    let before = snapshot(&db).await?;
+    let mut denied = request(Method::POST, operator_create, &body, Some(api_key.clone()))?;
+    denied.headers_mut().insert("x-gobby-cli", "true".parse()?);
+    assert_eq!(send(&family, denied).await?.status, StatusCode::FORBIDDEN);
+    let mut invalid = body.clone();
+    invalid["cron_expr"] = json!("this is not a cron expression");
+    let invalid = send(
+        &family,
+        request(
+            Method::POST,
+            operator_create,
+            &invalid,
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid.json()?["detail"], "Invalid cron schedule");
+    for project in [Uuid::new_v4().to_string(), "unknown-project".to_owned()] {
+        let mut wrong_project = body.clone();
+        wrong_project["project_id"] = json!(project);
+        let refused = send(
+            &family,
+            request(
+                Method::POST,
+                operator_create,
+                &wrong_project,
+                Some(Caller::BreakGlass),
+            )?,
+        )
+        .await?;
+        assert_eq!(refused.status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            refused.json()?["detail"],
+            format!("Project not found: {project}")
+        );
+    }
+    check_unchanged(&db, &before).await?;
+    let created = send(
+        &family,
+        request(
+            Method::POST,
+            operator_create,
+            &body,
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
+    assert_eq!(created.status, StatusCode::OK);
+    let created = created.json()?;
+    let job = &created["job"];
+    let id = job["id"].as_str().context("created job id")?;
+    assert_eq!(job["action_type"], "handler");
+    assert_eq!(job["action_config"], body["action_config"]);
+    assert_eq!(job["is_system"], false);
+    let operator_runs = format!("/api/cron/operator/jobs/{id}/runs?limit=0");
+    for caller in [browser, api_key] {
+        let denied = send(
+            &family,
+            request(Method::GET, &operator_runs, &Value::Null, Some(caller))?,
+        )
+        .await?;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    }
+    let history = send(
+        &family,
+        request(
+            Method::GET,
+            &operator_runs,
+            &Value::Null,
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
+    assert_eq!(history.status, StatusCode::OK);
+    let history = history.json()?;
+    assert_eq!(history["job"]["id"], id);
+    assert_eq!(history["runs"], json!([]));
+    Ok(())
+}

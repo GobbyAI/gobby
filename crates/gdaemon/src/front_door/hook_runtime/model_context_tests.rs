@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::gateway::GatewayPolicy;
-use super::policy::{PendingToolContexts, UnboundActivation};
+use super::policy::UnboundActivation;
 use crate::front_door::hook_execution::lanes::{LaneHandles, fixture_handles};
 use crate::front_door::hook_execution::{HookExecution, RulePass};
 use crate::front_door::internal_call::VerifiedCredential;
@@ -71,19 +71,6 @@ impl RuleDriver for PassRecorder {
 
     fn outcome_snapshot(&self) -> OutcomeSnapshot {
         OutcomeSnapshot::new()
-    }
-}
-
-struct NoPending;
-
-impl PendingToolContexts for NoPending {
-    fn has_pending<'a>(
-        &'a self,
-        _source: SessionSource,
-        _session_id: Uuid,
-        _data: &'a Map<String, Value>,
-    ) -> BoxFut<'a, Result<bool, DriverError>> {
-        Box::pin(async { Ok(false) })
     }
 }
 
@@ -198,7 +185,6 @@ fn recorded_passes(
     let gateway = GatewayPolicy {
         driver: driver.clone(),
         tools: Arc::new(NativeToolsSlot::default()),
-        pending: Arc::new(NoPending),
         provider_contexts: Arc::default(),
         activation: Arc::new(UnboundActivation),
         admission: Arc::default(),

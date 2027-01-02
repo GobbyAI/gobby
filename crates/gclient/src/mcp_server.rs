@@ -1,7 +1,12 @@
-use std::ffi::OsString;
+use std::ffi::OsStr;
+use std::path::Path;
 use std::process::Command;
 
-pub(crate) fn launch(args: impl IntoIterator<Item = OsString>) -> ! {
+pub fn launch<I>(args: I, config_path: Option<&Path>) -> !
+where
+    I: IntoIterator,
+    I::Item: AsRef<OsStr>,
+{
     let home = match gobby_core::gobby_home() {
         Ok(home) => home,
         Err(error) => {
@@ -14,6 +19,11 @@ pub(crate) fn launch(args: impl IntoIterator<Item = OsString>) -> ! {
         .join(if cfg!(windows) { "gmcp.exe" } else { "gmcp" });
     let mut command = Command::new(&helper);
     command.args(args);
+    let name = gobby_core::bootstrap::BOOTSTRAP_PATH_ENV;
+    match config_path {
+        Some(path) => command.env(name, path),
+        None => command.env_remove(name),
+    };
 
     #[cfg(unix)]
     let error = {

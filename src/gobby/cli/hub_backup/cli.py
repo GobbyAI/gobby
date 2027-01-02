@@ -567,6 +567,7 @@ def _run_backup(
         qdrant_api_key=qdrant_api_key,
         schema_objects=schema_objects,
         roles=roles,
+        postgres_diagnostics_dir=gobby_home if target.rehearsal is not None else None,
     )
     return manifest
 
@@ -648,6 +649,7 @@ def _verify_stores(
     qdrant_api_key: str | None,
     schema_objects: dict[str, int],
     roles: list[dict[str, object]],
+    postgres_diagnostics_dir: Path | None,
 ) -> None:
     """Prove each store restores and fold the proof into its manifest record."""
     with _verification_check("postgres", manifest):
@@ -658,6 +660,7 @@ def _verify_stores(
             expected_probes=manifest.row_count_probes,
             expected_roles=_role_expectations(roles),
             expected_schema_objects=schema_objects,
+            diagnostics_dir=postgres_diagnostics_dir,
         )
         store.details.update(proof)
     with _verification_check("qdrant", manifest):

@@ -7,7 +7,7 @@ use gobby_agents::runs::restart::{park_run_in, revoke_parked_run};
 use gobby_core::bootstrap::RunMode;
 use gobby_core::family::lifecycle::{HookError, SpawnKind};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
-use gobby_core::postgres_pool::TransactionError;
+use gobby_core::postgres_pool::{PooledClient, TransactionError};
 use gobby_core::recovery_step::{
     BarrierOutcome, BarrierProvenance, DrainFields, NativeRecoveryStep, RecoveryProgress,
     RecoveryRegistry, RecoverySlot, Registration, StepInput, StepOutput, StepTiming,
@@ -77,6 +77,13 @@ impl RunState {
             .and_then(|metadata| metadata.get("reconciliation_pending"))
             .and_then(Value::as_bool)
             == Some(true)
+    }
+
+    fn blocked(&self) -> Option<&str> {
+        self.metadata
+            .as_ref()?
+            .get("reconciliation_blocked_reason")?
+            .as_str()
     }
 }
 
@@ -250,7 +257,9 @@ async fn restart_recheck_rotates_past_blocked_fences_and_retries_an_excluded_run
                  (id, parent_session_id, machine_id, provider, prompt, status,
                   terminal_id, resume_metadata_json, updated_at)
              SELECT blocked.id, run.parent_session_id, run.machine_id, run.provider, run.prompt,
-                    'running', $2, run.resume_metadata_json, '2000-01-01'::timestamptz
+                    'running', $2, run.resume_metadata_json || jsonb_build_object(
+                      'reconciliation_blocked_reason', 'terminal_ownership_mismatch'),
+                    '2000-01-01'::timestamptz
              FROM agent_runs run CROSS JOIN unnest($3::uuid[]) AS blocked(id)
              WHERE run.id = $1",
             &[&recoverable, &terminal, &blocked],
@@ -314,16 +323,22 @@ async fn restart_recheck_advances_after_an_ineligible_legacy_page() -> Result<()
 
 #[tokio::test]
 async fn restart_revokes_managed_hub_access_for_a_parked_run() -> Result<()> {
-    revokes_a_parked_run("exited").await
+    revokes_a_parked_run("exited", true).await
+}
+
+#[tokio::test]
+async fn restart_revokes_managed_hub_access_if_the_parked_run_s_terminal_has_no_owner() -> Result<()>
+{
+    revokes_a_parked_run("exited", false).await
 }
 
 #[tokio::test]
 async fn host_death_revokes_managed_hub_access_before_the_terminal_exits() -> Result<()> {
-    revokes_a_parked_run("orphaned").await
+    revokes_a_parked_run("orphaned", true).await
 }
 
-async fn revokes_a_parked_run(terminal: &str) -> Result<()> {
-    let observed = observe_parked_run_revocation(terminal, false).await?;
+async fn revokes_a_parked_run(terminal: &str, owned: bool) -> Result<()> {
+    let observed = observe_parked_run_revocation(terminal, owned, false).await?;
     assert!(observed.could_login);
     assert!(
         !observed.can_login,
@@ -343,7 +358,7 @@ async fn the_sweep_retries_a_failed_revocation_while_the_terminal_is_orphaned() 
 }
 
 async fn retries_a_failed_revocation(terminal: &str) -> Result<()> {
-    let observed = observe_parked_run_revocation(terminal, true).await?;
+    let observed = observe_parked_run_revocation(terminal, true, true).await?;
     let (parked, login_still_live) = observed.failed_attempt.context("missing first pass")?;
     assert!(observed.could_login);
     assert_eq!(parked.status, "cancelled");
@@ -365,7 +380,7 @@ async fn retries_a_failed_revocation(terminal: &str) -> Result<()> {
 #[cfg(unix)]
 #[tokio::test]
 async fn the_daemon_revokes_the_run_it_parks_when_its_host_dies() -> Result<()> {
-    let observed = observe_parked_run_revocation("live", false).await?;
+    let observed = observe_parked_run_revocation("live", true, false).await?;
     assert!(observed.could_login);
     assert_eq!(observed.run.status, "cancelled");
     assert_eq!(observed.run.reason.as_deref(), Some("daemon_stop"));
@@ -476,7 +491,11 @@ async fn host_death_parks_only_a_run_that_still_owns_its_terminal() -> Result<()
 }
 
 /// An exited terminal's run is parked by the sweep, an orphaned one's by its settlement.
-async fn observe_parked_run_revocation(state: &str, fail_first: bool) -> Result<ParkedRevocation> {
+async fn observe_parked_run_revocation(
+    state: &str,
+    owned: bool,
+    fail_first: bool,
+) -> Result<ParkedRevocation> {
     let rig = fenced_rig().await?;
     let (run, terminal) = terminal_run(&rig, state, false).await?;
     let first_pass = async || -> Result<()> {
@@ -491,27 +510,13 @@ async fn observe_parked_run_revocation(state: &str, fail_first: bool) -> Result<
         Ok(revoke_parked_run(&rig.hub.pool, LOCAL, run).await?)
     };
     let client = rig.hub.pool.get().await?;
-    let role: String = client
-        .query_one(
-            "SELECT role_name::text FROM gobby_agent_auth.issue_principal(
-                 $1, 'agent_run', (SELECT child_session_id FROM agent_runs WHERE id = $1),
-                 $1, $2, statement_timestamp() + interval '10 minutes', $3
-             )",
-            &[&run, &LOCAL, &Uuid::new_v4().to_string()],
-        )
-        .await?
-        .get(0);
-    let can_login = async || -> Result<bool> {
-        Ok(client
-            .query_one(
-                "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname::text = $1 AND rolcanlogin)",
-                &[&role],
-            )
-            .await?
-            .get(0))
-    };
+    let role = issue_login(&client, run).await?;
+    let can_login = async || can_login(&client, &role).await;
     let outcome = async {
         let before = can_login().await?;
+        if !owned {
+            disown(&rig, terminal).await?;
+        }
         let mut failed_attempt = None;
         if fail_first {
             let role = gobby_core::postgres_pool::quote_identifier(&role)?;
@@ -558,14 +563,43 @@ async fn observe_parked_run_revocation(state: &str, fail_first: bool) -> Result<
         })
     }
     .await;
-    // The isolated database is dropped by the fixture, but login roles are cluster-wide.
+    drop_login(&client, run).await?;
+    outcome
+}
+
+/// Issues `run` a managed database role and returns its name.
+async fn issue_login(client: &PooledClient, run: Uuid) -> Result<String> {
+    Ok(client
+        .query_one(
+            "SELECT role_name::text FROM gobby_agent_auth.issue_principal(
+                 $1, 'agent_run', (SELECT child_session_id FROM agent_runs WHERE id = $1),
+                 $1, $2, statement_timestamp() + interval '10 minutes', $3
+             )",
+            &[&run, &LOCAL, &Uuid::new_v4().to_string()],
+        )
+        .await?
+        .try_get(0)?)
+}
+
+async fn can_login(client: &PooledClient, role: &str) -> Result<bool> {
+    Ok(client
+        .query_one(
+            "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname::text = $1 AND rolcanlogin)",
+            &[&role],
+        )
+        .await?
+        .try_get(0)?)
+}
+
+/// The isolated database is dropped by the fixture, but login roles are cluster-wide.
+async fn drop_login(client: &PooledClient, run: Uuid) -> Result<()> {
     client
         .query_one(
             "SELECT gobby_agent_auth.revoke_principal($1, NULL)",
             &[&run],
         )
         .await?;
-    outcome
+    Ok(())
 }
 
 #[tokio::test]
@@ -621,11 +655,11 @@ async fn restart_keeps_a_run_fenced_if_its_terminal_was_rebound() -> Result<()> 
             &[&replacement, &terminal],
         )
         .await?;
-    let before = run_state(&rig, run).await?;
     reconcile_runs(&rig, Some(&[run]), &[]).await?;
-    assert_eq!(run_state(&rig, run).await?, before);
-    assert!(before.fenced());
-    assert_eq!(before.status, "running");
+    let kept = run_state(&rig, run).await?;
+    assert!(kept.fenced());
+    assert_eq!(kept.status, "running");
+    assert_eq!(kept.blocked(), Some("terminal_ownership_mismatch"));
     assert!(rig.pane.writes().is_empty());
     Ok(())
 }
@@ -694,6 +728,429 @@ async fn restart_run_and_session_steps_refuse_revoked_or_replaced_authority() ->
     assert_eq!(run_state(&rig, run).await?, before);
     assert_eq!(session_status(&rig, session).await?, "active");
     assert!(rig.pane.writes().is_empty());
+    Ok(())
+}
+
+/// Leaves `terminal` with no owning run.
+async fn disown(rig: &Rig, terminal: Uuid) -> Result<()> {
+    rig.hub
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE terminals SET agent_run_id = NULL WHERE id = $1",
+            &[&terminal],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Python refuses only a terminal that another run owns. The session check stays.
+#[tokio::test]
+async fn a_terminal_without_an_owner_is_evidence_for_the_run_that_names_it() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (live, live_terminal) = terminal_run(&rig, "live", true).await?;
+    let (exited, exited_terminal) = terminal_run(&rig, "exited", true).await?;
+    let (other, other_terminal) = terminal_run(&rig, "exited", true).await?;
+    for terminal in [live_terminal, exited_terminal, other_terminal] {
+        disown(&rig, terminal).await?;
+    }
+    rig.hub
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE agent_runs SET child_session_id = parent_session_id WHERE id = $1",
+            &[&other],
+        )
+        .await?;
+    reconcile_runs(&rig, Some(&[live, exited, other]), &[]).await?;
+
+    let other = run_state(&rig, other).await?;
+    assert_eq!(other.status, "running");
+    assert!(other.fenced());
+    let live = run_state(&rig, live).await?;
+    assert_eq!(live.status, "running");
+    assert!(!live.fenced(), "the live run stayed fenced");
+    let parked = run_state(&rig, exited).await?;
+    assert_eq!(
+        (parked.status.as_str(), parked.reason.as_deref()),
+        ("cancelled", Some("daemon_stop"))
+    );
+    assert!(rig.pane.writes().is_empty());
+    Ok(())
+}
+
+/// Python's `_fence_reconciliation_run` writes only when the reason changes.
+#[tokio::test]
+async fn a_fence_shows_its_latest_reason_and_a_repeat_writes_nothing() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (run, terminal) = terminal_run(&rig, "pending", false).await?;
+    reconcile_runs(&rig, None, &[]).await?;
+    let pending = run_state(&rig, run).await?;
+    assert!(pending.fenced());
+    assert_eq!(pending.blocked(), Some("native_terminal_pending"));
+
+    rig.hub
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE terminals SET state = 'orphaned', host_epoch = 'fixture',
+                 locator = jsonb_build_object('host_terminal_id', spawn_key),
+                 locator_key = 'native:fixture:' || spawn_key
+             WHERE id = $1",
+            &[&terminal],
+        )
+        .await?;
+    reconcile_runs(&rig, Some(&[run]), &[]).await?;
+    let orphaned = run_state(&rig, run).await?;
+    assert!(orphaned.fenced());
+    assert_eq!(orphaned.blocked(), Some("native_terminal_orphaned"));
+    reconcile_runs(&rig, Some(&[run]), &[]).await?;
+    assert_eq!(run_state(&rig, run).await?, orphaned);
+    Ok(())
+}
+
+/// Gives `run` a task, and that task the lease of `holder` with its action kind.
+async fn lease(rig: &Rig, run: Uuid, seq: i32, holder: Option<(Uuid, &str)>) -> Result<Uuid> {
+    let task = Uuid::new_v4();
+    let client = rig.hub.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO tasks (id, project_id, title, seq_num) VALUES ($1, $2, 'fixture', $3)",
+            &[&task, &PROJECT, &seq],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET task_id = $2 WHERE id = $1",
+            &[&run, &task],
+        )
+        .await?;
+    if let Some((holder, kind)) = holder {
+        client
+            .execute(
+                "INSERT INTO task_dispatch_mutex
+                   (task_id, lease_until, lease_holder, run_id, action_kind)
+                 VALUES ($1, now() - interval '1 hour', 'fixture-holder', $2, $3)",
+                &[&task, &holder, &kind],
+            )
+            .await?;
+    }
+    Ok(task)
+}
+
+/// The run, holder and kind of the task's lease, and whether it runs for about ten minutes.
+async fn stored_lease(rig: &Rig, task: Uuid) -> Result<Value> {
+    Ok(rig
+        .hub
+        .pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT jsonb_build_array(run_id, lease_holder, action_kind,
+               lease_until BETWEEN now() + interval '9 minutes' AND now() + interval '11 minutes')
+             FROM task_dispatch_mutex WHERE task_id = $1",
+            &[&task],
+        )
+        .await?
+        .map_or(Value::Null, |row| row.get(0)))
+}
+
+/// Python's `renew_owned_for_run`, and the fence each outcome clears or keeps.
+#[tokio::test]
+async fn a_surviving_run_keeps_only_a_dispatch_lease_of_its_own() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let rival = Uuid::new_v4();
+    for (seq, (case, kind, own, restores)) in (1..).zip([
+        ("own", Some("spawn_agent"), true, false),
+        ("foreign", Some("spawn_agent"), false, true),
+        ("heartbeat", Some("heartbeat"), true, true),
+        ("missing, taken by its own spawn", None, true, true),
+        ("missing, never taken", None, true, false),
+    ]) {
+        let (run, _) = terminal_run(&rig, "live", true).await?;
+        let holder = if own { run } else { rival };
+        let task = lease(&rig, run, seq, kind.map(|kind| (holder, kind))).await?;
+        if restores {
+            rig.hub
+                .pool
+                .get()
+                .await?
+                .execute(
+                    "UPDATE agent_runs SET resume_metadata_json = resume_metadata_json
+                       || jsonb_build_object('spawn_lease_run_id', id::text) WHERE id = $1",
+                    &[&run],
+                )
+                .await?;
+        }
+        reconcile_runs(&rig, Some(&[run]), &[]).await?;
+        let expected = match case {
+            "own" => json!([run, "fixture-holder", "spawn_agent", true]),
+            "foreign" => json!([rival, "fixture-holder", "spawn_agent", false]),
+            "missing, taken by its own spawn" => {
+                json!([
+                    run,
+                    format!("spawn-agent:restore:{run}"),
+                    "spawn_agent",
+                    true
+                ])
+            }
+            _ => Value::Null,
+        };
+        assert_eq!(stored_lease(&rig, task).await?, expected, "{case}");
+        let state = run_state(&rig, run).await?;
+        assert_eq!(state.status, "running", "{case}");
+        assert_eq!(state.fenced(), !own, "{case}");
+    }
+    Ok(())
+}
+
+/// Python writes nothing for a live run whose task another run has leased.
+#[tokio::test]
+async fn a_foreign_dispatch_lease_leaves_the_run_as_it_is() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let rival = Uuid::new_v4();
+    for (seq, fenced) in [(1, true), (2, false)] {
+        let (run, _) = terminal_run(&rig, "live", fenced).await?;
+        let task = lease(&rig, run, seq, Some((rival, "spawn_agent"))).await?;
+        let before = run_state(&rig, run).await?;
+        // Only a startup pass considers a run without a fence.
+        let selected = [run];
+        reconcile_runs(&rig, fenced.then_some(&selected[..]), &[]).await?;
+        assert_eq!(run_state(&rig, run).await?, before, "fenced: {fenced}");
+        assert_eq!(
+            stored_lease(&rig, task).await?,
+            json!([rival, "fixture-holder", "spawn_agent", false])
+        );
+    }
+    Ok(())
+}
+
+/// Python does not check this. A terminal without an owner proves nothing for one run
+/// while another live run names it too.
+#[tokio::test]
+async fn a_terminal_without_an_owner_that_two_live_runs_name_restores_neither() -> Result<()> {
+    let rig = fenced_rig().await?;
+    for (seq, status) in [(1, "pending"), (2, "running")] {
+        let (run, terminal) = terminal_run(&rig, "live", true).await?;
+        disown(&rig, terminal).await?;
+        let task = lease(&rig, run, seq, Some((run, "spawn_agent"))).await?;
+        let (rival, _) = terminal_run(&rig, "live", true).await?;
+        rig.hub
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE agent_runs SET terminal_id = $2, status = $3, child_session_id =
+                   (SELECT session_id FROM terminals WHERE id = $2) WHERE id = $1",
+                &[&rival, &terminal, &status],
+            )
+            .await?;
+        reconcile_runs(&rig, Some(&[run, rival]), &[]).await?;
+        for run in [run, rival] {
+            assert!(run_state(&rig, run).await?.fenced(), "rival {status}");
+        }
+        assert_eq!(
+            stored_lease(&rig, task).await?,
+            json!([run, "fixture-holder", "spawn_agent", false]),
+            "rival {status}"
+        );
+
+        rig.hub
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE agent_runs SET status = 'completed', completed_at = now() WHERE id = $1",
+                &[&rival],
+            )
+            .await?;
+        reconcile_runs(&rig, Some(&[run]), &[]).await?;
+        assert!(
+            !run_state(&rig, run).await?.fenced(),
+            "a finished rival still counts"
+        );
+    }
+    Ok(())
+}
+
+/// Lets `rival` name `terminal` in `status`, without owning it.
+async fn name_terminal(
+    client: &PooledClient,
+    rival: Uuid,
+    terminal: Uuid,
+    status: &str,
+) -> Result<()> {
+    client
+        .execute(
+            "UPDATE agent_runs SET terminal_id = $2, status = $3 WHERE id = $1",
+            &[&rival, &terminal, &status],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn finish(client: &PooledClient, run: Uuid) -> Result<()> {
+    client
+        .execute(
+            "UPDATE agent_runs SET status = 'success', completed_at = now() WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    Ok(())
+}
+
+/// A parked run with a login that is still live, on an exited terminal without an owner.
+async fn parked_without_owner(rig: &Rig) -> Result<(Uuid, Uuid, String)> {
+    let (run, terminal) = terminal_run(rig, "exited", true).await?;
+    disown(rig, terminal).await?;
+    let client = rig.hub.pool.get().await?;
+    let role = issue_login(&client, run).await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET status = 'cancelled', terminal_reason = 'daemon_stop',
+                 completed_at = now() WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    Ok((run, terminal, role))
+}
+
+#[tokio::test]
+async fn an_exited_terminal_without_an_owner_parks_no_run_while_another_names_it() -> Result<()> {
+    let rig = fenced_rig().await?;
+    for status in ["queued", "pending", "running"] {
+        let (run, terminal) = terminal_run(&rig, "exited", false).await?;
+        disown(&rig, terminal).await?;
+        let (rival, _) = terminal_run(&rig, "live", false).await?;
+        let client = rig.hub.pool.get().await?;
+        name_terminal(&client, rival, terminal, status).await?;
+        reconcile_runs(&rig, None, &[rival]).await?;
+        let kept = run_state(&rig, run).await?;
+        assert_eq!(kept.status, "running", "rival {status}");
+        assert!(kept.fenced(), "rival {status}");
+        assert_eq!(
+            kept.blocked(),
+            Some("terminal_ownership_mismatch"),
+            "rival {status}"
+        );
+
+        finish(&client, rival).await?;
+        reconcile_runs(&rig, Some(&[run]), &[]).await?;
+        assert_eq!(
+            run_state(&rig, run).await?.status,
+            "cancelled",
+            "rival {status}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_parked_run_keeps_its_credential_while_another_run_names_its_ownerless_terminal()
+-> Result<()> {
+    let rig = fenced_rig().await?;
+    for status in ["queued", "pending", "running"] {
+        let (rival, _) = terminal_run(&rig, "live", false).await?;
+        let (run, terminal, role) = parked_without_owner(&rig).await?;
+        let client = rig.hub.pool.get().await?;
+        let observed = async {
+            name_terminal(&client, rival, terminal, status).await?;
+            revoke_parked_run(&rig.hub.pool, LOCAL, run).await?;
+            let shared = can_login(&client, &role).await?;
+            finish(&client, rival).await?;
+            revoke_parked_run(&rig.hub.pool, LOCAL, run).await?;
+            Ok::<_, anyhow::Error>((shared, can_login(&client, &role).await?))
+        }
+        .await;
+        drop_login(&client, run).await?;
+        assert_eq!(observed?, (true, false), "rival {status}");
+    }
+    Ok(())
+}
+
+/// The reference is written before the revocation starts and committed while it runs.
+#[tokio::test]
+async fn a_revocation_waits_for_an_uncommitted_reference_to_its_ownerless_terminal() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (rival, _) = terminal_run(&rig, "live", false).await?;
+    let (run, terminal, role) = parked_without_owner(&rig).await?;
+    let client = rig.hub.pool.get().await?;
+    let observed = async {
+        client.batch_execute("BEGIN").await?;
+        name_terminal(&client, rival, terminal, "running").await?;
+        let commit_once_blocked = async {
+            let blocked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let waiting: bool = client
+                        .query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks
+                             WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                            &[],
+                        )
+                        .await?
+                        .try_get(0)?;
+                    if waiting {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            })
+            .await;
+            client.batch_execute("COMMIT").await?;
+            match blocked {
+                Ok(polled) => polled.map(|()| true),
+                Err(_elapsed) => Ok(false),
+            }
+        };
+        let (revoked, waited) = tokio::join!(
+            revoke_parked_run(&rig.hub.pool, LOCAL, run),
+            commit_once_blocked
+        );
+        revoked?;
+        Ok::<_, anyhow::Error>((waited?, can_login(&client, &role).await?))
+    }
+    .await;
+    drop_login(&client, run).await?;
+    let (waited, kept) = observed?;
+    assert!(waited, "the revocation did not wait for the reference");
+    assert!(
+        kept,
+        "the login was revoked although another live run names the terminal"
+    );
+    Ok(())
+}
+
+/// A relaunch takes the lease again only if the parked run held one of its own spawn.
+#[tokio::test]
+async fn parking_releases_the_run_s_dispatch_lease_and_records_it() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let rival = Uuid::new_v4();
+    for (seq, (case, kind, own, held)) in (1..).zip([
+        ("own", Some("spawn_agent"), true, true),
+        ("foreign", Some("spawn_agent"), false, false),
+        ("heartbeat", Some("heartbeat"), true, false),
+        ("missing", None, true, false),
+    ]) {
+        let (run, _) = terminal_run(&rig, "exited", false).await?;
+        let holder = if own { run } else { rival };
+        let task = lease(&rig, run, seq, kind.map(|kind| (holder, kind))).await?;
+        reconcile_runs(&rig, Some(&[run]), &[]).await?;
+        let expected = if own {
+            Value::Null
+        } else {
+            json!([rival, "fixture-holder", "spawn_agent", false])
+        };
+        assert_eq!(stored_lease(&rig, task).await?, expected, "{case}");
+        let state = run_state(&rig, run).await?;
+        assert_eq!(state.status, "cancelled", "{case}");
+        assert_eq!(
+            state.metadata.context("the parked run has no metadata")?["daemon_stop_dispatch_lease_held"],
+            held,
+            "{case}"
+        );
+    }
     Ok(())
 }
 

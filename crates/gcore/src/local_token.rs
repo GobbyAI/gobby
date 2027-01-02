@@ -6,10 +6,10 @@ pub const AUTHORIZATION_HEADER: &str = "Authorization";
 pub const AGENT_API_TOKEN_ENV: &str = "GOBBY_AGENT_API_TOKEN";
 
 pub fn read_api_key_at(gobby_home: &Path) -> anyhow::Result<String> {
-    read_bootstrap_api_key(&gobby_home.join("bootstrap.yaml"))
+    read_bootstrap_api_key(&crate::bootstrap::bootstrap_path_in(gobby_home))
 }
 
-fn read_bootstrap_api_key(path: &Path) -> anyhow::Result<String> {
+pub fn read_bootstrap_api_key(path: &Path) -> anyhow::Result<String> {
     crate::bootstrap::read_hub_database_bootstrap_file(path)
         .with_context(|| format!("cannot read API key bootstrap at {}", path.display()))?
         .and_then(|bootstrap| bootstrap.api_key)
@@ -25,6 +25,12 @@ pub fn read_api_key() -> anyhow::Result<String> {
     read_api_key_for(&crate::gobby_home()?)
 }
 
+/// Resolve the credential for a native child receiving a root runtime selection.
+pub fn read_api_key_for_runtime() -> anyhow::Result<String> {
+    let path = crate::bootstrap::runtime_bootstrap_path(&crate::gobby_home()?);
+    read_api_key_for_bootstrap(&path)
+}
+
 /// Resolve the daemon credential for an explicit Gobby home.
 ///
 /// Sandboxed agent runs deny the operator token file; the run-scoped
@@ -33,6 +39,11 @@ pub fn read_api_key() -> anyhow::Result<String> {
 /// [`read_api_key_at`], or an agent whose home legitimately carries no
 /// token file sends an unauthenticated request and the daemon answers 401.
 pub fn read_api_key_for(gobby_home: &Path) -> anyhow::Result<String> {
+    read_api_key_for_bootstrap(&crate::bootstrap::bootstrap_path_in(gobby_home))
+}
+
+/// Resolve the credential using the selected file after the managed sources.
+pub fn read_api_key_for_bootstrap(path: &Path) -> anyhow::Result<String> {
     if let Some(token) = managed_api_token()? {
         return Ok(token);
     }
@@ -42,7 +53,7 @@ pub fn read_api_key_for(gobby_home: &Path) -> anyhow::Result<String> {
     if std::env::var_os("GOBBY_MANAGED_EXECUTION_BOOTSTRAP").is_some() {
         anyhow::bail!("managed capability is unavailable");
     }
-    read_api_key_at(gobby_home)
+    read_bootstrap_api_key(path)
 }
 
 pub(crate) fn managed_token_at(

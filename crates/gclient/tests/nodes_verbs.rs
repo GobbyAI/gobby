@@ -17,6 +17,7 @@ fn context(home: &Path, url: &str) -> OperatorContext {
     OperatorContext {
         cwd: home.to_path_buf(),
         gobby_home: home.to_path_buf(),
+        config_path: None,
         bin_dir: home.join("bin"),
         search_path: None,
         cargo_target_dir: None,
@@ -25,7 +26,8 @@ fn context(home: &Path, url: &str) -> OperatorContext {
     }
 }
 
-fn claim_fake_daemon(home: &Path) -> PidFileClaim {
+/// The client sends nothing until the PID file proves who owns the local listener.
+fn claim_daemon(home: &Path) -> PidFileClaim {
     claim_pid_file(&home.join("gobby.pid"), Role::Daemon)
         .expect("claim fixture daemon PID file")
         .expect("fixture daemon PID file available")
@@ -60,8 +62,8 @@ async fn help_and_usage_match_frozen_nodes_cases_without_contacting_daemon() {
 async fn nodes_list_matches_the_frozen_json_and_forwards_the_selector() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    let _claim = claim_fake_daemon(home.path());
     let context = context(home.path(), daemon.url());
+    let _claim = claim_daemon(home.path());
     daemon.enqueue(
         "POST",
         LIST,
@@ -86,8 +88,8 @@ async fn nodes_list_matches_the_frozen_json_and_forwards_the_selector() {
 async fn nodes_list_preserves_text_and_empty_roster() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    let _claim = claim_fake_daemon(home.path());
     let context = context(home.path(), daemon.url());
+    let _claim = claim_daemon(home.path());
     let mut remote = node_row();
     remote["id"] = json!("21000000-0000-4000-8000-000000000003");
     remote["ref"] = json!(6);
@@ -129,8 +131,8 @@ async fn nodes_list_preserves_text_and_empty_roster() {
 async fn nodes_list_preserves_tool_refusal_even_in_json_mode() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    let _claim = claim_fake_daemon(home.path());
     let context = context(home.path(), daemon.url());
+    let _claim = claim_daemon(home.path());
     daemon.enqueue(
         "POST",
         LIST,

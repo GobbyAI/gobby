@@ -358,6 +358,70 @@ fn partial_set_refuses_metadata_before_probing_or_swapping() {
     install.assert_outgoing();
 }
 
+#[cfg(unix)]
+#[test]
+fn partial_installer_promotion_refuses_identity_changed_after_preflight() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::super::release::{check_binary_release, write_release_identity};
+    use super::super::require_installed_agreement;
+    use super::promote_staged_install;
+
+    let install = Install::new();
+    let [gcode, _, _] = install.stage_set();
+    let installed = install.bin.join(native_bin_name("gcode"));
+    let source = install.root.path().join(native_bin_name("gcode"));
+    fs::remove_file(&installed).unwrap();
+    let receipt = check_binary_release(
+        "gcode",
+        &source,
+        &install.bin,
+        true,
+        Some("workspace:original"),
+        version_probe,
+        |_, _| false,
+    )
+    .unwrap();
+    let outgoing = format!("#!/bin/sh\necho 'gcode {VERSION}'\n");
+    fs::write(&installed, &outgoing).unwrap();
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o700)).unwrap();
+    write_release_identity(&install.bin, "gcode", &receipt).unwrap();
+    let receipt_path = install.bin.join(".gcode-release-identity.json");
+    let outgoing_receipt = fs::read(&receipt_path).unwrap();
+
+    let stamp = install.bin.join(IDENTITY_STAMP_NAME);
+    fs::write(&stamp, SCHEMA).unwrap();
+    require_installed_agreement(&[("gcode", install.identity.clone())], &install.bin)
+        .expect("the candidate agrees with the preflight generation");
+
+    let mut successor = install.identity.clone();
+    successor.insert("latest_version".to_owned(), serde_json::json!(3));
+    let successor = serde_json::to_vec(&successor).unwrap();
+    {
+        let _lock = super::super::generations::GenerationLock::acquire(&install.bin).unwrap();
+        fs::write(&stamp, &successor).unwrap();
+    }
+
+    let members = [SwapMember {
+        staged: &gcode,
+        receipt: Some(&receipt),
+        source_commit: None,
+    }];
+    let report = promote_staged_install(install.request(&members, None), |_| Ok(()), || Ok(()));
+
+    let failure = report
+        .failure
+        .expect("the successor generation must be refused");
+    assert!(
+        failure.to_string().contains("gcode embedded identity"),
+        "{failure}"
+    );
+    assert!(report.promoted.is_empty());
+    assert_eq!(fs::read(installed).unwrap(), outgoing.as_bytes());
+    assert_eq!(fs::read(receipt_path).unwrap(), outgoing_receipt);
+    assert_eq!(fs::read(stamp).unwrap(), successor);
+}
+
 #[test]
 fn request_with_ghook_only_refreshes_runtime_after_member_callback() {
     let install = Install::new();

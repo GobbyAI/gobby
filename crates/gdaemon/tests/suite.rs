@@ -554,6 +554,9 @@ mod oneshot_contract;
 #[path = "oneshot_datastores.rs"]
 mod oneshot_datastores;
 
+#[path = "oneshot_memory_restore.rs"]
+mod oneshot_memory_restore;
+
 #[path = "oneshot_handoff_guard.rs"]
 mod oneshot_handoff_guard;
 
@@ -581,6 +584,9 @@ mod oneshot_project_init;
 #[path = "oneshot_provider_hook_settings.rs"]
 mod oneshot_provider_hook_settings;
 
+#[cfg(unix)]
+mod oneshot_srt_install;
+
 #[path = "oneshot_start_proof.rs"]
 mod oneshot_start_proof;
 
@@ -599,6 +605,10 @@ mod pane_detection_corpus;
 
 #[path = "pane_detection_warnings.rs"]
 mod pane_detection_warnings;
+
+#[cfg(unix)]
+#[path = "panic_line.rs"]
+mod panic_line;
 
 #[path = "pid_file_golden.rs"]
 mod pid_file_golden;

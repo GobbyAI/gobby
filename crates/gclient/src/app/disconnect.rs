@@ -10,6 +10,8 @@ impl<D: Daemon> Workspace<D> {
         // An op still placing a terminal answers on the old connection, which
         // the generation gate drops, so its placement would never settle.
         self.pending_placements.clear();
+        // The next connection attaches anew, and its snapshot is complete.
+        self.event_hold = Default::default();
         for pane in self.panes.values_mut() {
             // A native pane types on its host stream, which the daemon does not
             // carry, so losing the daemon leaves its pending input alone.

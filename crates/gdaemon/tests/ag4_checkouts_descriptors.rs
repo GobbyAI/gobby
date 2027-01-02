@@ -1,7 +1,8 @@
-//! The dormant gobby-worktrees and gobby-clones descriptors match the frozen Python contract,
+//! The gobby-worktrees and gobby-clones descriptors match the frozen Python contract,
 //! malformed arguments reach no handler, and every valid call to a tool without a native
 //! handler fails closed (agents-family 9.2.18 and 9.3.14). The handled tools' caller mapping
-//! is pinned by `ag4_checkouts_mcp_callers`. Their absence from the production gateway is pinned by
+//! is pinned by `ag4_checkouts_mcp_callers`. Their place in the production gateway, where
+//! Python still answers them, is pinned by
 //! `mcp_registry_hook::the_production_hook_contributes_task_session_and_rule_tools_on_proxy`.
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -307,7 +307,11 @@ async fn stop_for_archive(
         return error(&reason);
     }
     let url = gobby_core::daemon_url::local_daemon_url(&bootstrap.bind_host, port);
-    let client = match OperatorClient::for_local_listener(&url, &context.gobby_home) {
+    let client = match OperatorClient::for_local_listener(
+        &url,
+        &context.gobby_home,
+        &context.bootstrap_path(),
+    ) {
         Ok(client) => client,
         Err(failure) => return error(&failure.message),
     };
@@ -359,7 +363,7 @@ async fn launch_offline(
     let child = ChildSpec::new(daemon.path().as_os_str(), &context.cwd)
         .args(words)
         .env(
-            std::env::vars_os().collect(),
+            start::inherited_environment(),
             EnvPolicy::Inherit {
                 remove: &["GOBBY_ARCHIVE_PREFLIGHT"],
                 overlay: start::launch_environment(context),

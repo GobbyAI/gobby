@@ -40,6 +40,12 @@ fn fixture(variables: Value, turn_count: i32) -> Result<Hub> {
         ),
         (
             Some(PROJECT),
+            "fixture-refused",
+            Some("Seat {{ seat_context.label.__class__.__mro__ }}"),
+            None,
+        ),
+        (
+            Some(PROJECT),
             "fixture-agent",
             None,
             Some("Spawned preamble"),
@@ -163,6 +169,25 @@ fn prior_activity_marks_injected_without_delivering_old_context() -> Result<()> 
     assert!(response.context.is_none());
     assert!(!response.metadata.contains_key(EFFECTS));
     assert_eq!(variables(&hub)?["_agent_context_injected"], true);
+    Ok(())
+}
+
+/// Python delivers no prompt and allows the hook (`_agent.py:267`, `hook_manager.py:496-498`).
+/// Both native callers log and skip a `Handler` error; another kind would refuse the hook when a
+/// session is activated late.
+#[test]
+fn a_prompt_the_sandbox_refuses_is_a_skipped_handler_error() -> Result<()> {
+    let initial = json!({
+        "_persona_name": "fixture-refused",
+        "seat_context": {"label":"seat"}
+    });
+    let hub = fixture(initial.clone(), 0)?;
+    let mut response = HookResponse::default();
+    let error = inject(&hub, &mut response).expect_err("the refused prompt is not delivered");
+    assert!(error.to_string().starts_with("Handler {"), "{error}");
+    assert!(response.context.is_none());
+    assert!(!response.metadata.contains_key(EFFECTS));
+    assert_eq!(variables(&hub)?, initial);
     Ok(())
 }
 

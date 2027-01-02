@@ -1,3 +1,4 @@
+use std::future::Future;
 #[cfg(unix)]
 use std::path::Path;
 use std::sync::{
@@ -28,6 +29,8 @@ use super::{
     BindingEvidence, CodexConnectionGeneration, CodexThreadSeatLookup, CodexThreadSeatRead,
     CodexThreadSeatSnapshot, CodexThreadState, CodexWorkerEvidence, ProviderRead, lookup,
 };
+
+pub(crate) mod quiesce;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SeatKey {
@@ -133,6 +136,11 @@ impl CheckedQueue<'_> {
         } else {
             Err(CheckedActionError::AuthorityRefused)
         }
+    }
+
+    /// Refresh the exact idle seat before reserving a wake. Adding checks again.
+    pub(crate) async fn preflight_add(&self) -> Result<(), CheckedActionError> {
+        self.require(QueueOperation::Add).await
     }
 
     pub(crate) async fn queue_list(
@@ -314,7 +322,7 @@ impl PassiveWorker {
             is_running,
             &LiveWindows,
             async |thread, purpose| {
-                tokio::time::timeout(budget, self.read_thread(thread, purpose))
+                tokio::time::timeout(budget, self.read_thread(&thread, purpose))
                     .await
                     .ok()
                     .flatten()
@@ -364,15 +372,18 @@ impl PassiveWorker {
     }
 }
 
-pub(crate) async fn read_joined(
+pub(crate) async fn read_joined<F>(
     pool: &Pool,
     key: SeatKey,
     authority: ReadAuthority,
     purpose: CodexThreadSeatRead,
     is_running: impl Fn(Seat) -> bool,
     windows: &impl HostWindows,
-    read: impl AsyncFn(&str, CodexThreadSeatRead) -> Option<ProviderRead>,
-) -> anyhow::Result<CodexThreadSeatLookup> {
+    read: impl FnOnce(String, CodexThreadSeatRead) -> F,
+) -> anyhow::Result<CodexThreadSeatLookup>
+where
+    F: Future<Output = Option<ProviderRead>>,
+{
     let ReadAuthority::Passive { worker, generation } = authority else {
         return Ok(CodexThreadSeatLookup::Unknown);
     };
@@ -382,7 +393,7 @@ pub(crate) async fn read_joined(
     if !current_processes(&seat, worker, &is_running, windows).await {
         return Ok(CodexThreadSeatLookup::Unknown);
     }
-    let Some(observation) = read(&seat.thread_id, purpose).await else {
+    let Some(observation) = read(seat.thread_id.clone(), purpose).await else {
         return Ok(CodexThreadSeatLookup::Unknown);
     };
     if !current_processes(&seat, worker, &is_running, windows).await
@@ -416,6 +427,50 @@ async fn current_processes(
         })
     }) && is_running(worker)
         && is_running(seat.tui)
+}
+
+/// Every bound seat of `machine`, grouped by its stored worker. Binding facts only: the
+/// worker and thread state stay unknown until a reader observes them.
+pub(super) async fn bound_seats(
+    pool: &Pool,
+    machine: Uuid,
+) -> anyhow::Result<Vec<(Seat, Vec<CodexThreadSeatSnapshot>)>> {
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            "SELECT s.id, h.host_pid, h.host_create_time
+             FROM codex_thread_hosts h
+             JOIN sessions s ON s.external_id = h.external_id AND s.machine_id = $1::text::uuid
+             WHERE h.machine_id = $1 AND s.source = 'codex' AND s.status = ANY($2::text[])
+             ORDER BY h.host_pid, h.host_create_time, s.id",
+            &[&machine.to_string(), &&TERMINAL_OWNER_STATUSES[..]],
+        )
+        .await?;
+    let mut bound: Vec<(Seat, Vec<CodexThreadSeatSnapshot>)> = Vec::new();
+    for row in rows {
+        let Ok(pid) = u32::try_from(row.try_get::<_, i32>(1)?) else {
+            continue;
+        };
+        let worker = Seat {
+            pid,
+            create_time: row.try_get(2)?,
+        };
+        let key = SeatKey {
+            machine,
+            session: row.try_get(0)?,
+        };
+        let no_connection = CodexConnectionGeneration(Uuid::nil());
+        let Some(mut seat) = current_binding(pool, key, worker, no_connection).await? else {
+            continue;
+        };
+        seat.worker = CodexWorkerEvidence::Unknown;
+        match bound.last_mut() {
+            Some((last, seats)) if *last == worker => seats.push(seat),
+            _ => bound.push((worker, vec![seat])),
+        }
+    }
+    Ok(bound)
 }
 
 async fn current_binding(

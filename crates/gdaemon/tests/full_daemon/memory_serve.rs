@@ -15,8 +15,12 @@ use crate::mcp_gw2_harness::create_rule;
 
 #[path = "memory_serve/backend_change.rs"]
 mod backend_change;
+#[path = "memory_serve/graph_queue.rs"]
+mod graph_queue;
 #[path = "memory_serve/maintenance_tools.rs"]
 mod maintenance_tools;
+#[path = "memory_serve/python_dream.rs"]
+mod python_dream;
 #[path = "memory_serve/read_tools.rs"]
 mod read_tools;
 
@@ -282,19 +286,23 @@ fn start_memory_serve(
     tools: &[&str],
     seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
 ) -> GatewayHarness {
-    GatewayHarness::start_with_native_tools(
-        HarnessOptions {
-            configure: Some(Box::new(move |context| {
-                let backend = if native { "native" } else { "proxy" };
-                write_fixture_route(context.home, "memory", Some(backend))?;
-                seed(context)
-            })),
-            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
-            native_mount: true,
-            ..HarnessOptions::default()
-        },
-        tools,
-    )
+    GatewayHarness::start_with_native_tools(memory_options(native, seed), tools)
+}
+
+fn memory_options(
+    native: bool,
+    seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
+) -> HarnessOptions {
+    HarnessOptions {
+        configure: Some(Box::new(move |context| {
+            let backend = if native { "native" } else { "proxy" };
+            write_fixture_route(context.home, "memory", Some(backend))?;
+            seed(context)
+        })),
+        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+        native_mount: true,
+        ..HarnessOptions::default()
+    }
 }
 
 #[test]
@@ -701,6 +709,169 @@ fn backup_record(id: &str, project: &str, global: bool) -> Value {
         "created_at": "2026-01-01T00:00:00Z",
         "updated_at": "2026-01-01T00:00:00Z",
     })
+}
+
+const RESTORE_UPLOAD: &str = "/api/memories/backup/restore";
+
+fn upload_backup(daemon: &GatewayHarness, records: &[Value]) -> (u16, Value) {
+    let (origin, _, _, _, _) = daemon.replay_target();
+    let mut payload = String::new();
+    for record in records {
+        payload.push_str(&record.to_string());
+        payload.push('\n');
+    }
+    let response = gobby_test_support::http_sender::agent()
+        .post(&format!("{origin}{RESTORE_UPLOAD}"))
+        .set(
+            "Authorization",
+            &format!("Bearer {}", daemon.operator_key()),
+        )
+        .set("Content-Type", "application/x-ndjson")
+        .send_bytes(payload.as_bytes())
+        .unwrap_or_else(|error| {
+            error
+                .into_response()
+                .expect("hub returned an HTTP response")
+        });
+    let status = response.status();
+    let body = response.into_string().expect("read hub response");
+    (
+        status,
+        serde_json::from_str(&body).expect("JSON hub response"),
+    )
+}
+
+fn uploaded_projects(daemon: &GatewayHarness, first: &str, second: &str) -> Vec<String> {
+    daemon
+        .query(
+            "SELECT project_id::text FROM memories
+             WHERE id IN ($1::text::uuid, $2::text::uuid) ORDER BY project_id",
+            &[&first, &second],
+        )
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[test]
+fn memory_backup_upload_keeps_original_projects() {
+    let other = uuid::Uuid::new_v4().to_string();
+    let other_for_seed = other.clone();
+    let daemon = memory_serve_seeded(true, &BACKUP_TOOLS, move |context| {
+        crate::common::gw2_harness::seed_project(context, &other_for_seed, "Other restore project")
+    });
+    let first = uuid::Uuid::new_v4().to_string();
+    let second = uuid::Uuid::new_v4().to_string();
+    let (status, body) = upload_backup(
+        &daemon,
+        &[
+            backup_record(&first, SEED_PROJECT_ID, false),
+            backup_record(&second, &other, false),
+        ],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["restored"], 2);
+    let mut expected = vec![SEED_PROJECT_ID.to_owned(), other];
+    expected.sort_unstable();
+    assert_eq!(uploaded_projects(&daemon, &first, &second), expected);
+    daemon.teardown();
+}
+
+#[test]
+fn memory_backup_upload_rejects_an_unknown_project_atomically() {
+    let daemon = memory_serve(true, &BACKUP_TOOLS);
+    let first = uuid::Uuid::new_v4().to_string();
+    let second = uuid::Uuid::new_v4().to_string();
+    let unknown = uuid::Uuid::new_v4().to_string();
+    let (status, body) = upload_backup(
+        &daemon,
+        &[
+            backup_record(&first, SEED_PROJECT_ID, false),
+            backup_record(&second, &unknown, false),
+        ],
+    );
+    assert_eq!(status, 422, "{body}");
+    assert!(body.to_string().contains("project"));
+    assert!(uploaded_projects(&daemon, &first, &second).is_empty());
+    daemon.teardown();
+}
+
+#[test]
+fn memory_backup_upload_rejects_input_above_the_configured_limit() {
+    let daemon = memory_backup_configurable_serve();
+    apply_backup_setting(&daemon, "restore_max_bytes", json!(64));
+    let first = uuid::Uuid::new_v4().to_string();
+    let second = uuid::Uuid::new_v4().to_string();
+    let (status, body) = upload_backup(&daemon, &[backup_record(&first, SEED_PROJECT_ID, false)]);
+    assert_eq!(status, 413, "{body}");
+    assert!(body.to_string().contains("memory_backup.restore_max_bytes"));
+    assert!(uploaded_projects(&daemon, &first, &second).is_empty());
+    daemon.teardown();
+}
+
+#[test]
+fn memory_backup_upload_refuses_agents_and_browsers_before_reading_the_body() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    use gobby_daemon::front_door::admission::cookie::token_hash;
+
+    let daemon = memory_serve(true, &BACKUP_TOOLS);
+    let agent = daemon.agent_session(SEED_PROJECT_ID);
+    let browser = "fixture-memory-restore-browser";
+    let user_id = uuid::Uuid::new_v4().to_string();
+    daemon.execute(
+        "INSERT INTO users (id, email, name, password_hash)
+         VALUES ($1::text::uuid, 'restore@example.test', 'Restore', 'fixture')",
+        &[&user_id],
+    );
+    daemon.execute(
+        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at)
+         VALUES (gen_random_uuid(), $1::text::uuid, $2, now() + interval '1 hour')",
+        &[&user_id, &token_hash(browser)],
+    );
+    let (origin, _, _, _, _) = daemon.replay_target();
+    let authority = origin.strip_prefix("http://").expect("local HTTP fixture");
+    for (headers, expected_status, expected_reason) in [
+        (agent.headers(), "401", "route_not_permitted"),
+        (
+            vec![("cookie", format!("gobby_session={browser}"))],
+            "403",
+            "Memory restore upload requires operator API credentials",
+        ),
+    ] {
+        let mut stream = TcpStream::connect(authority).expect("connect to the fixture hub");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("bound time waiting for the response");
+        write!(
+            stream,
+            "POST {RESTORE_UPLOAD} HTTP/1.1\r\nHost: {authority}\r\n\
+             Content-Type: application/x-ndjson\r\nContent-Length: 100\r\nConnection: close\r\n"
+        )
+        .expect("write request headers");
+        for (name, value) in headers {
+            write!(stream, "{name}: {value}\r\n").expect("write caller header");
+        }
+        stream
+            .write_all(b"\r\n")
+            .expect("end headers without a body");
+        let mut status = String::new();
+        let mut response = BufReader::new(stream);
+        response
+            .read_line(&mut status)
+            .expect("refusal arrives before the body is sent");
+        assert!(
+            status.starts_with(&format!("HTTP/1.1 {expected_status} ")),
+            "{status:?}"
+        );
+        let mut details = String::new();
+        response
+            .read_to_string(&mut details)
+            .expect("read the refusal without sending a request body");
+        assert!(details.contains(expected_reason), "{details:?}");
+    }
+    daemon.teardown();
 }
 
 fn write_restore_source(path: &Path, records: &[Value]) {

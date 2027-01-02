@@ -10,10 +10,10 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::FactReads;
 use super::pass::{Outcome, PassDriver};
 use super::receipt_effects::StagedEffects;
 use super::tool_class::ToolClassPolicy;
+use super::{FactReads, TemplateRefusal};
 use crate::condition::helpers::sessions::HelperQueries;
 use crate::condition::rule_queries::TaskQueries;
 use crate::event::{HookEvent, HookResponse};
@@ -87,7 +87,7 @@ pub struct StopAnalysisHost<'a> {
     pub boot_at: OffsetDateTime,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverError {
     DeadlineExceeded,
     DefinitionsUnavailable,
@@ -99,6 +99,19 @@ pub enum DriverError {
     AgentLimitsUnknown,
     /// The stored session no longer matches the admitted binding, or none was given.
     SessionBindingRefused,
+    /// The sandbox refused a rule template. A tool decision is blocked with Python's text.
+    TemplateRefused(TemplateRefusal),
+}
+
+impl DriverError {
+    /// What a gateway answers and audits for a failed pass, as Python's `str(error)`
+    /// (result_handling.py:183).
+    pub fn text(&self) -> String {
+        match self {
+            Self::TemplateRefused(refusal) => refusal.0.clone(),
+            other => format!("{other:?}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

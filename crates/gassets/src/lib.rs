@@ -3,6 +3,10 @@
 /// The Git-selected source assets captured when this crate was built.
 pub static BUNDLED: AssetTree = AssetTree::new(include!(concat!(env!("OUT_DIR"), "/assets.rs")));
 
+/// Optional project commands and prompts, keyed by provider and package-relative path.
+pub static PROVIDER_CONTENT: AssetTree =
+    AssetTree::new(include!(concat!(env!("OUT_DIR"), "/provider_assets.rs")));
+
 /// Immutable assets indexed by portable keys relative to the bundle root.
 pub struct AssetTree {
     entries: &'static [(&'static str, &'static [u8])],

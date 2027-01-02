@@ -1,6 +1,5 @@
 //! Durable identity of a native workspace placement.
 
-use chrono::Utc;
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use uuid::Uuid;
 
@@ -51,8 +50,6 @@ pub enum PlacementError {
     Repository(#[from] repository::RepositoryError),
     #[error("invalid workspace placement identity")]
     Identity,
-    #[error("terminal attempt changed during workspace settlement")]
-    Changed,
     #[error("workspace placement pane moved or disappeared")]
     PaneMoved,
     #[error("workspace placement layout operation failed")]
@@ -198,28 +195,6 @@ pub async fn is_settled(
         pane.is_some(),
         binding,
     ))
-}
-
-/// The caller holds the terminal settlement lock and the row lock. Only the
-/// captured attempt can move, and a refused kill keeps its existing locator.
-pub async fn record_kill(
-    tx: &Transaction<'_>,
-    before: &Terminal,
-    proven_dead: bool,
-) -> Result<(), PlacementError> {
-    let mut after = before.clone();
-    after.state = if proven_dead {
-        State::Exited
-    } else {
-        State::Orphaned
-    };
-    if after.state != before.state {
-        after.updated_at = Utc::now();
-        if !repository::settle(tx, before, &after).await? {
-            return Err(PlacementError::Changed);
-        }
-    }
-    Ok(())
 }
 
 /// Confirm that a failed reservation left neither row before releasing its marks.

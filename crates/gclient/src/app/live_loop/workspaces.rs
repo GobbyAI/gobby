@@ -48,7 +48,8 @@ pub(super) async fn switch_next_workspace(
         .daemon()
         .attach_workspace(node.as_deref(), Some(id), None)
         .await?;
-    workspace.apply_workspace_snapshot(snapshot);
+    workspace.event_hold.attached_inline();
+    workspace.install_workspace_snapshot(snapshot);
     let mut target = workspace.attach_target().clone();
     target.workspace = Some(id.to_owned());
     target.project_id = None;

@@ -6,7 +6,9 @@ pub(super) mod sender_label;
 use std::sync::Arc;
 
 use gobby_comms::adapter::AdapterError;
-use gobby_comms::attachments::{BindingComms, BindingError, BindingSession, ConversationBindings};
+use gobby_comms::attachments::{
+    BindingComms, BindingError, BindingSession, ConversationBindings, TranscriptPoint,
+};
 use gobby_comms::decision_store::HubDecisionStore;
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::outbound::SessionFacts;
@@ -22,7 +24,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::outbound::{NativeSend, NativeSendParts, Outgoing, Unsent};
+use super::outbound::{NativeSend, NativeSendParts, Outgoing, STOPPING, Sends, Unsent};
 
 const TELEGRAM: &str = "telegram";
 
@@ -49,6 +51,8 @@ pub(super) async fn session_facts(
         machine_id: parts.machine_id,
         view: Arc::clone(&parts.channels),
         pinned: None,
+        // It only reads here.
+        sends: Sends::default(),
     });
     let attached = match session {
         Some(session) => binding_result(
@@ -101,6 +105,7 @@ impl TelegramComms {
                 machine_id,
                 view,
                 pinned: None,
+                sends: sender.sends(),
             }),
             locks,
             context,
@@ -296,6 +301,8 @@ struct TelegramPublisher {
     machine_id: Uuid,
     view: Arc<dyn ActiveChannels>,
     pinned: Option<ActiveChannel>,
+    /// The sender's calls: an edit ends with them.
+    sends: Sends,
 }
 
 impl TelegramPublisher {
@@ -346,7 +353,13 @@ impl DecisionPublisher for TelegramPublisher {
             if !self.current(&active) {
                 return Err(EditError::ChannelNotFound(id));
             }
-            active.adapter.edit_stored(edit).await
+            let live = self
+                .sends
+                .accept(Uuid::new_v4())
+                .map_err(|_| EditError::NotApplied(STOPPING.to_owned()))?;
+            live.run(active.adapter.edit_stored(edit))
+                .await
+                .unwrap_or_else(|_| Err(EditError::Other(STOPPING.to_owned())))
         })
     }
 }
@@ -398,6 +411,7 @@ impl BindingComms for TelegramPublisher {
         channel_id: Uuid,
         conversation_id: &'a str,
         session_id: Option<Uuid>,
+        start: Option<TranscriptPoint>,
         retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
@@ -406,6 +420,7 @@ impl BindingComms for TelegramPublisher {
                 channel_id,
                 conversation_id,
                 session_id,
+                start,
                 retire_sessions,
             )
             .await
@@ -413,16 +428,31 @@ impl BindingComms for TelegramPublisher {
         })
     }
 
+    fn store_telegram_agent_start<'a>(
+        &'a self,
+        channel_id: Uuid,
+        conversation_id: &'a str,
+        session_id: Uuid,
+        start: TranscriptPoint,
+    ) -> BoxFut<'a, Result<(), StoreError>> {
+        Box::pin(store::store_telegram_agent_start(
+            &self.pool,
+            channel_id,
+            conversation_id,
+            session_id,
+            start,
+        ))
+    }
+
     fn cancel_transcript_messages(&self, _: Uuid) -> BoxFut<'_, Result<(), StoreError>> {
         // The read-only question binding view never mutates a transcript queue.
         Box::pin(async { Ok(()) })
     }
 
-    fn transcript_offset<'a>(&'a self, path: &'a str) -> BoxFut<'a, u64> {
+    fn transcript_point<'a>(&'a self, path: &'a str) -> BoxFut<'a, Option<TranscriptPoint>> {
         Box::pin(async move {
-            tokio::fs::metadata(path)
-                .await
-                .map_or(0, |metadata| metadata.len())
+            let metadata = tokio::fs::metadata(path).await.ok()?;
+            Some(TranscriptPoint::end_of(&metadata))
         })
     }
 }

@@ -18,6 +18,12 @@ const PENDING: &str = "reconciliation_pending";
 const BLOCKED_REASON: &str = "reconciliation_blocked_reason";
 const SPAWN_LEASE: &str = "spawn_lease_run_id";
 const PAGE: i64 = 500;
+/// Whether `terminal` is evidence for `run`: the run owns it, or nobody does and no other
+/// unfinished run names it. A proof needs the terminal row locked FOR UPDATE by an earlier
+/// statement. A queued run counts because it becomes pending without touching that row.
+const SPEAKS_FOR_RUN: &str = "COALESCE(terminal.agent_run_id = run.id, NOT EXISTS (
+    SELECT 1 FROM agent_runs rival WHERE rival.terminal_id = terminal.id
+      AND rival.id <> run.id AND rival.status IN ('queued', 'pending', 'running')))";
 
 /// Last scanned run in the periodic sweep's `(updated_at, id)` order.
 pub type RunCursor = (DateTime<Utc>, Uuid);
@@ -165,8 +171,18 @@ async fn reconcile_one(
         let Some(terminal) = get_for_update(tx, terminal_id).await? else {
             return fence_run(tx, run, metadata, "terminal_row_missing").await;
         };
+        let speaks: bool = tx
+            .query_one(
+                &format!(
+                    "SELECT {SPEAKS_FOR_RUN} FROM agent_runs run, terminals terminal
+                     WHERE run.id = $1 AND terminal.id = $2"
+                ),
+                &[&run, &terminal_id],
+            )
+            .await?
+            .get(0);
         if terminal.machine_id != machine
-            || terminal.agent_run_id != Some(run)
+            || !speaks
             || child.zip(terminal.session_id).is_some_and(|(a, b)| a != b)
         {
             return fence_run(tx, run, metadata, "terminal_ownership_mismatch").await;
@@ -194,7 +210,7 @@ async fn reconcile_one(
         None => Lease::Free,
     };
     if lease == Lease::Foreign {
-        return fence_run(tx, run, metadata, "foreign_dispatch_lease").await;
+        return Ok(Reconciled::Unchanged);
     }
     if fenced {
         metadata.insert(PENDING.to_owned(), Value::Bool(false));
@@ -415,7 +431,8 @@ async fn fence_run(
     mut metadata: Map<String, Value>,
     reason: &str,
 ) -> Result<Reconciled, RunReadError> {
-    if !flag(&metadata, PENDING) {
+    let stored = metadata.get(BLOCKED_REASON).and_then(Value::as_str);
+    if !flag(&metadata, PENDING) || stored != Some(reason) {
         metadata.insert(PENDING.to_owned(), Value::Bool(true));
         metadata.insert(BLOCKED_REASON.to_owned(), json!(reason));
         store_metadata(tx, run, &metadata).await?;

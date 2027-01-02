@@ -436,8 +436,10 @@ fn handle_inbound(
             }
         }
         // Only the attached workspace's parametric subscription should deliver
-        // here; anything else is dropped rather than surfaced.
+        // here; anything else is dropped rather than surfaced. While an attach is
+        // pending, its workspace is not known yet, so its event is not foreign.
         let foreign_workspace = kind == "workspace_event"
+            && state.workspace_attaches.is_empty()
             && value.get("workspace_id").and_then(Value::as_str)
                 != state.attached_workspace.as_deref();
         ignored || foreign_workspace

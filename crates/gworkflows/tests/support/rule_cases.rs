@@ -272,6 +272,7 @@ fn pass_error(error: EnginePassError) -> PassError {
         EnginePassError::DefinitionsUnavailable => PassError::DefinitionsUnavailable,
         EnginePassError::DeadlineExceeded => PassError::DeadlineExceeded,
         EnginePassError::InputUnavailable => panic!("fixture tool input failed normalization"),
+        EnginePassError::TemplateRefused(_) => panic!("fixture template was refused"),
     }
 }
 

@@ -165,7 +165,10 @@ impl From<PaneIoError> for WorkspaceOpError {
     }
 }
 
-fn pane_text<'a>(fields: &'a Map<String, Value>, name: &str) -> Result<&'a str, WorkspaceOpError> {
+pub(super) fn pane_text<'a>(
+    fields: &'a Map<String, Value>,
+    name: &str,
+) -> Result<&'a str, WorkspaceOpError> {
     fields
         .get(name)
         .and_then(Value::as_str)
@@ -355,14 +358,14 @@ impl ToolFamily for WorkspaceMcp {
                 tool!(self.0, "create_workspace", "Return the workspace named `name`, creating it.", Write, [], {
                     "name": {"type":"string", "default":"default"}
                 }),
-                tool!(self.0, "close_workspace", "Close a workspace and kill its owned terminals.", Write, ["workspace"], {
+                tool!(self.0, "close_workspace", "Close a workspace and kill its terminals, adopted ones too.", Write, ["workspace"], {
                     "workspace": {"type":"string"}
                 }),
                 tool!(self.0, "create_tab", "Open a tab in a workspace: a new shell in the project (or worktree), or an adopted `terminal_id`.", Write, ["workspace", "project_id"], {
                     "workspace": {"type":"string"}, "project_id": {"type":"string"},
                     "worktree_id": {"type":"string"}, "title": {"type":"string"}, "terminal_id": {"type":"string"}
                 }),
-                tool!(self.0, "close_tab", "Close a tab and kill its owned terminals.", Write, ["tab"], {
+                tool!(self.0, "close_tab", "Close a tab and kill its terminals, adopted ones too.", Write, ["tab"], {
                     "tab": {"type":"string"}
                 }),
                 tool!(self.0, "move_tab", "Move a tab to zero-based `position` among its workspace's tabs, or into another `workspace`.", Write, ["tab", "position"], {
@@ -372,7 +375,7 @@ impl ToolFamily for WorkspaceMcp {
                     "pane": {"type":"string"}, "axis": {"type":"string", "enum":["horizontal", "vertical"]},
                     "terminal_id": {"type":"string"}
                 }),
-                tool!(self.0, "close_pane", "Close a pane and kill its owned terminal.", Write, ["pane"], {
+                tool!(self.0, "close_pane", "Close a pane and kill its terminal, an adopted one too.", Write, ["pane"], {
                     "pane": {"type":"string"}
                 }),
                 tool!(self.0, "move_pane", "Move a pane into another tab, optionally beside one of its panes.", Write, ["pane", "tab"], {

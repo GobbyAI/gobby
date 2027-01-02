@@ -10,7 +10,7 @@ mod reads;
 
 use std::sync::{Arc, OnceLock, Weak};
 
-use gobby_core::domain_error::DomainError;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::mcp::{
     LauncherScope, ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer,
 };
@@ -397,7 +397,12 @@ async fn run(
         continuation_prompt,
         launcher: launcher(caller),
     };
-    ports.control.get()?.run(request).await.map_err(message)
+    let control = ports.control.get()?;
+    let admission = control.admit_mutation();
+    tokio::spawn(async move { control.run_admitted(request, admission).await })
+        .await
+        .map_err(mutation_task_error)?
+        .map_err(message)
 }
 
 async fn resume(
@@ -418,7 +423,16 @@ async fn resume(
             .map(str::to_owned),
         launcher: launcher(caller),
     };
-    ports.control.get()?.resume(request).await.map_err(message)
+    let control = ports.control.get()?;
+    let admission = control.admit_mutation().map_err(message)?;
+    tokio::spawn(async move { admission.scope(control.resume_bound(request)).await })
+        .await
+        .map_err(mutation_task_error)?
+        .map_err(message)
+}
+
+fn mutation_task_error(error: tokio::task::JoinError) -> String {
+    format!("Pipeline operation task failed: {error}")
 }
 
 fn execution_id(text: &str) -> Result<Uuid, String> {
@@ -432,21 +446,37 @@ async fn cancel(
     id: &str,
 ) -> Result<Value, String> {
     let execution = execution_id(id)?;
-    // The run control reads any project's run. An execution never changes its project.
-    let found = scoped(ports, project).get_execution(execution).await;
-    if found.map_err(message)?.is_none() {
-        return Err(format!("Execution '{id}' not found"));
-    }
+    let control = ports.control.get()?;
+    let admission = match control.admit_mutation() {
+        Ok(admission) => admission,
+        Err(error) => return Ok(fail(&message(error))),
+    };
     let owner = match launcher(caller) {
         LauncherScope::Bound { user_id, .. } => Some(ports.owners.owner(user_id.as_deref())),
         LauncherScope::Unbound { .. } => None,
     };
-    ports
-        .control
-        .get()?
-        .cancel(execution, owner.as_deref())
-        .await
-        .map_err(message)
+    let store = scoped(ports, project);
+    let id = id.to_owned();
+    let origin = tokio::task::try_id();
+    tokio::spawn(async move {
+        admission
+            .scope(async {
+                // The run control reads any project's run. An execution never changes its project.
+                if store.get_execution(execution).await?.is_none() {
+                    return Err(DomainError::new(
+                        DomainErrorClass::Missing,
+                        format!("Execution '{id}' not found"),
+                    ));
+                }
+                control
+                    .cancel_bound(execution, owner.as_deref(), origin)
+                    .await
+            })
+            .await
+    })
+    .await
+    .map_err(mutation_task_error)?
+    .map_err(message)
 }
 
 /// Names who decides an approval gate, from the verified caller and never from an argument. An
@@ -504,22 +534,45 @@ async fn decision(
     decider: &str,
     approve: bool,
 ) -> Result<PipelineExecution, ExecError> {
-    // The run control decides any project's token, so another project's is refused here.
     let store = scoped(ports, project);
-    let owned = match store.get_step_by_approval_token(token).await? {
-        Some(step) => store.get_execution(step.execution_id).await?.is_some(),
-        None => false,
-    };
-    if !owned {
-        return Err(token_refused(token));
-    }
     let control = ports.control.get().map_err(ExecError::Invalid)?;
-    if approve {
-        let launcher = launcher(caller);
-        control.approve(token, Some(decider), launcher).await
-    } else {
-        control.reject(token, decider).await
-    }
+    let admission = control.admit_mutation()?;
+    let launcher = launcher(caller);
+    let token = token.to_owned();
+    let decider = decider.to_owned();
+    tokio::spawn(async move {
+        // The run control decides any project's token, so another project's is refused here.
+        let check = async {
+            let owned = match store.get_step_by_approval_token(&token).await? {
+                Some(step) => store.get_execution(step.execution_id).await?.is_some(),
+                None => false,
+            };
+            if !owned {
+                return Err(token_refused(&token));
+            }
+            Ok(())
+        };
+        if approve {
+            let approved = admission
+                .scope(async {
+                    check.await?;
+                    control
+                        .approve_bound(&token, Some(&decider), launcher)
+                        .await
+                })
+                .await?;
+            control.wait_for_approval(approved).await
+        } else {
+            admission
+                .scope(async {
+                    check.await?;
+                    control.reject_bound(&token, &decider).await
+                })
+                .await
+        }
+    })
+    .await
+    .map_err(|error| ExecError::Invalid(mutation_task_error(error)))?
 }
 
 async fn evaluate(

@@ -1,9 +1,20 @@
 //! Dormant search aggregation for caller-supplied skill hubs.
 
+pub mod claude_plugins;
+pub mod clawdhub;
+#[cfg(test)]
+mod client_parity;
+pub mod github_collection;
+pub mod github_topic;
+pub mod skillsmp;
+mod support;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     num::NonZeroUsize,
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
 use axum::http::Uri;
@@ -42,6 +53,50 @@ pub struct HubSkill {
     pub description: String,
     pub version: Option<String>,
     pub score: Option<f64>,
+}
+
+/// One configured hub with its credential already resolved from the secret store.
+/// It has no `Debug`, so the credential cannot reach a log line through formatting.
+pub struct HubConfig {
+    pub name: String,
+    pub base_url: Option<String>,
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    pub path: Option<String>,
+    pub topic: String,
+    pub cache_ttl: Duration,
+    pub auth_token: Option<String>,
+}
+
+/// A skill that a hub wrote below the directory its caller supplied.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HubDownload {
+    pub slug: String,
+    /// The directory that holds the skill's `SKILL.md`.
+    pub path: PathBuf,
+    pub version: Option<String>,
+    /// The pinned origin of a discovered skill, which the installer stores.
+    pub provenance: Option<BTreeMap<String, String>>,
+}
+
+/// The client of one configured hub.
+///
+/// An error's message is the text shown to the caller, so it never holds the credential.
+pub trait HubProvider: Send + Sync {
+    fn search<'a>(
+        &'a self,
+        query: &'a str,
+        limit: i64,
+    ) -> BoxFut<'a, Result<Vec<HubSkill>, DomainError>>;
+
+    /// Write the skill below `target`, an existing empty directory that the caller owns
+    /// and removes on every outcome, including a dropped download.
+    fn download<'a>(
+        &'a self,
+        slug: &'a str,
+        version: Option<&'a str>,
+        target: &'a Path,
+    ) -> BoxFut<'a, Result<HubDownload, DomainError>>;
 }
 
 /// Hub reads supplied by an explicitly selected composition.

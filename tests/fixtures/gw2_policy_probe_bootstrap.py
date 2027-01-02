@@ -28,7 +28,9 @@ holds policy events only:
 - ``{"event": "request", "method", "path"}`` when the backend receives an HTTP request under
   ``/api/mcp/``;
 - ``{"event": "internal_call", "server_name", "tool_name"}`` when an internal registry runs a
-  tool.
+  tool;
+- ``{"event": "dream_planner"}`` when the memory dream asks its model while a recorded answer
+  exists.
 
 It also gives the tests what they need to drive the backend directly and to observe it:
 
@@ -47,7 +49,9 @@ It also gives the tests what they need to drive the backend directly and to obse
   after the allow is issued and before it is answered;
 - a held allow: a before op whose payload is :data:`HOLD_PAYLOAD` writes the worker's process
   id to ``<home>/gw2-op-held`` once the allow is decided, then waits before answering, so the
-  test can replace the worker while it holds the decision.
+  test can replace the worker while it holds the decision;
+- a recorded model for the memory dream: once ``<home>/gw2-dream-answer.json`` exists, the
+  planner gets that answer after the test has written ``<home>/gw2-dream-release``.
 """
 
 from __future__ import annotations
@@ -77,6 +81,8 @@ REPLACE_PAYLOAD = "replace the target after the allow"
 HOLD_PAYLOAD = "hold the op until the worker is replaced"
 HELD = "gw2-op-held"
 ATTACHED = "gw2-worker-attached"
+DREAM_ANSWER = "gw2-dream-answer.json"
+DREAM_RELEASE = "gw2-dream-release"
 # Shorter than the gateway's preflight deadline, longer than a worker replacement takes.
 HOLD_SECONDS = 20
 
@@ -188,6 +194,10 @@ def _record_backend(home: Path) -> None:
     from gobby.servers.websocket.native_bridge import BRIDGE_PATH
 
     if (home / "gw2-count-connections").exists():
+        from gobby.hooks.health_monitor import HealthMonitor
+
+        # Count external connections without the worker's periodic check of itself.
+        patch.object(HealthMonitor, "start", return_value=None).start()
         _record_worker_connections(home)
 
     original_app = FastAPI.__call__
@@ -229,9 +239,30 @@ def _record_backend(home: Path) -> None:
     patch.object(orchestration, "reconcile_orphaned_memory_dream_runs", recorded_recovery).start()
 
 
+def _record_dream_planner(home: Path) -> None:
+    """Answer the memory dream's model call from the test's recorded answer."""
+    from gobby.llm.service import LLMService
+
+    original_call = LLMService.call_json_feature
+
+    @functools.wraps(original_call)
+    async def recorded_call(self: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        answer = home / DREAM_ANSWER
+        if kwargs.get("caller") != "memory.dream" or not answer.exists():
+            return await original_call(self, *args, **kwargs)
+        _append(home, {"event": "dream_planner"}, BACKEND_LOG)
+        while not (home / DREAM_RELEASE).exists():
+            await asyncio.sleep(0.1)
+        recorded: dict[str, Any] = json.loads(answer.read_text(encoding="utf-8"))
+        return recorded
+
+    patch.object(LLMService, "call_json_feature", recorded_call).start()
+
+
 def install(home: Path) -> None:
     """Wrap the op, the before-tool pass and the dispatch, and add the synthetic probes."""
     _record_backend(home)
+    _record_dream_planner(home)
     from gobby.mcp_proxy import registries
     from gobby.mcp_proxy.manager import MCPClientManager
     from gobby.mcp_proxy.services import tool_execution
@@ -441,6 +472,8 @@ def main() -> None:
         raise RuntimeError("The policy probe bootstrap requires an isolated test process")
     sys.path.insert(0, str(REPO))
     home = Path(os.environ["GOBBY_HOME"])
+    if (home / "legacy-mcp-inventory").is_file():
+        os.environ.pop("GOBBY_MCP_INVENTORY_ORDER", None)
     install(home)
     threading.Thread(target=_publish_secret, args=(home,), daemon=True).start()
     from tests.e2e import readiness_bootstrap

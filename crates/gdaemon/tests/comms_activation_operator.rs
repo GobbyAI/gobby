@@ -62,7 +62,7 @@ const WEBHOOK_REFERENCE: &str = "$secret:tg_hook";
 const FIRST_AUDIO: &[u8] = b"first admitted";
 
 struct Rig {
-    activation: CommsActivation,
+    activation: Arc<CommsActivation>,
     actions: Arc<Actions>,
     pool: Arc<Pool>,
     machine: Uuid,
@@ -178,7 +178,7 @@ impl Rig {
         .map_err(|error| anyhow::anyhow!("compose operator owner: {error}"))?
         .context("native owner enabled")?;
         Ok(Self {
-            activation,
+            activation: Arc::new(activation),
             actions,
             pool,
             machine,
@@ -1245,6 +1245,8 @@ struct TelegramRequests {
     lose_next_send_ack: bool,
     refuse_sends: bool,
     refuse_edits: bool,
+    /// The next send is answered only after this.
+    hold_next_send: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct TelegramLoopback {
@@ -1303,8 +1305,17 @@ async fn telegram_request(
     } else {
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     };
+    let held = {
+        let mut requests = requests.lock().unwrap();
+        requests.calls.push((name.into(), body));
+        (name == "sendMessage")
+            .then(|| requests.hold_next_send.take())
+            .flatten()
+    };
+    if let Some(release) = held {
+        release.notified().await;
+    }
     let mut requests = requests.lock().unwrap();
-    requests.calls.push((name.into(), body));
     if name == "sendMessage" {
         if std::mem::take(&mut requests.lose_next_send_ack) {
             return axum::http::StatusCode::OK.into_response();
@@ -1785,6 +1796,12 @@ async fn bindings_scope_reads_and_keep_cache_consistent() -> Result<()> {
     let target = format!("dm:{CHAT}");
     let mut expected = original;
     expected["telegram_agent_targets"][&target] = json!(successor);
+    // The holder's start goes with the switch; the successor has no transcript to start from.
+    expected["telegram_agent_target_starts"]
+        .as_object_mut()
+        .context("starts before the switch")?
+        .remove(&target)
+        .context("holder start before the switch")?;
     assert_eq!(rig.config(&channel).await?, expected);
     let successful = active();
     assert_eq!(
@@ -2282,6 +2299,12 @@ async fn rejected_target_write_keeps_the_successor_mirror_offset() -> Result<()>
     let conversation = format!("dm:{CHAT}");
     let arguments = json!({"channel": channel.name, "conversation_id": conversation});
     bind_session(&tools, context(), &channel, session).await?;
+    let start = rig.config(&channel).await?["telegram_agent_target_starts"][&conversation].clone();
+    assert_eq!(
+        start["offset"],
+        attached.len(),
+        "the attachment's own start"
+    );
     let detached = tools
         .call(
             "gobby-communications",
@@ -2316,8 +2339,12 @@ async fn rejected_target_write_keeps_the_successor_mirror_offset() -> Result<()>
     )
     .await?;
 
-    // A restored target becomes the holder without measuring the transcript again.
-    let targets = json!({"telegram_agent_targets": {conversation: session}});
+    // A target restored with its start becomes the holder without measuring the transcript
+    // again, and nothing remembered from before the restore counts.
+    let targets = json!({
+        "telegram_agent_targets": {conversation.as_str(): session},
+        "telegram_agent_target_starts": {conversation.as_str(): start},
+    });
     rig.pool
         .get()
         .await?

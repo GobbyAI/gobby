@@ -123,7 +123,16 @@ prepare() {
     jq -n --arg release "$daemon_version" --argjson versions "$versions" \
         --argjson members "$members" '{release: $release, versions: $versions, members: $members}' \
         > "$stage/node-inputs/node-release.json"
-    mv -T -- "$stage/node-inputs" "$workspace/node-inputs"
+    # The release workflow's prepare-bundles job owns this workspace exclusively.
+    # Other callers must also provide a workspace with a single writer.
+    local destination=$workspace/node-inputs
+    if [[ -e $destination || -L $destination ]]; then
+        fail "Bundle input destination already exists: $destination"
+    fi
+    # Address the parent so mv always uses the source basename, even if the destination appears.
+    mv -n -- "$stage/node-inputs" "$workspace/"
+    # Some implementations return success when -n skips the move.
+    [[ ! -e $stage/node-inputs ]] || fail "Bundle input destination already exists: $destination"
 }
 
 probe() {

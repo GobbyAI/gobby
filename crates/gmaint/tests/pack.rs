@@ -18,7 +18,7 @@ use gobby_core::files_home::FilesHomeError;
 use gobby_core::pid_file::{Role, claim_pid_file};
 use gobby_maintenance::files_archive::{FilesArchiveError, maintenance_claim};
 use gobby_maintenance::hub_backup::integrity::file_digest;
-use gobby_maintenance::pack::{ArchiveError, Locations, PackArchive, UnpackPlan};
+use gobby_maintenance::pack::{ArchiveError, Locations, PackArchive, PackBootstrap, UnpackPlan};
 use gobby_maintenance::postgres_backup::{
     DUMP_NAME, Database, Inspection, METADATA_NAME, PostgresBackup, RestoreOptions, SUMS_NAME,
 };
@@ -27,6 +27,77 @@ use tar::{Builder, EntryType, Header};
 use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+#[test]
+fn pack_uses_one_bootstrap_after_replacement() -> TestResult {
+    let source = Installation::new()?;
+    let selected = source.root.path().join("selected.yaml");
+    let database_url = "postgresql://gobby_test@127.0.0.1:60892/original";
+    let original = format!(
+        "files_home: {}\ndatabase_url: {database_url}\n",
+        source.files.display()
+    );
+    fs::write(&selected, &original)?;
+    let claim = maintenance_claim(&source.home)?;
+    let bootstrap = PackBootstrap::capture(claim.gobby_home(), Some(&selected))?;
+
+    let replacement = source.root.path().join("replacement.yaml");
+    fs::write(
+        &replacement,
+        "files_home: /different-files\ndatabase_url: postgresql://gobby_test@127.0.0.1:60892/replacement\n",
+    )?;
+    fs::rename(replacement, selected)?;
+
+    assert_eq!(bootstrap.files_home(), Some(source.files.as_path()));
+    assert_eq!(bootstrap.database_url(), Some(database_url));
+    let output = source.output();
+    let locations = source.locations();
+    let mut writer = PackArchive::create(&locations, &output, &claim)?;
+    assert!(writer.append_bootstrap(&bootstrap)?);
+    writer.publish()?;
+
+    let decoder = flate2::read::GzDecoder::new(File::open(output)?);
+    let mut archive = tar::Archive::new(decoder);
+    let mut entries = archive.entries()?;
+    let mut entry = entries.next().expect("captured bootstrap is present")?;
+    assert_eq!(entry.path()?.as_ref(), Path::new("gobby/bootstrap.yaml"));
+    assert_eq!(entry.header().mode()?, 0o600);
+    let mut archived = String::new();
+    entry.read_to_string(&mut archived)?;
+    assert_eq!(archived, original);
+    assert!(entries.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn pack_enforces_the_bootstrap_filename_mode_before_using_its_settings() -> TestResult {
+    let source = Installation::new()?;
+    let canonical = source.home.join("bootstrap.yaml");
+    let alternate = source.home.join("alternate.yaml");
+    let files = format!("files_home: {}\n", source.files.display());
+    fs::write(&canonical, &files)?;
+    fs::set_permissions(&canonical, Permissions::from_mode(0o644))?;
+    let omitted = PackBootstrap::capture(&source.home, None)?;
+    assert_eq!(omitted.files_home(), None);
+    assert_eq!(omitted.archived_size(), None);
+
+    let with_database = format!("{files}database_url: postgresql://localhost/gobby\n");
+    fs::write(&canonical, &with_database)?;
+    let refusal = PackBootstrap::capture(&source.home, None)
+        .err()
+        .expect("insecure dump config must be refused");
+    assert!(refusal.to_string().contains("permissions must be 0600"));
+
+    fs::write(&alternate, &with_database)?;
+    fs::set_permissions(&alternate, Permissions::from_mode(0o644))?;
+    let admitted = PackBootstrap::capture(&source.home, Some(&alternate))?;
+    assert_eq!(admitted.files_home(), Some(source.files.as_path()));
+    assert_eq!(
+        admitted.database_url(),
+        Some("postgresql://localhost/gobby")
+    );
+    Ok(())
+}
 
 struct Installation {
     root: tempfile::TempDir,

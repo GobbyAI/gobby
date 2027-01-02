@@ -26,6 +26,42 @@ use std::{
 use tokio::{process::Command, time::timeout};
 
 #[tokio::test]
+async fn a_selected_worker_gets_the_literal_config_argument() -> Result<()> {
+    use gobby_core::bootstrap::BOOTSTRAP_PATH_ENV;
+
+    let home = tempfile::tempdir()?;
+    let config_path = home.path().join("selected bootstrap.yaml");
+    let command = serde_json::to_string(&[
+        "/bin/sh",
+        "-c",
+        "printf '%s\\n' \"$@\" > \"$GOBBY_HOME/worker-args\"",
+        "worker-probe",
+        "original-argument",
+    ])?;
+    let mut config = BackendConfig::from_command_json(home.path(), Some(&command))?;
+    for selected in [false, true] {
+        if selected {
+            config
+                .environment
+                .insert(BOOTSTRAP_PATH_ENV.into(), config_path.as_os_str().into());
+        }
+        let mut backend =
+            BackendChild::spawn_fenced(&config, Some(&GenerationSource::default()), Some(1))
+                .await?;
+        let status = timeout(Duration::from_secs(10), backend.child.wait()).await??;
+        backend.finish_stderr().await;
+        assert!(status.success(), "fake worker exited with {status}");
+        let arguments = std::fs::read_to_string(home.path().join("worker-args"))?;
+        let mut expected = String::from("original-argument\n");
+        if selected {
+            expected.push_str(&format!("--config\n{}\n", config_path.display()));
+        }
+        assert_eq!(arguments, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn backend_exec_seals_inherited_descriptors() -> anyhow::Result<()> {
     use std::os::fd::{FromRawFd, OwnedFd};
 

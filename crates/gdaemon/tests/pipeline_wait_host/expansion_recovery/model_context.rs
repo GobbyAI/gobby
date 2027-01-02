@@ -10,6 +10,9 @@ use gobby_runtime::config::ActiveState;
 
 use super::*;
 
+#[path = "activation_pipeline.rs"]
+mod activation_pipeline;
+
 const OMITTED: &str = "tests/test_widget_hidden.py";
 const PRIVATE_CONTENT: &str = "omitted_fixture_payload";
 

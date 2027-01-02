@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use super::{Session, TerminalService, refused};
 use crate::lifecycle::worker_handshake::WorkerChannel;
+use crate::terminal_actor;
 
 /// The session a capture is scoped to.
 pub(super) struct Reader {
@@ -86,33 +87,11 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         if target_id == reader.id || target.project_id == reader.project_id {
             return Ok(());
         }
-        match self.related(reader.id, target_id).await {
+        match terminal_actor::related(&self.pool, reader.id, target_id).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(outside()),
             Err(_) => Err(unavailable()),
         }
-    }
-
-    /// Whether either session is an ancestor of the other through `parent_session_id`.
-    pub(super) async fn related(&self, one: Uuid, other: Uuid) -> anyhow::Result<bool> {
-        let client = self.pool.get().await?;
-        // UNION drops repeated rows, so a parent_session_id cycle ends the walk.
-        let row = client
-            .query_one(
-                "WITH RECURSIVE chain(origin, id) AS (
-                     SELECT id, parent_session_id FROM sessions
-                     WHERE id IN ($1, $2) AND parent_session_id IS NOT NULL
-                     UNION
-                     SELECT chain.origin, sessions.parent_session_id
-                     FROM chain JOIN sessions ON sessions.id = chain.id
-                     WHERE sessions.parent_session_id IS NOT NULL
-                 )
-                 SELECT EXISTS (SELECT 1 FROM chain
-                     WHERE (origin = $1 AND id = $2) OR (origin = $2 AND id = $1))",
-                &[&one, &other],
-            )
-            .await?;
-        Ok(row.try_get::<_, bool>(0)?)
     }
 }
 

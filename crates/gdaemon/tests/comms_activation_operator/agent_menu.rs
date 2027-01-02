@@ -3,7 +3,12 @@
 
 use anyhow::{Context, Result};
 use gobby_comms::model::ChannelConfig;
+use gobby_comms::store::{self, MessageQuery, StoreError};
+use gobby_comms::telegram_decisions::{ChunkRecorder, StoredEdit};
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::comms_activation::outbound::SendEnd;
 use serde_json::{Value, json};
+use tokio::time::{Duration, Instant};
 use uuid::Uuid;
 
 use super::native_actions::Native;
@@ -300,6 +305,58 @@ async fn the_page_buttons_turn_the_menu_in_place() -> Result<()> {
     assert_eq!(native.target(&channel).await?, json!(seats[0]));
     assert_eq!(native.sends().len(), 1, "a page press sends nothing new");
     native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+struct NoChunks;
+
+impl ChunkRecorder for NoChunks {
+    fn record(&self, _: Vec<String>) -> BoxFut<'_, Result<(), StoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Neither the menu nor a question rewrites a message once the end of the lease has begun.
+#[tokio::test]
+async fn no_edit_reaches_the_platform_after_the_end_of_a_lease_began() -> Result<()> {
+    let native = Native::new().await?;
+    let current = native.named_seat("alpha-seat").await?;
+    native.named_seat("lane-bravo").await?;
+    let channel = native.saved_channel("menu-ended", current).await?;
+    native.start(&channel).await?;
+    let menu = native.opened(&channel).await?;
+    let stored = store::list_messages(&native.rig.pool, &MessageQuery::default()).await?;
+    let source = stored
+        .iter()
+        .find(|row| row.metadata_json["callback_action"] == "agent_target")
+        .context("the stored menu")?;
+
+    let activation = &native.rig.activation;
+    let cut = Instant::now();
+    let record = cut + Duration::from_millis(500);
+    activation
+        .sender()
+        .close(SendEnd::Drain { cut, record })
+        .await;
+    // How the press ends is not the point: its answer cannot be sent either.
+    let _ = native.press(&channel, &menu, "Lane Bravo").await;
+    let by_menu = native.edits().len();
+    let publisher = activation.decision_publisher().context("question edits")?;
+    let edited = publisher
+        .edit_stored_message(StoredEdit {
+            source,
+            content: "synthetic edit",
+            chat_id: "4200",
+            sender_label: None,
+            inline_keyboard: None,
+            callback_generation: 0,
+            record_chunk_ids: &NoChunks,
+        })
+        .await;
+    let by_question = native.edits().len() - by_menu;
+    assert_eq!((by_menu, by_question), (0, 0), "{edited:?}");
+    assert!(edited.is_err());
+    activation.runtime().stop().await;
     Ok(())
 }
 

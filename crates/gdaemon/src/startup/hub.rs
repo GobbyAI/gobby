@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use deadpool_postgres::tokio_postgres::error::SqlState;
 use gobby_core::bootstrap::{
-    bootstrap_path, postgres_database_url_from_bootstrap_file, read_files_home_view_at,
+    postgres_database_url_from_bootstrap_file, read_files_home_view_at, runtime_bootstrap_path,
 };
 use gobby_core::hub_identity::{
     IdentityError, IdentityNotice, NoticeLevel, ensure_personal_project, ensure_system_session,
@@ -665,7 +665,7 @@ pub fn resolve_database_url() -> Result<String> {
             return Ok(database_url);
         }
     }
-    let path = bootstrap_path().context("cannot resolve Gobby bootstrap path")?;
+    let path = runtime_bootstrap_path(&gobby_core::gobby_home()?);
     postgres_database_url_from_bootstrap_file(&path)?
         .context("database_url is missing from bootstrap.yaml")
 }

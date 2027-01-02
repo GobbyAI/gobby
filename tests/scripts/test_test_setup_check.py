@@ -239,10 +239,21 @@ def test_stale_recording_names_its_repair(checkout: Path) -> None:
     assert "runtime_handshake.json" in result.stdout
 
 
-def test_lock_mismatch_names_frozen_sync(checkout: Path) -> None:
+@pytest.mark.parametrize("mode", ["rust", "rust-db", "python"])
+def test_lock_mismatch_names_frozen_sync(checkout: Path, mode: str) -> None:
     (checkout / "lock-mismatch").touch()
 
-    result = run(checkout, "python")
+    result = run(checkout, mode)
+
+    assert result.returncode == 1
+    assert "uv sync --frozen" in result.stdout
+
+
+@pytest.mark.parametrize("mode", ["rust", "rust-db", "python"])
+def test_missing_python_environment_names_frozen_sync(checkout: Path, mode: str) -> None:
+    shutil.rmtree(checkout / ".venv")
+
+    result = run(checkout, mode)
 
     assert result.returncode == 1
     assert "uv sync --frozen" in result.stdout

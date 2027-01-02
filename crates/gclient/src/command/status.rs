@@ -76,7 +76,7 @@ async fn dashboard(context: &OperatorContext) -> String {
         Ok(held) => held,
         Err(line) => return format!("{line}\n"),
     };
-    let configured = context.gobby_home.join("bootstrap.yaml").is_file()
+    let configured = context.bootstrap_path().is_file()
         || (context.daemon_url.is_none() && std::env::var_os("GOBBY_DATABASE_URL").is_some());
     if !configured && !has_lock {
         return render::minimal("Stopped");

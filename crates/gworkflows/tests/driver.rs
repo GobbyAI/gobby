@@ -1532,7 +1532,7 @@ struct FailedLoad(Arc<Probe>, DriverError, Arc<AtomicUsize>);
 impl DriverStore for FailedLoad {
     fn load(&self, _session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
         self.2.fetch_add(1, Ordering::SeqCst);
-        Box::pin(ready(Err(self.1)))
+        Box::pin(ready(Err(self.1.clone())))
     }
     fn merge<'a>(
         &'a self,
@@ -1692,7 +1692,7 @@ struct ClaimRecorder {
 
 impl DriverStore for ClaimRecorder {
     fn load(&self, _session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
-        Box::pin(ready(self.load.map(|()| Map::new())))
+        Box::pin(ready(self.load.clone().map(|()| Map::new())))
     }
     fn merge<'a>(
         &'a self,

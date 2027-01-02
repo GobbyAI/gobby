@@ -146,8 +146,12 @@ impl Fixture {
             )),
         };
         let mut feed = None;
-        let wake =
-            terminal_handles(&context, &handles, Weak::new(), &mut feed).context("wake handles")?;
+        let web_chat = Arc::new(FencedWebChatWake::new(
+            Arc::clone(&handles.pool),
+            handles.hub,
+        ));
+        let wake = terminal_handles(&context, &handles, Weak::new(), web_chat, &mut feed)
+            .context("wake handles")?;
         assert!(gate.shares_ledger(&wake.ledger));
         {
             let mut ledger = wake.ledger.lock().await;

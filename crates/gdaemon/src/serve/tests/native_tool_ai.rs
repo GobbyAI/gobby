@@ -406,3 +406,54 @@ fn git(root: &Path, args: &[&str]) -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn serial_db_production_registry_registers_the_eight_python_cron_tools() {
+    with_hub(async |pool, _| {
+        let home = tempfile::tempdir().unwrap();
+        let mut extensions = Extensions::new();
+        extensions.insert(crate::mcp::in_process::cron::CronTools);
+        let registry = registry(&pool, home.path(), &mut extensions).unwrap();
+        let names = registry
+            .tools("gobby-cron")
+            .map(|tool| tool.name())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            names,
+            std::collections::BTreeSet::from([
+                "create_cron_job",
+                "delete_cron_job",
+                "get_cron_job",
+                "get_cron_run_output",
+                "list_cron_jobs",
+                "list_cron_runs",
+                "run_cron_job",
+                "toggle_cron_job",
+                "update_cron_job",
+            ]),
+        );
+        let jobs = registry.tool("gobby-cron", "list_cron_jobs").unwrap();
+        let job_fields = jobs.input_schema()["properties"].as_object().unwrap();
+        assert_eq!(
+            job_fields
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["project_id", "enabled", "limit", "cursor"])
+        );
+        assert_eq!(job_fields["limit"]["default"], 50);
+        assert_eq!(job_fields["limit"]["minimum"], 1);
+        assert_eq!(job_fields["limit"]["maximum"], 200);
+        let history = registry.tool("gobby-cron", "list_cron_runs").unwrap();
+        let history_fields = history.input_schema()["properties"].as_object().unwrap();
+        assert_eq!(
+            history_fields
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["job_id", "limit"])
+        );
+        assert_eq!(history_fields["limit"]["default"], 20);
+        assert_eq!(history.input_schema()["required"], json!(["job_id"]));
+    });
+}

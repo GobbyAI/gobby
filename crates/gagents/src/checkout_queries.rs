@@ -17,10 +17,11 @@ use gobby_core::{
     machine::read_machine_id_from_home,
     postgres_pool::Pool,
 };
+use gobby_sessions::refs::{resolve_session_ref, resolve_session_ref_in_project};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{checkout_gate::Principal, deletion::Kind};
+use crate::{checkout_attribution::resolve_task, checkout_gate::Principal, deletion::Kind};
 
 pub(crate) const WORKTREES: &str = "/api/source-control/worktrees";
 pub(crate) const WORKTREE_STATS: &str = "/api/source-control/worktrees/stats";
@@ -192,19 +193,25 @@ impl<'a> Reader<'a> {
         Ok(rows.into_iter().map(|row| row.get(0)).collect())
     }
 
-    async fn counts(&self, kind: Kind, project: Uuid) -> Result<Value, DomainError> {
+    /// Counts per status; no project matches no row. Python leaves `cleanup` clones out.
+    async fn counts(&self, kind: Kind, project: Option<Uuid>) -> Result<Value, DomainError> {
         let table = table(kind);
+        let live = match kind {
+            Kind::Worktree => "",
+            Kind::Clone => "AND status<>'cleanup'",
+        };
         let conn = self.pool.get().await.map_err(DomainError::internal)?;
         Ok(conn.query_one(
-            &format!("SELECT COALESCE(jsonb_object_agg(status, total), '{{}}'::jsonb) FROM (SELECT status, count(*) AS total FROM {table} WHERE project_id=$1 AND machine_id=$2 AND status IS NOT NULL AND ($3::uuid IS NULL OR EXISTS (SELECT 1 FROM machines m WHERE m.id=$2 AND m.owner_user_id=$3)) GROUP BY status) c"),
+            &format!("SELECT COALESCE(jsonb_object_agg(status, total), '{{}}'::jsonb) FROM (SELECT status, count(*) AS total FROM {table} WHERE project_id=$1 AND machine_id=$2 AND status IS NOT NULL {live} AND ($3::uuid IS NULL OR EXISTS (SELECT 1 FROM machines m WHERE m.id=$2 AND m.owner_user_id=$3)) GROUP BY status) c"),
             &[&project, &self.local, &self.owner],
         ).await.map_err(DomainError::internal)?.get(0))
     }
 
+    /// Idle checkouts; no project matches no row.
     async fn stale(
         &self,
         kind: Kind,
-        project: Uuid,
+        project: Option<Uuid>,
         hours: i64,
         limit: i64,
     ) -> Result<Vec<Value>, DomainError> {
@@ -224,56 +231,58 @@ impl<'a> Reader<'a> {
         Ok(rows.into_iter().map(|row| row.get(0)).collect())
     }
 
-    async fn get_clone(&self, project: Uuid, id: &str) -> Result<Option<Value>, DomainError> {
+    /// Python reads a clone by id or task across projects; only a confined caller's own
+    /// project narrows it.
+    async fn get_clone(&self, id: &str) -> Result<Option<Value>, DomainError> {
         let Ok(id) = id.parse::<Uuid>() else {
             return Ok(None);
         };
         let conn = self.pool.get().await.map_err(DomainError::internal)?;
         Ok(conn.query_opt(
-            "SELECT to_jsonb(c) FROM clones c JOIN machines m ON m.id=c.machine_id WHERE c.project_id=$1 AND c.id=$2 AND ($3::uuid IS NULL OR m.owner_user_id=$3)",
-            &[&project, &id, &self.owner],
+            "SELECT to_jsonb(c) FROM clones c JOIN machines m ON m.id=c.machine_id WHERE ($1::uuid IS NULL OR c.project_id=$1) AND c.id=$2 AND ($3::uuid IS NULL OR m.owner_user_id=$3)",
+            &[&self.confined_project, &id, &self.owner],
         ).await.map_err(DomainError::internal)?.map(|row| row.get(0)))
     }
 
-    async fn clone_by_task(&self, project: Uuid, task: Uuid) -> Result<Option<Value>, DomainError> {
+    async fn clone_by_task(&self, task: Uuid) -> Result<Option<Value>, DomainError> {
         let conn = self.pool.get().await.map_err(DomainError::internal)?;
         Ok(conn.query_opt(
-            "SELECT to_jsonb(c) FROM clones c WHERE c.project_id=$1 AND c.machine_id=$2 AND c.task_id=$3 AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM machines m WHERE m.id=$2 AND m.owner_user_id=$4)) ORDER BY c.created_at DESC,c.id LIMIT 1",
-            &[&project, &self.local, &task, &self.owner],
+            "SELECT to_jsonb(c) FROM clones c WHERE ($1::uuid IS NULL OR c.project_id=$1) AND c.machine_id=$2 AND c.task_id=$3 AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM machines m WHERE m.id=$2 AND m.owner_user_id=$4)) ORDER BY c.created_at DESC,c.id LIMIT 1",
+            &[&self.confined_project, &self.local, &task, &self.owner],
         ).await.map_err(DomainError::internal)?.map(|row| row.get(0)))
     }
 
-    async fn reference(
+    /// Python's task reference, a `#N` in the context project. The inner error is its text.
+    async fn task(
         &self,
-        kind: Reference,
-        project: Uuid,
+        project: Option<Uuid>,
         reference: &str,
-    ) -> Result<Uuid, DomainError> {
-        let table = match kind {
-            Reference::Task => "tasks",
-            Reference::Session => "sessions",
-        };
-        let conn = self.pool.get().await.map_err(DomainError::internal)?;
-        let exact = reference.parse::<Uuid>().ok();
-        let seq = reference.trim_start_matches('#').parse::<i32>().ok();
-        let prefix = if !reference.is_empty()
-            && reference
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-        {
-            Some(reference.to_ascii_lowercase())
-        } else {
-            None
-        };
-        let rows = conn.query(
-            &format!("SELECT id FROM {table} WHERE project_id=$1 AND (id=$2 OR ($2::uuid IS NULL AND (($3::int IS NOT NULL AND seq_num=$3) OR ($3 IS NULL AND starts_with(id::text,$4))))) ORDER BY id LIMIT 2"),
-            &[&project, &exact, &seq, &prefix],
-        ).await.map_err(DomainError::internal)?;
-        match rows.as_slice() {
-            [row] => Ok(row.get(0)),
-            [] => Err(invalid("Checkout reference not found")),
-            _ => Err(invalid("Checkout reference is ambiguous")),
-        }
+    ) -> Result<Result<Uuid, String>, DomainError> {
+        self.pool
+            .transaction(None, async |tx| match self.confined_project {
+                Some(scope) => resolve_task(tx, reference, scope, true).await,
+                None => crate::checkout_create::resolve(tx, reference, project).await,
+            })
+            .await
+            .map_err(DomainError::internal)
+    }
+
+    /// Python's session reference, a `#N` in the context project. The inner error is its text.
+    async fn session(
+        &self,
+        project: Option<Uuid>,
+        reference: &str,
+    ) -> Result<Result<Uuid, String>, DomainError> {
+        let project = self.confined_project.or(project);
+        let found = self
+            .pool
+            .transaction(None, async |tx| match self.confined_project {
+                Some(scope) => resolve_session_ref_in_project(tx, reference, scope).await,
+                None => resolve_session_ref(tx, reference, project).await,
+            })
+            .await
+            .map_err(DomainError::internal)?;
+        Ok(found.or_python_error(reference, project))
     }
 
     async fn project_path(&self, path: &str) -> Result<Uuid, DomainError> {
@@ -317,12 +326,6 @@ impl<'a> Reader<'a> {
         };
         Ok(project.filter(|&id| self.confined_project.is_none_or(|scope| scope == id)))
     }
-}
-
-#[derive(Clone, Copy)]
-enum Reference {
-    Task,
-    Session,
 }
 
 fn machine_refused(code: &str) -> DomainError {
@@ -455,7 +458,7 @@ pub(crate) async fn http(
     if path == WORKTREE_STATS {
         let stats = if let Some(project) = explicit_project {
             reader.machine(None).await?;
-            reader.counts(Kind::Worktree, project).await?
+            reader.counts(Kind::Worktree, Some(project)).await?
         } else {
             json!({})
         };
@@ -493,9 +496,18 @@ pub(crate) async fn http(
     Ok(json!({(table(kind)):rows}))
 }
 
+/// The worktree a reference names among the rows `caller` may see.
+pub(crate) async fn resolve_worktree(
+    ctx: &FamilyContext,
+    caller: &Principal,
+    reference: &str,
+) -> Result<Result<Uuid, String>, DomainError> {
+    detail::resolve(&Reader::new(ctx, caller)?, reference).await
+}
+
 pub(crate) async fn mcp(
     ctx: &FamilyContext,
-    project: Uuid,
+    project: Option<Uuid>,
     caller: &Principal,
     server: &str,
     tool: &str,
@@ -517,7 +529,7 @@ pub(crate) async fn mcp(
 
 async fn mcp_read(
     ctx: &FamilyContext,
-    project: Uuid,
+    context_project: Option<Uuid>,
     caller: &Principal,
     (kind, read): (Kind, Read),
     (server, tool): (&str, &str),
@@ -527,22 +539,22 @@ async fn mcp_read(
     let is_worktree = matches!(kind, Kind::Worktree);
     let project = if is_worktree && matches!(read, Read::List | Read::Stats | Read::Stale) {
         if let Some(explicit) = optional_uuid(arguments["project_id"].as_str())? {
-            explicit
+            Some(explicit)
         } else if let Some(path) = arguments["project_path"]
             .as_str()
             .filter(|path| !path.is_empty())
         {
             match reader.project_path(path).await {
-                Ok(selected) => selected,
+                Ok(selected) => Some(selected),
                 Err(error) => return Ok(failure(error.message())),
             }
         } else {
-            project
+            context_project
         }
     } else {
-        project
+        context_project
     };
-    reader.project(Some(project))?;
+    let project = reader.project(project)?;
     match read {
         Read::Get if is_worktree => detail::get(&reader, arguments).await,
         Read::ByTask if is_worktree => detail::by_task(&reader, project, arguments).await,
@@ -550,7 +562,7 @@ async fn mcp_read(
             let Some(id) = arguments["clone_id"].as_str() else {
                 return Ok(failure("Missing or invalid clone_id"));
             };
-            let Some(mut row) = reader.get_clone(project, id).await? else {
+            let Some(mut row) = reader.get_clone(id).await? else {
                 return Ok(failure(format!("Clone not found: {id}")));
             };
             let local = row["machine_id"]
@@ -574,11 +586,11 @@ async fn mcp_read(
                 return Ok(failure("Missing or invalid task_id"));
             };
             reader.machine(None).await?;
-            let task = match reader.reference(Reference::Task, project, reference).await {
+            let task = match reader.task(project, reference).await? {
                 Ok(id) => id,
-                Err(error) => return Ok(failure(error.message())),
+                Err(error) => return Ok(failure(error)),
             };
-            Ok(json!({"clone":reader.clone_by_task(project, task).await?}))
+            Ok(json!({"clone":reader.clone_by_task(task).await?}))
         }
         Read::List => {
             let limit_value = arguments.get("limit");
@@ -596,21 +608,19 @@ async fn mcp_read(
             let machine = reader.machine(arguments["machine_id"].as_str()).await?;
             let session = match arguments["agent_session_id"]
                 .as_str()
-                .filter(|_| is_worktree)
+                .filter(|reference| is_worktree && !reference.is_empty())
             {
-                Some(reference) => match reader
-                    .reference(Reference::Session, project, reference)
-                    .await
-                {
+                // The explicit project filters the rows only; a `#N` is the caller's own.
+                Some(reference) => match reader.session(context_project, reference).await? {
                     Ok(id) => Some(id),
-                    Err(error) => return Ok(failure(error.message())),
+                    Err(error) => return Ok(failure(error)),
                 },
                 None => None,
             };
             let rows = reader
                 .list(
                     kind,
-                    Some(project),
+                    project,
                     machine,
                     arguments["status"].as_str(),
                     session,

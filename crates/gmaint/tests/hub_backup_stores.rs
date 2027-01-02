@@ -116,7 +116,7 @@ esac
         r#"#!/bin/sh
 printf '<%s>\n' "$@" >> "$FIXTURE_ROOT/redis-argv"
 [ "$REDISCLI_AUTH" = 'fixture; redis secret !' ] || exit 54
-[ "$1" = --raw ] || exit 55
+[ "$1" = --raw ] || [ "$1" = --json ] || exit 55
 case "$2" in
 TIME)
     if [ -f "$FIXTURE_ROOT/clock-behind" ]; then
@@ -138,6 +138,18 @@ BGSAVE)
     printf 'Background saving started\n'
     ;;
 INFO)
+    if [ "$#" -eq 2 ]; then
+        if [ -f "$FIXTURE_ROOT/saved" ]; then
+            saves=11
+            dirty=0
+            if [ -f "$FIXTURE_ROOT/write-after-save" ]; then dirty=1; fi
+        else
+            saves=10
+            dirty=0
+        fi
+        printf 'run_id:fixture\r\nrdb_saves:%s\r\nrdb_changes_since_last_save:%s\r\nrdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n' "$saves" "$dirty"
+        exit 0
+    fi
     [ "$3" = persistence ] || exit 56
     if [ -f "$FIXTURE_ROOT/saved" ] && [ -f "$FIXTURE_ROOT/failed" ]; then
         printf 'rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:err\r\n'
@@ -148,13 +160,19 @@ INFO)
     fi
     ;;
 GRAPH.LIST) printf 'fixture graph\n' ;;
-GRAPH.QUERY)
-    [ "$3" = 'fixture graph' ] && [ "$5" = --compact ] || exit 57
+GRAPH.QUERY|GRAPH.RO_QUERY)
+    [ "$3" = 'fixture graph' ] || exit 57
     case "$4" in
-    'MATCH (n) RETURN count(n)') printf 'count(n)\n3\n' ;;
-    'MATCH ()-[r]->() RETURN count(r)') printf 'count(r)\n2\n' ;;
+    'MATCH (n) RETURN count(n)') column='count(n)'; count=3 ;;
+    'MATCH ()-[r]->() RETURN count(r)') column='count(r)'; count=2 ;;
     *) exit 58 ;;
     esac
+    if [ "$1" = --json ]; then
+        printf '[["%s"],[[%s]],["Cached execution: 0","Query internal execution time: 0.046625 milliseconds"]]\n' "$column" "$count"
+    else
+        [ "$5" = --compact ] || exit 57
+        printf '1\n%s\n3\n%s\nCached execution: 0\nQuery internal execution time: 0.067125 milliseconds\nGraph version: 1\n' "$column" "$count"
+    fi
     ;;
 DBSIZE) printf '1\n' ;;
 *) exit 59 ;;
@@ -238,7 +256,7 @@ inspect)
         printf '%s\n' "$name"
         exit 0
     fi
-    printf 'Error: No such container: %s\n' "$name" >&2
+    printf 'Error response from daemon: No such container: %s\n' "$name" >&2
     exit 1
     ;;
 *) exit 60 ;;
@@ -915,7 +933,7 @@ async fn store_passwords_stay_out_of_arguments() {
     let host = fake.calls("docker-argv");
     let container = fake.calls("redis-argv");
     assert!(host.contains("<cp>"));
-    assert!(container.contains("<GRAPH.QUERY>\n<fixture graph>"));
+    assert!(container.contains("<fixture graph>\n<MATCH (n) RETURN count(n)>"));
     let until_save = container.split("<BGSAVE>").next().unwrap();
     assert_eq!(until_save.matches("<TIME>").count(), 2);
     assert!(!host.contains(REDIS_SECRET));
@@ -932,6 +950,24 @@ async fn store_passwords_stay_out_of_arguments() {
 }
 
 #[tokio::test]
+async fn falkor_capture_rejects_writes_after_save() {
+    let root = tempdir().unwrap();
+    let fake = falkor_fixture(true);
+    fs::write(fake.root.path().join("write-after-save"), []).unwrap();
+
+    let result = tokio::time::timeout(WAIT, fake.capture_falkordb(root.path(), WAIT))
+        .await
+        .unwrap();
+
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("changed during backup")
+    );
+}
+
+#[tokio::test]
 async fn redis_error_reply_never_copies_or_echoes_credentials() {
     let root = tempdir().unwrap();
     let fake = falkor_fixture(true);
@@ -941,7 +977,7 @@ async fn redis_error_reply_never_copies_or_echoes_credentials() {
 [ "$REDISCLI_AUTH" = 'fixture; redis secret !' ] || exit 54
 printf '%s\n' "$REDISCLI_AUTH" >&2
 case "$2" in
-INFO) printf 'rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n' ;;
+INFO) printf 'run_id:fixture\r\nrdb_saves:10\r\nrdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n' ;;
 LASTSAVE) printf '20\n' ;;
 TIME) printf '21\n100000\n' ;;
 BGSAVE) printf 'ERR Background save already in progress %s\n' "$REDISCLI_AUTH" ;;
@@ -1417,12 +1453,11 @@ async fn volume_cancel_removes_its_container_and_staging() {
     })
     .await
     .unwrap();
-    assert!(
-        result
-            .expect_err("cancellation must fail capture")
-            .to_string()
-            .contains("interrupt")
-    );
+    let error = result
+        .expect_err("cancellation must fail capture")
+        .to_string();
+    assert!(error.contains("interrupt"), "{error}");
+    assert!(!error.contains("could not"), "{error}");
     let name = fake.calls("started");
     let argv = fake.calls("docker-argv");
     assert_eq!(argv.matches("<rm>\n<-f>").count(), 1);

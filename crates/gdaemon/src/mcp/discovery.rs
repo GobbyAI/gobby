@@ -19,7 +19,7 @@
 //! parameter is one the SDK refuses, and when it names no caller session or one that does
 //! not resolve.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -74,13 +74,17 @@ pub(super) async fn list_tools(
     let ticket = call.ticket().await?;
     let _request = (!call.is_native_transport()).then(|| call.table.request(call.session));
     let (tools, alone) = if call.is_native_transport() {
-        let mut tools: BTreeMap<&str, Value> = worker
+        let mut tools: Map<String, Value> = worker
             .into_iter()
             .flatten()
-            .map(|(name, tool)| (name.as_str(), json!({"name": name, "brief": tool["brief"]})))
+            .map(|(name, tool)| (name.clone(), json!({"name": name, "brief": tool["brief"]})))
             .collect();
-        tools.extend(native.into_iter().map(|tool| (tool.name(), entry(tool))));
-        (tools.into_values().collect::<Vec<_>>(), true)
+        tools.extend(
+            native
+                .into_iter()
+                .map(|tool| (tool.name().into(), entry(tool))),
+        );
+        (tools.into_values().collect(), true)
     } else {
         overlay(&fetch(call, parameters).await?, &target, &native)?
     };

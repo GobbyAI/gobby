@@ -274,11 +274,13 @@ impl Fixture {
         Ok(Self {
             directory,
             paths: ServicePaths {
+                config_path: None,
                 home: home.clone(),
                 config_home: None,
                 gobby_home: gobby_home.clone(),
             },
             context: OperatorContext {
+                config_path: None,
                 cwd: home,
                 gobby_home,
                 search_path: Some(bin_dir.clone().into_os_string()),
@@ -801,6 +803,7 @@ fn a_hold_ends_only_with_settlement_and_identity() -> io::Result<()> {
     if let Some(home) = std::env::var_os(CHILD_HOME) {
         let home = std::path::PathBuf::from(home);
         let paths = ServicePaths {
+            config_path: None,
             gobby_home: home.join(".gobby"),
             home,
             config_home: None,
@@ -1304,6 +1307,149 @@ fn verbose_install_reports_that_logging_follows_configuration() -> io::Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn a_service_restart_leaves_a_different_config_to_the_direct_launcher() -> io::Result<()> {
+    use super::selection::{checked_direct_restart, RestartRoute};
+    use super::OperatorOutput;
+    use crate::command::restart::host::dispatch_stop_start;
+    use crate::command::stop;
+
+    let mut fixture = Fixture::new()?;
+    for backend in [Backend::Launchd, Backend::Systemd] {
+        fixture.paths.config_path = None;
+        fixture.install_unit(backend)?;
+        let unit = fixture.paths.unit(backend);
+        let original = fs::read(&unit)?;
+        let selected = fixture.paths.home.join("alternate bootstrap.yaml");
+        fixture.paths.config_path = Some(selected.clone());
+
+        let mut manager_calls = 0;
+        let guarded = control_with(
+            Control::Start,
+            &fixture.paths,
+            backend,
+            |_, args| {
+                manager_calls += 1;
+                Ok(unloaded_job(args).unwrap_or_else(|| manager_output(0)))
+            },
+            |_| false,
+        );
+        assert!(
+            guarded.is_err_and(|error| error.to_string().contains("configuration")),
+            "a direct-start selection reached the installed service"
+        );
+        assert_eq!(manager_calls, 0);
+
+        let initial = std::str::from_utf8(&original).expect("rendered unit is UTF-8");
+        let route =
+            checked_direct_restart(backend, &fixture.paths, &unit, initial, &mut |_, args| {
+                if matches!(backend, Backend::Launchd) {
+                    return Ok(loaded_launchd_job(&fixture.paths, args));
+                }
+                let mut output = manager_output(0);
+                match args[1].to_str() {
+                    Some("show") => {
+                        output.stdout = b"LoadState=loaded\nEnvironment=\n".to_vec();
+                    }
+                    Some("is-active") => {}
+                    _ => panic!("unexpected status call: {args:?}"),
+                }
+                Ok(output)
+            })?;
+        let RestartRoute::Direct { incumbent } = route else {
+            panic!("expected direct restart");
+        };
+        let mut context = fixture.context.clone();
+        context.config_path = Some(selected.clone());
+        let settled = std::cell::Cell::new(false);
+        let started = std::cell::Cell::new(false);
+        let mut report = OperatorOutput::default();
+        dispatch_stop_start(
+            &context,
+            incumbent,
+            stop::Options {
+                restart: true,
+                ..Default::default()
+            },
+            false,
+            &mut report,
+            async |context, options| {
+                assert_eq!(
+                    context.bootstrap_path().as_ref(),
+                    fixture.paths.gobby_home.join("bootstrap.yaml")
+                );
+                assert!(options.checked_only && options.restart);
+                let mut stopped = false;
+                control_with(
+                    Control::Stop,
+                    &fixture.paths,
+                    backend,
+                    |_, args| {
+                        if args
+                            .iter()
+                            .any(|arg| matches!(arg.to_str(), Some("stop" | "bootout")))
+                        {
+                            stopped = true;
+                            assert_eq!(
+                                probe_daemon_lock(&fixture.paths.pid_file())?,
+                                ProbeState::Transitioning
+                            );
+                        }
+                        Ok(unloaded_job(args).unwrap_or_else(|| manager_output(0)))
+                    },
+                    |_| false,
+                )
+                .expect("fake manager settled the stop");
+                assert!(stopped);
+                settled.set(true);
+                OperatorOutput::default()
+            },
+            async |_, context, after_own_stop| {
+                assert!(settled.get() && after_own_stop);
+                assert_eq!(context.bootstrap_path().as_ref(), selected);
+                started.set(true);
+                OperatorOutput::default()
+            },
+        )
+        .await;
+        assert_eq!(report.exit, 0);
+        assert!(started.get());
+        assert_eq!(
+            probe_daemon_lock(&fixture.paths.pid_file())?,
+            ProbeState::Absent
+        );
+        assert_eq!(fs::read(unit)?, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn installed_unit_records_only_the_selected_config() -> io::Result<()> {
+    use gobby_core::bootstrap::BOOTSTRAP_PATH_ENV;
+
+    let mut fixture = Fixture::new()?;
+    let path = fixture.paths.home.join("another & %n.yaml");
+    let daemon = fixture.paths.gobby_home.join("bin/gdaemon");
+    for backend in [Backend::Launchd, Backend::Systemd] {
+        fixture.paths.config_path = None;
+        let default = unit_text::render(backend, &fixture.paths, &daemon, OsStr::new("/usr/bin"))?;
+        assert!(!default.contains(BOOTSTRAP_PATH_ENV));
+        fixture.paths.config_path = Some(path.clone());
+        let selected = unit_text::render(backend, &fixture.paths, &daemon, OsStr::new("/usr/bin"))?;
+        match backend {
+            Backend::Launchd => {
+                assert!(selected.contains(&format!("<key>{BOOTSTRAP_PATH_ENV}</key>")));
+                assert!(selected.contains("/another &amp; %n.yaml</string>"));
+            }
+            Backend::Systemd => {
+                assert!(selected.contains(&format!("Environment=\"{BOOTSTRAP_PATH_ENV}=")));
+                assert!(selected.contains("/another & %%n.yaml\""));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn unit_values_are_quoted() -> io::Result<()> {
     let fixture = Fixture::new()?;
@@ -1514,6 +1660,48 @@ fn unit_paths_stay_in_the_test_home() -> io::Result<()> {
         fixture.paths.unit(Backend::Systemd),
         home.join("custom-config/systemd/user/gobby-daemon.service")
     );
+    Ok(())
+}
+
+const SERVICE_LOOKUP_REFUSAL: &str =
+    "a test reached the installed service: set GOBBY_TEST_PROTECT=1 or inject service paths";
+
+/// Test builds never resolve the host's own unit. Every route to it calls this first.
+pub(super) fn refuse_installed_service() {
+    panic!("{SERVICE_LOOKUP_REFUSAL}");
+}
+
+#[test]
+fn a_test_cannot_look_up_the_installed_service() -> anyhow::Result<()> {
+    const CHILD: &str = "GOBBY_TEST_SERVICE_LOOKUP_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let context = Fixture::new()?.context;
+        let installed = matches!(
+            super::installed_for_start(&context)?,
+            super::selection::StartRoute::Service
+        );
+        println!("lookup answered: {installed}");
+        return Ok(());
+    }
+    // The child's home holds a fake unit, so even a missing guard finds only that one.
+    let fixture = Fixture::new()?;
+    let backend = Backend::host().expect("a supported service manager");
+    fixture.install_unit(backend)?;
+    let child = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "command::service::tests::a_test_cannot_look_up_the_installed_service",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("HOME", fixture.directory.path())
+        .env(CHILD, "1")
+        .output()?;
+    let text = [child.stdout, child.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    assert!(!child.status.success(), "{text}");
+    assert!(text.contains(SERVICE_LOOKUP_REFUSAL), "{text}");
+    assert!(!text.contains("lookup answered"), "{text}");
     Ok(())
 }
 

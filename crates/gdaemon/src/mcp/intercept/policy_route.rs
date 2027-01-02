@@ -83,7 +83,7 @@ pub(in crate::mcp) async fn policy_route_where(
             Ok(Ok(PolicyOutcome::Deny(_))) => attempt
                 .evaluation_error
                 .get()
-                .copied()
+                .cloned()
                 .map(FailureKind::Evaluation),
             Err(_) => Some(FailureKind::Elapsed),
             _ => None,

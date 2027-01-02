@@ -2583,7 +2583,7 @@ fn unreadable_step_state_is_a_typed_error() {
         ] {
             rows.push((
                 proxied(target, arguments, mcp(&[]), failing(read)),
-                Err(error),
+                Err(error.clone()),
             ));
         }
         for read in ["session", "target"] {
@@ -2596,7 +2596,7 @@ fn unreadable_step_state_is_a_typed_error() {
                     stored: failing(read),
                     ..call(SET_VARIABLE, declaration, idle(native(&["Read"])))
                 },
-                Err(error),
+                Err(error.clone()),
             ));
         }
     }

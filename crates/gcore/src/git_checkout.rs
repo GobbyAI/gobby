@@ -27,7 +27,12 @@ use crate::files_home::Identity;
 use crate::git_child::{run_git_in_held_directory, run_git_in_held_directory_capped};
 
 pub use changes::ChangedPath;
-pub use checkpoint::{CheckpointCommit, CheckpointTree, CheckpointView};
+pub use checkpoint::{
+    CheckpointCommit, CheckpointRef, CheckpointRefError, CheckpointTree, CheckpointView,
+    ImportedCheckpointObjects, ObjectImportError, ObjectImportFailure, TerminalBranchError,
+    TerminalBranchUpdate, TerminalIndexError, TerminalIndexOriginal, TerminalIndexReceipt,
+    TerminalRecoveryPlan, TerminalRecoveryPreparation,
+};
 pub use snapshot::HeldCheckoutGit;
 
 /// The status family's deadline, as Python's worktree status gives each command.

@@ -18,6 +18,8 @@ use crate::lifecycle::{
     LifecyclePort, LifecycleSession, PromptDelivery,
 };
 
+#[cfg(unix)]
+mod agy;
 mod deadlines;
 mod events;
 mod recovery;
@@ -26,6 +28,7 @@ mod titles;
 const PEER: &str = r#"
 set -eu
 printf '%s %s\n' "$$" "$*" >> launches
+printf '%s\n' "$@" > launch-args.txt
 trap 'printf "%s\n" "$$" >> exits' EXIT
 if [ -f record-stop ]; then
     trap 'printf "%s\n" "$$" >> terminated; exit 0' TERM
@@ -105,10 +108,26 @@ while IFS= read -r frame; do
         *'"method":"session/close"'*|*'"method":"session/delete"'*)
             printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture refuses lifecycle RPC"}}\n' "$(request_id "$frame")"
             ;;
+        *'"method":"session/set_model"'*|*'"method":"session/set_mode"'*|*'"method":"session/set_config_option"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$(request_id "$frame")"
+            ;;
         *'"method":"session/prompt"'*)
             printf '%s\n' "$frame" > prompt.json
             printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"local-acp","update":{"sessionUpdate":"session_info_update","sessionInfo":{"updatedAt":"2026-12-26T00:00:00Z"}}}}'
+            if [ -f agy-announce.json ]; then
+                cat agy-announce.json
+                printf 'announced\n' > agy-announced
+            fi
+            if [ -f run-fixture-command ]; then
+                (
+                    trap 'printf "stopped\n" > fixture-command-stopped; exit 0' TERM
+                    printf 'running\n' > fixture-command-running
+                    while [ ! -f release-fixture-command ]; do sleep 0.05; done
+                    : > fixture-command-effect
+                ) </dev/null >/dev/null 2>&1 &
+            fi
             wait_for_marker send-content
+            if [ -f agy-pending.json ]; then cat agy-pending.json; fi
             if [ -f die-after-prompt ]; then exit 23; fi
             if [ -f reject-prompt ]; then
                 printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"raw-private-peer-error"}}\n' "$(request_id "$frame")"
@@ -140,6 +159,7 @@ while [ -f ignore-stdin-eof ]; do sleep 0.1; done
 
 #[derive(Default)]
 struct Port {
+    rewrite_shell: AtomicBool,
     acknowledgements: AtomicUsize,
     refuse_read: AtomicBool,
     tools: Mutex<Vec<(LifecycleEvent, Map<String, Value>)>>,
@@ -157,6 +177,14 @@ impl LifecyclePort for Port {
             let refused = event == LifecycleEvent::BeforeTool
                 && data["tool_name"] == "Read"
                 && self.refuse_read.load(Ordering::SeqCst);
+            let rewrite = event == LifecycleEvent::BeforeTool
+                && data["tool_name"] == "Bash"
+                && self.rewrite_shell.load(Ordering::SeqCst);
+            let replacement = rewrite.then(|| {
+                let mut replacement = data["tool_input"].clone();
+                replacement["command"] = json!("printf replacement");
+                json!({"decision":"modify", "modified_input":replacement})
+            });
             if matches!(
                 event,
                 LifecycleEvent::BeforeTool | LifecycleEvent::AfterTool
@@ -167,7 +195,9 @@ impl LifecyclePort for Port {
                 PromptDelivery::new(session.session_id, Map::new(), vec!["owed-context".into()])
             });
             LifecyclePass {
-                decision: if refused {
+                decision: if let Some(replacement) = replacement {
+                    LifecycleDecision::Response(replacement.as_object().unwrap().clone())
+                } else if refused {
                     LifecycleDecision::Blocked {
                         reason: "fixture read refusal",
                     }
@@ -216,23 +246,37 @@ fn fixture_with_timeout(
     fs::write(&script, PEER).unwrap();
     let supervisor =
         std::env::var_os("GOBBY_TEST_ACP_SUPERVISOR").expect("nextest ACP supervisor fixture");
-    let host = Arc::new(
-        ConfiguredAcpHost::new(AcpProviderConfig {
-            name: provider.into(),
-            display_name: "local ACP turn peer".into(),
-            executable: PathBuf::from("/bin/sh"),
-            args: vec![script.into_os_string(), "acp".into()],
-            environment: [(OsString::from("PATH"), OsString::from("/bin:/usr/bin"))].into(),
-            supervisor: SupervisorCommand {
-                executable: supervisor.into(),
-                dispatch_arg: "--acp-supervisor".into(),
-            },
-            sandbox_prepare: None,
-            test_request_timeout,
-            supports_cached_auth: false,
-        })
-        .unwrap(),
-    );
+    let mut config = AcpProviderConfig {
+        name: provider.into(),
+        display_name: "local ACP turn peer".into(),
+        executable: PathBuf::from("/bin/sh"),
+        args: vec![script.into_os_string(), "acp".into()],
+        environment: [(OsString::from("PATH"), OsString::from("/bin:/usr/bin"))].into(),
+        supervisor: SupervisorCommand {
+            executable: supervisor.into(),
+            dispatch_arg: "--acp-supervisor".into(),
+        },
+        sandbox_prepare: None,
+        agy_guard: None,
+        test_request_timeout,
+        supports_cached_auth: false,
+    };
+    let host = if provider == "agy" {
+        let home = workspace.0.join("provider-home");
+        let settings = home.join(".gemini/antigravity-cli/settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(settings, b"{\"fixture\":\"do not modify\"}\n").unwrap();
+        config
+            .environment
+            .insert("HOME".into(), home.into_os_string());
+        let guard = std::env::var_os("GOBBY_TEST_AGY_ACP_GHOOK")
+            .map(PathBuf::from)
+            .expect("nextest AGY guard fixture");
+        ConfiguredAcpHost::new_agy(config, guard, Duration::from_secs(30))
+    } else {
+        ConfiguredAcpHost::new(config)
+    };
+    let host = Arc::new(host.unwrap());
     let fake = Arc::new(Fake::default());
     *fake.root.lock().unwrap() = Some(workspace.0.canonicalize().unwrap());
     fake.plan_mode.store(plan_mode, Ordering::SeqCst);
@@ -886,4 +930,43 @@ async fn grok_suppressed_read_ignores_progress_with_text_and_terminal_result() {
     let hooks = port.tools.lock().unwrap();
     assert_eq!(hooks.len(), 1);
     assert_eq!(hooks[0].0, LifecycleEvent::BeforeTool);
+}
+
+#[tokio::test]
+async fn agy_interrupt_stops_an_already_running_command_before_its_side_effect() {
+    let (workspace, rig, host, _) = fixture_for_provider(false, "agy");
+    fs::write(workspace.0.join("run-fixture-command"), "").unwrap();
+    send_turn_for_provider(&rig, TURN, "agy").await;
+    assert_eq!(
+        recovery::wait_for_record(&workspace.0.join("fixture-command-running")).await,
+        "running\n"
+    );
+    let interrupted = tokio::time::timeout(Duration::from_secs(8), host.interrupt(&target())).await;
+    let command_stopped_at_interrupt = workspace.0.join("fixture-command-stopped").is_file();
+    host.stop(&target())
+        .await
+        .expect("clean up the fixture host");
+    fs::write(workspace.0.join("release-fixture-command"), "").unwrap();
+    interrupted
+        .expect("bounded AGY interrupt")
+        .expect("AGY interrupt succeeded");
+    assert!(
+        command_stopped_at_interrupt,
+        "interrupt must stop the running command before returning"
+    );
+    assert!(!workspace.0.join("fixture-command-effect").exists());
+}
+
+#[tokio::test]
+async fn agy_launch_and_stop_keep_installed_settings_byte_identical() {
+    let (workspace, rig, host, _) = fixture_for_provider(false, "agy");
+    let settings = workspace
+        .0
+        .join("provider-home/.gemini/antigravity-cli/settings.json");
+    let before = fs::read(&settings).unwrap();
+    send_turn_for_provider(&rig, TURN, "agy").await;
+    recovery::wait_for_record(&workspace.0.join("prompt.json")).await;
+    assert_eq!(fs::read(&settings).unwrap(), before);
+    host.stop(&target()).await.expect("stop AGY fixture");
+    assert_eq!(fs::read(&settings).unwrap(), before);
 }

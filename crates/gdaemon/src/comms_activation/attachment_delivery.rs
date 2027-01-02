@@ -29,7 +29,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::outbound::{NativeSend, NativeSendParts, NewFile, NoEvents, Unsent};
+use super::outbound::{NativeSend, NativeSendParts, NewFile, NoEvents, STOPPING, Unsent};
 
 /// The public refusal for an attachment that is not delivered: no record, a bad digest, a
 /// consumer that is not the parent's channel, a refused path, or no destination. Fixed text,
@@ -292,7 +292,7 @@ impl AttachmentDelivery {
             .await
             .map_err(|unsent| match unsent {
                 Unsent::NotRecorded => DeliveryError::NotRecorded,
-                Unsent::Invalid(_) | Unsent::Inactive | Unsent::Unavailable => {
+                Unsent::Invalid(_) | Unsent::Inactive | Unsent::Unavailable | Unsent::Stopping => {
                     DeliveryError::Refused
                 }
                 Unsent::Unknown => DeliveryError::ProviderRefused,
@@ -350,6 +350,9 @@ impl AttachmentSend for DeliverySend {
             let name = &request.channel_name;
             let not_found =
                 || AttachmentOutcome::NotFound(format!("Channel '{name}' not found or not active"));
+            if !delivery.sender.is_open() {
+                return Err(SendError::Raised(STOPPING.to_owned()));
+            }
             let Some(channel) = delivery.channel(name) else {
                 return Ok(not_found());
             };
@@ -386,6 +389,7 @@ impl AttachmentSend for DeliverySend {
                 Err(Unsent::NotRecorded) => Err(raised(DeliveryError::NotRecorded)),
                 Err(Unsent::Unavailable) => Err(raised(DeliveryError::Refused)),
                 Err(Unsent::Unknown) => Err(SendError::Unknown),
+                Err(Unsent::Stopping) => Err(SendError::Raised(STOPPING.to_owned())),
             }
         })
     }

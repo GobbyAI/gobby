@@ -288,7 +288,7 @@ pub struct ToolDefinition {
     description: Cow<'static, str>,
     brief: Option<&'static str>,
     input_schema: Value,
-    /// What calls are checked against instead of `input_schema`. Only [`Self::exposed`] sets it.
+    /// What calls are checked against instead of `input_schema`, when the two differ.
     checked_schema: Option<Value>,
     output_schema: Option<Value>,
     context_in_schema: bool,
@@ -346,6 +346,15 @@ impl ToolDefinition {
         definition.context_in_schema = exposes_context(&input_schema);
         definition.input_schema = input_schema;
         definition
+    }
+
+    /// Publish `input_schema` and keep checking calls against the present one. For a handler
+    /// that answers a value outside the published schema itself.
+    pub fn publishing(mut self, input_schema: Value) -> Self {
+        self.context_in_schema |= exposes_context(&input_schema);
+        let checked = std::mem::replace(&mut self.input_schema, input_schema);
+        self.checked_schema.get_or_insert(checked);
+        self
     }
 
     pub fn new<Req, F, Fut>(name: &'static str, description: &'static str, handler: F) -> Self
@@ -445,6 +454,13 @@ impl ToolServer {
             tools,
         }
     }
+
+    /// The server and tool names contributed by this family.
+    pub fn tool_keys(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.tools
+            .iter()
+            .map(|tool| (self.name, tool.name.as_ref()))
+    }
 }
 
 pub trait ToolFamily: Send + Sync {
@@ -539,8 +555,9 @@ impl ToolRegistry {
                 });
             }
             for definition in server.tools {
-                if definition.checked_schema.is_none() {
-                    validate_name(&definition.name)?;
+                // Only `exposed` owns its name, and it has checked that name by its own rule.
+                if let Cow::Borrowed(name) = definition.name {
+                    validate_name(name)?;
                 }
                 if registered.index.contains_key(&definition.name) {
                     return Err(RegistryError::DuplicateTool {

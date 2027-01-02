@@ -401,6 +401,7 @@ class _Harness:
         expected_probes: dict[str, int],
         expected_roles: list[RoleExpectation],
         expected_schema_objects: dict[str, int],
+        diagnostics_dir: Path | None = None,
     ) -> tuple[VerificationState, dict[str, object]]:
         self._step("verify_postgres_restore")
         self.postgres_paths_seen = (dump_path, globals_path)

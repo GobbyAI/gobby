@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_agents::turn::TurnReducer;
+use gobby_comms::telegram_questions::TelegramQuestionController;
 use gobby_core::family::lifecycle::HookError;
 use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::postgres_pool::Pool;
@@ -53,6 +54,7 @@ pub struct WebChatStart {
     connections: Arc<dyn ConnectionFrames>,
     lookup: Option<Arc<dyn ConversationLookup>>,
     turns: Arc<dyn TurnReducer>,
+    questions: Option<Arc<TelegramQuestionController>>,
     started: OnceCell<Option<Started>>,
 }
 
@@ -62,12 +64,14 @@ impl WebChatStart {
         connections: Arc<dyn ConnectionFrames>,
         lookup: Option<Arc<dyn ConversationLookup>>,
         turns: Arc<dyn TurnReducer>,
+        questions: Option<Arc<TelegramQuestionController>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             pool,
             connections,
             lookup,
             turns,
+            questions,
             started: OnceCell::new(),
         })
     }
@@ -96,6 +100,7 @@ impl WebChatStart {
                     Arc::clone(&self.connections),
                     self.lookup.clone(),
                     Arc::clone(&self.turns),
+                    self.questions.clone(),
                     &mut extensions,
                     write_timeout,
                 )

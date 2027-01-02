@@ -152,7 +152,30 @@ impl Connection {
         if self.cli_name == "grok" {
             normalize_grok_notification(message)
         } else {
-            normalize_notification(message)
+            let (kind, mut data) = normalize_notification(message);
+            if self.cli_name == "agy" && matches!(kind.as_str(), "tool_call" | "tool_result") {
+                let update = &message.get("params").unwrap_or(&Value::Null)["update"];
+                let declared_name = update["name"].as_str();
+                let input = update["rawInput"].as_object();
+                let parsed = declared_name.zip(input).and_then(|(name, args)| {
+                    super::normalize_agy_acp_tool(name, update["kind"].as_str(), args)
+                });
+                if let Some((name, input)) = parsed {
+                    data["tool_name"] = json!(name);
+                    data["tool_input"] = Value::Object(input);
+                } else if declared_name.is_some() || input.is_some() {
+                    data["agy_shape_unproved"] = json!(true);
+                }
+                data["agy_preflight"] = json!(
+                    update["rawOutput"].is_null()
+                        && update["content"].is_null()
+                        && ((update["sessionUpdate"] == "tool_call"
+                            && update["status"] == "in_progress")
+                            || (update["sessionUpdate"] == "tool_call_update"
+                                && update["status"] == "pending"))
+                );
+            }
+            (kind, data)
         }
     }
 
@@ -297,6 +320,7 @@ pub struct AcpPrompt {
     pub(crate) session_id: String,
     pub(crate) pre_tool: Option<PreToolCallback>,
     pub(crate) scoped_cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    pub(crate) agy_turn: Option<super::AgyReceiptTurn>,
     // If polling next() is interrupted during the callback, resume or drop
     // rejects this request instead of leaving the provider waiting for it.
     pub(crate) pending_permission: Option<Value>,
@@ -308,6 +332,11 @@ pub struct AcpPrompt {
 }
 
 impl AcpPrompt {
+    /// Apply the connection's credential redaction before showing diagnostic text.
+    pub fn redact_diagnostic(&self, value: &str) -> String {
+        redact(value, &self.conn.credentials)
+    }
+
     fn release_active(&self) {
         let mut active = self.conn.active_prompt();
         if active.as_deref() == Some(self.session_id.as_str()) {
@@ -316,6 +345,7 @@ impl AcpPrompt {
     }
 
     fn finish(&mut self) {
+        self.agy_turn.take();
         if self.guard.take().is_some() {
             self.release_active();
         }

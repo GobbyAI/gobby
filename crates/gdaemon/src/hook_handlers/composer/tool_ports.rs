@@ -159,13 +159,18 @@ impl<B, L> NativeTools<'_, B, L> {
         unavailable()
     }
 
-    /// Logs an owner's failure by its class alone: the error itself can carry SQL, a server
-    /// message, a command or a path.
+    /// Logs the failure class and any typed scan durations. The error can carry SQL,
+    /// a server message, a command or a path.
     fn failed(&self, error: impl Into<anyhow::Error>) -> HandlerError {
-        let error_class = error_class(&error.into());
+        let error = error.into();
+        let error_class = error_class(&error);
+        let scan = error.downcast_ref::<crate::hook_handlers::shell_receipts::ShellScanTiming>();
         tracing::warn!(
             session_id = self.binding.map(|binding| tracing::field::display(binding.session)),
             %error_class,
+            git_status_elapsed_ms = scan.map(|timing| timing.git_status_elapsed_ms),
+            fingerprint_queue_ms = scan.and_then(|timing| timing.fingerprint_queue_ms),
+            fingerprint_run_ms = scan.and_then(|timing| timing.fingerprint_run_ms),
             "Scoped tool hook owner failed"
         );
         unavailable()

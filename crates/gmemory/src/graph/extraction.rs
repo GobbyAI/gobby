@@ -111,7 +111,7 @@ impl Extractor {
             .cloned()
             .unwrap_or_default();
         Self {
-            service: store.text_generation(),
+            service: store.graph_generation(),
             request: TextGenerationRequest {
                 profile: Some(profile.to_owned()),
                 candidates,

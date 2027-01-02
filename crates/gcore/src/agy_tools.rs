@@ -29,3 +29,8 @@ pub fn decode_args(value: &Value) -> Value {
         _ => value.clone(),
     }
 }
+/// Shared ACP frame ceiling, also applied to the local AGY receipt transport.
+pub const ACP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Leave fifteen seconds for AGY's outer hook deadline after the inner handoff.
+pub const ACP_GUARD_MAX_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);

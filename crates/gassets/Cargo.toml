@@ -9,7 +9,7 @@ publish = false
 description = "Workspace-private bundled content for the Gobby daemon"
 
 [package.metadata.gobby]
-embedded = ["src/gobby/install/shared"]
+embedded = ["src/gobby/install/shared", "src/gobby/install/claude", "src/gobby/install/droid"]
 
 [dev-dependencies]
 tempfile = "3"

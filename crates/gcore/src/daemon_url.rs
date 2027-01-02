@@ -20,7 +20,9 @@
 
 use std::path::Path;
 
-use crate::bootstrap::{DaemonEndpoint, read_daemon_endpoint, read_daemon_endpoint_at};
+use crate::bootstrap::{
+    DaemonEndpoint, read_daemon_endpoint, read_daemon_endpoint_at, read_selected_daemon_endpoint,
+};
 
 /// Compose the daemon dial URL from env overrides and the default bootstrap path.
 ///
@@ -30,14 +32,40 @@ use crate::bootstrap::{DaemonEndpoint, read_daemon_endpoint, read_daemon_endpoin
 /// Wrong-typed bootstrap `daemon_url` values return a configuration error.
 /// Environment overrides bypass bootstrap parsing; null/blank URLs are absent.
 pub fn daemon_url() -> anyhow::Result<String> {
-    if let Some(url) = env_override(
-        std::env::var("GOBBY_DAEMON_URL").ok().as_deref(),
-        std::env::var("GOBBY_PORT").ok().as_deref(),
-        std::env::var("GOBBY_DAEMON_PORT").ok().as_deref(),
-    ) {
+    if let Some(url) = process_override() {
         return Ok(url);
     }
     Ok(endpoint_to_url(&read_daemon_endpoint()?))
+}
+
+/// Resolve a runtime file with the normal environment override precedence.
+/// Explicit selections surface unreadable or malformed files.
+pub fn daemon_url_for_bootstrap(path: &Path, explicitly_selected: bool) -> anyhow::Result<String> {
+    if let Some(url) = process_override() {
+        return Ok(url);
+    }
+    let endpoint = if explicitly_selected {
+        read_selected_daemon_endpoint(path)?
+    } else {
+        read_daemon_endpoint_at(path)?
+    };
+    Ok(endpoint_to_url(&endpoint))
+}
+
+/// Resolve the daemon address for a child receiving a root runtime selection.
+pub fn daemon_url_for_runtime() -> anyhow::Result<String> {
+    match std::env::var_os(crate::bootstrap::BOOTSTRAP_PATH_ENV) {
+        Some(path) => daemon_url_for_bootstrap(Path::new(&path), true),
+        None => daemon_url(),
+    }
+}
+
+fn process_override() -> Option<String> {
+    env_override(
+        std::env::var("GOBBY_DAEMON_URL").ok().as_deref(),
+        std::env::var("GOBBY_PORT").ok().as_deref(),
+        std::env::var("GOBBY_DAEMON_PORT").ok().as_deref(),
+    )
 }
 
 /// Compose the daemon dial URL from a specific bootstrap file path.

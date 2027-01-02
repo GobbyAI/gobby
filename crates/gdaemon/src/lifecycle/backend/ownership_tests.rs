@@ -729,6 +729,11 @@ fn production_cron_selects_the_whole_scheduler_cohort_only_on_native() -> anyhow
             "Native must reserve {key:?} even when unbound"
         );
     }
+    assert!(
+        !owners
+            .native_cron_handlers()
+            .contains(&"projects:purge-expired")
+    );
     Ok(())
 }
 
@@ -1055,4 +1060,19 @@ fn nightly_dream_cron_ownership_requires_native_cron_and_memory_http() -> anyhow
         );
     }
     Ok(())
+}
+
+#[test]
+fn production_cron_inventory_declares_nightly_repair_and_workspace_handlers() {
+    for handler in ["code-index:nightly-repair", "agent.workspaces"] {
+        let key = OwnerKey::CronHandler(handler);
+        assert_eq!(
+            OWNER_TABLE
+                .iter()
+                .filter(|row| row.keys.contains(&key))
+                .count(),
+            1,
+            "the production owner table must select exactly one owner for {handler}",
+        );
+    }
 }

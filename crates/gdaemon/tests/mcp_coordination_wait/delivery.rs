@@ -173,23 +173,26 @@ fn shutdown_then_restart_recovers_backlog_once() -> Result<()> {
         assert_eq!(stored(&pool, &second).await?, ("released".into(), false, 0));
 
         let worker = DeliveryWorker::start(Arc::clone(&pool), MACHINE, wakes.clone())?;
-        let expired = register(&pool, "expired").await?;
+        worker.shutdown().await?;
+        // No worker ran when this deadline passed, so the next start gives the wait a new one.
+        let lapsed = register(&pool, "lapsed").await?;
         pool.get()
             .await?
             .execute(
                 "UPDATE coordination_waits SET expires_at = clock_timestamp() - interval '1 second'
              WHERE id = $1",
-                &[&expired],
+                &[&lapsed],
             )
             .await?;
-        worker.shutdown().await?;
         let worker = DeliveryWorker::start(Arc::clone(&pool), MACHINE, wakes.clone())?;
         wait_for_delivery(&pool, &second).await?;
-        wait_for_delivery(&pool, &expired).await?;
+        let barrier = register(&pool, "after-restart").await?;
+        deliver_message(&pool, OWNER, WAITER, Some("after-restart")).await?;
+        wait_for_delivery(&pool, &barrier).await?;
         worker.shutdown().await?;
         assert_eq!(stored(&pool, &first).await?, ("released".into(), true, 1));
         assert_eq!(stored(&pool, &second).await?, ("released".into(), true, 1));
-        assert_eq!(stored(&pool, &expired).await?, ("timeout".into(), true, 1));
+        assert_eq!(stored(&pool, &lapsed).await?, ("waiting".into(), false, 0));
         assert_eq!(wakes.count(), 3);
         Ok(())
     })
@@ -292,6 +295,35 @@ fn verify_lease_loss() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+#[test]
+fn an_idle_worker_stops_when_its_lease_is_lost() -> Result<()> {
+    idle_worker_stops_after(Pool::revoke_fence)
+}
+
+#[test]
+fn an_idle_worker_stops_when_its_lease_is_replaced() -> Result<()> {
+    idle_worker_stops_after(|pool| pool.rebind_fence(WriteFence::new(TOKEN, 2)))
+}
+
+/// No message, deadline or retry polls the worker here, so only the change of the lease can.
+fn idle_worker_stops_after(change: impl FnOnce(&Pool)) -> Result<()> {
+    fixture(async |pool| {
+        let wakes = Arc::new(Wakes::default());
+        let worker = DeliveryWorker::start(Arc::clone(&pool), MACHINE, wakes.clone())?;
+        let first = register(&pool, "before-idle").await?;
+        deliver_message(&pool, OWNER, WAITER, Some("before-idle")).await?;
+        wait_for_delivery(&pool, &first).await?;
+        // Let the worker finish the delivery and go back to its listener.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        change(&pool);
+        tokio::time::timeout(LIMIT, worker.join())
+            .await
+            .map_err(|_| anyhow::anyhow!("the idle worker kept running"))??;
+        assert_eq!(wakes.count(), 1);
+        Ok(())
+    })
 }
 
 #[test]

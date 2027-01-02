@@ -34,6 +34,9 @@ use tokio::sync::mpsc;
 
 use super::stub_backend;
 
+#[path = "sessions_family/reads.rs"]
+mod reads;
+
 const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts/v3");
 const API_KEY: &str = "Bearer gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hP";
 const USER: &str = "32000000-0000-4000-8000-000000000003";
@@ -437,6 +440,11 @@ fn with_sessions_hub_options(
             } else {
                 None
             };
+            extensions.insert(gobby_daemon::front_door::sessions::read_services(
+                &pool,
+                MACHINE.parse()?,
+                Arc::new(gobby_chat::resume_read::ChatResumeReader::new(None)),
+            ));
             state.context = match publisher {
                 Some(publisher) => {
                     context_with_publisher(home.path(), Arc::clone(&pool), extensions, publisher)
@@ -1137,6 +1145,12 @@ async fn routes_match_session_admission_for_unbound_credentials() {
         "post_sessions_session_id_stop",
         "get_sessions_session_id_stop",
         "delete_sessions_session_id_stop",
+        "get_sessions_usage",
+        "get_sessions_session_id",
+        "get_sessions_session_id_changes",
+        "get_sessions_session_id_changes_diff",
+        "post_sessions_find_current",
+        "post_sessions_find_by_terminal_context",
     ];
     let credentials = [
         ("none", None),
@@ -1152,6 +1166,16 @@ async fn routes_match_session_admission_for_unbound_credentials() {
         for (variant, credential) in credentials {
             let name = format!("sessions_http_admission_{route}_{variant}");
             let mut case = recording(&name);
+            if case["response"]["status"] == 200 && route != "get_sessions_session_id_stop" {
+                // Admitted, then refused: this door has no session store.
+                assert_eq!(variant, "managed_cookie", "{name}");
+                assert_eq!(
+                    elected_request(&door, &case, credential).await,
+                    (503, json!({"detail": "Session manager not available"})),
+                    "{name}"
+                );
+                continue;
+            }
             if case["response"]["status"] == 200 {
                 // Python still answers a confined browser's GET of the stop signal.
                 assert_eq!(
@@ -1202,6 +1226,26 @@ async fn routes_match_session_admission_for_unbound_credentials() {
     .await;
     assert_eq!(json!(status), wrong["response"]["status"]);
     assert_eq!(body, wrong["response"]["body"]);
+
+    // The session list, HEAD and a GET of a POST-only literal path stay with Python.
+    for (method, path) in [
+        ("GET", "/api/sessions"),
+        ("HEAD", "/api/sessions/usage"),
+        ("GET", "/api/sessions/register"),
+        ("GET", "/api/sessions/find_current"),
+        ("GET", "/api/sessions/find_by_terminal_context"),
+        ("GET", "/api/sessions/restore-transcripts"),
+    ] {
+        let case = json!({
+            "request": {"method": method, "path": path, "headers": {}, "body": null}
+        });
+        let (status, _) = elected_request(&door, &case, Some(("authorization", API_KEY))).await;
+        assert_eq!(status, 418, "{method} {path}");
+        let relayed = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(relayed.len(), 1, "{method} {path}");
+        assert_eq!(relayed[0].method, method);
+        assert_eq!(relayed[0].target, path);
+    }
 
     let retired = json!({
         "request": {"method": "POST", "path": "/api/sessions/statusline", "headers": {}, "body": {}}
@@ -1374,6 +1418,63 @@ async fn seed_variable_caller(client: &tokio_postgres::Client, role: &str) -> an
                         \"capabilities\":[]}}');"
         ))
         .await?;
+    Ok(())
+}
+
+#[test]
+fn operator_delete_requires_machine_bearer_on_observed_loopback() -> anyhow::Result<()> {
+    for machine_key in [false, true] {
+        with_sessions_hub_options(
+            SessionsHubOptions {
+                machine_key,
+                ..Default::default()
+            },
+            async |door, pool, _, _, _| {
+                let id = uuid::Uuid::parse_str(SESSION)?;
+                let db = pool.get().await?;
+                db.execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                     VALUES ($1, 'delete-fixture', $2::text::uuid, 'codex', $3::text::uuid, 1, 'completed')",
+                    &[&id, &MACHINE, &PROJECT],
+                ).await?;
+                let request = async |peer: &str| -> anyhow::Result<_> {
+                    let request = Request::post("/api/sessions/operator/delete")
+                        .header("host", "localhost")
+                        .header("authorization", API_KEY)
+                        .header("content-type", "application/json")
+                        .header("x-forwarded-for", "127.0.0.1")
+                        .header("x-gobby-project-id", FOREIGN_PROJECT)
+                        .body(Body::from(json!({"reference": id}).to_string()))?;
+                    Ok(answer_from_peer(door, request, peer.parse()?).await)
+                };
+                let denied_peer = if machine_key {
+                    "192.0.2.1:4000"
+                } else {
+                    "127.0.0.1:4000"
+                };
+                let refusal = json!({"detail": "Local operator credential required"});
+                assert_eq!(request(denied_peer).await?, (403, refusal));
+                assert!(
+                    db.query_opt("SELECT id FROM sessions WHERE id = $1", &[&id])
+                        .await?
+                        .is_some()
+                );
+
+                if machine_key {
+                    assert_eq!(
+                        request("127.0.0.1:4000").await?,
+                        (200, json!({"session_id": id}))
+                    );
+                    assert!(
+                        db.query_opt("SELECT id FROM sessions WHERE id = $1", &[&id])
+                            .await?
+                            .is_none()
+                    );
+                }
+                Ok(())
+            },
+        )?;
+    }
     Ok(())
 }
 

@@ -1,6 +1,7 @@
 //! Native rule reads and authored-rule refusal checks.
 
 use std::collections::BTreeSet;
+use std::path::Path as FilePath;
 
 use axum::RequestPartsExt;
 use axum::body::{Body, to_bytes};
@@ -42,6 +43,8 @@ pub(crate) enum Route {
     Groups,
     Tags,
     List,
+    Audit,
+    Import,
     VariablesList,
     VariableCreate,
     VariableWrite(VariableMutation),
@@ -64,6 +67,8 @@ impl Route {
             (&Method::GET, "/api/rules/groups") => Some(Self::Groups),
             (&Method::GET, "/api/rules/tags") => Some(Self::Tags),
             (&Method::GET, "/api/rules") => Some(Self::List),
+            (&Method::GET, "/api/rules/audit/entries") => Some(Self::Audit),
+            (&Method::POST, "/api/rules/import") => Some(Self::Import),
             (&Method::GET, "/api/variables") => Some(Self::VariablesList),
             (&Method::POST, "/api/variables") => Some(Self::VariableCreate),
             (&Method::PUT, path) if path.strip_suffix("/toggle").is_some_and(variable_path) => {
@@ -174,7 +179,29 @@ pub(crate) async fn serve(context: &FamilyContext, request: Request) -> Response
     let reply = match route {
         Route::Groups => facets(&services.0, &parts, Facet::Groups).await,
         Route::Tags => facets(&services.0, &parts, Facet::Tags).await,
-        Route::List => list(context, &services.0, &parts, &Query::of(&parts)).await,
+        Route::Audit => match require_operator(&parts) {
+            Ok(()) => audit(&services.0, &Query::of(&parts)).await,
+            Err(refusal) => Err(refusal),
+        },
+        Route::Import => match require_operator(&parts) {
+            Ok(()) => import(&services.0, &parts, body).await,
+            Err(refusal) => Err(refusal),
+        },
+        Route::List => {
+            let query = Query::of(&parts);
+            if query
+                .0
+                .iter()
+                .any(|(key, value)| key == "view" && value == "export")
+            {
+                match require_operator(&parts) {
+                    Ok(()) => export(&services.0, query.last("group")).await,
+                    Err(refusal) => Err(refusal),
+                }
+            } else {
+                list(context, &services.0, &parts, &query).await
+            }
+        }
         Route::VariablesList => list_variables(&services.0, &parts, &Query::of(&parts)).await,
         Route::VariableCreate => create_variable(&services.0, &parts, body).await,
         Route::VariableWrite(mutation) => {
@@ -198,6 +225,148 @@ pub(crate) async fn serve(context: &FamilyContext, request: Request) -> Response
         },
     };
     reply.unwrap_or_else(|response| *response)
+}
+
+fn require_operator(parts: &Parts) -> Result<(), Refused> {
+    let refusal = match admission::of(parts) {
+        Admission::Admitted(Caller::ApiKey { .. } | Caller::BreakGlass) => return Ok(()),
+        Admission::Admitted(Caller::Browser { .. } | Caller::BrowserConfined(_)) => {
+            Refusal::new(Status::FORBIDDEN, Some("browser_authority_refused"))
+        }
+        _ => Refusal::new(Status::UNAUTHORIZED, Some("route_not_permitted")),
+    };
+    Err(Box::new(refusal.into_response()))
+}
+
+async fn export(services: &RuleServices, group: Option<&str>) -> Reply {
+    let filter = group
+        .filter(|value| !value.is_empty())
+        .map(BodyFilter::Group);
+    let rows = services
+        .pool()
+        .transaction(None, async |txn| {
+            rule_store::list_live(txn, None, None, filter).await
+        })
+        .await
+        .map_err(|_| internal_error())?;
+    let mut rules = Vec::with_capacity(rows.len());
+    for row in rows {
+        let body = row.stored_object().map_err(|_| internal_error())?;
+        let sources = row
+            .sources
+            .as_deref()
+            .map(serde_json::from_str::<Value>)
+            .transpose()
+            .map_err(|_| internal_error())?;
+        rules.push(json!({
+            "name": row.name,
+            "description": row.description,
+            "priority": row.priority,
+            "enabled": row.enabled,
+            "tags": row.tags,
+            "sources": sources,
+            "project_id": row.project_id,
+            "body": body,
+        }));
+    }
+    Ok(json_response(
+        Status::OK,
+        &json!({"view": "export", "rules": rules}),
+    ))
+}
+
+async fn audit(services: &RuleServices, query: &Query) -> Reply {
+    let session = query
+        .last("session_id")
+        .filter(|value| !value.is_empty())
+        .map(uuid::Uuid::parse_str)
+        .transpose()
+        .map_err(|_| detail(Status::BAD_REQUEST, "Invalid session ID"))?;
+    let limit = query
+        .last("limit")
+        .unwrap_or("50")
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value >= 0)
+        .ok_or_else(|| detail(Status::BAD_REQUEST, "Limit must be a nonnegative integer"))?;
+    let entries = services
+        .pool()
+        .transaction(None, async |txn| {
+            rule_store::audit_entries(txn, session, limit).await
+        })
+        .await
+        .map_err(|_| internal_error())?;
+    Ok(json_response(Status::OK, &json!({"entries": entries})))
+}
+
+async fn import(services: &RuleServices, parts: &Parts, body: Body) -> Reply {
+    let request = json_body(&parts.headers, body).await?;
+    let yaml = request["yaml"]
+        .as_str()
+        .ok_or_else(|| detail(Status::BAD_REQUEST, "Missing rule YAML"))?;
+    let path = request["path"]
+        .as_str()
+        .map(FilePath::new)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| detail(Status::BAD_REQUEST, "Invalid rule file path"))?;
+    let project = optional_import_id(&request, "project_id")?;
+    let machine = optional_import_id(&request, "machine_id")?;
+    let (project, root) = services
+        .pool()
+        .transaction(None, async |txn| {
+            rule_store::import_checkout(txn, project, machine).await
+        })
+        .await
+        .map_err(|_| internal_error())?;
+    let canonical = matches!(
+        path.extension().and_then(|value| value.to_str()),
+        Some("yaml" | "yml")
+    ) && root.as_deref().is_some_and(|root| {
+        path.parent() == Some(FilePath::new(root).join(".gobby/workflows/rules").as_path())
+    });
+    let document: Value =
+        serde_yaml::from_str(yaml).map_err(|_| detail(Status::BAD_REQUEST, "Invalid rule YAML"))?;
+    let project = project.map(|id| id.to_string());
+    let report = gobby_templates::landed_import::import_operator_rules(
+        services.pool(),
+        project.as_deref(),
+        canonical,
+        &document,
+        crate::condition::regex_specs::cap_patterns,
+        |name, definition| {
+            Box::pin(async move {
+                crate::rule_validation::validate_rule(definition, name, &Default::default())
+                    .await
+                    .valid()
+            })
+        },
+    )
+    .await
+    .map_err(|error| {
+        detail(
+            gobby_core::domain_error::http::status(error.class()),
+            error.message(),
+        )
+    })?;
+    Ok(json_response(
+        Status::OK,
+        &json!({
+            "synced": report.synced, "updated": report.updated,
+            "errors": report.errors, "project_id": project,
+        }),
+    ))
+}
+
+fn optional_import_id(request: &Value, field: &str) -> Result<Option<uuid::Uuid>, Refused> {
+    let value = &request[field];
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_str()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .map(Some)
+        .ok_or_else(|| detail(Status::BAD_REQUEST, format!("Invalid {field}")))
 }
 
 fn variable_writer(parts: &Parts) -> Result<(), Refused> {

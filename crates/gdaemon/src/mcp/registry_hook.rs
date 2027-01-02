@@ -9,9 +9,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 
+use gobby_agents::effects::CreateEffects;
 use gobby_ai::AiState;
 use gobby_ai::providers::usage::UsageService;
-use gobby_core::family::{Extensions, FamilyContext};
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::composer::ComposerReleasePort;
@@ -23,6 +24,7 @@ use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 
 use crate::agent_tools::coordination_wait;
+use crate::checkout_create_effects::CheckoutCreateEffects;
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::front_door::sessions;
 #[cfg(unix)]
@@ -32,7 +34,7 @@ use crate::mcp::intercept::NativeTools;
 #[path = "registry_hook/agent_inventory.rs"]
 mod agent_inventory;
 #[path = "registry_hook/pipeline_executions.rs"]
-mod pipeline_executions;
+pub(crate) mod pipeline_executions;
 
 use agent_inventory::EvaluationInventory;
 
@@ -116,6 +118,7 @@ pub fn fill_native_tools(ctx: &FamilyContext) {
 /// Shared by the tool handlers and family startup, which installs AI after registry composition.
 #[derive(Default)]
 struct ToolAiServices {
+    decisions: super::in_process::decisions::AiSlot,
     capacity: Arc<OnceLock<Arc<UsageService>>>,
     #[cfg(unix)]
     resolver: Arc<OnceLock<Arc<dyn MergeResolver>>>,
@@ -123,6 +126,7 @@ struct ToolAiServices {
 
 impl ToolAiServices {
     fn bind(&self, state: &Arc<AiState>) {
+        let _ = self.decisions.set(Arc::clone(state));
         if let Some(usage) = state.provider_usage() {
             let _ = self.capacity.set(usage);
         }
@@ -146,8 +150,9 @@ pub(crate) fn bind_tool_ai(ctx: &FamilyContext) {
 }
 
 /// The daemon's resolved Gobby home, for the templates tool family, whose calls export under
-/// it. Serve inserts it in `ServeDeps::services` before composing. The composer leaves the
-/// family out while the bag holds none; it never supplies a home of its own.
+/// it, and the machine ID tool, which reads it. Serve inserts it in `ServeDeps::services`
+/// before composing. The composer leaves both out while the bag holds none; it never supplies
+/// a home of its own.
 #[derive(Clone, Debug)]
 pub struct TemplatesHome(pub PathBuf);
 
@@ -194,6 +199,12 @@ fn production_families_with_broker(
     };
     fragments.extend(read_fragments(Arc::clone(&deps.pool)));
     fragments.extend(close_and_landing);
+    if let Some(home) = deps.services.get::<TemplatesHome>() {
+        fragments.push(Fragment {
+            slot: Slot::HubIdentity,
+            family: Box::new(super::in_process::machine::MachineIdTool(home.0.clone())),
+        });
+    }
     fragments.push(Fragment {
         slot: Slot::HubProjects,
         family: Box::new(gobby_projects::projects::hub_tools(
@@ -221,6 +232,12 @@ fn production_families_with_broker(
     let processor = Arc::new(sessions::TranscriptProcessorSlot::default());
     let mut tools =
         sessions::tools(&deps.pool).with_transcript_flusher(processor.status_line_flusher());
+    if let Some(host) = deps
+        .services
+        .get::<gobby_sessions::transcript_service::TranscriptHost>()
+    {
+        tools = tools.with_transcripts(host);
+    }
     deps.services.insert_shared(processor);
     if let Some(port) = deps.composer_release.clone() {
         tools = tools.with_composer_release(port);
@@ -259,12 +276,7 @@ fn production_families_with_broker(
         deps.services,
         inventory,
     ));
-    families.push(Box::new(
-        gobby_pipelines::mcp::PipelineDefinitionTools::new(Arc::new(
-            gobby_pipelines::store::PipelineStore::from_shared_pool(Arc::clone(&deps.pool)),
-        )),
-    ));
-    families.push(Box::new(pipeline_executions::family(deps)));
+    families.extend(pipeline_executions::families(deps));
     if let Some(home) = deps.services.get::<TemplatesHome>() {
         families.push(gobby_templates::mcp::family(
             Arc::clone(&deps.pool),
@@ -295,6 +307,7 @@ fn production_families_with_broker(
         #[cfg(unix)]
         deps.worker_ops.clone(),
     ));
+    families.extend(checkout_families(deps));
     if coordination_wait::NATIVE_CUT {
         families.push(coordination_wait::candidate_family(Arc::clone(&deps.pool)));
     }
@@ -323,11 +336,16 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         Arc::clone(&ai_services.capacity),
     ));
+    families.push(Box::new(super::in_process::DecisionsFamily::with_slot(
+        Arc::clone(&ai_services.decisions),
+    )));
     if let Some(ops) = deps.services.get::<gobby_terminals::WorkspaceOps>() {
         families.push(Box::new(gobby_terminals::WorkspaceMcp::new(Some(ops))));
     }
     #[cfg(unix)]
     families.push(merge_family(deps, Arc::clone(&ai_services.resolver)));
+    #[cfg(unix)]
+    deps.services.insert(Arc::clone(&ai_services.resolver));
     deps.services.insert(ai_services);
     let memory = deps
         .services
@@ -348,6 +366,38 @@ fn production_families_with_broker(
         gobby_obs::feedback::FeedbackReviewService::new(Arc::clone(&deps.pool), Default::default()),
     )));
     families
+}
+
+/// The gobby-worktrees and gobby-clones families over the served pool, home and effects, and
+/// nothing when the bag holds no home. The checkout routes read the create effects from the
+/// same bag. The families keep a copy of the bag taken before the registry exists, so nothing
+/// in it can own them back.
+fn checkout_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
+    let Some(home) = deps.services.get::<TemplatesHome>() else {
+        return Vec::new();
+    };
+    let home = home.0.clone();
+    if deps.services.get::<Arc<dyn CreateEffects>>().is_none() {
+        let effects: Arc<dyn CreateEffects> = Arc::new(CheckoutCreateEffects::new(
+            home.clone(),
+            Arc::clone(&deps.pool),
+        ));
+        deps.services.insert(effects);
+    }
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    gobby_agents::checkout_tools::families(FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(&deps.pool)),
+        config,
+        home,
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: deps.services.clone(),
+    }))
 }
 
 #[cfg(unix)]

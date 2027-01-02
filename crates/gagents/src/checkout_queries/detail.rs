@@ -4,7 +4,7 @@ use gobby_core::domain_error::DomainError;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Reader, Reference, failure, pluck};
+use super::{Reader, failure, pluck};
 use crate::checkout_git::LocalGit;
 
 /// The fields Python's `Worktree.to_dict` answers, in its order.
@@ -63,24 +63,25 @@ pub(super) async fn get(reader: &Reader<'_>, arguments: &Value) -> Result<Value,
     Ok(json!({"worktree":local.merge_state(&row).await,"git_status":git_status}))
 }
 
+/// Python reads the task's worktree across projects; `project` only resolves a `#N`.
 pub(super) async fn by_task(
     reader: &Reader<'_>,
-    project: Uuid,
+    project: Option<Uuid>,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
     let Some(reference) = arguments["task_id"].as_str() else {
         return Ok(failure("Missing or invalid task_id"));
     };
     reader.machine(None).await?;
-    let task = match reader.reference(Reference::Task, project, reference).await {
+    let task = match reader.task(project, reference).await? {
         Ok(id) => id,
-        Err(error) => return Ok(failure(error.message())),
+        Err(error) => return Ok(failure(error)),
     };
     let conn = reader.pool.get().await.map_err(DomainError::internal)?;
     let row: Option<Value> = conn
         .query_opt(
-            "SELECT to_jsonb(w) FROM worktrees w WHERE w.project_id=$1 AND w.machine_id=$2 AND w.task_id=$3 AND w.status IS DISTINCT FROM 'deleting' AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM machines m WHERE m.id=$2 AND m.owner_user_id=$4)) ORDER BY CASE w.status WHEN 'active' THEN 0 WHEN 'stale' THEN 1 WHEN 'merged' THEN 2 WHEN 'abandoned' THEN 3 ELSE 4 END, w.updated_at DESC, w.created_at DESC LIMIT 1",
-            &[&project, &reader.local, &task, &reader.owner],
+            "SELECT to_jsonb(w) FROM worktrees w WHERE ($1::uuid IS NULL OR w.project_id=$1) AND w.machine_id=$2 AND w.task_id=$3 AND w.status IS DISTINCT FROM 'deleting' AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM machines m WHERE m.id=$2 AND m.owner_user_id=$4)) ORDER BY CASE w.status WHEN 'active' THEN 0 WHEN 'stale' THEN 1 WHEN 'merged' THEN 2 WHEN 'abandoned' THEN 3 ELSE 4 END, w.updated_at DESC, w.created_at DESC LIMIT 1",
+            &[&reader.confined_project, &reader.local, &task, &reader.owner],
         )
         .await
         .map_err(DomainError::internal)?
@@ -95,7 +96,7 @@ pub(super) async fn by_task(
 
 /// A full UUID, else a unique id prefix among all worktrees the caller may read, as Python's
 /// `resolve_reference` takes it. The inner error is the caller-facing refusal.
-async fn resolve(
+pub(super) async fn resolve(
     reader: &Reader<'_>,
     reference: &str,
 ) -> Result<Result<Uuid, String>, DomainError> {

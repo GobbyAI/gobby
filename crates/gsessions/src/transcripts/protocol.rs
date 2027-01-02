@@ -3,7 +3,7 @@ use serde_json::{Map, Value};
 
 use crate::execution_chain::chain::CodexNestedExecOutcome;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct TokenUsage {
     pub input_tokens: i64,
     pub output_tokens: i64,

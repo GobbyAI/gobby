@@ -8,6 +8,7 @@ use tokio::time::{Instant, sleep};
 
 use super::{StagedArtifacts, VerifyContext, check_cancel, containers::Container, field, invalid};
 use crate::hub_backup::{
+    falkordb::parse_graph_count,
     integrity::{open_exclusive_binary, open_regular_binary},
     inventory::archive_inventory,
 };
@@ -68,13 +69,13 @@ async fn check_graphs(
                 "scratch FalkorDB did not start",
             ));
         }
-        match redis(container, &["PING"], remaining).await {
+        match redis(container, &["--raw", "PING"], remaining).await {
             Ok(reply) if reply.trim() == "PONG" => break,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
             _ => sleep(Duration::from_millis(250)).await,
         }
     }
-    let graphs = redis(container, &["GRAPH.LIST"], REDIS_LIMIT).await?;
+    let graphs = redis(container, &["--raw", "GRAPH.LIST"], REDIS_LIMIT).await?;
     let mut observed = BTreeSet::new();
     for graph in graphs.lines() {
         if !observed.insert(graph) {
@@ -101,14 +102,11 @@ async fn check_graphs(
                 .ok_or_else(|| invalid("invalid FalkorDB graph inventory"))?;
             let reply = redis(
                 container,
-                &["GRAPH.QUERY", graph, query, "--compact"],
+                &["--json", "GRAPH.RO_QUERY", graph, query],
                 REDIS_LIMIT,
             )
             .await?;
-            let actual = reply
-                .lines()
-                .rev()
-                .find_map(|line| line.trim().parse::<u64>().ok())
+            let actual = parse_graph_count(&reply)
                 .ok_or_else(|| invalid("invalid scratch FalkorDB graph count"))?;
             if actual != count {
                 return Err(invalid(format!(
@@ -131,7 +129,7 @@ async fn redis(
     arguments: &[&str],
     limit: Duration,
 ) -> io::Result<String> {
-    let mut command = vec!["redis-cli", "--raw", "-h", "127.0.0.1"];
+    let mut command = vec!["redis-cli", "-h", "127.0.0.1"];
     command.extend_from_slice(arguments);
     let output = container.exec(&command, limit).await?;
     if output.code != 0 || output.stdout_cut || !output.stderr.is_empty() {

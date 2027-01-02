@@ -2,7 +2,7 @@
 
 mod lending;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
 
 use gobby_core::family::FamilyContext;
@@ -11,7 +11,7 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::SessionAdmission;
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
-use gobby_ingress::pending_tool_context::PendingToolContexts as IngressPendingContexts;
+use gobby_ingress::pending_tool_context::PendingToolContexts;
 use gobby_sessions::SessionServices;
 use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::composer_ledger::ComposerLedger;
@@ -29,8 +29,7 @@ use gobby_workflows::engine::native_driver::{NativeRuleDriver, OwnedHubDriverSto
 use gobby_workflows::engine::observers::NativeObservers;
 use gobby_workflows::engine::pass::HelperHost;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
-use serde_json::{Map, Value};
+use gobby_workflows::event::{HookEvent, HookEventType};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -54,7 +53,6 @@ pub struct PolicySeams {
     pub registrations: Arc<dyn RegisteredTools>,
     pub helpers: Arc<dyn HelperHost>,
     pub runs: Arc<dyn RunTermination>,
-    pub pending_tool_contexts: Arc<dyn PendingToolContexts>,
     pub activation: Arc<dyn SessionActivation>,
     /// The served tools a rule's inline call runs on. The default, empty slot serves none.
     pub inline_tools: NativeToolsSlot,
@@ -138,18 +136,28 @@ impl RunTermination for UnboundRunTermination {
     }
 }
 
-/// The pending tool contexts until the MCP gateway binds its reader. Only the gateway's
-/// pre-dispatch policy asks, and every answer fails closed.
-pub struct UnboundPendingContexts;
+/// The hook door's run ender, which can be bound after the rule pass was built. Until then it is
+/// [`UnboundRunTermination`].
+#[derive(Clone, Default)]
+pub struct RunTerminationSlot {
+    bound: Arc<OnceLock<Arc<dyn RunTermination>>>,
+    unbound: Arc<UnboundRunTermination>,
+}
 
-impl PendingToolContexts for UnboundPendingContexts {
-    fn has_pending<'a>(
-        &'a self,
-        _source: SessionSource,
-        _session_id: Uuid,
-        _data: &'a Map<String, Value>,
-    ) -> BoxFut<'a, Result<bool, DriverError>> {
-        Box::pin(async { Err(DriverError::SeamUnavailable) })
+impl RunTerminationSlot {
+    /// Binds the ender. The first fill stays; a later one changes nothing.
+    pub fn fill(&self, ender: Arc<dyn RunTermination>) {
+        // A second fill is refused by design, so its returned value carries nothing.
+        let _ = self.bound.set(ender);
+    }
+}
+
+impl RunTermination for RunTerminationSlot {
+    fn fail<'a>(&'a self, run_id: &'a str, error: &'a str) -> BoxFut<'a, Result<(), DriverError>> {
+        match self.bound.get() {
+            Some(ender) => ender.fail(run_id, error),
+            None => self.unbound.fail(run_id, error),
+        }
     }
 }
 
@@ -193,18 +201,6 @@ pub(crate) async fn reconcile_ahead(
             "Session activation reconcile overran its budget and failed open"
         ),
     }
-}
-
-/// Whether a hook already holds a pending tool context for a gateway call
-/// (`has_pending_tool_context`, workflows/tool_context.py:225-241).
-pub trait PendingToolContexts: Send + Sync {
-    /// Whether session `session_id` of `source` holds a pending context for the call `data`.
-    fn has_pending<'a>(
-        &'a self,
-        source: SessionSource,
-        session_id: Uuid,
-        data: &'a Map<String, Value>,
-    ) -> BoxFut<'a, Result<bool, DriverError>>;
 }
 
 /// The hook door's rule pass and the MCP gateway's pre-dispatch policy, over one driver.
@@ -256,7 +252,6 @@ pub(super) fn rule_pass_with_commands(
         registrations,
         helpers,
         runs,
-        pending_tool_contexts,
         activation,
         inline_tools,
         composer,
@@ -329,7 +324,7 @@ pub(super) fn rule_pass_with_commands(
         Some(commands) => driver.with_run_commands(commands),
         None => driver,
     };
-    let pending = Arc::new(IngressPendingContexts::default());
+    let pending = Arc::new(PendingToolContexts::default());
     let driver: Arc<dyn RuleDriver> = Arc::new(AuditedDriver {
         driver: LendingDriver {
             driver,
@@ -349,7 +344,6 @@ pub(super) fn rule_pass_with_commands(
     let gateway = Arc::new(GatewayPolicy {
         driver: Arc::clone(&driver),
         tools: Arc::clone(&registrations),
-        pending: pending_tool_contexts,
         provider_contexts: pending,
         activation: Arc::clone(&activation),
         admission: Arc::clone(&admission),

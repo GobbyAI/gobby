@@ -90,7 +90,7 @@ pub(super) async fn recheck(
     Ok(())
 }
 
-async fn subset(
+pub(super) async fn subset(
     call: impl Future<Output = Result<Vec<Uuid>, Uncertain>>,
     asked: &BTreeSet<Uuid>,
 ) -> Result<BTreeSet<Uuid>, Uncertain> {

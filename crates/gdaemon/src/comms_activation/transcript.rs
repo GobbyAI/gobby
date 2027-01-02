@@ -2,22 +2,26 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use gobby_comms::adapter::{OutboundMessage, TranscriptSendError};
-use gobby_comms::attachments::{ConversationBindings, TranscriptBinding, TranscriptBindingGuard};
-use gobby_comms::model::{CommsMessage, Direction};
+use gobby_comms::attachments::{
+    AttachmentStart, ConversationBindings, TranscriptBinding, TranscriptBindingGuard,
+    stored_target_names,
+};
+use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::outbound::{rate_limits, transcript as ledger};
 use gobby_comms::rate_limiter::TokenBucketRateLimiter;
+use gobby_comms::retention::RETENTION_DAYS;
 use gobby_comms::runtime::ChannelRuntime;
 use gobby_comms::store;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
-use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
+use gobby_sessions::transcript_mirror::{Effect, MirrorError, MirrorStart, TranscriptMirror};
 use serde_json::{Map, Value, json};
 use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
 
 use super::ConfigEpoch;
-use super::outbound::{BrowserEvents, OutboundEvents};
+use super::outbound::{BrowserEvents, Interrupted, OutboundEvents, Sends};
 use super::telegram::sender_label;
 
 #[derive(Default)]
@@ -55,6 +59,8 @@ pub(super) struct NativeTranscriptMirror {
     limiter: Arc<TokenBucketRateLimiter>,
     config: watch::Receiver<ConfigEpoch>,
     events: Arc<BrowserEvents>,
+    /// The sender's calls: the end of a lease waits for a part in progress, and sends no other.
+    sends: Sends,
     permits: RowPermits,
 }
 
@@ -64,7 +70,7 @@ impl NativeTranscriptMirror {
         machine_id: Uuid,
         runtime: Arc<ChannelRuntime>,
         bindings: Arc<ConversationBindings>,
-        limiter: Arc<TokenBucketRateLimiter>,
+        (limiter, sends): (Arc<TokenBucketRateLimiter>, Sends),
         config: watch::Receiver<ConfigEpoch>,
         events: Arc<BrowserEvents>,
     ) -> Self {
@@ -76,6 +82,7 @@ impl NativeTranscriptMirror {
             limiter,
             config,
             events,
+            sends,
             permits: RowPermits::default(),
         }
     }
@@ -99,7 +106,12 @@ impl NativeTranscriptMirror {
         if let Some(row) = &existing {
             if row.session_id != Some(session) || row.metadata_json["transcript_message_id"] != key
             {
-                return Err(unavailable());
+                // Holding is the last way to hand a block over, so its answer is final.
+                return Err(if hold {
+                    MirrorError::Refused
+                } else {
+                    unavailable()
+                });
             }
             if hold {
                 return Ok(());
@@ -112,7 +124,13 @@ impl NativeTranscriptMirror {
             }
         }
         let Some(binding) = self.resolve_binding(&gate, session).await? else {
-            return Ok(());
+            // Without any chat the reply is done. For one that is not restored yet it waits, and
+            // the later replies wait behind it.
+            return if self.pending_channels(session).await?.is_empty() {
+                Ok(())
+            } else {
+                Err(MirrorError::SeamUnavailable)
+            };
         };
         let row = match existing {
             Some(row) => row,
@@ -203,6 +221,35 @@ impl NativeTranscriptMirror {
         gate.resolve(session).await.map_err(storage)
     }
 
+    /// The enabled channels whose stored target names the session while no chat of it is in
+    /// memory: its target is not restored yet.
+    async fn pending_channels(&self, session: Uuid) -> Result<Vec<ChannelConfig>, MirrorError> {
+        let mut holders = self.bindings.raw_bindings().into_iter();
+        if holders.any(|holder| holder.session_id == session) {
+            return Ok(Vec::new());
+        }
+        let mut channels = store::list_channels(&self.pool, true)
+            .await
+            .map_err(storage)?;
+        channels.retain(|channel| stored_target_names(channel, session));
+        Ok(channels)
+    }
+
+    /// The start of a chat that is not restored yet, from its stored target, so that a channel
+    /// that never comes up holds up no transcript pass. The first look spares every other
+    /// session the gate; only what is read under the gate counts.
+    async fn stored_start(&self, session: Uuid) -> Result<Option<AttachmentStart>, MirrorError> {
+        if self.pending_channels(session).await?.is_empty() {
+            return Ok(None);
+        }
+        let gate = self.bindings.transcript_gate().await;
+        if let Some(start) = self.bindings.attachment_start(session) {
+            return Ok(Some(start));
+        }
+        let channels = self.pending_channels(session).await?;
+        gate.stored_start(&channels, session).await.map_err(storage)
+    }
+
     async fn retire_other_routes(
         &self,
         session: Uuid,
@@ -265,8 +312,17 @@ impl NativeTranscriptMirror {
         let (rate, burst) = rate_limits(&self.config.borrow(), &active.config);
         let _ = self.limiter.configure_channel(channel_id, rate, burst);
         loop {
-            if self.limiter.wait_if_needed(channel_id).await.is_err() {
-                return self.defer(row, claim).await;
+            // Counted until the part is confirmed. What the end of the lease leaves, the ledger
+            // keeps for the next one; after a lost lease the claim is not this daemon's to end.
+            let live = match self.sends.accept(Uuid::new_v4()) {
+                Ok(live) => live,
+                Err(Interrupted::Lost) => return Err(unavailable()),
+                Err(Interrupted::Ending) => return self.defer(row, claim).await,
+            };
+            match live.run(self.limiter.wait_if_needed(channel_id)).await {
+                Ok(Ok(_)) => {}
+                Err(Interrupted::Lost) => return Err(unavailable()),
+                Ok(Err(_)) | Err(Interrupted::Ending) => return self.defer(row, claim).await,
             }
             let _permit = self.permits.try_take(row.id).ok_or_else(unavailable)?;
             let gate = self.bindings.transcript_gate().await;
@@ -320,8 +376,10 @@ impl NativeTranscriptMirror {
             let Some(part) = rendered.parts.get(index) else {
                 return self.finish(row, claim).await;
             };
-            let result = active.adapter.send_transcript_part(part).await;
+            let result = live.run(active.adapter.send_transcript_part(part)).await;
             drop(admission);
+            // A cut part may have arrived: its claim runs out, as after a crash.
+            let result = result.map_err(|_| unavailable())?;
             let part_id = match result {
                 Ok(id) => id,
                 Err(TranscriptSendError::Unavailable) => return self.defer_claim(row, claim).await,
@@ -428,12 +486,26 @@ impl TranscriptMirror for NativeTranscriptMirror {
         }))
     }
 
-    fn transcript_mirror_start_offset<'a>(&'a self, session_id: &'a str) -> Effect<'a, u64> {
-        Box::pin(async move {
-            Ok(self
-                .bindings
-                .attachment_mirror_offset(session_id.parse().map_err(|_| unavailable())?))
-        })
+    fn transcript_mirror_start_offset<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> Effect<'a, Option<MirrorStart>> {
+        Box::pin(self.fence().scope(async move {
+            let session = session_id.parse().map_err(|_| unavailable())?;
+            let start = match self.bindings.attachment_start(session) {
+                Some(start) => Some(start),
+                None => self.stored_start(session).await?,
+            };
+            Ok(start.map(|start| MirrorStart {
+                offset: start.offset,
+                expired: start.expired,
+                kept_for: TimeDelta::days(RETENTION_DAYS),
+            }))
+        }))
+    }
+
+    fn kept_for(&self) -> Option<TimeDelta> {
+        Some(TimeDelta::days(RETENTION_DAYS))
     }
 
     fn hold_transcript_message<'a>(

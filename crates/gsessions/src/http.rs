@@ -6,6 +6,7 @@
 //! another project is refused before any hub access, and an absent one takes the
 //! verified project, so a confined caller never resolves a project from `cwd`.
 
+use std::convert::Infallible;
 use std::fmt::Display;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -13,9 +14,10 @@ use std::time::Instant;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{Path as UrlPath, Request, State};
+use axum::extract::{FromRequestParts, Path as UrlPath, Request};
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderValue, Response, StatusCode};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, Method, Response, StatusCode};
 use axum::routing::{get, post};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use gobby_core::admission::{self, Admission, Caller, Refusal};
@@ -24,6 +26,7 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::browser;
 use crate::detail::{confine_parent, py_int, session_detail};
 use crate::git_views::{
     CheckoutRead, CheckoutSession, Workspace, changed_files, file_diff, resolve_changes_workspace,
@@ -45,6 +48,7 @@ mod control;
 mod dirty_paths;
 mod generate_summary;
 pub(crate) mod mutations;
+mod operator_delete;
 mod session_artifacts;
 mod terminal_binding;
 mod transcript_bodies;
@@ -56,6 +60,7 @@ pub(crate) fn router<S: SessionsHost>() -> Router<S> {
     mutations::router()
         .merge(variables::router())
         .merge(dirty_paths::router())
+        .merge(operator_delete::router())
         .merge(terminal_binding::router())
         .merge(session_artifacts::router())
         .merge(generate_summary::router())
@@ -64,18 +69,25 @@ pub(crate) fn router<S: SessionsHost>() -> Router<S> {
             get(crate::messages::rendered::<S>),
         )
         .merge(transcripts::router())
+        .merge(lookup_routes())
+        .merge(object_routes())
 }
 
 /// Whether the family answers this request itself.
-pub(crate) fn claims(parts: &axum::http::request::Parts) -> bool {
+pub(crate) fn claims(parts: &Parts) -> bool {
+    let (method, path) = (&parts.method, parts.uri.path());
     mutations::claims(parts)
         || variables::claims(parts)
         || dirty_paths::claims(parts)
+        || operator_delete::claims(parts)
         || terminal_binding::claims(parts)
         || transcripts::claims(parts)
         || session_artifacts::claims(parts)
         || generate_summary::claims(parts)
         || crate::messages::claims(parts)
+        || (method == Method::POST && [FIND_CURRENT, FIND_BY_TERMINAL_CONTEXT].contains(&path))
+        || browser::usage_read(method, path)
+        || browser::object_read(method, path)
 }
 
 const FIND_CURRENT: &str = "/api/sessions/find_current";
@@ -83,16 +95,48 @@ const FIND_BY_TERMINAL_CONTEXT: &str = "/api/sessions/find_by_terminal_context";
 
 /// The two lookup routes over the shared serve pool.
 pub fn lookup_router(pool: Arc<Pool>) -> Router {
-    let current = Arc::clone(&pool);
+    lookup_routes().with_state(pool)
+}
+
+fn lookup_routes<S>() -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    LookupPool: FromRequestParts<S>,
+{
     Router::new()
-        .route(
-            FIND_CURRENT,
-            post(move |request: Request| current_route(Arc::clone(&current), request)),
-        )
-        .route(
-            FIND_BY_TERMINAL_CONTEXT,
-            post(move |request: Request| terminal_route(Arc::clone(&pool), request)),
-        )
+        .route(FIND_CURRENT, post(current_route))
+        .route(FIND_BY_TERMINAL_CONTEXT, post(terminal_route))
+}
+
+/// The pool the lookup routes read, given directly or taken from the daemon's services.
+struct LookupPool(Arc<Pool>);
+
+impl FromRequestParts<Arc<Pool>> for LookupPool {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(_: &mut Parts, pool: &Arc<Pool>) -> Result<Self, Infallible> {
+        Ok(Self(Arc::clone(pool)))
+    }
+}
+
+impl<S: SessionsHost> FromRequestParts<S> for LookupPool {
+    type Rejection = Response<Body>;
+
+    async fn from_request_parts(parts: &mut Parts, host: &S) -> Result<Self, Response<Body>> {
+        match host.session_services() {
+            Some(services) => Ok(Self(services.pool_handle())),
+            None => Err(unserved(parts)),
+        }
+    }
+}
+
+/// The reply of a route whose services are missing: the caller's refusal, if any, comes
+/// before the 503.
+fn unserved(parts: &Parts) -> Response<Body> {
+    match admit(admission::of(parts)) {
+        Ok(_) => mutations::unavailable(),
+        Err(refusal) => refusal.into_response(),
+    }
 }
 
 /// What the read routes serve from: the shared pool, this daemon's machine and the
@@ -113,18 +157,52 @@ pub struct ReadServices {
     pub overrides: Arc<dyn ContextOverridesRead>,
 }
 
-/// The list, usage, detail, changes and diff routes. The family mounts none of them yet.
+/// The list, usage, detail, changes and diff routes. The family mounts all but the list.
 pub fn read_router(reads: Arc<ReadServices>) -> Router {
-    Router::new()
+    object_routes()
         .route("/api/sessions", get(list_route))
-        .route("/api/sessions/usage", get(usage_route))
-        .route("/api/sessions/{session_id}", get(detail_route))
-        .route("/api/sessions/{session_id}/changes", get(changes_route))
-        .route("/api/sessions/{session_id}/changes/diff", get(diff_route))
         .with_state(reads)
 }
 
-type Reads = State<Arc<ReadServices>>;
+fn object_routes<S>() -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    Reads: FromRequestParts<S>,
+{
+    Router::new()
+        .route(browser::USAGE, get(usage_route))
+        .route("/api/sessions/{session_id}", get(detail_route))
+        .route("/api/sessions/{session_id}/changes", get(changes_route))
+        .route("/api/sessions/{session_id}/changes/diff", get(diff_route))
+}
+
+/// The read services, given directly or taken from the daemon's services.
+struct Reads(Arc<ReadServices>);
+
+impl FromRequestParts<Arc<ReadServices>> for Reads {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(
+        _: &mut Parts,
+        reads: &Arc<ReadServices>,
+    ) -> Result<Self, Infallible> {
+        Ok(Self(Arc::clone(reads)))
+    }
+}
+
+impl<S: SessionsHost> FromRequestParts<S> for Reads {
+    type Rejection = Response<Body>;
+
+    async fn from_request_parts(parts: &mut Parts, host: &S) -> Result<Self, Response<Body>> {
+        match host
+            .session_services()
+            .and_then(|services| services.reads())
+        {
+            Some(reads) => Ok(Self(reads)),
+            None => Err(unserved(parts)),
+        }
+    }
+}
 
 /// The reply of a read that stops early, boxed to keep the `Ok` path small.
 type Stopped = Box<Response<Body>>;
@@ -333,7 +411,7 @@ fn view_error(error: &DomainError) -> Response<Body> {
     json_response(domain_error::http::status(error.class()), &body)
 }
 
-async fn list_route(State(reads): Reads, request: Request) -> Response<Body> {
+async fn list_route(Reads(reads): Reads, request: Request) -> Response<Body> {
     list_reply(&reads, request)
         .await
         .unwrap_or_else(|reply| *reply)
@@ -388,7 +466,7 @@ async fn list_reply(reads: &ReadServices, request: Request) -> Result<Response<B
     Ok(timed(serde_json::to_value(page), start))
 }
 
-async fn usage_route(State(reads): Reads, request: Request) -> Response<Body> {
+async fn usage_route(Reads(reads): Reads, request: Request) -> Response<Body> {
     usage_reply(&reads, request)
         .await
         .unwrap_or_else(|reply| *reply)
@@ -419,7 +497,7 @@ fn uncaught(error: impl Display) -> Response<Body> {
 }
 
 async fn detail_route(
-    State(reads): Reads,
+    Reads(reads): Reads,
     UrlPath(session_id): UrlPath<String>,
     request: Request,
 ) -> Response<Body> {
@@ -474,7 +552,7 @@ async fn workspace(
 }
 
 async fn changes_route(
-    State(reads): Reads,
+    Reads(reads): Reads,
     UrlPath(session_id): UrlPath<String>,
     request: Request,
 ) -> Response<Body> {
@@ -491,7 +569,7 @@ async fn changes_route(
 }
 
 async fn diff_route(
-    State(reads): Reads,
+    Reads(reads): Reads,
     UrlPath(session_id): UrlPath<String>,
     request: Request,
 ) -> Response<Body> {
@@ -615,7 +693,7 @@ async fn admitted_body(request: Request) -> Result<(Map<String, Value>, Confined
     Ok((body, confined))
 }
 
-async fn current_route(pool: Arc<Pool>, request: Request) -> Response<Body> {
+async fn current_route(LookupPool(pool): LookupPool, request: Request) -> Response<Body> {
     let (body, confined) = match admitted_body(request).await {
         Ok(admitted) => admitted,
         Err(response) => return *response,
@@ -672,7 +750,7 @@ async fn current_route(pool: Arc<Pool>, request: Request) -> Response<Body> {
     }
 }
 
-async fn terminal_route(pool: Arc<Pool>, request: Request) -> Response<Body> {
+async fn terminal_route(LookupPool(pool): LookupPool, request: Request) -> Response<Body> {
     let (body, confined) = match admitted_body(request).await {
         Ok(admitted) => admitted,
         Err(response) => return *response,

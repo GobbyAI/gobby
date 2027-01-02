@@ -9,7 +9,7 @@ use crate::{
     effects::LocalRemovalSurface,
     operator_cleanup_preview::cleanup_preview,
     operator_run_reads,
-    recovery::RecoveryBatch,
+    recovery::{RecoveryBatch, WorktreeRecoverySlot},
     run_list_route::list_runs,
     running_route::list_running,
 };
@@ -27,7 +27,7 @@ use gobby_core::{
     route_family::{BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily},
 };
 use serde_json::{Value, json};
-use std::{net::SocketAddr, sync::Mutex, time::Duration};
+use std::{net::SocketAddr, sync::Mutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -114,11 +114,7 @@ impl State {
     }
 
     fn schedule_recovery(&mut self, batch: RecoveryBatch) {
-        let context = self.context.clone();
-        self.recovery = Some(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            batch.run(&context).await;
-        }));
+        self.recovery = Some(batch.schedule(&self.context));
     }
 }
 
@@ -392,7 +388,11 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CheckoutsFamily {
             {
                 return Ok(());
             }
-            let batch = match RecoveryBatch::capture(ctx).await {
+            let kinds: &[_] = match ctx.extension::<WorktreeRecoverySlot>() {
+                Some(_) => &[CheckoutKind::Clone],
+                None => &[CheckoutKind::Worktree, CheckoutKind::Clone],
+            };
+            let batch = match RecoveryBatch::capture(ctx, kinds).await {
                 Ok(batch) => batch,
                 Err(_) => {
                     tracing::warn!(

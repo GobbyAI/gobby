@@ -60,7 +60,10 @@ impl Transcripts {
             .host
             .clone()
             .or_else(|| services.and_then(|services| services.transcripts()))?;
-        Some((host, services.map(|services| services.config_epoch())))
+        let config = services
+            .map(|services| services.config_epoch())
+            .or_else(|| host.config_epoch());
+        Some((host, config))
     }
 }
 

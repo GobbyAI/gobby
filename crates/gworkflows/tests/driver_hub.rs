@@ -1695,8 +1695,8 @@ fn isolated_canceled_merges_are_deadlines() {
     assert_eq!(
         observed,
         vec![
-            ("plain, variable lock", deadline, stored.clone()),
-            ("claim, task row", deadline, stored.clone()),
+            ("plain, variable lock", deadline.clone(), stored.clone()),
+            ("claim, task row", deadline.clone(), stored.clone()),
             ("claim, variable lock", deadline, stored),
         ]
     );

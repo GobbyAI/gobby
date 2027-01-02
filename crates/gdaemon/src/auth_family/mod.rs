@@ -142,7 +142,7 @@ where
     /// The home's bootstrap file cannot be read, so the daemon's bind host is unknown.
     fn from_context(ctx: &FamilyContext, kdf: &K, clock: &C) -> anyhow::Result<Self> {
         let home = ctx.home();
-        let bootstrap_path = home.join("bootstrap.yaml");
+        let bootstrap_path = gobby_core::bootstrap::runtime_bootstrap_path(home);
         let bind_host = read_hub_database_bootstrap_file(&bootstrap_path)?.map_or_else(
             || DEFAULT_BIND_HOST.to_owned(),
             |bootstrap| bootstrap.bind_host,

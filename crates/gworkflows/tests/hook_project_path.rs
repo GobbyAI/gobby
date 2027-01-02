@@ -97,7 +97,7 @@ impl DriverStore for RowStore {
             project_id,
             overlay.map(str::to_owned),
         ));
-        let answer = match rows.error {
+        let answer = match rows.error.clone() {
             Some(error) => Err(error),
             None => Ok(CheckoutRoots {
                 primary: rows.primary.get(&origin_key(origin)).cloned(),

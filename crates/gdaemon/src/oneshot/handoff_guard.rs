@@ -57,9 +57,10 @@ fn check(wait: bool, deadline: Instant) -> Result<(), GuardRefusal> {
 /// The machine that `home` names and the handoff lock of its hub. Nothing is dialled yet.
 pub(super) fn hub_guard(home: &Path) -> Option<(String, PgHandoffGuard)> {
     let machine = read_machine_id_from_home(home).ok()?;
-    let database_url = read_hub_database_bootstrap_file(&home.join("bootstrap.yaml"))
-        .ok()??
-        .database_url?;
+    let database_url =
+        read_hub_database_bootstrap_file(&gobby_core::bootstrap::runtime_bootstrap_path(home))
+            .ok()??
+            .database_url?;
     let pool = Pool::build(
         &database_url,
         PoolSettings {

@@ -20,11 +20,13 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableError;
 #[cfg(unix)]
 use gobby_sessions::composer::{ComposerRelease, ComposerReleasePort};
+use gobby_sessions::events::{StatusEffects, StatusTransition};
 use gobby_sessions::git_views::{CheckoutMode, CheckoutRead, CheckoutSession, Workspace};
 use gobby_sessions::http::{ReadServices, read_router};
 use gobby_sessions::hub_reads::HubSessions;
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
+use gobby_sessions::mutate::{STATUS_TRANSITION_OP, StatusSink};
 use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, WebChatRead};
 use gobby_sessions::processor::Processor;
 use gobby_sessions::status_line::{TranscriptFlush, TranscriptFlusher};
@@ -82,6 +84,16 @@ impl SessionsHost for FrontDoorState {
                 admission::of(parts),
                 Admission::Admitted(Caller::ApiKey { .. })
             ) && presents_machine_bearer(&self.auth.bootstrap_path, &parts.headers).await
+        })
+    }
+
+    fn proves_operator_session_delete<'a>(&'a self, parts: &'a Parts) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            parts
+                .extensions
+                .get::<ObservedPeer>()
+                .is_some_and(|ObservedPeer(peer)| peer.ip().to_canonical().is_loopback())
+                && self.proves_operator_variable_write(parts).await
         })
     }
 
@@ -185,6 +197,31 @@ pub fn status_worker(current: watch::Receiver<Option<ExchangeClient>>) -> Status
                 return;
             }
         });
+    }))
+}
+
+/// `worker`, with each committed session transition also handed to `listener`, after the worker.
+pub fn with_status_listener(worker: StatusWorker, listener: Option<StatusSink>) -> StatusWorker {
+    let Some(listener) = listener else {
+        return worker;
+    };
+    StatusWorker(Arc::new(move |op, params| {
+        let transition = (op == STATUS_TRANSITION_OP)
+            .then(|| serde_json::from_value::<StatusTransition>(params.clone()));
+        (worker.0)(op, params);
+        match transition {
+            Some(Ok(transition)) => listener(StatusEffects {
+                session_id: transition.session_id,
+                project_id: transition.project_id,
+                // The session event itself was published before the worker was called.
+                event: "",
+                transition: Some(transition),
+            }),
+            Some(Err(_)) => {
+                tracing::warn!(op, "a session transition was unreadable to its listener");
+            }
+            None => {}
+        }
     }))
 }
 

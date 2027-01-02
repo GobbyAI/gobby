@@ -14,9 +14,16 @@ mod output;
 mod running;
 
 pub(super) struct Host;
+pub(super) struct Unavailable;
+impl super::ProviderHost for Unavailable {}
 impl super::ProviderHost for Host {}
 
+#[cfg(test)]
 pub(super) fn permission_callback(callbacks: Callbacks, turn: String) -> PreToolCallback {
+    provider_permission_callback(callbacks, turn, false)
+}
+
+fn provider_permission_callback(callbacks: Callbacks, turn: String, agy: bool) -> PreToolCallback {
     Arc::new(move |request| {
         let callbacks = callbacks.clone();
         let turn = turn.clone();
@@ -40,7 +47,7 @@ pub(super) fn permission_callback(callbacks: Callbacks, turn: String) -> PreTool
                 return Ok(deny);
             };
             let name = tool_name(&request.tool_name);
-            if !known_tool(name)
+            if !(known_tool(name) || agy && name == "WebSearch")
                 || (matches!(
                     scope.tool_call["kind"].as_str(),
                     Some("edit" | "delete" | "move")
@@ -56,6 +63,11 @@ pub(super) fn permission_callback(callbacks: Callbacks, turn: String) -> PreTool
                 })
                 .await;
             match answer.gate {
+                ToolGate::Allow(ToolInput::Replaced(input)) if agy && name == "Bash" => {
+                    Ok(Some(PreToolDecision::Deny {
+                        reason: input["command"].as_str().map(str::to_owned),
+                    }))
+                }
                 ToolGate::Allow(input) => Ok(Some(permission_reply(input))),
                 ToolGate::Ask(ask) => {
                     let key = approval_key_for_tool(name, original);

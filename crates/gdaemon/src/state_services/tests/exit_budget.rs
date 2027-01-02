@@ -75,8 +75,15 @@ async fn assert_retention_exit(exit: Exit) -> Result<()> {
     if matches!(exit, Exit::AlreadyCommitted) {
         control.commit_signal(expected_end - TEARDOWN_END);
     }
-    let settle = end_services(Some(active), &supervisor, false, None, uncommitted_end)
-        .with_subscriber(subscriber);
+    let settle = end_services(
+        Some(active),
+        &supervisor,
+        LeaseEnd::Ended,
+        false,
+        None,
+        uncommitted_end,
+    )
+    .with_subscriber(subscriber);
     let commit = async {
         tokio::time::sleep(left / 2).await;
         match exit {

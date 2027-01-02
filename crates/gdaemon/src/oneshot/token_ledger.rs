@@ -155,8 +155,10 @@ fn ledger_pool(application_name: &str) -> anyhow::Result<Pool> {
         Some(url) => url,
         None => {
             let home = gobby_core::gobby_home()?;
-            postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"))?
-                .ok_or_else(|| anyhow::anyhow!("database URL is unavailable"))?
+            postgres_database_url_from_bootstrap_file(
+                &gobby_core::bootstrap::runtime_bootstrap_path(&home),
+            )?
+            .ok_or_else(|| anyhow::anyhow!("database URL is unavailable"))?
         }
     };
     Ok(Pool::build(

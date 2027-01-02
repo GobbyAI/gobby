@@ -76,6 +76,7 @@ fn action_op(job: &CronJob) -> Option<&'static str> {
             SystemJobAction::MemoryDream => "cron.memory_dream",
             SystemJobAction::AgentWorkspaces => "cron.agent_workspaces",
             SystemJobAction::FeedbackReview => "cron.feedback_review",
+            SystemJobAction::ProjectPurge => "cron.project_purge",
         }),
     }
 }

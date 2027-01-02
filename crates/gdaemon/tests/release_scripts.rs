@@ -265,6 +265,23 @@ cp "$FIXTURE_RELEASES/$tag/"* "$2/"
     #[test]
     fn bundles_carry_signed_manifest() {
         let fixture = fixture(false);
+        let destination = fixture.path().join("node-inputs");
+        fs::create_dir(&destination).unwrap();
+        let collision = assembler(&fixture, "prepare", "gdaemon-v1.2.3")
+            .output()
+            .unwrap();
+        assert!(
+            !collision.status.success(),
+            "prepare replaced an existing directory"
+        );
+        let stderr = String::from_utf8_lossy(&collision.stderr);
+        assert!(
+            stderr.contains("Bundle input destination already exists"),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+        fs::remove_dir(&destination).unwrap();
+
         run(&mut assembler(&fixture, "prepare", "gdaemon-v1.2.3"));
         assert!(!fixture.path().join("node-release.json.sig").exists());
         let probe = run(&mut assembler(&fixture, "probe", "gdaemon-v1.2.3"));

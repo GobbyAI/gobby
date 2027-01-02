@@ -63,8 +63,9 @@ class _DockerFake:
         self.schema_object_counts: dict[str, int] = {}
         self.graphs: list[str] = []
         self.graph_counts: dict[str, dict[str, int]] = {}
-        self.globals_returncode: int = 3
+        self.globals_returncode: int = 0
         self.globals_stderr: bytes = b'ERROR:  role "postgres" already exists'
+        self.pg_log_tail: bytes = b""
         self.pg_restore_returncode: int = 0
         self.pg_restore_stderr: bytes = b""
         self.container_id = "c0ffee1234567890"
@@ -93,7 +94,13 @@ class _DockerFake:
         if args[1:3] == ["rm", "-f"]:
             return self._done(args)
         if args[1] == "logs":
-            return self._done(args, stderr=self.falkor_log_tail)
+            container_name = self.started_containers.get(args[-1], "")
+            tail = (
+                self.pg_log_tail
+                if container_name.startswith("gobby-hub-verify-pg-")
+                else self.falkor_log_tail
+            )
+            return self._done(args, stderr=tail)
         if args[1] == "exec":
             rest = args[2:]
             piped = rest[0] == "-i"
@@ -211,10 +218,17 @@ class _DockerFake:
             return self._done(args, stdout=b"PONG\n" if ready else b"")
         if "GRAPH.LIST" in command:
             return self._done(args, stdout=("\n".join(self.graphs) + "\n").encode())
-        if "GRAPH.QUERY" in command:
-            graph = next(name for name in self.graph_counts if f"GRAPH.QUERY {name} " in command)
-            metric = "nodes" if "count(n)" in command else "edges"
-            return self._done(args, stdout=f"{self.graph_counts[graph][metric]}\n".encode())
+        if "GRAPH.QUERY" in command or "GRAPH.RO_QUERY" in command:
+            graph = next(name for name in self.graph_counts if f" {name} " in command)
+            column = "count(n)" if "count(n)" in command else "count(r)"
+            metric = "nodes" if column == "count(n)" else "edges"
+            value = self.graph_counts[graph][metric]
+            stats = "Query internal execution time: 0.067125 milliseconds"
+            if "--json" in command:
+                reply = f'[["{column}"],[[{value}]],["Cached execution: 0","{stats}"]]'
+            else:
+                reply = f"1\n{column}\n3\n{value}\nCached execution: 0\n{stats}\nGraph version: 1"
+            return self._done(args, stdout=f"{reply}\n".encode())
         raise AssertionError(f"unexpected redis command: {command}")
 
     @staticmethod
@@ -306,6 +320,7 @@ def test_verify_postgres_restore_happy_path_drives_prod_image_without_ports_or_v
     assert fake.container.startswith("gobby-hub-verify-pg-")
     assert "gobby-postgres-local:18-pgsearch" in run_argv
     assert "shared_preload_libraries=pg_search,pgaudit" in run_argv
+    assert "listen_addresses=127.0.0.1" in run_argv
     assert not {"-p", "--publish", "-v", "--volume"} & set(run_argv)
     assert any(arg.startswith("POSTGRES_PASSWORD=") and len(arg) > 20 for arg in run_argv)
     assert "POSTGRES_USER=postgres" in run_argv
@@ -313,6 +328,14 @@ def test_verify_postgres_restore_happy_path_drives_prod_image_without_ports_or_v
     labels = [run_argv[index + 1] for index, arg in enumerate(run_argv) if arg == "--label"]
     assert "io.gobby.disposable=true" in labels
     assert any(label.startswith("io.gobby.run-id=") for label in labels)
+    assert fake.exec_argv_containing("pg_isready")[0][4:] == [
+        "-h",
+        "127.0.0.1",
+        "-U",
+        "postgres",
+        "-d",
+        "postgres",
+    ]
 
     assert fake.stdin_payloads["globals"] == globals_path.read_bytes()
     assert fake.stdin_payloads["dump"] == dump_path.read_bytes()
@@ -387,25 +410,43 @@ def test_verify_postgres_restore_uses_repair_escape_for_restored_database_probes
     assert "PGOPTIONS=-c event_triggers=off" not in role_argv
 
 
-def test_verify_postgres_restore_ignores_globals_replay_exit_code(
+def test_verify_postgres_restore_rejects_globals_replay_failure_and_cleans_up(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     fake = _DockerFake()
     fake.globals_returncode = 1
+    fake.globals_stderr = b"private server diagnostics"
+    fake.pg_log_tail = (
+        b"PostgreSQL init process complete; ready for start up.\n"
+        b'listening on IPv4 address "127.0.0.1", port 5432\n'
+        b"unrelated private server output\n"
+    )
     fake.role_rows = [("gobby", False, True)]
     fake.table_counts = {"tasks": 1}
     _install(monkeypatch, fake)
     dump_path, globals_path = _pg_fixture(tmp_path)
 
-    state, _details = _verify.verify_postgres_restore(
-        dump_path,
-        globals_path,
-        expected_probes={"tasks": 1},
-        expected_roles=[RoleExpectation("gobby", rolsuper=False, rolcanlogin=True)],
-    )
+    with pytest.raises(click.ClickException, match=r"^Scratch PostgreSQL globals replay failed$"):
+        _verify.verify_postgres_restore(
+            dump_path,
+            globals_path,
+            expected_probes={"tasks": 1},
+            expected_roles=[RoleExpectation("gobby", rolsuper=False, rolcanlogin=True)],
+            diagnostics_dir=tmp_path,
+        )
 
-    assert state.verified is True
+    (receipt,) = tmp_path.glob("scratch-postgres-*.log")
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    evidence = receipt.read_bytes()
+    assert b'Archived stable role CREATEs: {"gobby": true}' in evidence
+    assert b"Globals replay exit: 1\nprivate server diagnostics\n" in evidence
+    assert b"Final postmaster accepted loopback TCP\n" in evidence
+    assert b"PostgreSQL init process complete; ready for start up." in evidence
+    assert b'listening on IPv4 address "127.0.0.1"' in evidence
+    assert b"unrelated private server output" not in evidence
+    assert not fake.exec_argv_containing("createdb")
+    assert fake.argv_starting("docker", "rm", "-f", "-v", fake.container_id)
 
 
 def test_verify_postgres_restore_polls_until_scratch_cluster_is_ready(
@@ -865,23 +906,28 @@ def test_verify_falkordb_restore_raises_when_rdb_missing(tmp_path: Path) -> None
         )
 
 
+@pytest.mark.parametrize("metric", ["nodes", "edges"])
 def test_verify_falkordb_restore_rejects_same_graph_names_with_missing_content(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    metric: str,
 ) -> None:
     fake = _DockerFake()
     fake.graphs = ["memory"]
-    fake.graph_counts = {"memory": {"nodes": 2, "edges": 1}}
+    expected = {"memory": {"nodes": 5, "edges": 3}}
+    fake.graph_counts = {"memory": expected["memory"].copy()}
+    fake.graph_counts["memory"][metric] -= 1
     _install(monkeypatch, fake)
 
     with pytest.raises(click.ClickException) as excinfo:
         _verify.verify_falkordb_restore(
             _falkor_rdb(tmp_path),
-            {"memory": {"nodes": 3, "edges": 1}},
+            expected,
         )
 
     assert "memory" in str(excinfo.value)
-    assert "nodes" in str(excinfo.value)
+    assert metric in str(excinfo.value)
+    assert str(fake.graph_counts["memory"][metric]) in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------

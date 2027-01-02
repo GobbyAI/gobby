@@ -88,6 +88,18 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         cut: crate::cron_runtime::scheduler_cut,
     },
     OwnerRow {
+        keys: &[OwnerKey::CronHandler(crate::cron_runtime::NIGHTLY_HANDLER)],
+        family: "cron",
+        cut: crate::cron_runtime::nightly_cut,
+    },
+    OwnerRow {
+        keys: &[OwnerKey::CronHandler(
+            crate::cron_runtime::WORKSPACE_HANDLER,
+        )],
+        family: "cron",
+        cut: crate::cron_runtime::scheduler_cut,
+    },
+    OwnerRow {
         keys: &[OwnerKey::Start(StartEntry::MessageProcessor)],
         family: "hooks",
         cut: |ctx| {
@@ -153,6 +165,11 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         keys: &[OwnerKey::Recovery(RecoverySlot::SandboxReaping)],
         family: "agents",
         cut: |_| false,
+    },
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::WorktreeDeleteRecovery)],
+        family: crate::checkout_recovery::FAMILY,
+        cut: crate::checkout_recovery::cut_active,
     },
     OwnerRow {
         keys: &[OwnerKey::Recovery(RecoverySlot::PipelineRecovery)],

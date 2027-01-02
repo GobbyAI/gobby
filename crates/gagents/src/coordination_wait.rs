@@ -205,6 +205,25 @@ impl CoordinationWaits<'_> {
             .await
     }
 
+    /// Give this machine's waits that lapsed while no worker ran a new deadline. Their waiters
+    /// could not have seen the timeout.
+    pub async fn rearm_lapsed(&self, waiter_machine: Uuid) -> Result<(), WaitError> {
+        self.0
+            .transaction_with_local(Some(READ_COMMITTED), None, async |tx| {
+                tx.execute(
+                    "UPDATE coordination_waits w
+                     SET expires_at = clock_timestamp() + interval '900 seconds'
+                     FROM sessions s
+                     WHERE s.id = w.waiter_session_id AND s.machine_id = $1
+                       AND w.outcome = 'waiting' AND w.expires_at <= clock_timestamp()",
+                    &[&waiter_machine],
+                )
+                .await?;
+                Ok(())
+            })
+            .await
+    }
+
     /// Return waits for this machine that still need scheduling or delivery.
     pub async fn pending_ids(&self, waiter_machine: Uuid) -> Result<Vec<String>, WaitError> {
         self.0

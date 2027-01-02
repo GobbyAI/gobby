@@ -1,4 +1,4 @@
-//! Dormant operator cron reads, as `gobby cron` prints them (`src/gobby/cli/cron.py`).
+//! Dormant operator cron commands (`src/gobby/cli/cron.py`).
 
 use std::path::Path;
 
@@ -10,9 +10,15 @@ use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
 use super::option_suggestion::no_such_option;
 use super::CommandError;
 
+mod verbs;
+
 #[cfg(test)]
 #[path = "../../tests/cron_verb.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/cron_operator_verb.rs"]
+mod operator_tests;
 
 const HELP: &str = "Usage: gobby cron [OPTIONS] COMMAND [ARGS]...
 
@@ -89,6 +95,9 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
                 .unwrap_or_else(OperatorOutput::from_error),
             Err(output) => output,
         },
+        "add" | "edit" | "park" | "remove" | "run" | "runs" | "toggle" | "wake" => {
+            verbs::run(verb, arguments, cwd, client).await
+        }
         option if option.starts_with('-') && option != "-" => match split_option(option) {
             ("--help", Some(_)) => {
                 refused("Error: Option '--help' does not take a value.\n".into())

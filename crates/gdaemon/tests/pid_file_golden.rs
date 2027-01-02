@@ -513,13 +513,33 @@ fn held_claim_converts_without_an_exclusion_gap() -> anyhow::Result<()> {
 }
 
 #[test]
-fn failed_pid_publication_releases_only_its_descriptor() -> anyhow::Result<()> {
+fn direct_claim_refuses_a_pid_directory() -> anyhow::Result<()> {
     let dir = TempDir::new()?;
     let path = dir.path().join("gobby.pid");
     fs::create_dir(&path)?;
-    assert!(claim_pid_file(&path, Role::Daemon).is_err());
+    assert!(claim_pid_file(&path, Role::Daemon)?.is_none());
+    assert!(claim_pid_file(&path, Role::Maintenance)?.is_none());
     assert!(path.is_dir());
     assert_eq!(probe_daemon_lock(&path)?, ProbeState::Absent);
+    Ok(())
+}
+
+#[test]
+fn failed_pid_publication_releases_only_its_descriptor() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("gobby.pid");
+    let reserved = reserve_service_start(&path, "launchd")?;
+    // The obstruction appears after admission, so conversion reaches PID publication.
+    fs::create_dir(&path)?;
+    let error = convert_or_acquire_service_claim(&path, Some(&reserved.nonce_path))
+        .err()
+        .expect("publishing a PID into a directory fails");
+    assert_eq!(error.kind(), std::io::ErrorKind::IsADirectory);
+    assert!(path.is_dir());
+    assert!(!reserved.nonce_path.exists());
+    assert!(fs::read(path.with_extension("pid.lock"))?.is_empty());
+    assert_eq!(probe_daemon_lock(&path)?, ProbeState::Absent);
+    fs::remove_dir(&path)?;
     let mut claim =
         claim_pid_file(&path, Role::Maintenance)?.expect("failed writer released flock");
     assert_eq!(probe_daemon_lock(&path)?, ProbeState::Maintenance);
@@ -535,10 +555,6 @@ fn failed_pid_publication_releases_only_its_descriptor() -> anyhow::Result<()> {
     assert_eq!(probe_daemon_lock(&path)?, ProbeState::Maintenance);
     drop(claim);
     fs::remove_file(&nonce_path)?;
-    let reserved = reserve_service_start(&path, "launchd")?;
-    assert!(convert_or_acquire_service_claim(&path, Some(&reserved.nonce_path)).is_err());
-    assert_eq!(probe_daemon_lock(&path)?, ProbeState::Absent);
-    assert!(!reserved.nonce_path.exists());
     Ok(())
 }
 

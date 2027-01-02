@@ -35,9 +35,7 @@ use super::command_effects::command_host;
 use super::gateway_slot::GatewaySlot;
 use super::observer_host::ObserverHost;
 use super::path_host::HubPathFacts;
-use super::policy::{
-    PolicySeams, UnboundPendingContexts, UnboundRunTermination, rule_pass_with_commands,
-};
+use super::policy::{PolicySeams, RunTerminationSlot, rule_pass_with_commands};
 use super::proxy_hooks::native_proxy_hooks;
 use crate::codex_thread_credential::ThreadCredentialDoor;
 use crate::hook_activation_reconcile::hub::{HubActivationInputs, hub_session_activation};
@@ -294,6 +292,9 @@ pub(crate) async fn hook_extensions_for_backend(
     if hub_paths.is_none() {
         tracing::error!("Hook door could not read the hub path facts; path helpers fail closed");
     }
+    // Empty until TERM-HOST binds the run ender (#26036).
+    let runs = RunTerminationSlot::default();
+    extensions.insert(runs.clone());
     let passes = rule_pass_with_commands(
         Arc::clone(&pool),
         hub,
@@ -309,8 +310,7 @@ pub(crate) async fn hook_extensions_for_backend(
             inline_tools: tools.clone(),
             registrations: Arc::new(tools),
             helpers: Arc::new(RuleHelpers::new()),
-            runs: Arc::new(UnboundRunTermination::default()),
-            pending_tool_contexts: Arc::new(UnboundPendingContexts),
+            runs: Arc::new(runs),
             activation,
             composer: extensions
                 .get::<crate::wake_host::NativeComposerLedger>()

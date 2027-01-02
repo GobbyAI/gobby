@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::super::layout::Axis;
 use super::super::model::Error;
-use super::super::occupancy::{SpawnOwners, Uncertain};
+use super::super::occupancy::{Scope, SpawnOwners, Uncertain, read_panes};
 use super::super::ops;
 use super::fixture::Fixture;
 use super::{FIRST, HOME, LOCAL_MACHINE, PROJECT, SECOND, TAB};
@@ -155,7 +155,11 @@ async fn guarded(
     let pool = &fixture.pool;
     let id = |key: &str| uuid(args[key].as_str().unwrap());
     match op {
-        "close_workspace" => answered(ops::close_workspace(pool, owners, id("workspace")).await),
+        "close_workspace" => {
+            let workspace = id("workspace");
+            let expected = read_panes(pool, Scope::Workspace(workspace)).await.unwrap();
+            answered(ops::close_workspace(pool, owners, workspace, &expected).await)
+        }
         "move_tab" => answered(
             ops::move_tab(
                 pool,
@@ -166,8 +170,16 @@ async fn guarded(
             )
             .await,
         ),
-        "close_tab" => answered(ops::close_tab(pool, owners, id("tab")).await),
-        "remove_pane" => answered(ops::remove_pane(pool, owners, id("pane")).await),
+        "close_tab" => {
+            let tab = id("tab");
+            let expected = read_panes(pool, Scope::Tab(tab)).await.unwrap();
+            answered(ops::close_tab(pool, owners, tab, &expected).await)
+        }
+        "remove_pane" => {
+            let pane = id("pane");
+            let expected = read_panes(pool, Scope::Panes(&[pane])).await.unwrap();
+            answered(ops::remove_pane(pool, owners, pane, &expected).await)
+        }
         "swap" => answered(ops::swap(pool, owners, id("first"), id("second")).await),
         "move_pane" => {
             let axis = Axis::try_from(args["axis"].as_str().unwrap()).unwrap();

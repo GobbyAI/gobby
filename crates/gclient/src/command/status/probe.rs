@@ -6,7 +6,7 @@ use std::time::Duration;
 use gobby_core::installed_set::native_bin_name;
 #[cfg(unix)]
 use gobby_core::{
-    bootstrap::{read_daemon_endpoint_at, DaemonEndpoint},
+    bootstrap::DaemonEndpoint,
     daemon_url::local_daemon_url,
     pid_file::{read_checked_daemon, CheckedDaemonIdentity},
 };
@@ -67,7 +67,8 @@ async fn read_runtime(
     context: &OperatorContext,
     runtime: &mut Runtime,
 ) -> Result<(), &'static str> {
-    let endpoint = read_daemon_endpoint_at(&context.gobby_home.join("bootstrap.yaml"))
+    let endpoint = context
+        .daemon_endpoint()
         .map_err(|_| "local daemon address unavailable")?;
     runtime.http_port = Some(endpoint.port);
     let pid_file = context.gobby_home.join("gobby.pid");
@@ -142,7 +143,7 @@ async fn owned_probe(
     }
     // Only the local bootstrap bind address and port participate in these probes.
     let url = local_daemon_url(&endpoint.host, endpoint.port);
-    let token = gobby_core::local_token::read_api_key_for(&context.gobby_home).ok();
+    let token = context.daemon_api_key();
     let client = OperatorClient::new(&url, token.as_deref().map(str::trim))
         .map_err(|_| "local daemon client unavailable")?;
     Ok(client.probe(path, HTTP_DEADLINE).await)

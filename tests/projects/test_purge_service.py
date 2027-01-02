@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 
+from gobby.config.cron import CronConfig
 from gobby.projects.purge import (
     PROJECT_PURGE_CONCURRENCY,
     PROJECT_PURGE_DESCRIPTION,
@@ -27,10 +28,16 @@ from gobby.projects.purge import (
     register_project_purge_cron,
 )
 from gobby.runtime_grants.launch import ManagedLaunch
+from gobby.scheduler.executor import CronExecutor
+from gobby.scheduler.scheduler import CronScheduler
 from gobby.storage.cron import CronJobStorage
 from gobby.storage.cron_models import CronJob
 from gobby.storage.projects import PERSONAL_PROJECT_ID, LocalProjectManager
 from gobby.storage.terminals import TerminalManager, native_locator_key
+from gobby.worker import cron_actions
+from gobby.worker.gate import owner_scope
+from gobby.worker.ops import OPS, resolve
+from tests.config_runtime_helpers import static_cron_capture
 
 if TYPE_CHECKING:
     from gobby.storage.hub.protocol import HubDatabase
@@ -544,6 +551,67 @@ async def test_purge_without_a_launch_factory_passes_no_grant_env() -> None:
 
     assert result.success
     assert cast(FakeCodeGateway, service.code_gateway).envs == [None]
+
+
+@pytest.mark.parametrize(
+    "cleaner_available,expected_status", [(True, "completed"), (False, "failed")]
+)
+async def test_worker_action_runs_the_registered_purge_handler(
+    temp_db: HubDatabase, cleaner_available: bool, expected_status: str
+) -> None:
+    projects = LocalProjectManager(temp_db)
+    target = projects.create("worker-purge-target")
+    cutoff = datetime.now(UTC) - timedelta(days=2)
+    for project_id in (target.id, PERSONAL_PROJECT_ID):
+        temp_db.execute("UPDATE projects SET deleted_at = %s WHERE id = %s", (cutoff, project_id))
+    assert projects.get(PERSONAL_PROJECT_ID) is not None
+
+    events: list[str] = []
+
+    def vector_cleaner() -> FakeVectorCleaner:
+        events.append("resolve:vector")
+        if not cleaner_available:
+            raise ProjectPurgeVectorStoreUnavailable("Qdrant is configured but unavailable")
+        return FakeVectorCleaner(events)
+
+    storage = CronJobStorage(temp_db)
+    executor = CronExecutor(storage)
+    service = ProjectPurgeService(
+        db=temp_db,
+        projects=projects,
+        cron=FakeCron(events),
+        fence=FakeFence(events),
+        code_gateway=FakeCodeGateway(events),
+        vector_cleaner=vector_cleaner,
+        graph_cleaner=lambda: FakeGraphCleaner(events),
+    )
+    register_project_purge_cron(storage, executor, service, project_id=PERSONAL_PROJECT_ID)
+    scheduler = CronScheduler(storage, executor, static_cron_capture(CronConfig()))
+    job = storage.get_job_by_name(PROJECT_PURGE_JOB_NAME)
+    assert job is not None
+    run = storage.create_run(job.id, scheduler_owner=scheduler._scheduler_owner)
+    assert run is not None
+    claim = cron_actions.NativeCronClaim(
+        run.id, job.project_id, run.machine_id, scheduler._scheduler_owner
+    )
+    invoke = resolve(OPS["cron.project_purge"])
+
+    with owner_scope(SimpleNamespace(cron_scheduler=scheduler)):
+        invoke(claim=claim)
+        try:
+            invoke(claim=claim)
+            task = cron_actions._work(executor, claim).task
+            assert task is not None
+            await task
+            assert cron_actions.action_poll(claim=claim)["status"] == expected_status
+        finally:
+            cron_actions.action_release(claim=claim)
+
+    assert events.count("resolve:vector") == 1
+    if not cleaner_available:
+        assert events == ["resolve:vector"]
+    assert (projects.get(target.id) is None) == cleaner_available
+    assert projects.get(PERSONAL_PROJECT_ID) is not None
 
 
 async def test_daily_purge_clears_exited_terminals_and_foreign_agent_links(

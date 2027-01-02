@@ -51,7 +51,7 @@ def run_worker(home: Path, module: str) -> None:
     @wraps(canonicalize_call_tool_wrapper)
     def record(**kwargs: Any) -> CanonicalCallToolWrapper:
         call = canonicalize_call_tool_wrapper(**kwargs)
-        if call.server_name == "rust-dormancy-fixture":
+        if call.server_name == "gobby-workflows" and call.tool_name == "get_pipeline":
             with (home / "wrapper-receipt.json").open("a", encoding="utf-8") as receipt:
                 json.dump(
                     {

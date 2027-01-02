@@ -10,9 +10,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::SessionAdmission;
-use gobby_ingress::pending_tool_context::{
-    ContextScope, PendingMatch, PendingToolContexts as IngressPendingContexts,
-};
+use gobby_ingress::pending_tool_context::{ContextScope, PendingMatch, PendingToolContexts};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
@@ -30,7 +28,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::helper_queries::HookRuleHelperQueries;
-use super::policy::{PendingToolContexts, RegisteredTools, SessionActivation, reconcile_ahead};
+use super::policy::{RegisteredTools, SessionActivation, reconcile_ahead};
 use crate::front_door::hook_execution::lanes::{INLINE_CALLER, InlineCaller, claimed_run_matches};
 use crate::front_door::hook_execution::row_binding;
 use crate::hook_definition_reads::hook_definition_reads;
@@ -55,8 +53,7 @@ const TOOL_BLOCKED: &str = "TOOL_BLOCKED";
 pub(super) struct GatewayPolicy {
     pub(super) driver: Arc<dyn RuleDriver>,
     pub(super) tools: Arc<dyn RegisteredTools>,
-    pub(super) pending: Arc<dyn PendingToolContexts>,
-    pub(super) provider_contexts: Arc<IngressPendingContexts>,
+    pub(super) provider_contexts: Arc<PendingToolContexts>,
     pub(super) activation: Arc<dyn SessionActivation>,
     /// The hook door's per-session admission, so a session's pass and its hooks queue as one.
     pub(super) admission: Arc<SessionAdmission>,
@@ -200,8 +197,8 @@ impl GatewayPolicy {
             .await;
         }
 
-        // A pending context of the hook that already saw this call marks it a duplicate; a
-        // failed check is only logged (result_handling.py:152-169).
+        // A pending context of the hook that already allowed this call marks it a duplicate
+        // (result_handling.py:152-169).
         let pending = row
             .as_ref()
             .filter(|row| project == Some(row.project_id))
@@ -216,30 +213,12 @@ impl GatewayPolicy {
                     &event.data,
                 )
             });
-        let duplicate = match pending {
-            PendingMatch::Unique { agent_id } => {
-                if let Some(agent_id) = agent_id {
-                    event
-                        .data
-                        .insert("agent_id".into(), Value::String(agent_id));
-                }
-                true
+        if let PendingMatch::Unique { agent_id } = pending {
+            if let Some(agent_id) = agent_id {
+                event
+                    .data
+                    .insert("agent_id".into(), Value::String(agent_id));
             }
-            PendingMatch::Ambiguous => false,
-            PendingMatch::Absent => self
-                .pending
-                .has_pending(event.source, session_id, &event.data)
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::debug!(
-                        "Failed to check pending tool context for {}/{}: {error:?}",
-                        call.server,
-                        call.tool
-                    );
-                    false
-                }),
-        };
-        if duplicate {
             event
                 .metadata
                 .insert("_mcp_proxy_duplicate_before_tool".to_owned(), json!(true));
@@ -346,7 +325,7 @@ impl GatewayPolicy {
         let response = match evaluated {
             Ok(outcome) => outcome.response,
             Err(error) => {
-                let outcome = self.failed(session_id, call, error).await;
+                let outcome = self.failed(session_id, call, &error).await;
                 // The caller may send the same call again, so it gets no lasting refusal.
                 if error == DriverError::AgentLimitsUnknown {
                     return Err(PolicyError::Unavailable);
@@ -512,14 +491,14 @@ impl GatewayPolicy {
         &self,
         session_id: Uuid,
         call: &CanonicalCall,
-        error: DriverError,
+        error: &DriverError,
     ) -> PolicyOutcome {
         tracing::warn!(
             "Workflow evaluation failed for {}/{}: {error:?}",
             call.server,
             call.tool
         );
-        let reason = format!("Workflow evaluation failed: {error:?}");
+        let reason = format!("Workflow evaluation failed: {}", error.text());
         let tool = format!("{}:{}", call.server, call.tool);
         let row = BlockAuditRow {
             rule_name: "proxy-evaluation-failure",

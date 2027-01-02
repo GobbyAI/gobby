@@ -26,7 +26,7 @@ const CASES: [(&str, &str); 26] = [
     case!("update_memory", "42037dc72d858309"),
     case!("delete_memory", "0b2a5e13252f3f68"),
     case!("restore_memory", "f25b5cfc0c985124"),
-    case!("review_task_memories", "2cd92d1e66be4664"),
+    case!("review_task_memories", "d3ac32bd0fdd9726"),
     case!("surface_memories", "78be9eaf7088af98"),
     case!("search_memories", "5108d7b0adf8d3ed"),
     case!("promote_memory_to_global", "fe1d26f434e3c161"),
@@ -69,7 +69,18 @@ fn descriptor_catalog_matches_python() {
     assert_eq!(json!(actual.len()), listing["tool_count"]);
 
     for (tool, (recording, hash)) in actual.iter().zip(CASES) {
-        let expected = response(recording);
+        let mut expected = response(recording);
+        if tool.name == "review_task_memories" {
+            // Accepted difference: Python's operator-coordinator admission is not ported,
+            // so the native description does not promise it. CASES holds the native hash.
+            let recorded = expected["tool"]["description"]
+                .as_str()
+                .expect("recorded description");
+            let (before, after) = recorded
+                .split_once(", or reviewed by an operator coordinator")
+                .expect("recorded operator review clause");
+            expected["tool"]["description"] = json!(format!("{before}{after}"));
+        }
         assert_eq!(
             json!({"name": tool.name, "description": tool.description, "inputSchema": tool.input_schema}),
             expected["tool"],

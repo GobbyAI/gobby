@@ -77,7 +77,7 @@ pub use entry::{run_memory_coordination_fixture, run_memory_recovery_fixture};
 #[cfg(all(test, unix))]
 use fd_limit::{NOFILE_TARGET, raise_nofile_limit};
 #[cfg(any(unix, windows))]
-pub(crate) use mcp_runtime::{install_mcp_runtime, pipeline_runtime_owner};
+pub(crate) use mcp_runtime::install_mcp_runtime;
 #[cfg(all(test, unix))]
 use owned::{Doors, Owner, serve_owned};
 #[cfg(all(test, unix))]

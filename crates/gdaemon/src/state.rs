@@ -267,6 +267,11 @@ impl RuntimeState {
                 "GOBBY_NATIVE_EXTERNAL_MCP".into(),
                 if native_external_mcp { "1" } else { "0" }.into(),
             );
+            if native_external_mcp {
+                config
+                    .environment
+                    .insert("GOBBY_MCP_INVENTORY_ORDER".into(), "1".into());
+            }
             config
         };
         #[cfg(windows)]
@@ -325,6 +330,12 @@ impl RuntimeState {
             .extension::<gobby_chat::ws_heartbeat::ChatRuntime>()
         {
             supervisor.bind_chat(runtime, serve_pool.clone());
+        }
+        if let Some(runtime) = families
+            .ctx
+            .extension::<crate::pipeline_host::PipelineRuntime>()
+        {
+            supervisor.bind_pipeline(Arc::clone(&runtime.control));
         }
         #[cfg(unix)]
         let spawn_binding = families
@@ -455,6 +466,7 @@ impl RuntimeState {
             let stopped = crate::state_services::end_services(
                 services,
                 &supervisor,
+                crate::comms_activation::lifetime::LeaseEnd::of(&outcome),
                 drain,
                 native_ws,
                 uncommitted_end,

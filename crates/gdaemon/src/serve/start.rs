@@ -45,7 +45,7 @@ use crate::startup::{
 use crate::websocket::{broker::BroadcastBrokerPublisher, transport::NativeWs};
 use anyhow::{Context, Result};
 use gobby_core::{
-    bootstrap::{RouteBackend, RunMode, backend_ports, bootstrap_path},
+    bootstrap::{RouteBackend, RunMode, backend_ports, runtime_bootstrap_path},
     recovery_step::{RecoveryProgress, RecoveryRegistry},
 };
 use gobby_runtime::{active_credentials::ActiveCredentials, secrets::SecretStore};
@@ -129,11 +129,12 @@ where
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use rand::RngCore;
     crate::startup::progress::shared();
-    let path = bootstrap_path().context("cannot resolve the Gobby home directory")?;
-    // A relative home becomes absolute once, here, so the signing key, admission and the sandbox
-    // policy name one directory. Symlinks and `..` stay: the key's creator refuses a `..`.
-    let path = std::path::absolute(path).context("cannot make the Gobby home absolute")?;
-    let home = path.parent().context("bootstrap has no parent directory")?;
+    let home = gobby_core::gobby_home().context("cannot resolve the Gobby home directory")?;
+    // The signing key, admission and sandbox policy use the same absolute state directory.
+    let home = std::path::absolute(home).context("cannot make the Gobby home absolute")?;
+    let home = home.as_path();
+    let path = std::path::absolute(runtime_bootstrap_path(home))
+        .context("cannot make the bootstrap path absolute")?;
     let pid_file = home.join("gobby.pid");
     let adopted = adopt_inherited_claim(&pid_file, inherited)?;
     let bootstrap = load_enabled_bootstrap(&path)?;
@@ -192,7 +193,6 @@ where
         .context("failed to start the tokio runtime")?;
     let mut stop_control = None;
     let result = runtime.block_on(async {
-        let home = path.parent().context("bootstrap has no parent directory")?;
         let Some((secret, auth, (backend_http, _), pool, terminals, machine_id, task_tools)) =
             native
         else {
@@ -444,6 +444,13 @@ where
         extensions.insert(worker_ops.clone());
         let publisher: Arc<dyn gobby_core::family::FramePublisher> =
             Arc::new(BroadcastBrokerPublisher::new(broker.clone()));
+        // Before the landing tools, which refresh the index through the same trigger.
+        super::code_index_edit::install_for_native(
+            &mut extensions,
+            bootstrap.mode,
+            crate::front_door::registry::FAMILIES,
+            &bootstrap.front_door.routes,
+        );
         let (task_writes, close_and_landing) = task_tools.fragments(
             &pool,
             &bootstrap.front_door.routes,
@@ -451,12 +458,22 @@ where
             &publisher,
             &worker_ops,
         )?;
+        use mcp::registry_hook::pipeline_executions::{NativeKeys, StartupDefinitions};
+        if bootstrap.front_door.routes.get(crate::pipeline_host::recovery::FAMILY)
+            == Some(&RouteBackend::Native)
+        {
+            extensions.insert(StartupDefinitions::load(&pool).await?);
+        }
         if activation_plan(&[&gobby_cron::family::CRON], &bootstrap.front_door.routes)
             .iter()
             .any(|entry| entry.backend == RouteBackend::Native)
         {
             extensions.insert(CronTools);
         }
+        extensions.insert(gobby_sessions::transcript_service::TranscriptHost::new(
+            Arc::clone(&pool),
+            home.to_owned(),
+        ));
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
@@ -476,6 +493,9 @@ where
             )
             .with_queue_capacity(supervisor.queue_capacity());
         let mut selected = with_memory_tools(native_tools, bind_memory);
+        if let Some(keys) = extensions.get::<NativeKeys>() {
+            selected.extend(keys.0.iter().cloned());
+        }
         selected.extend(
             registry
                 .tools(CronTools::SERVER)
@@ -500,13 +520,21 @@ where
         ));
         let tools = mcp::runtime::attach_external(tools, &mut extensions);
         extensions.insert(tools);
-        extensions.insert(crate::front_door::sessions::status_worker(
-            supervisor.exchange_watch(),
+        // The native communications owner must publish its status listener before this point.
+        let status_listener = extensions
+            .get::<gobby_sessions::mutate::StatusSink>()
+            .map(|sink| Arc::clone(&*sink));
+        extensions.insert(crate::front_door::sessions::with_status_listener(
+            crate::front_door::sessions::status_worker(supervisor.exchange_watch()),
+            status_listener,
         ));
-        extensions.insert(gobby_sessions::transcript_service::TranscriptHost::new(
-            Arc::clone(&pool),
-            home.to_owned(),
-        ));
+        if let Some(machine) = machine_id.as_ref().ok().and_then(|id| id.parse().ok()) {
+            extensions.insert(crate::front_door::sessions::read_services(
+                &pool,
+                machine,
+                Arc::new(gobby_chat::resume_read::ChatResumeReader::new(None)),
+            ));
+        }
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(gobby_core::bootstrap::DaemonPort(bootstrap.daemon_port));
         extensions.insert(mcp::StatusPorts {
@@ -515,10 +543,13 @@ where
         });
         extensions.insert(diagnostics.clone());
         extensions.insert(crate::native_pools::ActiveLeasePool::default());
+        extensions.insert(crate::cron_runtime::operator_service(path.clone()));
         let cron_owner = Arc::new(std::sync::OnceLock::new());
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
+            crate::checkout_recovery::install(&mut extensions, registry)
+                .map_err(|refused| anyhow::anyhow!("worktree delete recovery: {refused:?}"))?;
         }
         let delivery = recovery.as_ref().filter(|_| writer.is_some()).map(|(_, progress)| {
             extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
@@ -696,12 +727,6 @@ where
             );
             crate::cron_runtime::install_output_files(&mut extensions, home, &activation);
         }
-        super::code_index_edit::install_for_native(
-            &mut extensions,
-            bootstrap.mode,
-            families,
-            &bootstrap.front_door.routes,
-        );
         super::speech::install_for_native(
             &mut extensions,
             families,

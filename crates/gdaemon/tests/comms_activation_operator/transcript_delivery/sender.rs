@@ -1,8 +1,15 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use gobby_comms::{model::CommsMessage, store};
+use gobby_daemon::comms_activation::outbound::SendEnd;
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
+use tokio::time::{Duration, Instant, sleep, timeout};
 use uuid::Uuid;
 
+use super::super::WAIT;
+use super::super::native_actions::eventually;
 use super::{
     CommsActivation, Rig, TelegramLoopback, restart_transcript_owner, rig_with_channel,
     sink_failure,
@@ -136,6 +143,63 @@ async fn restarted_transcript_mirror_sends_only_the_unconfirmed_parts() -> Resul
         "a sent row is final across owner restart"
     );
     restarted.runtime().stop().await;
+    Ok(())
+}
+
+/// The part in progress is confirmed inside the end's time. The ledger keeps the rest for the
+/// next lease.
+#[tokio::test]
+async fn the_end_of_a_lease_sends_no_further_part_and_the_next_lease_resumes() -> Result<()> {
+    let (rig, telegram, session) = rig_with_channel(true).await?;
+    let release = Arc::new(Notify::new());
+    telegram
+        .requests
+        .lock()
+        .expect("loopback requests")
+        .hold_next_send = Some(release.clone());
+    let mirror = rig.activation.new_transcript_mirror();
+    let session_id = session.to_string();
+    let reply = tokio::spawn({
+        let (mirror, session_id) = (mirror.clone(), session_id.clone());
+        let (content, order) = ("A".repeat(5_000), multipart_order(0));
+        async move {
+            mirror
+                .mirror_session_message(&session_id, "multipart#0", &content, Some(&order))
+                .await
+        }
+    });
+    eventually("the first part is sent", async || {
+        Ok(telegram.calls("sendMessage").len() == 1)
+    })
+    .await?;
+
+    let sender = rig.activation.sender();
+    let cut = Instant::now() + WAIT;
+    let record = cut + Duration::from_millis(500);
+    tokio::join!(sender.close(SendEnd::Drain { cut, record }), async {
+        sleep(Duration::from_millis(200)).await;
+        release.notify_one();
+    });
+    let ended = timeout(WAIT, reply).await??;
+    assert_eq!(
+        telegram.calls("sendMessage").len(),
+        1,
+        "a part was sent after the end began: {ended:?}"
+    );
+    assert!(ended.is_err(), "the reply is not complete");
+    let kept = transcript_delivery_row(&rig, session, "multipart#0").await?;
+    let parts = kept.metadata_json["platform_message_ids"].as_array();
+    assert_eq!(parts.map(Vec::len), Some(1), "the confirmed part is stored");
+
+    sender.open();
+    make_transcript_due(&rig, kept.id, None).await?;
+    mirror.retry_transcript_deliveries(&session_id).await?;
+    let calls = telegram.calls("sendMessage");
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0], calls[1], "only the unconfirmed part is sent");
+    let sent = transcript_delivery_row(&rig, session, "multipart#0").await?;
+    assert_eq!(sent.status, "sent");
+    rig.activation.runtime().stop().await;
     Ok(())
 }
 

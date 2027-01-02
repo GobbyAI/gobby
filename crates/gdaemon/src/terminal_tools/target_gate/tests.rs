@@ -589,7 +589,8 @@ async fn run(pool: &Arc<Pool>, ctx: ToolContext, input: RequestCase) -> Result<O
             );
             Ok::<_, anyhow::Error>(())
         };
-        let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        // Only a hang guard: a whole drain, over 30 transactions, takes more than 12 s on a busy host.
+        let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             tokio::try_join!(async { Ok::<_, anyhow::Error>(call.await?) }, release)
         })
         .await??;

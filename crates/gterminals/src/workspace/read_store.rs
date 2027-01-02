@@ -4,15 +4,15 @@ use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::model::{Error, Node, Pane, Workspace, python_repr};
+use super::model::{Error, Node, Pane, Target, Workspace, python_repr};
 use super::read_ws::WorkspaceReadSelection;
 use super::ws::WorkspaceOpError;
 use super::{STATEMENT_LIMIT, read_selection, repository, snapshot};
 
 /// Local workspace row access shared by the WebSocket and MCP readers.
 pub struct WorkspaceReadStore {
-    pool: Arc<Pool>,
-    machine: Uuid,
+    pub(super) pool: Arc<Pool>,
+    pub(super) machine: Uuid,
 }
 
 /// A workspace and its ordered children from the same database read.
@@ -32,37 +32,62 @@ impl WorkspaceReadStore {
         selection: &WorkspaceReadSelection,
         confined: bool,
     ) -> Result<Uuid, WorkspaceOpError> {
-        self.require_local_node(selection.node.as_deref(), confined)
-            .await?;
+        let node = selection.node.as_deref();
+        if let Some(reference) = selection.workspace.as_deref().filter(|_| !confined) {
+            let target = self.target(reference, node).await?;
+            return Ok(target.into_workspace(reference)?.id);
+        }
+        self.require_local_node(node, confined).await?;
         if let Some(reference) = &selection.workspace {
-            let target = if confined {
-                repository::resolve_local(&self.pool, self.machine, reference).await
-            } else {
-                repository::resolve(&self.pool, self.machine, reference).await
-            };
-            let workspace = target
-                .and_then(|target| target.require_local(self.machine))
-                .and_then(|target| target.into_workspace(reference))
-                .map_err(operation_error)?;
-            return Ok(workspace.id);
+            let target = repository::resolve_local(&self.pool, self.machine, reference).await?;
+            return Ok(target
+                .require_local(self.machine)?
+                .into_workspace(reference)?
+                .id);
         }
         let project = selection
             .project_id
             .as_deref()
             .map(str::parse)
             .transpose()
-            .map_err(|_| operation_error(Error::NotFound("Workspace not found".into())))?;
+            .map_err(|_| WorkspaceOpError::from(Error::NotFound("Workspace not found".into())))?;
         read_selection::existing_default(&self.pool, self.machine, project)
             .await
-            .map_err(operation_error)?
-            .ok_or_else(|| operation_error(Error::NotFound("Workspace not found".into())))
+            .map_err(WorkspaceOpError::from)?
+            .ok_or_else(|| WorkspaceOpError::from(Error::NotFound("Workspace not found".into())))
+    }
+
+    /// The row `reference` names. `node` selects the machine of a lone ref or a name; a uuid or
+    /// an `n:w` ref names its own.
+    pub(super) async fn locate(
+        &self,
+        reference: &str,
+        node: Option<&str>,
+    ) -> Result<Target, WorkspaceOpError> {
+        let text = reference.trim();
+        let machine = if text.contains(':') || text.parse::<Uuid>().is_ok() {
+            self.machine
+        } else {
+            self.resolve_node(node, false).await?.id
+        };
+        Ok(repository::resolve(&self.pool, machine, reference).await?)
+    }
+
+    /// The row `reference` names on this machine; another machine's is refused.
+    pub(super) async fn target(
+        &self,
+        reference: &str,
+        node: Option<&str>,
+    ) -> Result<Target, WorkspaceOpError> {
+        let target = self.locate(reference, node).await?;
+        Ok(target.require_local(self.machine)?)
     }
 
     pub async fn snapshot(&self, workspace: Uuid) -> Result<WorkspaceRows, WorkspaceOpError> {
         let rows = snapshot::read(&self.pool, self.machine, workspace)
             .await
-            .map_err(operation_error)?;
-        let encode = |error| operation_error(Error::Encoding(error));
+            .map_err(WorkspaceOpError::from)?;
+        let encode = |error| WorkspaceOpError::from(Error::Encoding(error));
         let mut workspace = serde_json::to_value(rows.workspace).map_err(encode)?;
         workspace["node_ref"] = json!(rows.node_ref);
         Ok(WorkspaceRows {
@@ -105,7 +130,7 @@ impl WorkspaceReadStore {
                 )))
             })
             .await
-            .map_err(operation_error)
+            .map_err(|error: Error| error.into())
     }
 
     pub async fn list(&self, node: Option<&str>) -> Result<Value, WorkspaceOpError> {
@@ -184,7 +209,7 @@ impl WorkspaceReadStore {
                 Ok(json!({"nodes": nodes}))
             })
             .await
-            .map_err(operation_error)
+            .map_err(WorkspaceOpError::from)
     }
 
     async fn list_rows(&self, machine: Uuid) -> Result<Value, WorkspaceOpError> {
@@ -203,7 +228,7 @@ impl WorkspaceReadStore {
                 serde_json::to_value(workspaces).map_err(Error::from)
             })
             .await
-            .map_err(operation_error)
+            .map_err(WorkspaceOpError::from)
     }
 
     pub(super) async fn require_local_node(
@@ -223,7 +248,7 @@ impl WorkspaceReadStore {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("unnamed");
-        Err(operation_error(Error::InvalidOp(
+        Err(WorkspaceOpError::from(Error::InvalidOp(
             format!("Workspace ops on node {name} ({hostname}) run on that node").into(),
         )))
     }
@@ -271,13 +296,15 @@ impl WorkspaceReadStore {
                 }
             })
             .await
-            .map_err(operation_error)
+            .map_err(WorkspaceOpError::from)
     }
 }
 
-fn operation_error(error: Error) -> WorkspaceOpError {
-    WorkspaceOpError {
-        code: error.code(),
-        reason: error.to_string(),
+impl From<Error> for WorkspaceOpError {
+    fn from(error: Error) -> Self {
+        Self {
+            code: error.code(),
+            reason: error.to_string(),
+        }
     }
 }

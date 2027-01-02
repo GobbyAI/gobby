@@ -8,7 +8,7 @@ use gobby_core::postgres_pool::Pool;
 use gobby_terminals::{control::ControlClient, direct_pane_refs::DirectPaneRefs};
 use tokio::{
     sync::watch,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 use uuid::Uuid;
 
@@ -52,6 +52,17 @@ impl Publisher {
         )
         .await???;
         Ok(edit)
+    }
+
+    /// Repeat [`Self::begin_layout_edit`] within `BUDGET`: others hold the lock only briefly.
+    pub(crate) async fn wait_for_layout_edit(&self) -> anyhow::Result<LayoutEdit> {
+        let deadline = Instant::now() + BUDGET;
+        loop {
+            match self.begin_layout_edit().await {
+                Err(_) if Instant::now() + 2 * EDIT_BUDGET <= deadline => sleep(EDIT_BUDGET).await,
+                result => return result,
+            }
+        }
     }
 }
 

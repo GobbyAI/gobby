@@ -144,6 +144,8 @@ fn one_native_wait_host_resolves_all_durable_kinds_and_releases_entries() {
     );
     let pipeline = fx.execution("completed", Some(json!({"finished": true})), None);
     let expansion = run(&fx, "completed", 0, true);
+    let failed_expansion = run(&fx, "failed", 0, true);
+    let cancelled_expansion = run(&fx, "cancelled", 0, true);
     let waiter = Arc::default();
     let host = host(&waiter, CompletionReads::native(Arc::clone(&fx.pool)));
 
@@ -151,11 +153,16 @@ fn one_native_wait_host_resolves_all_durable_kinds_and_releases_entries() {
         (agent, "success"),
         (pipeline, "completed"),
         (expansion, "completed"),
+        (failed_expansion, "failed"),
+        (cancelled_expansion, "cancelled"),
     ] {
         let result = fx
             .run(host.wait(request(id, None)))
             .expect("durable result");
         assert_eq!(result["status"], status);
+        if id == failed_expansion {
+            assert_eq!(result["error"], "Synthetic failure");
+        }
         assert_eq!(waiter.notify(id, &delivered()), 0, "settled {id}");
     }
     assert_eq!(

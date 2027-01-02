@@ -11,7 +11,8 @@ use serde_json::Value;
 
 #[cfg(unix)]
 use crate::common::gw2_harness::{
-    GatewayHarness, HarnessOptions, NATIVE_EXTERNAL_FIXTURE, SEED_MACHINE_ID,
+    GatewayHarness, HarnessOptions, NATIVE_EXTERNAL_FIXTURE, POLICY_PROBE_BOOTSTRAP,
+    SEED_MACHINE_ID,
 };
 use crate::http_replay::corpus::{Case, load_manifest};
 use crate::http_replay::v3_manifest;
@@ -91,8 +92,8 @@ from gobby.storage.hub.postgres import PostgresHubDatabase
 from tests.contracts.pilot_replay import group_startup
 from tests.contracts.recorder_v3_startup import apply_family_startup
 
-manifest, group, project, machine_id = sys.argv[1:]
-entry = group_startup(group, "gateway", json.loads(Path(manifest).read_text()))
+manifest, family, group, project, machine_id = sys.argv[1:]
+entry = group_startup(group, family, json.loads(Path(manifest).read_text()))
 apply_family_startup(
     entry,
     database=PostgresHubDatabase(os.environ["REPLAY_DATABASE_URL"]),
@@ -111,26 +112,39 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from tests.contracts import http_corpus, pilot_policy
-from tests.contracts.pilot_replay import OBSERVED_TAG_PREFIX
+from tests.contracts.pilot_replay import OBSERVED_TAG_PREFIX, group_startup
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3 import RunDatabase, observe_template
 
-url, ws_port, project, pid, scratch, *paths = sys.argv[1:]
+url, ws_port, project, pid, scratch, manifest, family, expectation, *paths = sys.argv[1:]
+manifest = json.loads(Path(manifest).read_text())
 db_url = os.environ["REPLAY_DATABASE_URL"]
 run = RunDatabase(urlsplit(db_url).path.lstrip("/"), db_url, os.environ["DATABASE_URL"])
 home = Path(os.environ["GOBBY_HOME"])
 recorder_home = home.parent / pilot_policy.HOME_NAME
 recorder_home.mkdir()
 (recorder_home / "bootstrap.yaml").symlink_to(home / "bootstrap.yaml")
-daemon = RecorderDaemon(url, int(ws_port), home, Path(project), int(pid))
 operator = {"Authorization": "Bearer " + os.environ["REPLAY_OPERATOR_KEY"]}
 policy = pilot_policy.load_policy()
 for path in paths:
     case = json.loads(Path(path).read_text())
     name = case["name"]
     try:
+        group = f"own:{name}" if case.get("daemon") == "own" else family
+        if case.get("daemon") != "own" and case.get("group"):
+            group = f'{family}/{case["group"]}'
+        startup = group_startup(group, family, manifest) or {}
+        daemon = RecorderDaemon(
+            url, int(ws_port), home, Path(project), int(pid),
+            git_histories=startup.get("git_histories", {}),
+        )
+        template = case
+        if expectation == "default-root":
+            # Keep the recorded seed and call. The empty window has no message IDs to normalize.
+            empty_window = {"messages": [], "total_count": 0, "returned_count": 0}
+            template = dict(case, normalizers={}, response={"success": True, "result": empty_window})
         actual, tags = observe_template(
-            run, daemon, case, operator=operator, scratch=Path(scratch),
+            run, daemon, template, operator=operator, scratch=Path(scratch),
             after_pass_observation=policy["after_pass_observation"],
             response_secret_fields=policy["RESPONSE_SECRET_FIELDS"],
         )
@@ -138,13 +152,23 @@ for path in paths:
             field: [entry["recorded"] for entry in actual.get(field, [])]
             for field in ("db_delta", "side_effects")
         }
-        verdict = http_corpus.classify_replay(case, actual["response"], {}, observed=observed)
         expected_tags = sorted(tag for tag in case.get("tags", []) if tag.startswith(OBSERVED_TAG_PREFIX))
-        result = {"name": name, "outcome": verdict.outcome, "pointer": verdict.pointer}
-        if verdict.outcome != http_corpus.PASSED:
-            result.update(recorded=case["response"], actual=actual["response"])
-            if (verdict.pointer or "").startswith("/db_delta/"):
-                result.update(recorded_delta=case["db_delta"], actual_delta=observed["db_delta"])
+        response = actual["response"]
+        if expectation == "default-root":
+            window = response.get("result", {})
+            empty = response.get("success") is True and all(
+                window.get(key) == value for key, value in empty_window.items()
+            )
+            result = {"name": name, "outcome": "Passed" if empty else "unexpected default-root response"}
+            if not empty:
+                result["actual"] = response
+        else:
+            verdict = http_corpus.classify_replay(case, response, {}, observed=observed)
+            result = {"name": name, "outcome": verdict.outcome, "pointer": verdict.pointer}
+            if verdict.outcome != http_corpus.PASSED:
+                result.update(recorded=case["response"], actual=response)
+                if (verdict.pointer or "").startswith("/db_delta/"):
+                    result.update(recorded_delta=case["db_delta"], actual_delta=observed["db_delta"])
         if sorted(tags) != expected_tags:
             result.update(outcome="observed tags differ", expected_tags=expected_tags, actual_tags=tags)
     except Exception as error:
@@ -175,7 +199,7 @@ fn recorder(python: &Path, repo: &Path, home: &Path, database: &str, script: &st
 }
 
 #[cfg(unix)]
-fn seed_startup(context: &SeedContext<'_>, group: &str) -> Result<(), String> {
+fn seed_startup(context: &SeedContext<'_>, family: &str, group: &str) -> Result<(), String> {
     crate::common::gw2_harness::unseed_echo_server(context)?;
     let output = recorder(
         context.python,
@@ -185,6 +209,7 @@ fn seed_startup(context: &SeedContext<'_>, group: &str) -> Result<(), String> {
         STARTUP,
     )
     .arg(v3_manifest())
+    .arg(family)
     .arg(group)
     .arg(context.project_dir)
     .arg(SEED_MACHINE_ID)
@@ -239,6 +264,35 @@ pub(crate) fn print_daemon_log(home: &Path, sessions: &[String]) {
 
 #[cfg(unix)]
 fn replay_mount(native_mount: bool) -> usize {
+    let groups = case_groups(&v3_manifest())
+        .into_iter()
+        .map(|(group, cases)| {
+            let options = HarnessOptions {
+                native_mount,
+                configure: Some(Box::new(move |context| {
+                    seed_startup(context, "gateway", &group)
+                })),
+                ..HarnessOptions::default()
+            };
+            (options, cases)
+        });
+    // The native mount serves external servers itself, which needs the fixture's watchdog host
+    // and server log. The key names no tool, so the `gobby-*` tools keep their backends.
+    let selection: &[&str] = if native_mount {
+        &[NATIVE_EXTERNAL_FIXTURE]
+    } else {
+        &[]
+    };
+    replay_groups("gateway", groups, selection, false)
+}
+
+#[cfg(unix)]
+fn replay_groups(
+    family: &str,
+    groups: impl IntoIterator<Item = (HarnessOptions, Vec<(String, PathBuf)>)>,
+    native_tools: &[&str],
+    default_transcript_root: bool,
+) -> usize {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let python = gobby_test_support::full_daemon::checkout_python(&repo);
     let base_database = std::env::var("DATABASE_URL").expect("the isolated test hub URL");
@@ -248,23 +302,9 @@ fn replay_mount(native_mount: bool) -> usize {
     let scratch = tempfile::tempdir().expect("a replay scratch directory");
     let mut differences = Vec::new();
     let mut compared = 0;
-    for (group, cases) in case_groups(&v3_manifest()) {
+    for (options, cases) in groups {
         let expected: BTreeSet<_> = cases.iter().map(|(name, _)| name.as_str()).collect();
-        // The native mount serves external servers itself, which needs the fixture's watchdog host
-        // and server log. The key names no tool, so the `gobby-*` tools keep their backends.
-        let selection: &[&str] = if native_mount {
-            &[NATIVE_EXTERNAL_FIXTURE]
-        } else {
-            &[]
-        };
-        let daemon = GatewayHarness::start_with_native_tools(
-            HarnessOptions {
-                native_mount,
-                configure: Some(Box::new(move |context| seed_startup(context, &group))),
-                ..HarnessOptions::default()
-            },
-            selection,
-        );
+        let daemon = GatewayHarness::start_with_native_tools(options, native_tools);
         let (url, ws_port, home, project, pid) = daemon.replay_target();
         let output = recorder(&python, &repo, &home, daemon.database_url(), REPLAY)
             .env("DATABASE_URL", &base_database)
@@ -274,10 +314,20 @@ fn replay_mount(native_mount: bool) -> usize {
             .arg(project)
             .arg(pid.to_string())
             .arg(scratch.path())
+            .arg(v3_manifest())
+            .arg(family)
+            .arg(if default_transcript_root {
+                "default-root"
+            } else {
+                "recorded"
+            })
             .args(cases.iter().map(|(_, path)| path))
             .output()
             .expect("launch the gateway recorder");
         print_daemon_log(&home, &[]);
+        if !native_tools.is_empty() && native_tools != [NATIVE_EXTERNAL_FIXTURE] {
+            differences.extend(session_replay_route_differences(&daemon, native_tools));
+        }
         daemon.teardown();
         assert!(
             output.status.success(),
@@ -300,7 +350,11 @@ fn replay_mount(native_mount: bool) -> usize {
             );
             if verdict["outcome"] == "Passed" {
                 compared += 1;
-                println!("replayed {name}");
+                if default_transcript_root {
+                    println!("replayed {name} with the default transcript root");
+                } else {
+                    println!("replayed {name}");
+                }
             } else {
                 differences.push(verdict);
             }
@@ -315,6 +369,143 @@ fn replay_mount(native_mount: bool) -> usize {
         "gateway replay differences: {differences:#?}"
     );
     compared
+}
+
+#[cfg(unix)]
+fn session_replay_route_differences(daemon: &GatewayHarness, native_tools: &[&str]) -> Vec<Value> {
+    use serde_json::json;
+
+    let mut differences = Vec::new();
+    let compat_calls = daemon
+        .policy_log()
+        .iter()
+        .filter(|event| event["event"] == "call_request")
+        .count();
+    if compat_calls != 0 {
+        differences.push(json!({"unexpected_python_compat_calls": compat_calls}));
+    }
+    // Keep a Python call on the same server as a positive control for the probe.
+    let control = "/api/mcp/gobby-sessions/tools/query_readonly";
+    let (status, reply) = daemon.request(
+        "POST",
+        control,
+        json!({"Authorization": format!("Bearer {}", daemon.operator_key())}),
+        json!({"sql": "SELECT 1 AS one"}),
+    );
+    let backend = daemon.backend_log();
+    let control_ran_in_python = backend.iter().any(|event| {
+        event["event"] == "internal_call"
+            && event["server_name"] == "gobby-sessions"
+            && event["tool_name"] == "query_readonly"
+    });
+    if status != 200 || reply["result"]["rows"] != json!([{"one": 1}]) || !control_ran_in_python {
+        differences.push(
+            json!({"python_control": {"status": status, "response": reply,
+            "ran_in_python": control_ran_in_python}}),
+        );
+    }
+    for key in native_tools {
+        let (server, tool) = key.split_once(':').expect("a server:tool key");
+        let path = format!("/api/mcp/{server}/tools/{tool}");
+        if backend.iter().any(|event| {
+            event["path"] == path || (event["server_name"] == server && event["tool_name"] == tool)
+        }) {
+            differences.push(json!({"reached_python_backend": key}));
+        }
+    }
+    differences
+}
+
+#[cfg(unix)]
+fn session_replay_options(allow_fixture_transcripts: bool) -> HarnessOptions {
+    HarnessOptions {
+        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+        native_mount: true,
+        configure: Some(Box::new(move |context| {
+            seed_startup(context, "sessions_mcp", "sessions_mcp")?;
+            if allow_fixture_transcripts {
+                let run_root = context.home.parent().ok_or("isolated run directory")?;
+                let root = run_root.join(".gobby-home/projects");
+                let value = serde_json::to_string(&root).map_err(|error| error.to_string())?;
+                let mut admin =
+                    gobby_core::postgres::connect_readwrite_without_grant(context.database_url)
+                        .map_err(|error| error.to_string())?;
+                admin
+                    .execute(
+                        "INSERT INTO config_store (key, value) \
+                         VALUES ('session_lifecycle.claude_transcript_dir', $1)",
+                        &[&value],
+                    )
+                    .map_err(|error| format!("seed the fixture transcript root: {error}"))?;
+            }
+            Ok(())
+        })),
+        ..HarnessOptions::default()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn recorded_session_tools_replay_on_the_native_mount() {
+    let suffixes = [
+        "commits_time_bounds",
+        "feedback_operator",
+        "get_current_session_unknown",
+        "get_session_unknown",
+        "list_sessions_unknown_parameter",
+        "mark_loop_complete_unknown",
+        "messages",
+        "messages_unknown",
+        "register",
+        "register_unknown_parent",
+        "release_hold",
+        "release_hold_no_caller",
+        "restore_transcript_no_archive",
+        "restore_transcript_unknown",
+        "search_messages",
+        "search_messages_bad_cursor",
+        "session_stats",
+        "session_stats_unknown_parameter",
+        "transcript_status_unknown",
+        "usage_breakdown",
+        "usage_breakdown_unknown_parameter",
+    ];
+    let corpus = v3_manifest();
+    let mut tools = BTreeSet::new();
+    let cases = suffixes
+        .into_iter()
+        .map(|suffix| {
+            let name = format!("sessions_mcp_{suffix}");
+            let path = corpus.with_file_name(format!("{name}.json"));
+            let case: Value = serde_json::from_slice(&fs::read(&path).expect("read the recording"))
+                .expect("the recording is JSON");
+            assert_eq!(case["invocation"]["server"], "gobby-sessions");
+            let tool = case["invocation"]["tool"].as_str().expect("recorded tool");
+            tools.insert(format!("gobby-sessions:{tool}"));
+            (name, path)
+        })
+        .collect();
+    let tools: Vec<_> = tools.iter().map(String::as_str).collect();
+    assert_eq!(
+        replay_groups(
+            "sessions_mcp",
+            [(session_replay_options(true), cases)],
+            &tools,
+            false,
+        ),
+        suffixes.len()
+    );
+    let name = "sessions_mcp_messages".to_owned();
+    let path = corpus.with_file_name(format!("{name}.json"));
+    assert_eq!(
+        replay_groups(
+            "sessions_mcp",
+            [(session_replay_options(false), vec![(name, path)])],
+            &tools,
+            true,
+        ),
+        1
+    );
 }
 
 #[test]

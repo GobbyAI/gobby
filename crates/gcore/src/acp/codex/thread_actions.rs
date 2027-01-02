@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 
 use super::{ClientError, CodexClient};
 
+mod quiesce;
+
 #[derive(Debug, thiserror::Error)]
 pub enum CodexThreadActionError {
     #[error("Codex refused the thread action with code {code}")]

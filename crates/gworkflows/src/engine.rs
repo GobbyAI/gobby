@@ -53,8 +53,19 @@ pub mod tool_class;
 
 use std::fmt;
 
-/// Why a pass could not produce a response. Both fail closed at the caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Python's text of a `SecurityError`, which names the attribute and its owner's type. Debug
+/// output, and so every log line that formats an error, holds the kind alone.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TemplateRefusal(pub String);
+
+impl fmt::Debug for TemplateRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SecurityError")
+    }
+}
+
+/// Why a pass could not produce a response. Each fails closed at the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PassError {
     /// The definition revision or rows could not be read; no cached rules are served.
     DefinitionsUnavailable,
@@ -62,6 +73,8 @@ pub enum PassError {
     DeadlineExceeded,
     /// The event's tool input could not be normalized, so no rule can read it.
     InputUnavailable,
+    /// The sandbox refused a rule template, which Python re-raises (templating.py:318).
+    TemplateRefused(TemplateRefusal),
 }
 
 impl fmt::Display for PassError {
@@ -70,6 +83,7 @@ impl fmt::Display for PassError {
             Self::DefinitionsUnavailable => "rule definitions are unavailable",
             Self::DeadlineExceeded => "rule pass deadline exceeded",
             Self::InputUnavailable => "rule pass tool input could not be normalized",
+            Self::TemplateRefused(_) => "the sandbox refused a rule template",
         })
     }
 }

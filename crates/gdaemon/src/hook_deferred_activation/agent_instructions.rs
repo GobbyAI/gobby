@@ -16,7 +16,7 @@ use gobby_workflows::{
         receipt_effects::StagedEffects,
     },
     event::{HookEvent, HookResponse},
-    templates::{TemplateMode, Templates},
+    templates::{RenderError, TemplateMode, Templates},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -107,8 +107,12 @@ impl AgentInstructions for HubAgentInstructions {
             let mut preamble = self
                 .templates
                 .render(TemplateMode::Rule, &prompt, &variables)
-                .map_err(|_| {
-                    unavailable("Agent instructions could not render the installed prompt")
+                .map_err(|error| match error {
+                    // A prompt the sandbox refuses must not refuse the hook: Python allows it.
+                    RenderError::Security(_) => HandlerError::Handler {
+                        message: "Agent instructions hold a refused template".to_owned(),
+                    },
+                    _ => unavailable("Agent instructions could not render the installed prompt"),
                 })?;
 
             let mut updates = Map::from_iter([

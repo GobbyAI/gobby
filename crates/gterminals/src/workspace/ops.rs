@@ -22,13 +22,15 @@ async fn probed(
     Ok(expected)
 }
 
+/// The closes take the panes whose terminals their caller checked, and delete no others.
 pub(crate) async fn close_workspace(
     pool: &Pool,
     owners: &impl SpawnOwners,
     workspace: Uuid,
+    expected: &ExpectedPanes,
 ) -> Result<Workspace, Error> {
-    let expected = probed(pool, owners, Scope::Workspace(workspace)).await?;
-    repository::close(pool, workspace, Some(&expected)).await
+    occupancy::refuse_owned(owners, expected).await?;
+    repository::close(pool, workspace, Some(expected)).await
 }
 
 pub(crate) async fn move_tab(
@@ -46,18 +48,20 @@ pub(crate) async fn close_tab(
     pool: &Pool,
     owners: &impl SpawnOwners,
     tab: Uuid,
+    expected: &ExpectedPanes,
 ) -> Result<LayoutChange, Error> {
-    let expected = probed(pool, owners, Scope::Tab(tab)).await?;
-    repository::close_tab(pool, tab, Some(&expected)).await
+    occupancy::refuse_owned(owners, expected).await?;
+    repository::close_tab(pool, tab, Some(expected)).await
 }
 
 pub(crate) async fn remove_pane(
     pool: &Pool,
     owners: &impl SpawnOwners,
     pane: Uuid,
+    expected: &ExpectedPanes,
 ) -> Result<LayoutChange, Error> {
-    let expected = probed(pool, owners, Scope::Panes(&[pane])).await?;
-    repository::remove_pane(pool, pane, Some(&expected)).await
+    occupancy::refuse_owned(owners, expected).await?;
+    repository::remove_pane(pool, pane, Some(expected)).await
 }
 
 pub(crate) async fn swap(

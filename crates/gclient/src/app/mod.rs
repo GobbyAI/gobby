@@ -4,6 +4,7 @@ mod apply;
 mod attach;
 mod attention;
 mod disconnect;
+mod event_hold;
 mod live;
 mod live_attach;
 mod live_loop;
@@ -131,6 +132,8 @@ pub struct Workspace<D: Daemon = ScriptedDaemon> {
     sidebar_stamps: SidebarStamps,
     pending_attention: Option<attention::PendingAttention>,
     gobby_home: Option<PathBuf>,
+    /// The file that `gobby --config FILE` names, in place of the home's bootstrap file.
+    selected_bootstrap: Option<PathBuf>,
     /// Where gclient was started; shells of a project with no checkout
     /// here begin in it.
     launch_dir: Option<PathBuf>,
@@ -172,6 +175,8 @@ pub struct Workspace<D: Daemon = ScriptedDaemon> {
     /// Worktree removals already dispatched by this window.
     removing_worktrees: HashSet<String>,
     project_navigation: live_loop::project_navigation::ProjectNavigation,
+    /// Workspace events that wait for the snapshot they belong on.
+    event_hold: event_hold::EventHold,
 }
 
 impl<D: Daemon> crate::teardown::ShutdownWorkspace for Workspace<D> {
@@ -237,6 +242,7 @@ impl Workspace {
             sidebar_stamps: SidebarStamps::default(),
             pending_attention: None,
             gobby_home: None,
+            selected_bootstrap: None,
             launch_dir: None,
             frame_delivery: FrameDelivery::Auto,
             lifecycle: None,
@@ -259,6 +265,7 @@ impl Workspace {
             open_failures: HashMap::new(),
             removing_worktrees: HashSet::new(),
             project_navigation: Default::default(),
+            event_hold: Default::default(),
         }
     }
 

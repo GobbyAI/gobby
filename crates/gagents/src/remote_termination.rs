@@ -1,6 +1,6 @@
 //! Attempt-bound admission for remote termination through the shared run lifecycle.
 
-#[cfg(test)]
+#[cfg(unix)]
 pub mod loop_checkpoint;
 
 use std::time::SystemTime;
@@ -296,6 +296,7 @@ async fn admit(
             started_at: row.get("started_at"),
             child_session: Some(child),
             requested_at: Some(requested_at.map(SystemTime::from)),
+            terminal_attempt: None,
         },
         terminal: TerminalIncarnation::from(&terminal),
         action,

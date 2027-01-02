@@ -87,6 +87,7 @@ pub struct SessionServices {
     owner_channel: Option<Arc<OwnerChannelPort>>,
     summary_flights: Arc<SummaryFlights>,
     terminals: Option<Arc<SessionTerminalsPort>>,
+    reads: Option<Arc<http::ReadServices>>,
 }
 
 impl SessionServices {
@@ -106,7 +107,13 @@ impl SessionServices {
             owner_channel: ctx.extension::<OwnerChannelPort>(),
             summary_flights: Arc::default(),
             terminals: ctx.extension::<SessionTerminalsPort>(),
+            reads: ctx.extension::<http::ReadServices>(),
         })
+    }
+
+    /// What the usage, detail, changes and diff reads serve from.
+    pub(crate) fn reads(&self) -> Option<Arc<http::ReadServices>> {
+        self.reads.clone()
     }
 
     pub fn pool(&self) -> &Pool {
@@ -275,6 +282,11 @@ pub trait SessionsHost: Clone + Send + Sync + 'static {
 
     /// Verify the configured machine bearer of an admitted API-key caller.
     fn proves_operator_variable_write<'a>(&'a self, _parts: &'a Parts) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    /// Verify the configured machine bearer and an observed loopback peer for deletion.
+    fn proves_operator_session_delete<'a>(&'a self, _parts: &'a Parts) -> BoxFut<'a, bool> {
         Box::pin(async { false })
     }
 

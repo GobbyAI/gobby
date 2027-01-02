@@ -19,8 +19,6 @@ pub use agent_tools::unregister::UnregisterServices;
 pub mod feedback_tools;
 pub mod review_launch;
 pub use agent_tools::coordination_wait;
-#[cfg(unix)]
-pub mod agy_activation;
 pub use agent_tools::install_assignment_notifier;
 mod active_config;
 pub mod agent_workspace_maintenance;
@@ -38,6 +36,7 @@ pub mod chat_hosts;
 pub mod chat_launch;
 pub mod checkout_cargo_link;
 pub mod checkout_create_effects;
+pub(crate) mod checkout_recovery;
 pub mod closure_evaluator;
 mod codex_thread_actions;
 pub mod codex_thread_credential;
@@ -100,6 +99,7 @@ pub mod node_setup;
 pub mod nodes;
 pub mod oneshot;
 pub mod pane_detection;
+pub mod panic_line;
 pub mod periodic;
 pub mod pipeline_host;
 #[cfg(unix)]
@@ -127,6 +127,7 @@ pub mod task_candidates;
 #[cfg(unix)]
 pub mod task_checkout_probe;
 pub mod task_session_activity;
+mod terminal_actor;
 #[cfg(unix)]
 mod terminal_tools;
 pub mod transcript_mirror_ops;
