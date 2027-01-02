@@ -623,33 +623,60 @@ fn a_foreign_project_in_a_call_moves_no_effect_out_of_the_agents_project() {
     }
 }
 
-/// A break-glass caller has no session a policy could be evaluated for: its call runs with no
-/// policy pass and leaves no session variable and no stored result.
+/// A break-glass caller has no session a policy could be evaluated for: a rule that refuses its
+/// payload never runs, and the call writes no session variable. Its large result is stored
+/// alike on both mounts, for no session.
 #[test]
-fn a_break_glass_call_runs_with_no_policy_pass_and_stores_nothing() {
+fn a_break_glass_call_runs_with_no_policy_pass_and_writes_no_session_state() {
+    const REFUSED: &str = "refused by any pass";
+    let mut stored = Vec::new();
     for native_mount in [true, false] {
         let harness = recording_harness(native_mount);
-        let headers: Headers = vec![("x-gobby-break-glass", harness.break_glass())];
-        let before = mark(&harness);
-        let called = post(
+        create_rule(
             &harness,
-            CALL_PATH,
-            &headers,
-            &call_body("through break-glass"),
+            "fixture-refuse-break-glass",
+            json!({
+                "event": "before_tool",
+                "when": format!("'{REFUSED}' in tool_input.get('payload', '')"),
+                "effects": [{"type": "block", "reason": "A pass ran"}],
+            }),
         );
-        assert_completed(&called, "through break-glass");
+        // The rule refuses an agent's call, so a pass over the break-glass call would show.
+        let agent = harness.agent_session(SEED_PROJECT_ID);
+        assert_blocked(
+            &call(&harness, &agent, "refused", REFUSED),
+            "fixture-refuse-break-glass",
+        );
+
+        let headers: Headers = vec![("x-gobby-break-glass", harness.break_glass())];
+        let payload = format!("{REFUSED} {}", large_payload());
+        let variables = sessions_with_variables(&harness);
+        let before = mark(&harness);
+        let (status, answer) = post(&harness, CALL_PATH, &headers, &call_body(&payload));
+        let shown: String = answer.to_string().chars().take(400).collect();
+        assert_eq!(
+            (status, &answer["success"]),
+            (200, &json!(true)),
+            "native mount: {native_mount}: {shown}"
+        );
         assert_eq!(
             counts(&harness, &before),
             Counts::admitted(native_mount),
             "native mount: {native_mount}"
         );
         assert_eq!(
-            stored_state(&harness),
-            Vec::<String>::new(),
-            "native mount: {native_mount}"
+            sessions_with_variables(&harness),
+            variables,
+            "no session got a row (native mount: {native_mount})"
         );
+        stored.push(stored_results(&harness));
         harness.teardown();
     }
+    assert_eq!(stored[0], stored[1], "both mounts store the same");
+    assert!(
+        stored[0].iter().all(|(_, session)| session.is_none()),
+        "no stored result names a session: {stored:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
