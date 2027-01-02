@@ -1,8 +1,11 @@
-//! An operator key that names an agent's session over `/mcp` sets that session up first, so the
-//! agent's block list holds for that same call. No other caller sets it up, and a refused call
-//! stores nothing.
+//! An operator who names an agent's session over `/mcp`, with any of their keys or signed in with a
+//! browser, sets that session up first, so the agent's block list holds for that same call. The
+//! stored session alone says which machine and project apply. Another agent and the break-glass
+//! key set nothing up, and a refused call stores nothing.
 //!
 //! The same cases run on the Python mount, whose other answers are printed for the comparison.
+
+use std::thread::JoinHandle;
 
 use gobby_core::api_key_format;
 use gobby_daemon::front_door::admission::cookie::{SESSION_COOKIE, token_hash};
@@ -10,6 +13,24 @@ use gobby_daemon::front_door::admission::cookie::{SESSION_COOKIE, token_hash};
 use super::*;
 
 const WAIT: Duration = Duration::from_secs(30);
+/// How long a change of the session waits for the setup to ask for the same row. Shorter than the
+/// setup's share of a pass.
+const SETUP_ASKS: Duration = Duration::from_secs(5);
+/// Everything about a session and its run that decides who may act for it, and every credential.
+/// A setup changes none of it.
+const RIGHTS: &str = "SELECT jsonb_build_object(
+        'session', (SELECT jsonb_build_array(machine_id, project_id, source, status,
+                                             agent_run_id, agent_depth)
+                    FROM sessions WHERE id = $1::text::uuid),
+        'runs', (SELECT jsonb_agg(jsonb_build_array(id, machine_id, parent_session_id,
+                                                    child_session_id, agent_name, status)
+                                  ORDER BY id)
+                 FROM agent_runs WHERE child_session_id = $1::text::uuid),
+        'keys', (SELECT jsonb_agg(jsonb_build_array(id, user_id, machine_id) ORDER BY id)
+                 FROM api_keys),
+        'logins', (SELECT jsonb_agg(jsonb_build_array(id, user_id) ORDER BY id)
+                   FROM auth_sessions)
+    )::text";
 
 /// Who names the session.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,7 +43,7 @@ enum Sender {
     KeyOfOtherUser,
     /// The operator, signed in with a browser.
     Browser,
-    /// Another agent, with its own credential.
+    /// Another agent, with its own credential, which `/mcp` refuses. It calls over REST.
     OtherAgent,
     /// The break-glass key, which opens no `/mcp` session of its own here and calls over REST.
     BreakGlass,
@@ -38,10 +59,21 @@ enum Place {
     OtherMachine,
 }
 
+/// What happens to the session after the call read it and before the setup holds its row.
+#[derive(Clone, Copy, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    /// It moves to another machine.
+    Moves,
+    /// It ends.
+    Ends,
+}
+
 struct Case {
     name: &'static str,
     sender: Sender,
     place: Place,
+    meanwhile: Meanwhile,
     row: Row,
 }
 
@@ -50,11 +82,18 @@ const NAMED: Case = Case {
     name: "hub-key",
     sender: Sender::HubKey,
     place: Place::Here,
+    meanwhile: Meanwhile::Nothing,
     row: SPAWNED,
 };
 
-/// A caller the setup is not for. Its call meets an unknown block list.
-const NOT_SET_UP: Case = Case { row: HELD, ..NAMED };
+/// The setup fails, so the call is refused and can be sent again.
+const SETUP_FAILS: Case = Case {
+    row: Row {
+        obstacle: Obstacle::RunLocked,
+        ..HELD
+    },
+    ..NAMED
+};
 
 const REFUSED: Row = Row {
     native: Want::Refused,
@@ -66,11 +105,11 @@ const ORDINARY: Row = Row {
     spawned: false,
     typed: false,
     native: Want::Runs,
-    python: Want::Recorded,
+    python: Want::Runs,
     ..SPAWNED
 };
 
-const CASES: [Case; 15] = [
+const CASES: [Case; 20] = [
     NAMED,
     Case {
         name: "hub-key-overrun",
@@ -82,10 +121,18 @@ const CASES: [Case; 15] = [
     },
     Case {
         name: "hub-key-run-locked",
-        row: Row {
-            obstacle: Obstacle::RunLocked,
-            ..HELD
-        },
+        ..SETUP_FAILS
+    },
+    Case {
+        name: "hub-key-session-moves",
+        meanwhile: Meanwhile::Moves,
+        row: HELD,
+        ..NAMED
+    },
+    Case {
+        name: "hub-key-session-ends",
+        meanwhile: Meanwhile::Ends,
+        row: HELD,
         ..NAMED
     },
     Case {
@@ -100,10 +147,7 @@ const CASES: [Case; 15] = [
     },
     Case {
         name: "hub-key-ordinary-session",
-        row: Row {
-            python: Want::Runs,
-            ..ORDINARY
-        },
+        row: ORDINARY,
         ..NAMED
     },
     Case {
@@ -115,7 +159,12 @@ const CASES: [Case; 15] = [
     Case {
         name: "key-of-other-machine",
         sender: Sender::KeyOfOtherMachine,
-        ..NOT_SET_UP
+        ..NAMED
+    },
+    Case {
+        name: "key-of-other-machine-run-locked",
+        sender: Sender::KeyOfOtherMachine,
+        ..SETUP_FAILS
     },
     Case {
         name: "key-of-other-machine-ordinary-session",
@@ -126,7 +175,12 @@ const CASES: [Case; 15] = [
     Case {
         name: "key-of-other-user",
         sender: Sender::KeyOfOtherUser,
-        ..NOT_SET_UP
+        ..NAMED
+    },
+    Case {
+        name: "key-of-other-user-run-locked",
+        sender: Sender::KeyOfOtherUser,
+        ..SETUP_FAILS
     },
     Case {
         name: "key-of-other-user-ordinary-session",
@@ -137,7 +191,12 @@ const CASES: [Case; 15] = [
     Case {
         name: "browser",
         sender: Sender::Browser,
-        ..NOT_SET_UP
+        ..NAMED
+    },
+    Case {
+        name: "browser-run-locked",
+        sender: Sender::Browser,
+        ..SETUP_FAILS
     },
     Case {
         name: "browser-ordinary-session",
@@ -182,7 +241,17 @@ fn named_sessions(native: bool) {
         }
         let credential = credential(&harness, case.sender);
         // The `/mcp` session opens before the obstacle, so only the call meets it.
-        let transport = (case.sender != Sender::BreakGlass).then(|| open(&harness, &credential));
+        let transport = match case.sender {
+            Sender::OtherAgent => {
+                let (status, _, body) = initialize(&harness, &credential);
+                if status != 401 {
+                    wrong.push(format!("{label}: /mcp answered an agent {status}: {body}"));
+                }
+                None
+            }
+            Sender::BreakGlass => None,
+            _ => Some(open(&harness, &credential)),
+        };
         let project = (case.place == Place::OtherProject).then(|| other_project(&harness));
         let send = |label: &str| {
             let started = Instant::now();
@@ -190,8 +259,8 @@ fn named_sessions(native: bool) {
             let (status, answer) = match &transport {
                 Some(transport) => call(&harness, transport, &seat, project.as_deref()),
                 None => {
-                    let mut headers = with(credential.clone(), "x-gobby-call-id", label);
-                    headers.push(("x-gobby-session-id", seat.session_id.clone()));
+                    let headers = with(credential.clone(), "x-gobby-call-id", label);
+                    let headers = with(headers, "x-gobby-session-id", &seat.session_id);
                     post(&harness, CALL_PATH, &headers, &tool_call())
                 }
             };
@@ -210,9 +279,25 @@ fn named_sessions(native: bool) {
         } else {
             case.row.python
         };
+        let before = rights(&harness, &seat);
         let lock = obstruct(&harness, case.row.obstacle, &seat);
+        let change = change_meanwhile(&harness, case.meanwhile, &seat);
         judge(&harness, &seat, want, &label, &send(&label), &mut wrong);
         drop(lock);
+        match change {
+            Some(change) => {
+                let asked = change.join().expect("the session changes");
+                println!("block list: {label} setup_asked_for_the_row={asked}");
+                if native && !asked {
+                    wrong.push(format!("{label}: no setup asked for the changing row"));
+                }
+            }
+            // The setup gives nobody a right: not the sender, and not the session it sets up.
+            None if native && rights(&harness, &seat) != before => {
+                wrong.push(format!("{label}: the call changed who may act"));
+            }
+            None => {}
+        }
         if case.row.obstacle == Obstacle::RunLocked {
             // The failed setup left nothing behind that stops the next call from completing it.
             let label = format!("{label}-released");
@@ -321,6 +406,62 @@ fn move_to_other_machine(harness: &GatewayHarness, seat: &Seat) {
     }
 }
 
+/// What [`RIGHTS`] reads for `seat`'s session.
+fn rights(harness: &GatewayHarness, seat: &Seat) -> String {
+    let rows = harness.query(RIGHTS, &[&seat.session_id]);
+    rows.first().expect("one row of rights").get(0)
+}
+
+/// Changes `seat`'s session in a transaction that holds its row, and commits once the setup waits
+/// for that row. So the call read the session as it was, and the setup meets it changed. Answers
+/// whether the setup was seen waiting.
+fn change_meanwhile(
+    harness: &GatewayHarness,
+    meanwhile: Meanwhile,
+    seat: &Seat,
+) -> Option<JoinHandle<bool>> {
+    let (statement, value) = match meanwhile {
+        Meanwhile::Nothing => return None,
+        Meanwhile::Moves => (
+            "UPDATE sessions SET machine_id = $1::text::uuid WHERE id = $2::text::uuid",
+            machine_of(harness, &operator_user(harness)),
+        ),
+        Meanwhile::Ends => (
+            "UPDATE sessions SET status = $1 WHERE id = $2::text::uuid",
+            "expired".to_owned(),
+        ),
+    };
+    let mut holder = harness.connect();
+    let mut watcher = harness.connect();
+    let pid: i32 = holder
+        .query_one("SELECT pg_backend_pid()", &[])
+        .expect("read the holder's process id")
+        .get(0);
+    holder.batch_execute("BEGIN").expect("open the change");
+    let changed = holder
+        .execute(statement, &[&value, &seat.session_id])
+        .expect("change the session");
+    assert_eq!(changed, 1, "the change meets its session");
+    Some(std::thread::spawn(move || {
+        let until = Instant::now() + SETUP_ASKS;
+        let mut asked = false;
+        while !asked && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+            asked = watcher
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE $1 = ANY(pg_blocking_pids(pid))
+                       AND query LIKE '%FROM sessions%FOR SHARE')",
+                    &[&pid],
+                )
+                .expect("look for the setup")
+                .get(0);
+        }
+        holder.batch_execute("COMMIT").expect("commit the change");
+        asked
+    }))
+}
+
 fn other_project(harness: &GatewayHarness) -> String {
     let project = uuid::Uuid::new_v4().to_string();
     harness.execute(
@@ -330,11 +471,11 @@ fn other_project(harness: &GatewayHarness) -> String {
     project
 }
 
-/// Opens an `/mcp` session under `credential`. Answers the headers of the calls in it.
-fn open(
+/// Asks `/mcp` for a session under `credential`.
+fn initialize(
     harness: &GatewayHarness,
     credential: &[(&'static str, String)],
-) -> Vec<(&'static str, String)> {
+) -> (u16, Vec<(String, String)>, String) {
     let initialize = json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {
@@ -342,9 +483,17 @@ fn open(
             "clientInfo": {"name": "gw2-harness", "version": "1"},
         },
     });
-    let (status, headers, body) = harness
+    harness
         .mcp_exchange("POST", credential, Some(&initialize), WAIT)
-        .expect("the initialize answers");
+        .expect("the initialize answers")
+}
+
+/// Opens an `/mcp` session under `credential`. Answers the headers of the calls in it.
+fn open(
+    harness: &GatewayHarness,
+    credential: &[(&'static str, String)],
+) -> Vec<(&'static str, String)> {
+    let (status, headers, body) = initialize(harness, credential);
     assert_eq!(status, 200, "initialize answered {body}");
     let transport = headers
         .into_iter()
