@@ -305,6 +305,7 @@ fn workerless_operator_key_runs_after_for_a_live_spawned_session_without_a_provi
         .session(SESSION, "operator-spawned", HUB, "claude", PROJECT)?;
     seed_empty_session_variables(&fixture.hub)?;
     Harness::seed_step_in(&fixture.hub)?;
+    Harness::store_empty_block_lists(&fixture.hub)?;
     let original_run = run_successor::seed(&fixture.hub)?;
     let session = uuid(SESSION)?;
     let runtime = tokio::runtime::Builder::new_current_thread()

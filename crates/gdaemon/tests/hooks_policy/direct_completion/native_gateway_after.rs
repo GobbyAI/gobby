@@ -182,9 +182,13 @@ impl Harness {
 
     fn seed_step(&self) -> Result<()> {
         Self::seed_step_in(&self.hub)?;
-        // This harness has no session activation, so the seed stores the block lists that an
-        // activated session holds.
-        connect_readwrite_without_grant(self.hub.database.url())?.execute(
+        Self::store_empty_block_lists(&self.hub)
+    }
+
+    /// The bound activation answers Ok and stores nothing, so the seed stores the block lists
+    /// that an activated session holds.
+    fn store_empty_block_lists(hub: &Hub) -> Result<()> {
+        connect_readwrite_without_grant(hub.database.url())?.execute(
             r#"UPDATE session_variables
                SET variables = variables
                    || '{"_agent_blocked_tools": [], "_agent_blocked_mcp_tools": []}'::jsonb
