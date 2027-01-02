@@ -1,6 +1,6 @@
 [package]
 name = "gobby-client"
-version = "0.1.191"
+version = "0.1.192"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -35,7 +35,7 @@ futures-util = "0.3"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process", "vite-process"] }
 gobby-plans = { path = "../gplans" }
 gobby-skills = { path = "../gskills", version = "0.5.0" }
-gobby-terminal = { path = "../gterminal", version = "0.1.72", default-features = false }
+gobby-terminal = { path = "../gterminal", version = "0.1.73", default-features = false }
 libc = "0.2"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }

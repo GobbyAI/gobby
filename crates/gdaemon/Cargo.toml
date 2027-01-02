@@ -1,6 +1,6 @@
 [package]
 name = "gobby-daemon"
-version = "0.4.220"
+version = "0.4.221"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
