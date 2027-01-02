@@ -129,8 +129,8 @@ impl PreDispatch for GatewayPolicy {
 impl GatewayPolicy {
     /// Whether the call's operator may set up the stored session it names: any API key or a full
     /// browser login, admitted for this very row. Which machine the key was issued for and who
-    /// owns the row's machine do not count, as in Python. It decides the setup alone and never
-    /// speaks for the row.
+    /// owns the row's machine do not count, as in Python. It decides the setup and the record of
+    /// a failed pass, and never speaks for the row.
     fn operator_sets_up(ctx: &CallContext, row: &SessionRow) -> bool {
         let (Some(caller), Some(authority)) = (&ctx.operator_setup, &ctx.effect_authority) else {
             return false;
@@ -166,7 +166,8 @@ impl GatewayPolicy {
         // Whether the caller's verified authority speaks for the stored row in its own
         // project: it binds the row, or its run's live recorded successor is the row. Read
         // once per call, before the first gate, within the policy deadline; an error or a
-        // timeout speaks for nothing. The three effect gates below consume only this answer.
+        // timeout speaks for nothing. The effect gates below consume only this answer; the
+        // record of a failed pass also takes the operator admitted for the row.
         let speaks_for_row = match (
             row.as_ref().filter(|row| project == Some(row.project_id)),
             ctx.effect_authority.as_ref(),
@@ -305,7 +306,7 @@ impl GatewayPolicy {
             ctx.failure_attempt.get(),
             failure_fence,
             row.as_ref().filter(|row| project == Some(row.project_id)),
-        ) && speaks_for_row
+        ) && (speaks_for_row || Self::operator_sets_up(ctx, row))
             && let Ok(created_at) = time::OffsetDateTime::from_unix_timestamp(
                 row.created_at.timestamp(),
             )
