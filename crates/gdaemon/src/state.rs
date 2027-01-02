@@ -267,6 +267,11 @@ impl RuntimeState {
                 "GOBBY_NATIVE_EXTERNAL_MCP".into(),
                 if native_external_mcp { "1" } else { "0" }.into(),
             );
+            if native_external_mcp {
+                config
+                    .environment
+                    .insert("GOBBY_MCP_INVENTORY_ORDER".into(), "1".into());
+            }
             config
         };
         #[cfg(windows)]

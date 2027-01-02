@@ -161,10 +161,10 @@ impl RequestInventory<'_> {
         if worker.is_none() && native.is_none() {
             return None;
         }
-        let mut entries: BTreeMap<&str, Value> = worker
+        let mut entries: serde_json::Map<String, Value> = worker
             .into_iter()
             .flatten()
-            .map(|(name, tool)| (name.as_str(), json!({"name": name, "brief": tool["brief"]})))
+            .map(|(name, tool)| (name.clone(), json!({"name": name, "brief": tool["brief"]})))
             .collect();
         if let Some(native) = native {
             for tool in native.registry().tools(name) {
@@ -174,7 +174,7 @@ impl RequestInventory<'_> {
                         crate::mcp::routing::Dispatch::Native(_)
                     )
                 {
-                    entries.insert(tool.name(), crate::mcp::discovery::entry(tool));
+                    entries.insert(tool.name().into(), crate::mcp::discovery::entry(tool));
                 }
             }
         }
@@ -306,7 +306,7 @@ impl RequestInventory<'_> {
             leases.observe_server(session, &name).await;
         }
         Ok(rest_shapes::ok(
-            &json!({"success": true, "tool_count": tools.len(), "tools": tools}),
+            &json!({"success": true, "tools": tools, "tool_count": tools.len()}),
         ))
     }
 

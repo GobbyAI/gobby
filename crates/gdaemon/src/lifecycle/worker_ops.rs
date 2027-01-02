@@ -100,7 +100,7 @@ pub(crate) struct CompletionObservation {
     pub(crate) dispatched: bool,
 }
 
-pub(crate) type McpInventory = BTreeMap<String, BTreeMap<String, Value>>;
+pub(crate) type McpInventory = BTreeMap<String, serde_json::Map<String, Value>>;
 
 /// A typed client for one exchange generation.
 pub struct WorkerOpClient<C = WorkerLink> {

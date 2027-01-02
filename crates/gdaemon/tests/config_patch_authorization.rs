@@ -1135,3 +1135,66 @@ fn stored_config(daemon: &GatewayHarness) -> (i64, Value) {
     assert_eq!(rows.len(), 1);
     (rows[0].get(0), rows[0].get(1))
 }
+
+#[test]
+fn internal_tool_discovery_preserves_python_registration_order() {
+    let listed = |daemon: &GatewayHarness| {
+        ["gobby-hub", "gobby-tasks"].map(|server| {
+            let (status, reply) = daemon.get(&format!("/api/mcp/{server}/tools"));
+            assert_eq!((status, &reply["success"]), (200, &json!(true)), "{reply}");
+            let tools = reply["tools"].as_array().expect("tools array");
+            assert!(tools.len() > 1);
+            tools
+                .iter()
+                .map(|tool| tool["name"].as_str().expect("tool name").to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    let proxy = GatewayHarness::start_with_native_tools(config_options("proxy"), &[]);
+    let python = listed(&proxy);
+    proxy.teardown();
+
+    let native = GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            native_mount: true,
+            ..config_options("native")
+        },
+        &[
+            crate::common::gw2_harness::NATIVE_EXTERNAL_FIXTURE,
+            "gobby-hub:list_cross_project_tasks",
+            "gobby-tasks:get_task",
+        ],
+    );
+    assert_eq!(listed(&native), python);
+    native.teardown();
+}
+
+#[test]
+fn native_gateway_accepts_legacy_worker_inventory() {
+    let mut options = config_options("native");
+    let configure = options.configure.take().expect("fixture configuration");
+    options.configure = Some(Box::new(move |context| {
+        configure(context)?;
+        fs::write(context.home.join("legacy-mcp-inventory"), "")
+            .map_err(|error| format!("request legacy inventory: {error}"))
+    }));
+    options.native_mount = true;
+    let daemon = GatewayHarness::start_with_native_tools(
+        options,
+        &[
+            crate::common::gw2_harness::NATIVE_EXTERNAL_FIXTURE,
+            "gobby-tasks:get_task",
+        ],
+    );
+    let (status, reply) = daemon.get("/api/mcp/gobby-tasks/tools");
+    assert_eq!((status, &reply["success"]), (200, &json!(true)), "{reply}");
+    let names = reply["tools"]
+        .as_array()
+        .expect("legacy tools array")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"get_task") && names.contains(&"create_task"));
+    assert!(names.is_sorted(), "expected legacy tool order: {names:?}");
+    daemon.teardown();
+}
