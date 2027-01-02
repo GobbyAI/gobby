@@ -5,6 +5,7 @@
 //! on the Python mount, where only the rows Python is known to refuse or allow are checked; its
 //! other answers are printed for the comparison.
 
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -59,6 +60,20 @@ enum Definition {
     Invalid,
     TerminalBackend,
     Missing,
+    /// Valid, and its block list names another tool than the one the rows call.
+    OtherTool,
+}
+
+impl Definition {
+    /// The one entry of a readable definition's `blocked_mcp_tools`.
+    fn blocked(self) -> String {
+        let tool = if self == Self::OtherTool {
+            "another_tool"
+        } else {
+            RECORDING_TOOL
+        };
+        format!("{RECORDING_SERVER}:{tool}")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -87,8 +102,10 @@ enum Caller {
     RunByNumber,
 }
 
-/// The `#N` of the one session that has a number.
+/// The `#N` the one [`Caller::RunByNumber`] session is named by.
 const SESSION_NUMBER: i32 = 900_001;
+/// The numbers of the [`Row::numbered`] sessions, each used once.
+static NEXT_NUMBER: AtomicI32 = AtomicI32::new(SESSION_NUMBER + 1);
 
 #[derive(Clone, Copy)]
 struct Row {
@@ -99,6 +116,9 @@ struct Row {
     run_named: bool,
     /// The session stores `_agent_type`.
     typed: bool,
+    /// The session has a number, so its activation asks for a workspace folder. The harness
+    /// project's name has spaces, which no folder name may have, so the folder is refused.
+    numbered: bool,
     definition: Definition,
     obstacle: Obstacle,
     native: Want,
@@ -112,6 +132,7 @@ const SPAWNED: Row = Row {
     spawned: true,
     run_named: true,
     typed: true,
+    numbered: false,
     definition: Definition::Valid,
     obstacle: Obstacle::None,
     native: Want::Enforced,
@@ -125,7 +146,7 @@ const HELD: Row = Row {
     ..SPAWNED
 };
 
-const ROWS: [Row; 21] = [
+const ROWS: [Row; 24] = [
     SPAWNED,
     Row {
         name: "named-run-own-session",
@@ -205,6 +226,27 @@ const ROWS: [Row; 21] = [
     Row {
         name: "reconcile-overrun",
         obstacle: Obstacle::SessionLocked,
+        ..HELD
+    },
+    // A refused workspace folder alone refuses no call: the definition's own lists decide it.
+    Row {
+        name: "folder-refused",
+        numbered: true,
+        ..SPAWNED
+    },
+    Row {
+        name: "folder-refused-allowed-tool",
+        numbered: true,
+        definition: Definition::OtherTool,
+        native: Want::Runs,
+        python: Want::Runs,
+        ..SPAWNED
+    },
+    // Lists that cannot be read still refuse it.
+    Row {
+        name: "folder-refused-definition-invalid",
+        numbered: true,
+        definition: Definition::Invalid,
         ..HELD
     },
     // A hand-started session bound to a named agent. A lasting failure follows Python.
@@ -335,6 +377,9 @@ fn first_events(native: bool) {
                 _ => row.native,
             };
             check(&harness, &seat, door, want, &label, &mut wrong);
+            if row.numbered {
+                check_refused_folder(&harness, &seat, row.definition, want, &label, &mut wrong);
+            }
             if row.obstacle == Obstacle::RunLocked {
                 // A prompt stays open while the block list is unknown.
                 let (status, reply) = hook(&harness, &seat, "UserPromptSubmit", &label);
@@ -369,7 +414,7 @@ fn seat(harness: &GatewayHarness, row: &Row, label: &str) -> Seat {
             "name": definition,
             "prompts": {"agent": "Synthetic blocked seat."},
             "workflows": {"rule_selectors": {}},
-            "blocked_mcp_tools": [format!("{RECORDING_SERVER}:{RECORDING_TOOL}")],
+            "blocked_mcp_tools": [row.definition.blocked()],
         });
         match row.definition {
             Definition::Invalid => body["blocked_mcp_tools"] = json!(5),
@@ -434,6 +479,14 @@ fn seat(harness: &GatewayHarness, row: &Row, label: &str) -> Seat {
              SET variables = session_variables.variables || EXCLUDED.variables",
             &[&seat.session_id, &json!({"_agent_type": seat.definition})],
         );
+    }
+    if row.numbered {
+        let number = NEXT_NUMBER.fetch_add(1, Ordering::Relaxed);
+        let numbered = harness.execute(
+            "UPDATE sessions SET seq_num = $2 WHERE id = $1::text::uuid",
+            &[&seat.session_id, &number],
+        );
+        assert_eq!(numbered, 1, "the session has its number");
     }
     seat
 }
@@ -612,6 +665,36 @@ fn judge(
         wrong.push(format!(
             "{label}: want {want:?}, ran={ran} status={status} completed={completed} \
              stored={stored:?} tools={stored_tools:?} {text}"
+        ));
+    }
+}
+
+/// Notes a stored folder or write access after the folder was refused, and, where the call runs,
+/// any stored block list but the definition's own.
+fn check_refused_folder(
+    harness: &GatewayHarness,
+    seat: &Seat,
+    definition: Definition,
+    want: Want,
+    label: &str,
+    wrong: &mut Vec<String>,
+) {
+    let stored = |name: &str| {
+        harness
+            .stored_variable(&seat.session_id, name)
+            .unwrap_or_default()
+    };
+    let folder = stored("_agent_workspace_dir");
+    let persistent = stored("_agent_workspace_persistent");
+    if !folder.is_null() || persistent == true {
+        wrong.push(format!(
+            "{label}: stored folder={folder} persistent={persistent}"
+        ));
+    }
+    let list = stored(BLOCK_LIST);
+    if want == Want::Runs && list != json!([definition.blocked()]) {
+        wrong.push(format!(
+            "{label}: the call ran under the stored list {list}"
         ));
     }
 }
