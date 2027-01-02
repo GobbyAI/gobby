@@ -555,7 +555,7 @@ fn meta_tool_answers(wait_tool: &str) -> [Value; 4] {
 
 /// gmcp's whole JSON-RPC reply carrying the tool answer `answer`, as text and as structured
 /// content. The text is written from `answer`, so a reply whose text only parses to the same
-/// value differs.
+/// value differs until both went through [`parsed`].
 fn gmcp_reply(answer: &Value) -> Value {
     json!({"jsonrpc": "2.0", "id": 2, "result": {
         "content": [{
@@ -565,6 +565,17 @@ fn gmcp_reply(answer: &Value) -> Value {
         "structuredContent": answer,
         "isError": false,
     }})
+}
+
+/// The whole of `reply`, with its text block as the JSON it holds. An object's keys may come in
+/// any order there, and nothing is left out.
+fn parsed(mut reply: Value) -> Value {
+    let text = &mut reply["result"]["content"][0]["text"];
+    *text = text
+        .as_str()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_else(|| panic!("a text block that holds JSON: {text}"));
+    reply
 }
 
 #[test]
@@ -596,9 +607,12 @@ fn meta_tools_answer_as_pythons_stdio_server_through_the_rest_routes() {
             "{name} {arguments}: gmcp matches Python's stdio reply"
         );
     }
-    let replies: Vec<Value> = answers.into_iter().map(|(gmcp, _)| gmcp).collect();
+    let replies: Vec<Value> = answers.into_iter().map(|(gmcp, _)| parsed(gmcp)).collect();
     let expected = meta_tool_answers(&wait_tool);
-    assert_eq!(replies, expected.each_ref().map(gmcp_reply));
+    assert_eq!(
+        replies,
+        expected.each_ref().map(|answer| parsed(gmcp_reply(answer)))
+    );
 }
 
 /// On the full daemon's native mount each meta-tool answers for the external fixture server what
@@ -631,14 +645,6 @@ fn meta_tools_answer_on_the_native_mount_as_on_the_proxy_mount() {
     drop(gmcp);
     teardown(harness);
 
-    let parsed = |mut reply: Value| -> Value {
-        let text = &mut reply["result"]["content"][0]["text"];
-        *text = text
-            .as_str()
-            .and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or_else(|| panic!("a text block that holds JSON: {text}"));
-        reply
-    };
     let expected = meta_tool_answers(&wait_tool);
     let replies: Vec<Value> = replies.into_iter().map(parsed).collect();
     assert_eq!(
