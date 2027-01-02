@@ -23,7 +23,12 @@ impl BrowserScope for CronScope {
             | Route::Patch(_)
             | Route::Delete(_)
             | Route::Toggle(_)
-            | Route::Run(_) => ObjectScope::Refuse,
+            | Route::Run(_)
+            | Route::GetJobByName
+            | Route::OperatorCreate
+            | Route::OperatorRuns(_)
+            | Route::Park(_)
+            | Route::Wake(_) => ObjectScope::Refuse,
         })
     }
 }

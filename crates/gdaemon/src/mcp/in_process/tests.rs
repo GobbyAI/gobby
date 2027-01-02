@@ -922,6 +922,57 @@ async fn internal_backend_selection_bypasses_policy_and_offload() {
 }
 
 #[tokio::test]
+async fn serial_db_cron_tools_keep_verified_agent_and_session_scope() {
+    let fixture = Fixture::new().await;
+    for caller in [session_bearer(), agent_bearer()] {
+        let bound = bound_for(&fixture, &caller).await;
+        let mut context = ToolContext {
+            project_id: Some(PROJECT.to_owned()),
+            session_id: Some(SESSION.to_owned()),
+            caller: Some(expected_caller(&caller)),
+            dispatch_authority: Some(bound.authority().clone()),
+            ..ToolContext::default()
+        };
+        let other = Uuid::new_v4();
+        let error = super::cron::call(
+            Some(&fixture.db),
+            &context,
+            "list_cron_jobs",
+            &json!({"project_id": other}),
+        )
+        .await
+        .expect_err("argument cannot select an unrelated project");
+        assert_eq!(error.message(), "Project not found");
+        for (tool, args) in [
+            (
+                "create_cron_job",
+                json!({"action_type": "shell", "action_config": {}, "name": "blocked"}),
+            ),
+            ("toggle_cron_job", json!({"job_id": other})),
+            ("delete_cron_job", json!({"job_id": other})),
+            ("run_cron_job", json!({"job_id": other})),
+        ] {
+            let error = super::cron::call(Some(&fixture.db), &context, tool, &args)
+                .await
+                .expect_err("agent mutation must be refused");
+            assert_eq!(
+                error.class(),
+                gobby_core::domain_error::DomainErrorClass::Forbidden,
+                "{tool}"
+            );
+        }
+        context.project_id = None;
+        let error = super::cron::call(Some(&fixture.db), &context, "list_cron_jobs", &json!({}))
+            .await
+            .expect_err("a missing project cannot enter the operator path");
+        assert_eq!(
+            error.class(),
+            gobby_core::domain_error::DomainErrorClass::Forbidden
+        );
+    }
+}
+
+#[tokio::test]
 async fn arguments_do_not_establish_context_or_grant_ownership() {
     let fixture = Fixture::new().await;
     for caller in [session_bearer(), agent_bearer()] {

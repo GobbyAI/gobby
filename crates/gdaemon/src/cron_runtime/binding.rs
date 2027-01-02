@@ -80,6 +80,7 @@ pub struct CronBinding {
     workspace_maintenance_root: Option<PathBuf>,
     #[cfg(unix)]
     dream_job: Option<gobby_core::family::FamilyContext>,
+    system_handler_jobs: Option<gobby_core::family::FamilyContext>,
 }
 
 impl CronBinding {
@@ -112,6 +113,7 @@ impl CronBinding {
             workspace_maintenance_root: None,
             #[cfg(unix)]
             dream_job: None,
+            system_handler_jobs: None,
         }
     }
 
@@ -156,6 +158,14 @@ impl CronBinding {
     /// Route the system workspace backup to its native owner after activation.
     pub fn with_workspace_maintenance(mut self, root: PathBuf) -> Self {
         self.workspace_maintenance_root = Some(root);
+        self
+    }
+
+    pub(super) fn with_system_handler_jobs(
+        mut self,
+        ctx: gobby_core::family::FamilyContext,
+    ) -> Self {
+        self.system_handler_jobs = Some(ctx);
         self
     }
 
@@ -368,7 +378,19 @@ impl CronLease {
                     Ok(()) => {
                         self.authority
                             .clone()
-                            .scope(runtime.recover(&self.binding.pool, Utc::now()))
+                            .scope(async {
+                                let now = Utc::now();
+                                if let Some(ctx) = &self.binding.system_handler_jobs {
+                                    super::system_handler_jobs::reconcile(
+                                        ctx,
+                                        &self.binding.pool,
+                                        &self.binding.native_names,
+                                        now,
+                                    )
+                                    .await?;
+                                }
+                                runtime.recover(&self.binding.pool, now).await
+                            })
                             .await
                     }
                     Err(refusal) => Err(refusal),

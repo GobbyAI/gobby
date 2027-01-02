@@ -38,6 +38,11 @@ pub(crate) enum Route<'a> {
     ListJobs,
     Create,
     GetJob(&'a str),
+    GetJobByName,
+    OperatorCreate,
+    OperatorRuns(&'a str),
+    Park(&'a str),
+    Wake(&'a str),
     Patch(&'a str),
     Delete(&'a str),
     Toggle(&'a str),
@@ -54,6 +59,18 @@ impl<'a> Route<'a> {
 
     pub(crate) fn matches(method: &Method, path: &'a str) -> Option<Self> {
         let path = path.strip_prefix("/api/cron/")?;
+        if path == "operator/jobs" && *method == Method::POST {
+            return Some(Self::OperatorCreate);
+        }
+        if let Some(id) = path
+            .strip_prefix("operator/jobs/")
+            .and_then(|path| path.strip_suffix("/runs"))
+            && !id.is_empty()
+            && !id.contains('/')
+            && matches!(*method, Method::GET | Method::HEAD)
+        {
+            return Some(Self::OperatorRuns(id));
+        }
         let mut segments = path.split('/');
         let scope = segments.next()?;
         let id = segments.next();
@@ -64,7 +81,12 @@ impl<'a> Route<'a> {
         match (method, scope, id, suffix) {
             (&Method::GET | &Method::HEAD, "jobs", None, None) => Some(Self::ListJobs),
             (&Method::POST, "jobs", None, None) => Some(Self::Create),
+            (&Method::GET | &Method::HEAD, "jobs", Some("by-name"), None) => {
+                Some(Self::GetJobByName)
+            }
             (&Method::GET | &Method::HEAD, "jobs", Some(id), None) => Some(Self::GetJob(id)),
+            (&Method::POST, "jobs", Some(id), Some("park")) => Some(Self::Park(id)),
+            (&Method::POST, "jobs", Some(id), Some("wake")) => Some(Self::Wake(id)),
             (&Method::PATCH, "jobs", Some(id), None) => Some(Self::Patch(id)),
             (&Method::DELETE, "jobs", Some(id), None) => Some(Self::Delete(id)),
             (&Method::POST, "jobs", Some(id), Some("toggle")) => Some(Self::Toggle(id)),
@@ -83,7 +105,25 @@ impl<'a> Route<'a> {
     fn is_write(self) -> bool {
         matches!(
             self,
-            Self::Create | Self::Patch(_) | Self::Delete(_) | Self::Toggle(_) | Self::Run(_)
+            Self::Create
+                | Self::Patch(_)
+                | Self::Delete(_)
+                | Self::Toggle(_)
+                | Self::Run(_)
+                | Self::OperatorCreate
+                | Self::Park(_)
+                | Self::Wake(_)
+        )
+    }
+
+    fn operator_only(self) -> bool {
+        matches!(
+            self,
+            Self::GetJobByName
+                | Self::OperatorCreate
+                | Self::OperatorRuns(_)
+                | Self::Park(_)
+                | Self::Wake(_)
         )
     }
 }
@@ -103,7 +143,12 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(family: CronFamily) -> Ro
             }),
         )
         .route("/api/cron/jobs", handler.clone())
+        .route("/api/cron/jobs/by-name", handler.clone())
+        .route("/api/cron/operator/jobs", handler.clone())
+        .route("/api/cron/operator/jobs/{id}/runs", handler.clone())
         .route("/api/cron/jobs/{id}", handler.clone())
+        .route("/api/cron/jobs/{id}/park", handler.clone())
+        .route("/api/cron/jobs/{id}/wake", handler.clone())
         .route("/api/cron/jobs/{id}/toggle", handler.clone())
         .route("/api/cron/jobs/{id}/run", handler.clone())
         .route("/api/cron/jobs/{id}/runs", handler.clone())
@@ -171,6 +216,9 @@ async fn serve(family: &CronFamily, request: Request) -> Response<Body> {
         }
         Admission::Admitted(caller) => caller,
     };
+    if route.operator_only() && !family.operator_admitted(caller, &parts).await {
+        return Refusal::new(Status::FORBIDDEN, None).into_response();
+    }
     let project = match caller_scope(caller, route.is_write()) {
         Ok(scope) => scope,
         Err(refusal) => return refusal.into_response(),
@@ -276,11 +324,17 @@ async fn dispatch_with_pool(
     body: Body,
 ) -> Reply<Response<Body>> {
     let fields = match route {
-        Route::Create => {
+        Route::Create | Route::OperatorCreate => {
             let fields = body_object(body).await?;
-            return create(pool, scope, &fields, parts)
-                .await
-                .map(|payload| json_response(Status::OK, payload));
+            return create(
+                pool,
+                scope,
+                &fields,
+                parts,
+                matches!(route, Route::OperatorCreate),
+            )
+            .await
+            .map(|payload| json_response(Status::OK, payload));
         }
         Route::Patch(_) => patch_fields(body_object(body).await?)?,
         _ => Default::default(),
@@ -294,7 +348,55 @@ async fn dispatch_with_pool(
     });
     let payload = match route {
         Route::ListJobs => list_jobs(&db, scope, &query).await?,
-        Route::Create => unreachable!("create dispatched before the read checkout"),
+        Route::Create | Route::OperatorCreate => {
+            unreachable!("create dispatched before the read checkout")
+        }
+        Route::GetJobByName => {
+            let name = query
+                .get("name")
+                .ok_or_else(|| detail(Status::BAD_REQUEST, "Job name is required"))?;
+            let job = Jobs::by_name(&db, name)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| operator_job_missing(name))?;
+            job_reply(&db, job).await?
+        }
+        Route::Park(selector) | Route::Wake(selector) => {
+            let id = Uuid::parse_str(selector).map_err(|_| operator_job_missing(selector))?;
+            drop(db);
+            let now = Utc::now();
+            let (result, operation) = if matches!(route, Route::Park(_)) {
+                (Jobs::park(pool, id, now).await, "park_system_job")
+            } else {
+                (Jobs::wake(pool, id, now).await, "wake_system_job")
+            };
+            let job = result.map_err(|error| match error.class() {
+                Class::Missing => operator_job_missing(selector),
+                Class::Forbidden if error.message() == crate::jobs::SYSTEM_JOB_REQUIRED => detail(
+                    Status::FORBIDDEN,
+                    format!("Cron row {id} is non-system; {operation} is reserved for gobby-managed system cron rows."),
+                ),
+                _ => domain(error),
+            })?;
+            written_job_reply(pool, job).await?
+        }
+        Route::OperatorRuns(selector) => {
+            let id = Uuid::parse_str(selector).map_err(|_| operator_job_missing(selector))?;
+            let job = Jobs::by_id(&db, None, id)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| operator_job_missing(selector))?;
+            let limit = query
+                .get("limit")
+                .map_or(Ok(20), |raw| raw.parse::<i64>())
+                .map_err(|_| detail(Status::BAD_REQUEST, "Limit must be an integer"))?;
+            let runs = Runs::list_recent(&db, Some(stored_id(&job.project_id)?), id, limit)
+                .await
+                .map_err(domain)?;
+            let mut reply = job_reply(&db, job).await?;
+            reply["runs"] = json!(runs);
+            reply
+        }
         Route::GetJob(selector) => {
             let job = lookup_job(&db, scope, selector).await?;
             job_reply(&db, job).await?
@@ -461,6 +563,10 @@ fn coded(status: Status, code: &str, message: impl Into<String>) -> Rejection {
         status,
         json!({"detail": {"code": code, "message": message.into()}}),
     )
+}
+
+fn operator_job_missing(selector: &str) -> Rejection {
+    detail(Status::NOT_FOUND, format!("Job not found: {selector}"))
 }
 
 fn not_found(kind: &str, id: &str) -> Rejection {

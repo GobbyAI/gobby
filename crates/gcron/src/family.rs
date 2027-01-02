@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use axum::Router;
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
-use gobby_core::admission::BrowserScope;
+use gobby_core::admission::{BrowserScope, Caller};
 use gobby_core::domain_error::DomainError;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::HookError;
@@ -29,6 +29,7 @@ pub struct CronFamily {
     manual: Option<Arc<ManualRunner>>,
     protected: Option<ProtectedService>,
     files: Option<OutputFiles>,
+    operator: Option<Arc<OperatorProof>>,
     context: Option<&'static OnceLock<CronFamily>>,
 }
 
@@ -38,11 +39,17 @@ pub static CRON: CronFamily = CronFamily {
     manual: None,
     protected: None,
     files: None,
+    operator: None,
     context: Some(&SERVICES),
 };
 
 /// Routes and service consumers receive the same lease-owner manual entry point.
 pub struct ManualService(pub Arc<ManualRunner>);
+
+pub type OperatorProof = dyn for<'a> Fn(&'a Parts) -> BoxFut<'a, bool> + Send + Sync;
+
+/// Verifies the daemon's local machine credential for CLI-only routes.
+pub struct OperatorService(pub Arc<OperatorProof>);
 
 impl CronFamily {
     pub fn with_pool(pool: Arc<Pool>) -> Self {
@@ -77,6 +84,17 @@ impl CronFamily {
 
     pub(crate) fn files(&self) -> Option<&OutputFiles> {
         self.current().files.as_ref()
+    }
+
+    pub(crate) async fn operator_admitted(&self, caller: &Caller, parts: &Parts) -> bool {
+        match caller {
+            Caller::BreakGlass => true,
+            Caller::ApiKey { .. } => match &self.current().operator {
+                Some(prove) => prove(parts).await,
+                None => false,
+            },
+            _ => false,
+        }
     }
 
     fn current(&self) -> &Self {
@@ -122,6 +140,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CronFamily {
                         .map(|service| Arc::clone(&service.0)),
                     protected: ctx.extension::<ProtectedService>().as_deref().cloned(),
                     files: ctx.extension::<OutputFiles>().as_deref().cloned(),
+                    operator: ctx
+                        .extension::<OperatorService>()
+                        .map(|service| Arc::clone(&service.0)),
                     context: None,
                 });
             }

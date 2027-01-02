@@ -1,8 +1,7 @@
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
+use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
-
-use super::admitted_tool_project;
 
 #[derive(Clone, Copy)]
 pub(crate) struct CronTools;
@@ -22,7 +21,7 @@ impl ToolFamily for CronTools {
                 json!({
                     "project_id": {"type": ["string", "null"]},
                     "enabled": {"type": ["boolean", "null"]},
-                    "limit": {"type": ["integer", "null"]},
+                    "limit": {"type": ["integer", "null"], "default": 50, "minimum": 1, "maximum": 200},
                     "cursor": {"type": ["string", "null"]}
                 }),
                 true,
@@ -98,8 +97,7 @@ impl ToolFamily for CronTools {
                 &["job_id"],
                 json!({
                     "job_id": {"type": "string"},
-                    "limit": {"type": "integer", "default": 20},
-                    "cursor": {"type": ["string", "null"]}
+                    "limit": {"type": "integer", "default": 20}
                 }),
                 true,
             ),
@@ -140,17 +138,34 @@ fn tool(
             "additionalProperties": false
         }),
         move |context: ToolContext, arguments: Value| async move {
-            let (project, caller) =
-                admitted_tool_project(&context).ok_or_else(|| ToolError::Failed {
-                    code: DomainErrorClass::Forbidden.as_str().into(),
-                    message: "Cron tools require an admitted project and caller".into(),
-                })?;
-            gobby_cron::mcp::call_admitted(project, caller, name, &arguments)
+            call(gobby_cron::family::CRON.pool(), &context, name, &arguments)
                 .await
                 .map_err(domain_error)
         },
     )
     .read_only(read_only)
+}
+
+pub(super) async fn call(
+    pool: Option<&Pool>,
+    context: &ToolContext,
+    name: &str,
+    arguments: &Value,
+) -> Result<Value, DomainError> {
+    let (project, caller) = super::admitted_tool_scope(context).ok_or_else(|| {
+        DomainError::new(
+            DomainErrorClass::Forbidden,
+            "Cron tools require an admitted project and caller",
+        )
+    })?;
+    let pool = pool.ok_or_else(|| {
+        DomainError::new(
+            DomainErrorClass::Unavailable,
+            "Cron service is not available",
+        )
+    })?;
+    gobby_cron::mcp::call_admitted(pool, &gobby_cron::family::CRON, project, caller, name, arguments)
+        .await
 }
 
 fn domain_error(error: DomainError) -> ToolError {
