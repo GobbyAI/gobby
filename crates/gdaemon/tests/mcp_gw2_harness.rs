@@ -156,10 +156,16 @@ fn a_proxied_fixture_call_on_the_native_mount_runs_one_native_pass_and_no_python
         text(&listed).contains("echo_payload"),
         "the fixture lists through /mcp: {listed}"
     );
+    // Without a session this mount refuses the request, and the Python mount answers it. The
+    // follow-up child of #27779 keeps that request as a case of its own.
     let schema = harness.mcp_tool(
         &mcp,
         "get_tool_schema",
-        json!({"server_name": "fixture-echo", "tool_name": "echo_payload"}),
+        json!({
+            "server_name": "fixture-echo",
+            "tool_name": "echo_payload",
+            "session_id": OWN_SESSION,
+        }),
     );
     assert!(
         text(&schema).contains("payload"),
