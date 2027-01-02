@@ -193,6 +193,66 @@ fn interrupted_rename_restores_exact_receipt_for_still_installed_binary() {
 }
 
 #[test]
+fn installer_admission_checks_successor_identity_before_rename() {
+    use crate::installed_set::{IDENTITY_STAMP_NAME, validate_identity};
+
+    let install = Install::new();
+    let stage = install.stage("gcode");
+    let receipt = receipt();
+    let stamp = install.bin.join(IDENTITY_STAMP_NAME);
+    let preflight = json!({
+        "runner_protocol": 1,
+        "baseline_version": 1,
+        "latest_version": 2,
+        "baseline_checksum": "base",
+        "latest_checksum": "latest",
+        "assets_root_hash": "root",
+    });
+    fs::write(&stamp, serde_json::to_vec(&preflight).unwrap()).unwrap();
+    let expected = validate_identity(&preflight).unwrap();
+    super::super::require_installed_agreement(&[("gcode", expected.clone())], &install.bin)
+        .unwrap();
+    let mut successor = preflight;
+    successor["latest_version"] = json!(3);
+    let successor = serde_json::to_vec(&successor).unwrap();
+    {
+        let _lock = GenerationLock::acquire(&install.bin).unwrap();
+        fs::write(&stamp, &successor).unwrap();
+    }
+
+    let members = [member(&stage, &receipt)];
+    let prepared = PreparedSwap::for_installer(install.request(&members), &expected).unwrap();
+    let report = swap_prepared_with(
+        prepared,
+        ReleaseCheck::Skip,
+        |_, _, _| panic!("refused admission must not settle"),
+        |_, _| Ok(()),
+        |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "fixture disables rename",
+            ))
+        },
+        |_, _, _| panic!("refused admission must not write a release receipt"),
+    );
+
+    assert!(report.promoted.is_empty());
+    assert_eq!(fs::read(install.binary("gcode")).unwrap(), b"outgoing");
+    assert_eq!(
+        fs::read(install.receipt("gcode")).unwrap(),
+        OUTGOING_RECEIPT
+    );
+    assert_eq!(fs::read(stamp).unwrap(), successor);
+    let failure = report
+        .failure
+        .expect("installer must refuse stale admission");
+    assert!(
+        failure.to_string().contains("gcode embedded identity"),
+        "{failure}"
+    );
+}
+
+#[test]
 fn failed_new_receipt_never_leaves_the_old_receipt_beside_new_bytes() {
     let install = Install::new();
     let stage = install.stage("gcode");

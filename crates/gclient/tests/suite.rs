@@ -93,6 +93,8 @@ mod v1b_init;
 #[path = "v1b_install.rs"]
 mod v1b_install;
 
+mod v1b_install_managed_binaries;
+
 #[cfg(unix)]
 #[path = "v1b_install_ocr.rs"]
 mod v1b_install_ocr;

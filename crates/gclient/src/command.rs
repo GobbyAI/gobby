@@ -19,6 +19,7 @@ mod help;
 pub mod hooks;
 pub mod hub_backup;
 mod init;
+pub mod install;
 pub mod install_assets;
 pub mod lease;
 pub mod mcp_proxy;
