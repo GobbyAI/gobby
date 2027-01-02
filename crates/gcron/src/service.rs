@@ -38,6 +38,10 @@ impl CreateJob {
                 "Invalid cron action type",
             ));
         }
+        self.into_operator_job(project_id)
+    }
+
+    pub(crate) fn into_operator_job(self, project_id: Uuid) -> Result<NewJob, DomainError> {
         Ok(NewJob {
             project_id,
             name: self.name,
