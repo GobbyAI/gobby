@@ -164,8 +164,15 @@ pub(super) async fn call(
             "Cron service is not available",
         )
     })?;
-    gobby_cron::mcp::call_admitted(pool, &gobby_cron::family::CRON, project, caller, name, arguments)
-        .await
+    gobby_cron::mcp::call_admitted(
+        pool,
+        &gobby_cron::family::CRON,
+        project,
+        caller,
+        name,
+        arguments,
+    )
+    .await
 }
 
 fn domain_error(error: DomainError) -> ToolError {
