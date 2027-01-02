@@ -10,6 +10,7 @@ use gobby_terminals::composer_ledger::{
 use gobby_terminals::repository::session_binding::{BindOutcome, bind_session};
 use gobby_terminals::repository::{self, Backend, Ownership, State, Terminal};
 use gobby_terminals::write::{Kind, Origin, Step};
+use uuid::Uuid;
 
 const EPOCH: &str = "fixture-host-epoch";
 const STATES: [&str; 5] = ["empty", "draft", "held", "unknown", "none"];

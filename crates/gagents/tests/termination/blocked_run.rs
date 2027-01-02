@@ -567,7 +567,7 @@ fn a_blocked_run_without_a_terminal_ends() {
     let held_run = stored_run(&fixture, HELD_RUN);
     let held_terminal = fixture.stored(TERMINAL_ROW, terminal_for(HELD_RUN));
     fixture.teardown();
-    assert_eq!(outcomes, [Ok(()); 3]);
+    assert_eq!(outcomes, [const { Ok(()) }; 3]);
     for run in [&run, &held_run] {
         assert_eq!(run["status"], json!("error"));
         assert_eq!(run["error"], json!(REFUSAL));
