@@ -47,6 +47,8 @@ mod runtime_state;
 mod spawn_readers;
 #[path = "hooks_policy/step_helper_reads.rs"]
 mod step_helper_reads;
+#[path = "hooks_policy/template_refusal.rs"]
+mod template_refusal;
 #[path = "hooks_policy/terminal_denial_recheck.rs"]
 mod terminal_denial_recheck;
 #[path = "hooks_policy/tool_classes.rs"]

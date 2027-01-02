@@ -306,7 +306,7 @@ impl DriverStore for ProbeStore {
                 .lock()
                 .expect("fixture answers")
                 .get(&(project_id, task_id))
-                .copied()
+                .cloned()
                 .transpose()
         })
     }

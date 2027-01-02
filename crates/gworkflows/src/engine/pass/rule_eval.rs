@@ -7,6 +7,7 @@ use serde_json::Value as Json;
 use super::{PassError, Run};
 use crate::condition::value::{Value, truthy};
 use crate::condition::{ConditionError, Deterministic};
+use crate::engine::TemplateRefusal;
 use crate::engine::compiled::CompiledCondition;
 use crate::normalize::rule_tool_input_error;
 use crate::seams::NodeCheckoutBackend;
@@ -87,8 +88,9 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
         }
     }
 
-    /// Render a rule template; text without template syntax is returned as is. A render
-    /// failure other than a deadline yields the source text, as the rule environment does.
+    /// Render a rule template; text without template syntax is returned as is. A deadline and a
+    /// template the sandbox refuses end the pass; any other render failure yields the source
+    /// text (templating.py:318-325).
     pub(in crate::engine) async fn render(&mut self, source: &str) -> Result<String, PassError> {
         if !source.contains("{{") && !source.contains("{%") {
             return Ok(source.to_owned());
@@ -114,11 +116,14 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
             Err(RenderError::DeadlineExceeded) => Err(PassError::DeadlineExceeded),
             Err(RenderError::Template(kind)) => Ok(self.template_failed(&kind, source)),
             Err(RenderError::Undefined(_)) => Ok(self.template_failed("UndefinedError", source)),
-            Err(RenderError::Security(_)) => Ok(self.template_failed("SecurityError", source)),
+            Err(RenderError::Security(detail)) => {
+                self.template_failed("SecurityError", source);
+                Err(PassError::TemplateRefused(TemplateRefusal(detail)))
+            }
         }
     }
 
-    /// Log a failed render by rule and kind, and fall back to the source text.
+    /// Log a failed render by rule and kind, and answer the source text.
     fn template_failed(&mut self, kind: &str, source: &str) -> String {
         self.plan.spoil();
         tracing::warn!(target: TARGET, rule = %self.rule_name, kind, "rule template failed");

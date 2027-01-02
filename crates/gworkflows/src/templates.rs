@@ -13,6 +13,7 @@ mod filters;
 mod nested_format;
 mod sandbox;
 mod scoped;
+mod unsafe_use;
 
 use std::fmt;
 use std::ops::Range;
@@ -422,19 +423,27 @@ impl Templates {
         if !source.contains("{{") && !source.contains("{%") {
             return Ok(source.to_owned());
         }
-        let error = match self.render_raw(&self.rule, source, context) {
-            Ok(rendered) => return Ok(rendered),
-            Err(error) => error,
+        let context = context();
+        let rendered = match self.render_raw(&self.rule, source, || context.clone()) {
+            Ok(rendered) => Ok(rendered),
+            Err(error) => match sandbox::marker(&error) {
+                Some(sandbox::Marker::Security(detail)) => {
+                    return Err(RenderError::Security(detail));
+                }
+                Some(sandbox::Marker::Deadline) => return Err(RenderError::DeadlineExceeded),
+                Some(sandbox::Marker::ToolInputUnavailable(detail)) => {
+                    return Ok(format!(
+                        "{detail}: resend the call with its complete arguments as a JSON object."
+                    ));
+                }
+                Some(sandbox::Marker::HelperUnavailable(_)) | None => {
+                    Err(RenderError::Template(format!("{:?}", error.kind())))
+                }
+            },
         };
-        match sandbox::marker(&error) {
-            Some(sandbox::Marker::Security(detail)) => Err(RenderError::Security(detail)),
-            Some(sandbox::Marker::Deadline) => Err(RenderError::DeadlineExceeded),
-            Some(sandbox::Marker::ToolInputUnavailable(detail)) => Ok(format!(
-                "{detail}: resend the call with its complete arguments as a JSON object."
-            )),
-            Some(sandbox::Marker::HelperUnavailable(_)) | None => {
-                Err(RenderError::Template(format!("{:?}", error.kind())))
-            }
+        match unsafe_use::refused_use(source, &context) {
+            Some(detail) => Err(RenderError::Security(detail)),
+            None => rendered,
         }
     }
 

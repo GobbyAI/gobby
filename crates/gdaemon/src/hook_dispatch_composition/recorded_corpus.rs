@@ -156,11 +156,11 @@ impl DriverLifecycle for ReplayPorts {
             assert_eq!(context.project, PassProject::Project(PROJECT));
             self.passes.fetch_add(1, Ordering::Relaxed);
             let kind = context.event.event_type;
-            if let Some(error) = *self.rule_error.lock().unwrap() {
+            if let Some(error) = self.rule_error.lock().unwrap().clone() {
                 self.steps
                     .lock()
                     .unwrap()
-                    .push(ReplayStep::RuleError(kind, error));
+                    .push(ReplayStep::RuleError(kind, error.clone()));
                 return Err(error);
             }
             let triggers: &[RuleTriggerEvent] = match kind {
@@ -1357,7 +1357,7 @@ fn dormant_claude_before_tool_propagates_rule_deadline() -> Result<()> {
         payload["tool_use_id"] = json!("toolu_rule_deadline");
         let mut event = normalized_event(row, payload, LOCAL_SESSION, checkout)?;
         let error = DriverError::DeadlineExceeded;
-        *fixture.rule_error.lock().unwrap() = Some(error);
+        *fixture.rule_error.lock().unwrap() = Some(error.clone());
         assert!(matches!(
             dispatch(composition, &mut manager, &mut event).await,
             Err(DispatchError::Rule(DriverError::DeadlineExceeded))
@@ -1440,7 +1440,7 @@ fn dormant_claude_stop_propagates_other_driver_errors() -> Result<()> {
         let mut manager = HookManager::default();
         let mut event = normalized_event(row, row["payload"].clone(), LOCAL_SESSION, checkout)?;
         let error = DriverError::DefinitionsUnavailable;
-        *fixture.rule_error.lock().unwrap() = Some(error);
+        *fixture.rule_error.lock().unwrap() = Some(error.clone());
         assert!(matches!(
             dispatch(composition, &mut manager, &mut event).await,
             Err(DispatchError::Rule(DriverError::DefinitionsUnavailable))
