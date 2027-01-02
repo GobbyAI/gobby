@@ -51,7 +51,7 @@ fn contract(path: &str) -> Value {
 }
 
 /// Each compared target and the ownership row that owns it.
-fn owned_targets() -> BTreeMap<String, String> {
+fn owned_targets() -> BTreeMap<String, (String, usize)> {
     let ownership = contract(OWNERSHIP);
     let lifecycle = contract(LIFECYCLE);
     let tasks: BTreeMap<&str, &Value> = lifecycle["tasks"]
@@ -75,11 +75,17 @@ fn owned_targets() -> BTreeMap<String, String> {
         if task["observed"] != json!(true) || task["disabled_in_profile"] == json!(true) {
             continue;
         }
+        // The native external MCP owner takes this startup entry out of the worker list.
+        let expected_starts = if row["entry"] == json!("mcp_connections") {
+            0
+        } else {
+            PYTHON_START_COUNT
+        };
         for key in task["census"].as_array().into_iter().flatten() {
             if let Some(target) = key.as_str().and_then(|key| key.rsplit('|').next()) {
                 targets.insert(
                     target.to_owned(),
-                    row["id"].as_str().unwrap_or("").to_owned(),
+                    (row["id"].as_str().unwrap_or("").to_owned(), expected_starts),
                 );
             }
         }
@@ -127,11 +133,11 @@ fn the_worker_start_list_starts_the_python_legs_owned_tasks() {
         ..Case::default()
     }));
     assert!(!native.is_empty(), "the native leg recorded a census");
-    for (target, row) in &owned {
+    for (target, (row, expected_starts)) in &owned {
         let count = native.iter().filter(|seen| *seen == target).count();
         assert_eq!(
-            count, PYTHON_START_COUNT,
-            "{target} ({row}) starts as often as in the recorded Python census"
+            count, *expected_starts,
+            "{target} ({row}) matches its worker start count under native ownership"
         );
     }
     for monitor in MONITORS {
