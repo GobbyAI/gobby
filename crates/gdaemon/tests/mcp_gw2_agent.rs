@@ -672,6 +672,7 @@ fn a_break_glass_call_runs_with_no_policy_pass_and_writes_no_session_state() {
         stored.push(stored_results(&harness));
         harness.teardown();
     }
+    println!("stored for the break-glass call, native mount first: {stored:?}");
     assert_eq!(stored[0], stored[1], "both mounts store the same");
     assert!(
         stored[0].iter().all(|(_, session)| session.is_none()),
