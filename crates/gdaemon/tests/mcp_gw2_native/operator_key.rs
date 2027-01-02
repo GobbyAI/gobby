@@ -91,12 +91,12 @@ const CASES: [Case; 15] = [
     Case {
         name: "hub-key-other-project",
         place: Place::OtherProject,
-        ..NOT_SET_UP
+        ..NAMED
     },
     Case {
         name: "hub-key-session-of-other-machine",
         place: Place::OtherMachine,
-        ..NOT_SET_UP
+        ..NAMED
     },
     Case {
         name: "hub-key-ordinary-session",
@@ -324,8 +324,8 @@ fn move_to_other_machine(harness: &GatewayHarness, seat: &Seat) {
 fn other_project(harness: &GatewayHarness) -> String {
     let project = uuid::Uuid::new_v4().to_string();
     harness.execute(
-        "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'named-session-other')",
-        &[&project],
+        "INSERT INTO projects (id, name) VALUES ($1::text::uuid, $2)",
+        &[&project, &format!("named-session-other-{project}")],
     );
     project
 }

@@ -1216,6 +1216,11 @@ fn native_memory_restore_refuses_agent_foreign_and_global_writes_atomically() {
          ON CONFLICT (session_id) DO UPDATE SET variables = session_variables.variables || EXCLUDED.variables",
         &[&agent.session_id, &json!({"_agent_type": DEFINITION}).to_string()],
     );
+    let named = daemon.execute(
+        "UPDATE agent_runs SET agent_name = $1 WHERE child_session_id = $2::text::uuid",
+        &[&DEFINITION, &agent.session_id],
+    );
+    assert_eq!(named, 1, "one run owns the session");
     let (_, _, _, checkout, _) = daemon.replay_target();
     let source = checkout.join(".gobby/memories.jsonl");
     let restore = || {

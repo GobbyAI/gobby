@@ -31,17 +31,21 @@ fn writer_harness() -> GatewayHarness {
     harness
 }
 
-/// Makes `session` one whose definition is active, as a task write requires.
+/// Makes `session` one whose definition is active, as a task write requires: the run that owns
+/// it and its stored agent type name the same definition.
 fn let_write(harness: &GatewayHarness, session: &str) {
+    const DEFINITION: &str = "fixture-task-writer";
+    let named = harness.execute(
+        "UPDATE agent_runs SET agent_name = $1 WHERE child_session_id = $2::text::uuid",
+        &[&DEFINITION, &session],
+    );
+    assert_eq!(named, 1, "one run owns the session");
     harness.execute(
         "INSERT INTO session_variables (session_id, variables)
          VALUES ($1::text::uuid, $2::text::jsonb)
          ON CONFLICT (session_id) DO UPDATE
          SET variables = session_variables.variables || EXCLUDED.variables",
-        &[
-            &session,
-            &json!({"_agent_type": "fixture-task-writer"}).to_string(),
-        ],
+        &[&session, &json!({"_agent_type": DEFINITION}).to_string()],
     );
 }
 
@@ -151,7 +155,14 @@ fn a_native_update_for_a_session_the_run_does_not_own_changes_nothing() {
         "UPDATE agent_runs SET status = 'completed' WHERE id = $1::text::uuid",
         &[&agent.run_id],
     );
-    refused(&agent.headers(), "an ended run", run_refusal());
+    refused(
+        &agent.headers(),
+        "an ended run",
+        (
+            401,
+            json!({"error": "Request rejected", "code": "run_inactive"}),
+        ),
+    );
 
     let agent = harness.agent_session(SEED_PROJECT_ID);
     let successor = harness.clear(&agent);

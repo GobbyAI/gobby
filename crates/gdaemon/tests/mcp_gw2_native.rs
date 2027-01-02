@@ -1069,17 +1069,22 @@ fn a_cleared_panes_native_call_whose_successor_is_on_another_machine_runs_no_too
 /// does not name the run, runs nothing.
 #[test]
 fn a_cleared_panes_native_call_without_a_live_mutual_link_runs_no_tool() {
-    let breaks: [(&str, &str); 2] = [
+    let breaks: [(&str, &str, (u16, Value)); 2] = [
         (
             "a finished run",
             "UPDATE agent_runs SET status = 'completed' WHERE child_session_id = $1::text::uuid",
+            (
+                401,
+                json!({"error": "Request rejected", "code": "run_inactive"}),
+            ),
         ),
         (
             "a successor that does not name the run",
             "UPDATE sessions SET agent_run_id = NULL WHERE id = $1::text::uuid",
+            (403, json!({"detail": "Invalid agent run identity"})),
         ),
     ];
-    for (case, statement) in breaks {
+    for (case, statement, refusal) in breaks {
         let harness = native_harness();
         seed_tasks(&harness);
         let agent = harness.agent_session(SEED_PROJECT_ID);
@@ -1088,11 +1093,7 @@ fn a_cleared_panes_native_call_without_a_live_mutual_link_runs_no_tool() {
 
         let start = before(&harness);
         let called = call(&harness, &agent, "no-link", (TASKS, GET_TASK));
-        assert_eq!(
-            called,
-            (403, json!({"detail": "Invalid agent run identity"})),
-            "{case}"
-        );
+        assert_eq!(called, refusal, "{case}");
         assert_no_tool_run(&harness, &start, case);
         harness.teardown();
     }
