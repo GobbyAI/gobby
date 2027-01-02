@@ -70,7 +70,7 @@ const ORDINARY: Row = Row {
     ..SPAWNED
 };
 
-const CASES: [Case; 14] = [
+const CASES: [Case; 15] = [
     NAMED,
     Case {
         name: "hub-key-overrun",
@@ -104,6 +104,12 @@ const CASES: [Case; 14] = [
             python: Want::Runs,
             ..ORDINARY
         },
+        ..NAMED
+    },
+    Case {
+        name: "hub-key-other-project-ordinary-session",
+        place: Place::OtherProject,
+        row: ORDINARY,
         ..NAMED
     },
     Case {
