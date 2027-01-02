@@ -311,14 +311,16 @@ def main() -> int:
     if kind != "rust":
         if error := hub_error(root, deadline):
             errors.append(error)
-    if kind == "python":
-        if not python_environment_matches(root, deadline):
-            errors.append("Python environment does not match this checkout. Run uv sync --frozen.")
-        if not native_binaries_present(root):
-            errors.append(
-                "Native test binaries are missing. Run cargo build --locked -p gobby-daemon "
-                "-p gobby-code -p gobby-hooks and point GOBBY_NATIVE_BIN_DIR at that output."
-            )
+    # Rust tests start this checkout's Python too.
+    if not python_environment_matches(root, deadline):
+        errors.append(
+            "Python environment is missing or does not match this checkout. Run uv sync --frozen."
+        )
+    if kind == "python" and not native_binaries_present(root):
+        errors.append(
+            "Native test binaries are missing. Run cargo build --locked -p gobby-daemon "
+            "-p gobby-code -p gobby-hooks and point GOBBY_NATIVE_BIN_DIR at that output."
+        )
     for error in errors:
         print(error)
     return int(bool(errors))

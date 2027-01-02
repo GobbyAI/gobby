@@ -238,14 +238,17 @@ alone. `cutover` also refuses to build from uncommitted schema inputs unless
 
 ## Testing
 
+A new worktree has no `.venv`. Run `uv sync --frozen` in it once before its first
+test run, for Rust tests too: many of them start the worktree's own Python.
+
 Run the setup check from the worktree root before every test run. It defines the
 required preflight for a valid test setup and prints a repair for each failure.
 
     uv run --no-project --offline --no-python-downloads python -I -B scripts/test_setup_check.py python
 
 Use `rust` for Rust without a hub, or `rust-db` for Rust with an isolated hub.
-The preflight checks the recorded HTTP handshake's schema identity. For Python
-it also checks the locked environment and native executable presence. Backup
+In every mode the preflight checks the recorded HTTP handshake's schema identity and
+the locked Python environment. For Python it also checks native executables. Backup
 replay fixtures lack a schema stamp, and native executables lack a commit stamp.
 
 Before every `gobby cutover`, start the isolated test hub and set

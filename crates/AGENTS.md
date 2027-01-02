@@ -27,13 +27,17 @@ cargo fmt -p <package> -- --check         # drop --check to auto-format
 
 ## Testing
 
+A new worktree has no `.venv`. Run `uv sync --frozen` in it once before its first
+test run: many Rust tests start the worktree's own Python.
+
 Run the setup check from the worktree root before every test run. It defines the
 required preflight for a valid test setup and prints a repair for each failure.
 
     uv run --no-project --offline --no-python-downloads python -I -B scripts/test_setup_check.py rust
 
 Use `rust-db` for a run that needs the isolated hub named by `DATABASE_URL`.
-The check compares the recorded HTTP handshake with the checkout schema pin.
+The check compares the recorded HTTP handshake with the checkout schema pin and the
+worktree's Python environment with `uv.lock`.
 Backup replay fixtures lack a schema stamp. Cutover's catalog preflight
 separately requires `GOBBY_SCHEMA_TEST_DATABASE_URL` as shown above.
 
