@@ -36,6 +36,9 @@ pub struct CallContext {
     pub(super) worker_fence: Option<gobby_terminals::write_api::Fence>,
     /// The credential and selected session resolved on the native MCP transport.
     pub(crate) operator_after: Option<OperatorAfterCaller>,
+    /// The operator's API key or browser login and the session it was admitted to name. The
+    /// policy pass may set that session up first; the operator gains nothing else by it.
+    pub(crate) operator_setup: Option<OperatorAfterCaller>,
     /// Whether the call is the CLI's own internal call, which the policy pass is told.
     pub cli_internal: bool,
     /// The one instant the policy pass must answer by, set by the dispatcher.
@@ -104,6 +107,7 @@ impl CallContext {
             effect_authority: None,
             worker_fence: None,
             operator_after: None,
+            operator_setup: None,
             cli_internal: false,
             policy_not_after: OnceLock::new(),
             request_budget: None,
@@ -200,6 +204,7 @@ impl PartialEq for CallContext {
             && self.project_id == other.project_id
             && self.effect_authority == other.effect_authority
             && self.operator_after == other.operator_after
+            && self.operator_setup == other.operator_setup
     }
 }
 

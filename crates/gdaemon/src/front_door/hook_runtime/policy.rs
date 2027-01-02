@@ -166,9 +166,9 @@ impl RunTermination for RunTerminationSlot {
 const RECONCILE_SHARE: u32 = 4;
 
 /// Reconcile session `session_id` ahead of the rule pass over `event`, on the events Python
-/// reconciles (hook_manager.py:586, :628; result_handling.py:141). It fails open: an error,
-/// an overrun of its share of the budget left before `deadline`, or no budget at all leaves
-/// the pass as it was.
+/// reconciles (hook_manager.py:586, :628; result_handling.py:141). An error, an overrun of its
+/// share of the budget left before `deadline`, or no budget at all does not end the pass, which
+/// then reads the session as stored and refuses a spawned session whose tool limits are unknown.
 pub(crate) async fn reconcile_ahead(
     activation: &dyn SessionActivation,
     event: &HookEvent,
@@ -195,10 +195,10 @@ pub(crate) async fn reconcile_ahead(
     .await
     {
         Ok(Ok(())) => {}
-        Ok(Err(_)) => tracing::warn!(%session_id, "Session activation reconcile failed open"),
+        Ok(Err(_)) => tracing::warn!(%session_id, "Session activation reconcile failed"),
         Err(_) => tracing::warn!(
             %session_id,
-            "Session activation reconcile overran its budget and failed open"
+            "Session activation reconcile overran its budget"
         ),
     }
 }

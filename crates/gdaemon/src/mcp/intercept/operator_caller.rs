@@ -86,19 +86,22 @@ impl Call<'_> {
                     scope.dispatch_project.or_else(|| scope.project.clone()),
                 )
                 .with_authority(authority);
-                if self.native_ticket.is_some()
-                    && let Some(owner) = OwnerKey::of(&self.parts.extensions)
+                if let Some(owner) = OwnerKey::of(&self.parts.extensions)
                     && let Ok(session) = Uuid::parse_str(&context.session_id)
                     && let Some(project) = scope
                         .project
                         .as_deref()
                         .and_then(|id| Uuid::parse_str(id).ok())
                 {
-                    context.operator_after = Some(OperatorAfterCaller {
+                    let caller = OperatorAfterCaller {
                         owner,
                         session,
                         project,
-                    });
+                    };
+                    context.operator_setup = Some(caller.clone());
+                    if self.native_ticket.is_some() {
+                        context.operator_after = Some(caller);
+                    }
                 }
                 Ok(context)
             }

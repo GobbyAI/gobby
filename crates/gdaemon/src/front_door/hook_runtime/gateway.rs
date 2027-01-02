@@ -33,13 +33,14 @@ use crate::front_door::hook_execution::lanes::{INLINE_CALLER, InlineCaller, clai
 use crate::front_door::hook_execution::row_binding;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::{HookRuleHost, HookRuleSessionQueries, HookRuleTaskQueries};
-use crate::mcp::authority::AuthorizedScope;
+use crate::mcp::authority::{AuthorityClass, AuthorizedScope};
 use crate::mcp::dispatch::{
     CallContext, CanonicalCall, DirectCompletionTarget, InstalledScope, PolicyError, PolicyOutcome,
     PreDispatch, ToolScopeEvaluation,
 };
 use crate::mcp::in_process::VerifiedScopeCaller;
 use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
+use crate::mcp::session::OwnerKey;
 
 #[path = "gateway/after.rs"]
 mod after;
@@ -124,6 +125,21 @@ impl PreDispatch for GatewayPolicy {
 }
 
 impl GatewayPolicy {
+    /// Whether the call's operator may set up the stored session it names: any API key or a full
+    /// browser login, admitted for this very row. Which machine the key was issued for and who
+    /// owns the row's machine do not count, as in Python. It decides the setup alone and never
+    /// speaks for the row.
+    fn operator_sets_up(ctx: &CallContext, row: &SessionRow) -> bool {
+        let (Some(caller), Some(authority)) = (&ctx.operator_setup, &ctx.effect_authority) else {
+            return false;
+        };
+        let class = match caller.owner {
+            OwnerKey::ApiKey { .. } => AuthorityClass::ApiKey,
+            OwnerKey::Browser { .. } => AuthorityClass::Browser,
+        };
+        authority.class() == class && (caller.session, caller.project) == (row.id, row.project_id)
+    }
+
     async fn decide(
         &self,
         ctx: &CallContext,
@@ -170,13 +186,22 @@ impl GatewayPolicy {
             }
             _ => false,
         };
-        // The repair writes, so it runs only for a stored session within its own project.
-        if let Some(row) = row.as_ref().filter(|row| project == Some(row.project_id)) {
+        let operator_setup = row
+            .as_ref()
+            .is_some_and(|row| Self::operator_sets_up(ctx, row));
+        // The repair writes, so it runs only for a stored session within its own project. An
+        // operator's call may name another project; the repair still takes the row's.
+        if let Some(row) = row
+            .as_ref()
+            .filter(|row| operator_setup || project == Some(row.project_id))
+        {
             // The repair writes under the stored row's machine, so only the caller's verified
-            // agent authority speaking for this very row scopes it (Local on the hub, else the
-            // row's node); any other caller, a nil machine or a nil hub scopes nothing and the
-            // reconcile refuses it (origin.rs:20-26, hook_deferred_activation.rs:333-337).
-            let scope = speaks_for_row
+            // agent authority speaking for this very row, or the operator admitted to name it,
+            // scopes it (Local on the hub, else the row's node); any other caller, a nil
+            // machine or a nil hub scopes nothing and the reconcile refuses it (origin.rs:20-26,
+            // hook_deferred_activation.rs:333-337). The reconcile rechecks machine, project and
+            // status under its lock before it writes.
+            let scope = (speaks_for_row || operator_setup)
                 .then_some(())
                 .filter(|_| !row.machine_id.is_nil() && !self.hub.is_nil())
                 .map(|_| {
