@@ -35,7 +35,8 @@ const RUN: &str = "22222222-3333-4444-8555-666666666671";
 const ALLOWED: &str = "fixture-allowed";
 const BLOCKED: &str = "fixture-blocked";
 
-/// The original call is admitted; the rule rewrites it to a target the step blocks. The recheck
+/// The original call is admitted; the rule rewrites it to a target the step blocks, through a
+/// permission response, as `rewrite_input` only reaches the call's `arguments`. The recheck
 /// runs only behind a deferred proxy hook (core.py:704-788), so the rule defers one, which the
 /// default seam leaves unchanged. The recheck refuses each delivery, and only the third identical
 /// refusal ends the run: once, with the third count already stored.
@@ -47,7 +48,7 @@ fn rewritten_calls_third_refusal_ends_the_run_once() -> Result<()> {
         "fixture-rewrite-to-blocked",
         10,
         json!({"event": "before_tool", "effects": [
-            {"type": "rewrite_input", "input_updates": {"tool_name": BLOCKED}},
+            {"type": "set_permission_response", "input_updates": {"tool_name": BLOCKED}},
             {"type": "proxy_hook", "handler": GATE},
         ]}),
     )?;
@@ -108,7 +109,7 @@ fn unbound_run_termination_keeps_refusing_and_leaves_the_run_active() -> Result<
         "fixture-rewrite-to-blocked",
         10,
         json!({"event": "before_tool", "effects": [
-            {"type": "rewrite_input", "input_updates": {"tool_name": BLOCKED}},
+            {"type": "set_permission_response", "input_updates": {"tool_name": BLOCKED}},
             {"type": "proxy_hook", "handler": GATE},
         ]}),
     )?;

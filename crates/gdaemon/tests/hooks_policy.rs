@@ -237,7 +237,7 @@ fn gateway_rewrite_reaches_native_dispatch_with_verified_scope() -> Result<()> {
         10,
         json!({"event": "before_tool", "effects": [{
             "type": "rewrite_input",
-            "input_updates": {"arguments": {"label": "after"}},
+            "input_updates": {"label": "after"},
         }]}),
     )?;
     let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));

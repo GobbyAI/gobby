@@ -240,7 +240,7 @@ impl Harness {
             json!({"event": "before_tool",
                 "when": "event.metadata.get('_mcp_proxy_direct_before_tool') == True",
                 "effects": [{"type": "rewrite_input",
-                    "input_updates": {"arguments": {"label": "after"}}}],
+                    "input_updates": {"label": "after"}}],
             }),
         )
     }
@@ -568,7 +568,7 @@ fn rewrites_to_proxy_without_worker_admission_refuse_before_dispatch() -> Result
                 20,
                 json!({"event": "before_tool",
                     "when": "event.metadata.get('_mcp_proxy_direct_before_tool') == True",
-                    "effects": [{"type": "rewrite_input", "input_updates": {"tool_name": PROXY_TOOL}}],
+                    "effects": [{"type": "set_permission_response", "input_updates": {"tool_name": PROXY_TOOL}}],
                 }),
             )?;
         }

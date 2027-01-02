@@ -843,3 +843,90 @@ async fn an_input_rewrite_never_builds_on_arguments() {
     let expected = Map::from_iter([("command".to_owned(), json!("fixture-rewrite"))]);
     assert_eq!(pass.response.modified_input, Some(expected));
 }
+
+const CALL_TOOL: &str = "mcp__gobby__call_tool";
+
+/// The input one call to `tool` carries after every rule in `effects` changed it.
+async fn rewritten(tool: &str, input: Value, effects: &[Value]) -> Value {
+    let rules = (1..)
+        .zip(effects)
+        .map(|(id, effect)| skill_rule(id, None, json!([effect])))
+        .collect();
+    let data = Map::from_iter([
+        ("tool_name".to_owned(), json!(tool)),
+        ("tool_input".to_owned(), input),
+    ]);
+    let pass = pass_over(data, rules, &mut Queries::default()).await;
+    json!(pass.response.modified_input)
+}
+
+fn proxied(arguments: &Value) -> Value {
+    json!({"server_name": "fixture", "tool_name": "echo", "arguments": arguments})
+}
+
+/// A `rewrite_input` on the proxy's `call_tool` changes the call's own `arguments`: JSON text is
+/// decoded, malformed text and non-objects count as empty (effects.py:264-283).
+#[tokio::test]
+async fn a_call_tool_rewrite_lands_inside_the_arguments() {
+    let effect = json!({"type": "rewrite_input", "input_updates": {"label": "after"}});
+    for (arguments, expected) in [
+        (
+            json!({"label": "before", "kept": 1}),
+            json!({"label": "after", "kept": 1}),
+        ),
+        (
+            json!(r#"{"label": "before", "kept": 1}"#),
+            json!({"label": "after", "kept": 1}),
+        ),
+        (json!("{malformed"), json!({"label": "after"})),
+        (json!("[1]"), json!({"label": "after"})),
+        (json!([1]), json!({"label": "after"})),
+        (json!(7), json!({"label": "after"})),
+        (Value::Null, json!({"label": "after"})),
+    ] {
+        assert_eq!(
+            rewritten(CALL_TOOL, proxied(&arguments), &[effect.clone()]).await,
+            proxied(&expected),
+            "{arguments}"
+        );
+    }
+}
+
+/// A routing name in the updates is one more argument; the call keeps its target.
+#[tokio::test]
+async fn a_call_tool_rewrite_never_redirects_the_call() {
+    let effect = json!({"type": "rewrite_input",
+        "input_updates": {"server_name": "other", "tool_name": "other"}});
+    assert_eq!(
+        rewritten(CALL_TOOL, proxied(&json!({"kept": 1})), &[effect]).await,
+        proxied(&json!({"kept": 1, "server_name": "other", "tool_name": "other"})),
+    );
+}
+
+/// Each rule starts from the original arguments, so the last rule's updates win whole.
+#[tokio::test]
+async fn the_last_call_tool_rewrite_wins_whole() {
+    let first = json!({"type": "rewrite_input", "input_updates": {"label": "first", "extra": 1}});
+    let last = json!({"type": "rewrite_input", "input_updates": {"label": "last"}});
+    assert_eq!(
+        rewritten(CALL_TOOL, proxied(&json!({"kept": 1})), &[first, last]).await,
+        proxied(&json!({"kept": 1, "label": "last"})),
+    );
+}
+
+/// Every other tool, and a permission response on any tool, takes its updates flat
+/// (effects.py:299).
+#[tokio::test]
+async fn other_rewrites_stay_flat() {
+    let rewrite = json!({"type": "rewrite_input", "input_updates": {"label": "after"}});
+    assert_eq!(
+        rewritten("fixture_tool", proxied(&json!({"kept": 1})), &[rewrite]).await["label"],
+        "after",
+    );
+    let permission = json!({"type": "set_permission_response",
+        "input_updates": {"arguments": {"label": "after"}}});
+    assert_eq!(
+        rewritten(CALL_TOOL, proxied(&json!({"kept": 1})), &[permission]).await,
+        proxied(&json!({"label": "after"})),
+    );
+}

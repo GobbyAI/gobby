@@ -294,7 +294,7 @@ fn observe_sequence(case: Case, sequence: &Sequence<'_>) -> Result<Seen> {
                 "when": "event.metadata.get('_mcp_proxy_direct_before_tool') == True",
                 "effects": [{
                     "type": "rewrite_input",
-                    "input_updates": {"arguments": {"label": "after"}},
+                    "input_updates": {"label": "after"},
                 }],
             }),
         )?;

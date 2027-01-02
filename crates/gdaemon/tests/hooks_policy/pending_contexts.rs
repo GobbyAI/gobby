@@ -123,7 +123,7 @@ impl Fixture {
                 json!({"event": "before_tool",
                     "when": "event.data.get('tool_use_id') == 'rewritten'",
                     "effects": [{"type": "rewrite_input",
-                        "input_updates": {"arguments": {"label": "other"}}}]}),
+                        "input_updates": {"label": "other"}}]}),
             ),
         ] {
             seed_rule(&hub, name, 10, body)?;

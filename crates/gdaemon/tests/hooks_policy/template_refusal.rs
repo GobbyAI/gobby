@@ -70,7 +70,7 @@ fn gateway_call(template: &str) -> Result<Called> {
         10,
         json!({"event": "before_tool", "effects": [{
             "type": "rewrite_input",
-            "input_updates": {"arguments": {"label": template}},
+            "input_updates": {"label": template},
         }]}),
     )?;
     let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));

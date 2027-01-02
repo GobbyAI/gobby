@@ -256,8 +256,9 @@ fn gateway_denies_a_failed_pass_with_one_audit_row() -> Result<()> {
     Ok(())
 }
 
-/// A rule that rewrites the call's arguments to a number leaves the gateway nothing it can
-/// forward, so the call is refused.
+/// A rule that replaces the call's arguments with a number leaves the gateway nothing it can
+/// forward, so the call is refused. Only a permission response can: its updates stay flat, while
+/// those of `rewrite_input` land inside `arguments`.
 #[test]
 fn gateway_refuses_a_non_object_rewrite() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
@@ -267,7 +268,7 @@ fn gateway_refuses_a_non_object_rewrite() -> Result<()> {
         REWRITE_RULE,
         10,
         json!({"event": "before_tool", "effects": [
-            {"type": "rewrite_input", "input_updates": {"arguments": 7}},
+            {"type": "set_permission_response", "input_updates": {"arguments": 7}},
         ]}),
     )?;
     let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
