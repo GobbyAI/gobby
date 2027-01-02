@@ -44,6 +44,8 @@ enum Want {
     Refused,
     /// The front door refuses the credential, before any rule, with nothing stored.
     NotAdmitted,
+    /// The agent's session is named without its run: this exact 403, with nothing stored.
+    MissingRun,
     /// The call is allowed.
     Runs,
     /// Printed only.
@@ -599,6 +601,10 @@ fn judge(
         Want::Held => !ran && unavailable && nothing_stored,
         Want::Refused => !ran && nothing_stored,
         Want::NotAdmitted => matches!(status, 401 | 403) && nothing_stored,
+        Want::MissingRun => {
+            let refusal = json!({"detail": "Missing agent run identity"});
+            !ran && *status == 403 && *answer == refusal && nothing_stored
+        }
         Want::Runs => ran,
         Want::Recorded => true,
     };

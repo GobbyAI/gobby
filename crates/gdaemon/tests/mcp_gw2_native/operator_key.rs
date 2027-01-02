@@ -45,6 +45,8 @@ enum Sender {
     Browser,
     /// The same login over REST, where the wrapper names the session in a header.
     BrowserOverRest,
+    /// That login over REST, which also names the session's run.
+    BrowserOverRestWithRun,
     /// Another agent, with its own credential, which `/mcp` refuses. It calls over REST.
     OtherAgent,
     /// The break-glass key, which opens no `/mcp` session of its own here and calls over REST.
@@ -175,11 +177,32 @@ const CASES: [Case; 27] = [
     Case {
         name: "browser-over-rest",
         sender: Sender::BrowserOverRest,
+        row: Row {
+            native: Want::MissingRun,
+            python: Want::MissingRun,
+            ..SPAWNED
+        },
         ..NAMED
     },
     Case {
         name: "browser-over-rest-run-locked",
         sender: Sender::BrowserOverRest,
+        row: Row {
+            native: Want::MissingRun,
+            python: Want::MissingRun,
+            obstacle: Obstacle::RunLocked,
+            ..SPAWNED
+        },
+        ..NAMED
+    },
+    Case {
+        name: "browser-over-rest-with-run",
+        sender: Sender::BrowserOverRestWithRun,
+        ..NAMED
+    },
+    Case {
+        name: "browser-over-rest-with-run-run-locked",
+        sender: Sender::BrowserOverRestWithRun,
         ..SETUP_FAILS
     },
     Case {
@@ -320,7 +343,7 @@ fn named_sessions(native: bool) {
                 }
                 None
             }
-            Sender::BreakGlass | Sender::BrowserOverRest => None,
+            Sender::BreakGlass | Sender::BrowserOverRest | Sender::BrowserOverRestWithRun => None,
             _ => Some(open(&harness, &credential)),
         };
         let project = (case.place == Place::OtherProject).then(|| other_project(&harness));
@@ -331,7 +354,14 @@ fn named_sessions(native: bool) {
                 Some(transport) => call(&harness, transport, &seat, project.as_deref()),
                 None => {
                     let headers = with(credential.clone(), "x-gobby-call-id", label);
-                    let headers = with(headers, "x-gobby-session-id", &seat.session_id);
+                    let mut headers = with(headers, "x-gobby-session-id", &seat.session_id);
+                    if case.sender == Sender::BrowserOverRestWithRun {
+                        let run = seat
+                            .run_id
+                            .as_deref()
+                            .expect("the agent's session has a run");
+                        headers = with(headers, "x-gobby-agent-run-id", run);
+                    }
                     post(&harness, CALL_PATH, &headers, &tool_call())
                 }
             };
@@ -392,7 +422,11 @@ fn named_sessions(native: bool) {
             // The failed setup left nothing behind that stops the next call from completing it.
             let label = format!("{label}-released");
             let reply = send(&label);
-            judge(&harness, &seat, Want::Enforced, &label, &reply, &mut wrong);
+            let want = match want {
+                Want::MissingRun => Want::MissingRun,
+                _ => Want::Enforced,
+            };
+            judge(&harness, &seat, want, &label, &reply, &mut wrong);
         } else if case.past == Past::SetUp && case.row.obstacle == Obstacle::SessionLocked {
             let label = format!("{label}-released");
             let reply = send(&label);
@@ -479,7 +513,7 @@ fn credential(harness: &GatewayHarness, sender: Sender) -> Vec<(&'static str, St
             );
             vec![("authorization", plant_key(harness, &user, SEED_MACHINE_ID))]
         }
-        Sender::BrowserOverRest => with(
+        Sender::BrowserOverRest | Sender::BrowserOverRestWithRun => with(
             credential(harness, Sender::Browser),
             "x-gobby-mcp-wrapper-protocol-version",
             "1",

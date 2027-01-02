@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::{HubCallerSessions, PROJECT_HEADER, SESSION_HEADER, Unread, active_project, py_strip};
+use crate::front_door::admission::agent::AGENT_RUN_HEADER;
 use crate::mcp::authority::AuthorityClass;
 
 const CALLER_PROJECT_HEADER: &str = "x-gobby-caller-project-id";
@@ -25,6 +26,8 @@ pub(in crate::mcp) enum OperatorResolutionError {
     SessionRequired,
     SelectorForbidden,
     ProjectNotFound(String),
+    /// Python's exact detail for a missing or wrong run of the named session. REST only.
+    RunIdentity(&'static str),
     StoreUnavailable,
 }
 
@@ -98,7 +101,60 @@ impl HubCallerSessions {
                 header(headers, PROJECT_HEADER)?,
             )
             .await?;
+        if let Some(session) = &scope.session {
+            self.check_agent_run(headers, session).await?;
+        }
         Ok((scope, backfill))
+    }
+
+    /// An agent's session needs its run's identity, whoever names it (request_context.py:342-377).
+    async fn check_agent_run(
+        &self,
+        headers: &HeaderMap,
+        session: &str,
+    ) -> Result<(), OperatorResolutionError> {
+        use OperatorResolutionError::{RunIdentity, StoreUnavailable};
+
+        const INVALID: OperatorResolutionError = RunIdentity("Invalid agent run identity");
+        let mut named = headers.get_all(AGENT_RUN_HEADER).iter();
+        let run = match (named.next(), named.next()) {
+            (None, _) => None,
+            (Some(value), None) if value.is_empty() => None,
+            (Some(value), None) => Some(
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(|text| Uuid::parse_str(text).ok())
+                    .ok_or(INVALID)?,
+            ),
+            (Some(_), Some(_)) => return Err(INVALID),
+        };
+        let client = self.pool.get().await.map_err(|_| StoreUnavailable)?;
+        let found: bool = match run {
+            Some(run) => client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM agent_runs
+                     WHERE id = $1 AND child_session_id = $2::text::uuid
+                       AND status IN ('pending', 'running'))",
+                    &[&run, &session],
+                )
+                .await?
+                .try_get(0)?,
+            None => client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM agent_runs
+                     WHERE child_session_id = $1::text::uuid
+                       AND status IN ('queued', 'pending', 'running'))",
+                    &[&session],
+                )
+                .await?
+                .try_get(0)?,
+        };
+        match (run, found) {
+            (Some(_), false) => Err(INVALID),
+            (None, true) => Err(RunIdentity("Missing agent run identity")),
+            _ => Ok(()),
+        }
     }
 
     pub(in crate::mcp) async fn resolve_mcp_operator(

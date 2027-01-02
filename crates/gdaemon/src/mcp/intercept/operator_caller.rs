@@ -111,6 +111,7 @@ impl Call<'_> {
             Err(OperatorResolutionError::ProjectNotFound(reference)) => Err(format!(
                 "project_id '{reference}' not found. Use a valid project UUID or name."
             )),
+            Err(OperatorResolutionError::RunIdentity(detail)) => Err(detail.to_owned()),
             Err(OperatorResolutionError::StoreUnavailable) => {
                 Err("Caller session store unavailable".to_owned())
             }

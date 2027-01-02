@@ -156,6 +156,9 @@ pub(super) async fn resolve_operator_context(
                 }),
             ))))
         }
+        Err(OperatorResolutionError::RunIdentity(detail)) => Err(NoContext::Refused(Box::new(
+            rest_shapes::answer(StatusCode::FORBIDDEN, &json!({"detail": detail})),
+        ))),
         Err(OperatorResolutionError::StoreUnavailable) => Err(NoContext::Unavailable(Box::new(
             state.backend_unavailable(),
         ))),
