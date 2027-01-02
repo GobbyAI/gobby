@@ -12437,6 +12437,8 @@ Two browser Memory tests failed on daemon build `1227bed9185b9a092439975fe567fd1
 
 Both fixtures name a session with a running agent without supplying its run header. Reviewers confirmed the fixture fault from Python's request-context code (`src/gobby/servers/routes/mcp/endpoints/request_context.py`). The corresponding Python Memory response still needs a recorded run. Both rows stay red in #27779. The tests-only correction and the Python recording go into #27782, where both rows require a passing rerun.
 
+`recovery_crash_points::dream_orphan_kill_before_reconcile` remains red because its fixture waits on the former Python step, which Rust owns on the live branch. A kill immediately before the native step remains unproven until the fixture is repaired and rerun in #27782.
+
 ### #27523 Native embedding switch production inputs
 
 - The production switch uses the native memory and tool rebuild seams when `ai-embedding-switch` is configured as `Native`.
