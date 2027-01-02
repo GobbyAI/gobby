@@ -70,6 +70,7 @@ impl HubCallerSessions {
         class: AuthorityClass,
         headers: &HeaderMap,
         wrapper: bool,
+        needs_run: bool,
     ) -> Result<(OperatorScope, Option<Map<String, Value>>), OperatorResolutionError> {
         use OperatorResolutionError::{SelectorForbidden, SessionRequired};
 
@@ -101,7 +102,7 @@ impl HubCallerSessions {
                 header(headers, PROJECT_HEADER)?,
             )
             .await?;
-        if let Some(session) = &scope.session {
+        if needs_run && let Some(session) = &scope.session {
             self.check_agent_run(headers, session).await?;
         }
         Ok((scope, backfill))

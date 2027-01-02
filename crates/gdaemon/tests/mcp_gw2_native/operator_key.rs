@@ -137,7 +137,7 @@ const ORDINARY: Row = Row {
     ..SPAWNED
 };
 
-const CASES: [Case; 27] = [
+const CASES: [Case; 29] = [
     NAMED,
     Case {
         name: "hub-key-set-up-before-overrun",
@@ -417,6 +417,17 @@ fn named_sessions(native: bool) {
                 wrong.push(format!("{label}: the call changed who may act"));
             }
             None => {}
+        }
+        if case.sender == Sender::BrowserOverRest {
+            // The list of every tool asks for no run, unlike the call.
+            let headers = with(credential.clone(), "x-gobby-session-id", &seat.session_id);
+            let (status, _, body) = harness
+                .exchange("GET", "/api/mcp/tools", &headers, None, WAIT)
+                .expect("the tool list answers");
+            println!("block list: {label} tool_list_status={status}");
+            if status != 200 {
+                wrong.push(format!("{label}: the tool list answered {status}: {body}"));
+            }
         }
         if case.row.obstacle == Obstacle::RunLocked {
             // The failed setup left nothing behind that stops the next call from completing it.

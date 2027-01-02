@@ -114,8 +114,10 @@ pub(super) async fn resolve_operator_context(
     wrapper: bool,
     local_machine: Option<&str>,
 ) -> Result<ContextReply, NoContext> {
+    // Python lists every tool without checking the session's run (discovery.py:245).
+    let needs_run = parts.uri.path() != super::TOOLS_PATH;
     match store
-        .resolve_rest_operator(class, &parts.headers, wrapper)
+        .resolve_rest_operator(class, &parts.headers, wrapper, needs_run)
         .await
     {
         Ok((scope, backfill)) => {
