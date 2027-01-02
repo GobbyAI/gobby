@@ -1913,14 +1913,16 @@ fn run_rust_daemon() -> ! {
             ToolKey::new(server, tool)
         })
         .collect();
-    if leg_free_ws
+    if mount == GatewayMount::Native
+        || leg_free_ws
         || selection
             .split(',')
             .any(|key| key == NATIVE_EXTERNAL_FIXTURE)
     {
         assert_eq!(mount, GatewayMount::Native);
-        // This binary hosts no child watchdog, and a launch refuses a server log behind a link,
-        // as the system temporary directory is on macOS.
+        // The Native mount owns the external MCP servers, whichever tools are selected. This
+        // binary hosts no child watchdog, and a launch refuses a server log behind a link, as
+        // the system temporary directory is on macOS.
         let home = gobby_core::gobby_home().expect("the fixture's Gobby home");
         let home = fs::canonicalize(home).expect("resolve the fixture's Gobby home");
         let config = PoolConfig {
