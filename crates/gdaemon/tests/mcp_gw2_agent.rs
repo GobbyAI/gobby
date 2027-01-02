@@ -2,13 +2,12 @@
 //! session and project each effect lands in, the programmatic boundary, and a policy write
 //! that lands after its call was answered.
 //!
-//! Every count is read from the worker's own log and from the fixture server, never from an
-//! answer alone.
+//! Every count is read from the worker's own log, which shows that Python is asked nothing on
+//! the native mount, and from the fixture server, never from an answer alone.
 #![cfg(unix)]
 
 use std::time::{Duration, Instant};
 
-use gobby_daemon::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT;
 use serde_json::{Value, json};
 
@@ -99,26 +98,12 @@ impl Counts {
         self
     }
 
-    /// One admitted call. The all-Proxy mount uses neither the op nor the endpoint.
+    /// One admitted call. The native mount decides and sends it without Python, and the
+    /// all-Proxy mount sends it through Python's client manager.
     fn admitted(native_mount: bool) -> Self {
-        let gateway = usize::from(native_mount);
         Self {
-            asked: gateway,
-            contexts: gateway,
-            ops: gateway,
-            sends: gateway,
-            dispatches: 1,
+            dispatches: usize::from(!native_mount),
             handled: 1,
-        }
-    }
-
-    /// One call its policy pass refused.
-    pub(crate) fn blocked(native_mount: bool) -> Self {
-        let gateway = usize::from(native_mount);
-        Self {
-            asked: gateway,
-            contexts: gateway,
-            ops: gateway,
             ..NOTHING
         }
     }
@@ -274,10 +259,46 @@ pub(crate) fn assert_blocked(answered: &(u16, Value), rule: &str) {
     );
 }
 
-/// A payload the counting rule matches and whose result is over the offload threshold: a call
-/// that ran with it leaves a session variable and a stored result.
+/// A payload whose result is over the offload threshold: a call that ran with it leaves a
+/// stored result.
+pub(crate) fn large_payload() -> String {
+    "stored-row ".repeat(2_000)
+}
+
+/// A large payload the counting rule matches: a call that ran with it leaves a session
+/// variable too.
 fn traced_payload() -> String {
-    format!("{MARKED_PAYLOAD} {}", "stored-row ".repeat(2_000))
+    format!("{MARKED_PAYLOAD} {}", large_payload())
+}
+
+/// The project and session of every stored result, oldest first.
+pub(crate) fn stored_results(harness: &GatewayHarness) -> Vec<(String, Option<String>)> {
+    harness
+        .query(
+            "SELECT project_id::text, session_id::text FROM tool_results ORDER BY created_at",
+            &[],
+        )
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+/// Asserts that a call under `headers` with a large result stores it once, in the seed project
+/// and in `session`.
+fn assert_stored_as(harness: &GatewayHarness, headers: &Headers, session: &str) {
+    let stored = stored_results(harness).len();
+    let (status, answer) = post(harness, CALL_PATH, headers, &call_body(&large_payload()));
+    let shown: String = answer.to_string().chars().take(400).collect();
+    assert_eq!(
+        (status, &answer["success"]),
+        (200, &json!(true)),
+        "the large call answered {shown}"
+    );
+    assert_eq!(
+        stored_results(harness)[stored..],
+        [(SEED_PROJECT_ID.to_owned(), Some(session.to_owned()))],
+        "the one result the large call stored"
+    );
 }
 
 /// Creates the rule that counts in [`MARKS`] each before pass over [`MARKED_PAYLOAD`]. A rule's
@@ -302,13 +323,14 @@ fn create_counting_rule(harness: &GatewayHarness) {
 // The cancel fence.
 
 /// Runs `agent`'s call of the recording tool under `call_id` with the tool held once it has
-/// received the call, runs `while_held`, releases the tool, and answers both.
+/// received the call, runs `while_held`, releases the tool, and answers both. `while_held` is
+/// given a check of whether the call has ended.
 fn while_running<T>(
     harness: &GatewayHarness,
     agent: &AgentSession,
     call_id: &str,
     payload: &str,
-    while_held: impl FnOnce() -> T,
+    while_held: impl FnOnce(&dyn Fn() -> bool) -> T,
 ) -> ((u16, Value), T) {
     let handled = harness.recorded_calls().len();
     std::thread::scope(|scope| {
@@ -323,10 +345,9 @@ fn while_running<T>(
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        let seen = while_held();
-        assert!(!running.is_finished(), "the held call is still running");
+        let seen = while_held(&|| running.is_finished());
         drop(held);
-        (running.join().expect("the released call answers"), seen)
+        (running.join().expect("the call answers"), seen)
     })
 }
 
@@ -367,19 +388,40 @@ fn an_agents_cancel_before_its_call_answers_cancelled_and_sends_nothing() {
         "a fresh id",
     );
     assert_eq!(counts(&harness, &before), Counts::admitted(true));
+    assert_stored_as(&harness, &agent.headers(), &agent.session_id);
     harness.teardown();
 }
 
+/// The cancel reaches the running call: it answers while its tool is still held.
 #[test]
-fn an_agents_cancel_of_its_running_call_answers_false_and_the_call_completes() {
+fn an_agents_cancel_of_its_running_call_answers_true_and_the_call_answers_cancelled() {
     let harness = recording_harness(true);
     let agent = harness.agent_session(SEED_PROJECT_ID);
     let before = mark(&harness);
-    let (called, cancelled) = while_running(&harness, &agent, "running", "runs on", || {
-        cancel(&harness, &agent, "running")
+    let (called, cancelled) = while_running(&harness, &agent, "running", "runs on", |ended| {
+        let cancelled = cancel(&harness, &agent, "running");
+        poll_fixture(Instant::now() + Duration::from_secs(10), || {
+            ended().then_some(())
+        })
+        .expect("the cancelled call answers while its tool is held");
+        cancelled
     });
-    assert_eq!(cancelled, (200, json!({"cancelled": false})));
-    assert_completed(&called, "runs on");
+    assert_eq!(cancelled, (200, json!({"cancelled": true})));
+    assert_eq!(
+        called,
+        (
+            200,
+            json!({
+                "success": false,
+                "error": "External MCP call was cancelled",
+                "error_code": "CANCELLED",
+                "server_name": RECORDING_SERVER,
+                "tool_name": RECORDING_TOOL,
+                "fallback_suggestions": [],
+            })
+        ),
+        "the cancelled call"
+    );
     assert_eq!(counts(&harness, &before), Counts::admitted(true));
     harness.teardown();
 }
@@ -409,11 +451,16 @@ fn another_agents_cancel_never_reaches_the_callers_own_ids() {
         &agent,
         "running-elsewhere",
         "during the call",
-        || cancel(&harness, &other, "running-elsewhere"),
+        |ended| {
+            let cancelled = cancel(&harness, &other, "running-elsewhere");
+            assert!(!ended(), "the held call is still running");
+            cancelled
+        },
     );
     assert_eq!(cancelled, (200, json!({"cancelled": true})));
     assert_completed(&called, "during the call");
     assert_eq!(counts(&harness, &before), Counts::admitted(true));
+    assert_stored_as(&harness, &agent.headers(), &agent.session_id);
     harness.teardown();
 }
 
@@ -446,9 +493,10 @@ fn a_cleared_panes_call_runs_as_its_runs_successor_session() {
         );
         assert_eq!(
             sessions_with_variables(&harness),
-            [successor],
+            [successor.as_str()],
             "no other session has a row (native mount: {native_mount})"
         );
+        assert_stored_as(&harness, &agent.headers(), &successor);
         harness.teardown();
     }
 }
@@ -542,39 +590,21 @@ fn a_foreign_project_in_a_call_moves_no_effect_out_of_the_agents_project() {
             [json!({"payload": payload, "project_id": OTHER_PROJECT})],
             "the tool received the named project as its own input"
         );
-        let projects = |event: &str, field: &str| -> Vec<Value> {
-            events(&harness, &before, event)
+        // Only Python's own dispatch records the lookup. The stored row's project proves the
+        // dispatch project on both mounts.
+        if !native_mount {
+            let looked_up: Vec<Value> = events(&harness, &before, "resolved_project")
                 .iter()
-                .map(|record| record[field].clone())
-                .collect()
-        };
-        assert_eq!(
-            projects("resolved_project", "project_id"),
-            [json!(SEED_PROJECT_ID)],
-            "the project the server was looked up in (native mount: {native_mount})"
-        );
-        if native_mount {
+                .map(|record| record["project_id"].clone())
+                .collect();
             assert_eq!(
-                projects("op_reply", "dispatch_project_id"),
+                looked_up,
                 [json!(SEED_PROJECT_ID)],
-                "the decided project"
-            );
-            assert_eq!(
-                projects("endpoint_project", "project_id"),
-                [json!(SEED_PROJECT_ID), json!(SEED_PROJECT_ID)],
-                "the projects of the context and of the dispatch"
+                "the project the server was looked up in"
             );
         }
-        let stored: Vec<(String, Option<String>)> = harness
-            .query(
-                "SELECT project_id::text, session_id::text FROM tool_results",
-                &[],
-            )
-            .iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect();
         assert_eq!(
-            stored,
+            stored_results(&harness),
             [(SEED_PROJECT_ID.to_owned(), Some(agent.session_id.clone()))],
             "the stored result is the agent's (native mount: {native_mount})"
         );
@@ -593,10 +623,10 @@ fn a_foreign_project_in_a_call_moves_no_effect_out_of_the_agents_project() {
     }
 }
 
-/// A break-glass caller has no credential the gateway could act under, so its call goes to
-/// Python whole: no caller context, no policy op and no endpoint send.
+/// A break-glass caller has no session a policy could be evaluated for: its call runs with no
+/// policy pass and leaves no session variable and no stored result.
 #[test]
-fn a_break_glass_call_relays_whole_with_no_policy_op() {
+fn a_break_glass_call_runs_with_no_policy_pass_and_stores_nothing() {
     for native_mount in [true, false] {
         let harness = recording_harness(native_mount);
         let headers: Headers = vec![("x-gobby-break-glass", harness.break_glass())];
@@ -610,11 +640,12 @@ fn a_break_glass_call_relays_whole_with_no_policy_op() {
         assert_completed(&called, "through break-glass");
         assert_eq!(
             counts(&harness, &before),
-            Counts {
-                dispatches: 1,
-                handled: 1,
-                ..NOTHING
-            },
+            Counts::admitted(native_mount),
+            "native mount: {native_mount}"
+        );
+        assert_eq!(
+            stored_state(&harness),
+            Vec::<String>::new(),
             "native mount: {native_mount}"
         );
         harness.teardown();
@@ -699,6 +730,10 @@ fn an_agents_cli_internal_call_exempts_only_the_guarded_schema_gate() {
                 )
                 .len();
             assert_eq!(leases, 0, "the call took no schema lease: {case}");
+            // The per-tool route keeps a CLI-internal caller's large result whole.
+            if path == CALL_PATH {
+                assert_stored_as(&harness, &internal, &agent.session_id);
+            }
 
             // The agent's variables without the block record, and every other row and result.
             let unrecorded = || -> (Value, Vec<String>) {
@@ -726,11 +761,7 @@ fn an_agents_cli_internal_call_exempts_only_the_guarded_schema_gate() {
                 let before = mark(&harness);
                 let state = unrecorded();
                 assert_blocked(&post(&harness, path, &headers, &body(payload)), rule);
-                assert_eq!(
-                    counts(&harness, &before),
-                    Counts::blocked(native_mount),
-                    "{payload}: {case}"
-                );
+                assert_eq!(counts(&harness, &before), NOTHING, "{payload}: {case}");
                 assert_eq!(
                     harness.stored_variable(&agent.session_id, "_last_blocked_rule_name"),
                     Some(json!(rule)),
@@ -751,9 +782,9 @@ fn an_agents_cli_internal_call_exempts_only_the_guarded_schema_gate() {
 // A policy write that lands after its call was answered.
 
 /// A pass is held at its write by a lock on the session's own row past the gateway's deadline.
-/// The call answers that no policy could be evaluated and runs nothing. The worker's evaluation
-/// has a shorter deadline of its own: it gives the rule's write up and records the failed call
-/// in the same row, under no deadline. Once the row is released that record is the only effect.
+/// The call answers that no policy could be evaluated and runs nothing. The pass gives the
+/// rule's write up, and the failed call is recorded in the same row after the answer. Once the
+/// row is released that record is the only effect.
 #[test]
 fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_nothing() {
     let harness = recording_harness(true);
@@ -795,34 +826,30 @@ fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_noth
         .query_one("SELECT pg_backend_pid()", &[])
         .expect("the holder's backend")
         .get(0);
-    // Each waiting transaction by its backend and start: a pooled backend serves many.
-    let blocked_by_holder = || -> Vec<String> {
-        harness
+    let write_waits = || -> bool {
+        !harness
             .query(
-                "SELECT concat_ws(' ', pid, xact_start) FROM pg_stat_activity
-                 WHERE wait_event_type = 'Lock' AND $1 = ANY (pg_blocking_pids(pid))
-                 ORDER BY 1",
+                "SELECT 1 FROM pg_stat_activity
+                 WHERE wait_event_type = 'Lock' AND $1 = ANY (pg_blocking_pids(pid))",
                 &[&holder_pid],
             )
-            .iter()
-            .map(|row| row.get(0))
-            .collect()
+            .is_empty()
     };
 
     let before = mark(&harness);
     let sent = Instant::now();
-    let (blocked, answered) = std::thread::scope(|scope| {
+    let answered = std::thread::scope(|scope| {
         let called = scope.spawn(|| call(&harness, &agent, "held-write", &traced_payload()));
-        let blocked = poll_fixture(sent + INVOKE_DEADLINE, || {
-            let blocked = blocked_by_holder();
+        poll_fixture(sent + PREFLIGHT_TIMEOUT, || {
+            let waits = write_waits();
             assert!(
-                !called.is_finished() || !blocked.is_empty(),
+                waits || !called.is_finished(),
                 "the call ended before its write waited"
             );
-            (!blocked.is_empty()).then_some(blocked)
+            waits.then_some(())
         })
         .expect("the held write starts waiting before the deadline");
-        (blocked, called.join().expect("the held call answers"))
+        called.join().expect("the held call answers")
     });
     let waited = sent.elapsed();
     assert_eq!(
@@ -837,39 +864,14 @@ fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_noth
         waited >= PREFLIGHT_TIMEOUT,
         "the call answered after {waited:?}, before the deadline"
     );
-    let held = Counts {
-        asked: 1,
-        contexts: 1,
-        ops: 1,
-        ..NOTHING
-    };
-    assert_eq!(counts(&harness, &before), held, "at the deadline");
-    assert!(
-        events(&harness, &before, "op_reply").is_empty(),
-        "the op has not answered"
-    );
-    // The op was invoked after the call was sent, so its own deadline is no earlier than this.
-    let deadline = sent + INVOKE_DEADLINE;
-    let recording = poll_fixture(deadline, || {
-        let waiting = blocked_by_holder();
-        (!waiting.is_empty() && waiting != blocked).then_some(waiting)
-    })
-    .expect("no write followed the one the evaluation gave up");
-    assert_eq!(recording.len(), 1, "one write waits: {recording:?}");
-    assert!(
-        events(&harness, &before, "op_reply").is_empty(),
-        "the op waits for its record"
-    );
-    assert_eq!(row(), settled, "neither write is committed");
+    assert_eq!(counts(&harness, &before), NOTHING, "at the deadline");
+    assert_eq!(row(), settled, "no write is committed");
 
     holder.rollback().expect("release the row");
-    poll_fixture(deadline, || {
-        (!events(&harness, &before, "op_reply").is_empty()).then_some(())
+    let recorded = poll_fixture(Instant::now() + Duration::from_secs(5), || {
+        harness.stored_variable(session, OPEN_ERRORS)
     })
-    .expect("the worker never finished the released op");
-    let recorded = harness
-        .stored_variable(session, OPEN_ERRORS)
-        .unwrap_or_default();
+    .expect("the failed call was never recorded");
     // A second record of the same call would raise the count.
     let failures: Vec<(&Value, &Value)> = recorded
         .as_array()
@@ -883,12 +885,11 @@ fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_noth
             &json!(format!("{RECORDING_SERVER}/{RECORDING_TOOL}")),
             &json!(1)
         )],
-        "the released op recorded the failed call exactly once"
+        "the failed call was recorded exactly once"
     );
-    assert!(
-        recorded[0]["error"]
-            .as_str()
-            .is_some_and(|error| error.starts_with("Workflow evaluation failed: ")),
+    assert_eq!(
+        recorded[0]["error"],
+        json!("policy evaluation unavailable"),
         "the record is the evaluation's failure: {recorded}"
     );
     let released = row();
@@ -904,7 +905,7 @@ fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_noth
         Some(leases),
         "the session's schema leases are unchanged"
     );
-    assert_eq!(counts(&harness, &before), held, "after the late write");
+    assert_eq!(counts(&harness, &before), NOTHING, "after the late write");
 
     // A whole later call, in a session of its own, gives a late send or write of the first one
     // time to show.
@@ -919,14 +920,9 @@ fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_noth
         "the tool received the later call only"
     );
     assert_eq!(
-        events(&harness, &before, "dispatch").len(),
-        1,
-        "the later call is the only dispatch"
-    );
-    assert_eq!(
-        events(&harness, &before, "call_request").len(),
-        1,
-        "the later call is the only send"
+        counts(&harness, &before),
+        Counts::admitted(true),
+        "the later call is the only one"
     );
     assert_eq!(row(), released, "no second write reached the row");
     assert!(

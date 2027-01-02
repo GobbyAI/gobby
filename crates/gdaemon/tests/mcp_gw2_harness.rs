@@ -21,6 +21,7 @@ use crate::common::gw2_harness::{
     GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_MACHINE_ID, SEED_PROJECT_ID,
     seed_echo_server, seed_session, seed_session_from,
 };
+use crate::mcp_gw2_agent::{large_payload, stored_results};
 
 #[path = "mcp_gw2_harness_sessions.rs"]
 mod sessions;
@@ -36,11 +37,11 @@ const OTHER_MACHINE: &str = "4b000000-0000-4000-8000-0000000000e5";
 const UNKNOWN_MACHINE: &str = "4b000000-0000-4000-8000-000000000a07";
 /// A second project row, named explicitly by a call.
 const OTHER_PROJECT: &str = "4c000000-0000-4000-8000-0000000000b8";
-/// The synthetic probe registry and repaired server the policy probe bootstrap provides.
+/// The synthetic probe registry the policy probe bootstrap provides.
 const PROBES: &str = "fixture-probes";
+/// The server whose output is repaired, and the template that switches its repair on.
 const REPAIRED: &str = "fixture-repaired";
-/// The payload for which the bootstrap replaces the decided server after the allow.
-const REPLACE_PAYLOAD: &str = "replace the target after the allow";
+const REPAIR_TEMPLATE: &str = "4d000000-0000-4000-8000-0000000000c9";
 /// A session id no row carries.
 const UNKNOWN_SESSION: &str = "4a000000-0000-4000-8000-0000000000f0";
 /// The payload whose decided allow the bootstrap holds until the test replaces the worker.
@@ -48,11 +49,12 @@ const HOLD_PAYLOAD: &str = "hold the op until the worker is replaced";
 
 /// The fixture server is connected while the harness starts, so the listing measures the
 /// listing and not a cold child spawn. The lazy first-request spawn stays covered by
-/// `a_proxied_fixture_call_on_the_native_mount_runs_one_resolving_op_and_no_endpoint_pass`, whose
+/// `a_proxied_fixture_call_on_the_native_mount_runs_one_native_pass_and_no_python_pass`, whose
 /// first `/mcp` `list_tools` connects the seeded row.
 #[test]
 fn lists_tools_from_a_seeded_stdio_server() {
     let harness = GatewayHarness::start(HarnessOptions {
+        native_mount: true,
         connect_fixture: true,
         ..HarnessOptions::default()
     });
@@ -129,10 +131,25 @@ fn passes_outside_the_op(log: &[Value], from: usize) -> usize {
         .count()
 }
 
+/// The gateway decides and sends the call itself: the counting rule runs in one pass, and the
+/// worker's log holds no before op, no pass and no dispatch.
 #[test]
-fn a_proxied_fixture_call_on_the_native_mount_runs_one_resolving_op_and_no_endpoint_pass() {
+fn a_proxied_fixture_call_on_the_native_mount_runs_one_native_pass_and_no_python_pass() {
     let harness = native_harness();
     let mcp = harness.mcp_session();
+    create_rule(
+        &harness,
+        "fixture-count-echo",
+        json!({
+            "event": "before_tool",
+            "when": "(event.data.get('tool_input') or {}).get('tool_name') == 'echo_payload'",
+            "effects": [{
+                "type": "set_variable",
+                "variable": "fixture_echo_passes",
+                "value": "variables.get('fixture_echo_passes', 0) + 1",
+            }],
+        }),
+    );
 
     let listed = harness.mcp_tool(&mcp, "list_tools", json!({"server_name": "fixture-echo"}));
     assert!(
@@ -169,29 +186,30 @@ fn a_proxied_fixture_call_on_the_native_mount_runs_one_resolving_op_and_no_endpo
         "the proxied call answered {called}"
     );
     let log = harness.policy_log();
-    assert_eq!(
-        before_ops(&log, mark),
-        [(
-            Value::Bool(true),
-            "fixture-echo".to_owned(),
-            "echo_payload".to_owned()
-        )],
-        "one resolving before op for the proxied call: {log:?}"
-    );
-    assert_eq!(
-        log[mark]["event"], "op",
-        "the op runs first for the proxied call: {log:?}"
+    assert!(
+        before_ops(&log, mark).is_empty(),
+        "no before op for the proxied call: {log:?}"
     );
     assert_eq!(
         passes_outside_the_op(&log, mark),
         0,
         "the endpoint runs no pass: {log:?}"
     );
+    assert!(
+        events(&log, mark, "endpoint_project").is_empty()
+            && events(&log, mark, "dispatch").is_empty(),
+        "nothing reached the endpoint or Python's client manager: {log:?}"
+    );
+    assert_eq!(
+        session_variable(&harness, OWN_SESSION, "fixture_echo_passes"),
+        "1",
+        "one policy pass for the proxied call"
+    );
     harness.teardown();
 }
 
 /// The daemon's own `/mcp` binding completes a call through the worker: after the call is
-/// answered, its op runs once more in the after phase.
+/// answered, its op runs once, in the after phase only.
 #[test]
 fn a_call_on_the_native_mount_runs_its_after_op_through_the_daemon_binding() {
     let harness = native_harness();
@@ -212,7 +230,7 @@ fn a_call_on_the_native_mount_runs_its_after_op_through_the_daemon_binding() {
         .into_iter()
         .map(|op| op["phase"].clone())
         .collect();
-    assert_eq!(phases, ["before", "after"]);
+    assert_eq!(phases, ["after"]);
     harness.teardown();
 }
 
@@ -256,7 +274,7 @@ fn a_proxied_failure_then_success_opens_one_tool_error_and_resolves_it() {
     );
     assert_eq!(open_errors(), 1, "one open tool error after the failure");
     let ops = before_ops(&harness.policy_log(), 0);
-    assert_eq!(ops.len(), 1, "the failing call ran one before op: {ops:?}");
+    assert!(ops.is_empty(), "the failing call ran no before op: {ops:?}");
 
     let succeeded = call(false);
     assert_eq!(
@@ -445,8 +463,9 @@ fn python_results_pages_a_row_the_gateway_wrote() {
     harness.teardown();
 }
 
+/// Each call's result is large, so its stored row names the project and the session it ran in.
 #[test]
-fn the_endpoint_dispatches_in_the_ops_dispatch_project_on_every_proxy_case() {
+fn an_external_call_runs_in_the_decided_project_on_every_case() {
     let harness = GatewayHarness::start(HarnessOptions {
         configure: Some(Box::new(|context| {
             seed_session(context, OWN_SESSION, SEED_MACHINE_ID, SEED_PROJECT_ID)?;
@@ -457,36 +476,69 @@ fn the_endpoint_dispatches_in_the_ops_dispatch_project_on_every_proxy_case() {
         connect_fixture: false,
     });
     let mcp = harness.mcp_session();
-    create_rule(
-        &harness,
-        "fixture-rewrite-echo",
-        json!({
-            "event": "before_tool",
-            "when": "(event.data.get('tool_input') or {}).get('tool_name') == 'echo_payload' \
-                     and ((event.data.get('tool_input') or {}).get('arguments') or {})\
-                     .get('payload') == 'rewrite me'",
-            "effects": [{
-                "type": "rewrite_input",
-                // A proxied call's updates apply to its arguments.
-                "input_updates": {"payload": "rewritten by the rule"},
-            }],
-        }),
-    );
+    let rewritten = format!("rewritten at length {}", large_payload());
+    for (rule, asked, sent) in [
+        (
+            "fixture-rewrite-echo",
+            "rewrite me",
+            "rewritten by the rule",
+        ),
+        (
+            "fixture-rewrite-echo-large",
+            "rewrite me at length",
+            rewritten.as_str(),
+        ),
+    ] {
+        create_rule(
+            &harness,
+            rule,
+            json!({
+                "event": "before_tool",
+                "when": format!(
+                    "(event.data.get('tool_input') or {{}}).get('tool_name') == 'echo_payload' \
+                     and ((event.data.get('tool_input') or {{}}).get('arguments') or {{}})\
+                     .get('payload') == '{asked}'"
+                ),
+                "effects": [{
+                    "type": "rewrite_input",
+                    // A proxied call's updates apply to its arguments.
+                    "input_updates": {"payload": sent},
+                }],
+            }),
+        );
+    }
+    // Each case with the project its result is stored in, or none for a small result, and the
+    // text its answer or its stored row holds.
     let cases = [
         (
             "the session's project",
-            json!({"arguments": {"payload": "plain"}}),
+            json!({"arguments": {"payload": format!("plain {}", large_payload())}}),
+            Some(SEED_PROJECT_ID),
+            "plain stored-row",
         ),
         (
             "an explicit other project",
-            json!({"arguments": {"payload": "explicit"}, "project_id": OTHER_PROJECT}),
+            json!({
+                "arguments": {"payload": format!("explicit {}", large_payload())},
+                "project_id": OTHER_PROJECT,
+            }),
+            Some(OTHER_PROJECT),
+            "explicit stored-row",
         ),
         (
             "a rule-rewritten call",
             json!({"arguments": {"payload": "rewrite me"}}),
+            None,
+            "rewritten by the rule",
+        ),
+        (
+            "a call rewritten to a large one",
+            json!({"arguments": {"payload": "rewrite me at length"}}),
+            Some(SEED_PROJECT_ID),
+            "rewritten at length stored-row",
         ),
     ];
-    for (case, extra) in cases {
+    for (case, extra, project, expected) in cases {
         let mut arguments = json!({
             "server_name": "fixture-echo",
             "tool_name": "echo_payload",
@@ -496,59 +548,37 @@ fn the_endpoint_dispatches_in_the_ops_dispatch_project_on_every_proxy_case() {
             arguments[key] = value.clone();
         }
         let mark = harness.policy_log().len();
+        let stored = stored_results(&harness).len();
         let answered = call_tool(&harness, &mcp, arguments);
-        assert_eq!(answered["isError"], false, "{case} answered {answered}");
+        let shown: String = answered.to_string().chars().take(400).collect();
+        assert_eq!(answered["isError"], false, "{case} answered {shown}");
         assert!(
             !answered.to_string().contains("DISPATCH_SCOPE_MISMATCH"),
-            "{case} answered {answered}"
+            "{case} answered {shown}"
         );
-        let (reply, projects) = one_decision(&harness, mark);
+        let log = harness.policy_log();
+        assert!(
+            before_ops(&log, mark).is_empty(),
+            "{case}: the worker decided nothing: {log:?}"
+        );
+        let Some(project) = project else {
+            assert_eq!(text(&answered), expected, "{case}: {shown}");
+            assert_eq!(stored_results(&harness).len(), stored, "{case}");
+            continue;
+        };
         assert_eq!(
-            projects,
-            [reply["dispatch_project_id"].clone()],
-            "{case}: the endpoint dispatched in the op's project"
+            stored_results(&harness)[stored..],
+            [(project.to_owned(), Some(OWN_SESSION.to_owned()))],
+            "{case}: the project and session of the one stored result"
         );
-        if case == "a rule-rewritten call" {
-            assert_eq!(
-                text(&answered),
-                "rewritten by the rule",
-                "{case}: {answered}"
-            );
-        }
+        let held: bool = harness.query(
+            "SELECT strpos(content::text, $1) > 0 FROM tool_results
+             ORDER BY created_at DESC LIMIT 1",
+            &[&expected],
+        )[0]
+        .get(0);
+        assert!(held, "{case}: the stored result holds {expected:?}");
     }
-    harness.teardown();
-}
-
-#[test]
-fn a_target_replaced_between_the_allow_and_the_send_answers_prepared_target_changed() {
-    let harness = native_harness();
-    let mcp = harness.mcp_session();
-    let mark = harness.policy_log().len();
-    let answered = call_tool(
-        &harness,
-        &mcp,
-        json!({
-            "server_name": "fixture-echo",
-            "tool_name": "echo_payload",
-            "arguments": {"payload": REPLACE_PAYLOAD},
-            "session_id": OWN_SESSION,
-        }),
-    );
-    let log = harness.policy_log();
-    assert_eq!(
-        events(&log, mark, "replaced").len(),
-        1,
-        "the bootstrap replaced the decided server: {log:?}"
-    );
-    assert!(
-        events(&log, mark, "dispatch").is_empty(),
-        "no handler ran on either config ({answered}): {log:?}"
-    );
-    assert_eq!(answered["isError"], true, "{answered}");
-    assert!(
-        text(&answered).contains("changed after its decision"),
-        "the call answered PREPARED_TARGET_CHANGED's refusal: {answered}"
-    );
     harness.teardown();
 }
 
@@ -592,10 +622,19 @@ fn a_caller_session_that_resolves_to_nothing_is_refused_with_pythons_text() {
 
 /// A real worker replacement after the op decided an allow and before the gateway acted on
 /// it: the worker holding the decided allow is killed and gdaemon launches the next
-/// generation. The caller gets no effect, and nothing reaches the endpoint or a handler.
+/// generation. The caller gets no effect, and nothing reaches the endpoint or a handler. A
+/// worker decides an external call only while the hooks route is on Proxy.
 #[test]
 fn a_worker_replaced_while_it_holds_a_decided_allow_sends_nothing() {
-    let harness = native_harness();
+    let harness = GatewayHarness::start(HarnessOptions {
+        configure: Some(Box::new(|context| {
+            crate::mcp_gw2_stdio::configure_proxy_hooks(context.home)?;
+            seed_session(context, OWN_SESSION, SEED_MACHINE_ID, SEED_PROJECT_ID)
+        })),
+        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+        native_mount: true,
+        connect_fixture: false,
+    });
     let mcp = harness.mcp_session();
     let mark = harness.policy_log().len();
     let ((status, body), (old, new)) = std::thread::scope(|scope| {
@@ -666,6 +705,28 @@ fn an_openapi_result_is_repaired_before_a_synthetic_after_rule_reads_it() {
         native_mount: true,
         connect_fixture: false,
     });
+    let spec = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/gw2_repair_spec.json")
+        .canonicalize()
+        .expect("the repair fixture exists");
+    let values = json!({
+        "output_validation": "repair",
+        "repair_null_policy": "drop",
+        "spec_path": spec,
+    });
+    harness.execute(
+        "INSERT INTO mcp_server_templates (id, name, project_id, definition, definition_hash)
+         SELECT $1::text::uuid, 'fixture-repair', project_id, '{\"output_repair\": true}'::jsonb,
+                'fixture-repair'
+         FROM mcp_servers WHERE name = $2",
+        &[&REPAIR_TEMPLATE, &REPAIRED],
+    );
+    let linked = harness.execute(
+        "UPDATE mcp_servers SET template_id = $1::text::uuid, template_values = $2::text::jsonb
+         WHERE name = $3",
+        &[&REPAIR_TEMPLATE, &values.to_string(), &REPAIRED],
+    );
+    assert_eq!(linked, 1, "the repaired server names its template");
     let mcp = harness.mcp_session();
     create_rule(
         &harness,

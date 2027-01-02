@@ -42,11 +42,6 @@ It also gives the tests what they need to drive the backend directly and to obse
   probe long before that, so the harness waits for this file instead;
 - a synthetic internal registry, ``fixture-probes``, whose tools report the daemon-execution
   flag and the bound caller, and run the machine-ownership check;
-- a synthetic repairer for the ``fixture-repaired`` server: Python's real schema repair
-  against ``tests/fixtures/gw2_repair_spec.json``;
-- a target replacement: a before op for ``echo_payload`` whose payload is
-  :data:`REPLACE_PAYLOAD` removes the decided server and adds it again under the same name
-  after the allow is issued and before it is answered;
 - a held allow: a before op whose payload is :data:`HOLD_PAYLOAD` writes the worker's process
   id to ``<home>/gw2-op-held`` once the allow is decided, then waits before answering, so the
   test can replace the worker while it holds the decision;
@@ -65,7 +60,6 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -75,9 +69,6 @@ LOG = "gw2-policy.jsonl"
 BACKEND_LOG = "gw2-backend.jsonl"
 PROOF_FILE = "gw2-front-door-secret"
 PROBES = "fixture-probes"
-REPAIRED = "fixture-repaired"
-REPAIR_SPEC = REPO / "tests" / "fixtures" / "gw2_repair_spec.json"
-REPLACE_PAYLOAD = "replace the target after the allow"
 HOLD_PAYLOAD = "hold the op until the worker is replaced"
 HELD = "gw2-op-held"
 ATTACHED = "gw2-worker-attached"
@@ -146,22 +137,6 @@ def _probe_registry(home: Path) -> Any:
         machine_owned_probe,
     )
     return registry
-
-
-async def _replace_target(server_name: str, project_id: Any) -> None:
-    """Remove the decided server and add it again under the same name, with a new id."""
-    from gobby.mcp_proxy.services.server_resolution import resolve_server
-    from gobby.worker import mcp_policy
-
-    service: Any = mcp_policy._context().service
-    config = resolve_server(service, server_name, project_id=project_id)
-    if config is None:
-        raise RuntimeError(f"no {server_name} to replace")
-    manager = service._mcp_manager
-    await manager.remove_server(config.id)
-    added = await manager.add_server(replace(config))
-    if added.get("id") == config.id:
-        raise RuntimeError("the replacement kept the decided id")
 
 
 def _record_worker_connections(home: Path) -> None:
@@ -266,11 +241,6 @@ def install(home: Path) -> None:
     from gobby.mcp_proxy import registries
     from gobby.mcp_proxy.manager import MCPClientManager
     from gobby.mcp_proxy.services import tool_execution
-    from gobby.mcp_proxy.services.output_repair import (
-        get_schema_index,
-        maybe_repair_output,
-        repair_call_result,
-    )
     from gobby.mcp_proxy.services.tool_proxy import ToolProxyService
     from gobby.servers import http
     from gobby.servers.routes.mcp.endpoints import compat
@@ -321,14 +291,6 @@ def install(home: Path) -> None:
         finally:
             _IN_OP.reset(token)
         arguments = seen.get("arguments")
-        if (
-            reply.get("decision") == "allow"
-            and reply.get("tool_name") == "echo_payload"
-            and isinstance(arguments, dict)
-            and arguments.get("payload") == REPLACE_PAYLOAD
-        ):
-            await _replace_target(str(reply["server_name"]), reply.get("dispatch_project_id"))
-            _append(home, {"event": "replaced", "server_name": reply["server_name"]})
         if (
             reply.get("decision") == "allow"
             and isinstance(arguments, dict)
@@ -424,36 +386,6 @@ def install(home: Path) -> None:
         return manager
 
     patch.object(http, "setup_internal_registries", with_probes).start()
-
-    original_repair = maybe_repair_output
-
-    async def repairing(
-        *,
-        service: Any,
-        server_name: str,
-        tool_name: str,
-        result: Any,
-        project_id: str | None,
-        dispatch_id: str | None = None,
-    ) -> Any:
-        if server_name != REPAIRED:
-            return await original_repair(
-                service=service,
-                server_name=server_name,
-                tool_name=tool_name,
-                result=result,
-                project_id=project_id,
-                dispatch_id=dispatch_id,
-            )
-        index = await get_schema_index(str(REPAIR_SPEC))
-        if index is None or tool_name not in index.tools:
-            return result
-        repaired, _deviations = repair_call_result(
-            result, index.tools[tool_name], index, null_policy="drop"
-        )
-        return repaired
-
-    patch.object(tool_execution, "maybe_repair_output", repairing).start()
 
 
 def _publish_secret(home: Path) -> None:

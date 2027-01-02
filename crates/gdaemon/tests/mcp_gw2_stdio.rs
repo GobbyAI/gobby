@@ -570,6 +570,7 @@ fn gmcp_reply(answer: &Value) -> Value {
 #[test]
 fn meta_tools_answer_as_pythons_stdio_server_through_the_rest_routes() {
     let harness = Arc::new(GatewayHarness::start(HarnessOptions {
+        native_mount: true,
         connect_fixture: true,
         ..HarnessOptions::default()
     }));
@@ -600,8 +601,9 @@ fn meta_tools_answer_as_pythons_stdio_server_through_the_rest_routes() {
     assert_eq!(replies, expected.each_ref().map(gmcp_reply));
 }
 
-/// On the full daemon's native mount each meta-tool answers for the Proxy fixture server what
-/// the all-Proxy mount answers, and only `call_tool` asks the worker for a decision, once.
+/// On the full daemon's native mount each meta-tool answers for the external fixture server what
+/// the all-Proxy mount answers, and none asks the worker for a decision. The two mounts write an
+/// object's keys in their own order, so the text blocks are compared as the JSON they hold.
 #[test]
 fn meta_tools_answer_on_the_native_mount_as_on_the_proxy_mount() {
     let harness = Arc::new(GatewayHarness::start(HarnessOptions {
@@ -629,17 +631,24 @@ fn meta_tools_answer_on_the_native_mount_as_on_the_proxy_mount() {
     drop(gmcp);
     teardown(harness);
 
+    let parsed = |mut reply: Value| -> Value {
+        let text = &mut reply["result"]["content"][0]["text"];
+        *text = text
+            .as_str()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or_else(|| panic!("a text block that holds JSON: {text}"));
+        reply
+    };
     let expected = meta_tool_answers(&wait_tool);
-    assert_eq!(replies, expected.each_ref().map(gmcp_reply));
+    let replies: Vec<Value> = replies.into_iter().map(parsed).collect();
+    assert_eq!(
+        replies,
+        expected.each_ref().map(|answer| parsed(gmcp_reply(answer)))
+    );
     assert_eq!(
         decided,
-        [
-            vec![],
-            vec![],
-            vec![json!([FIXTURE_NAME, "echo_payload"])],
-            vec![json!([FIXTURE_NAME, wait_tool])],
-        ],
-        "only call_tool runs a before op, and it runs one"
+        vec![Vec::<Value>::new(); replies.len()],
+        "no meta-tool runs a before op in the worker"
     );
 }
 
@@ -837,8 +846,8 @@ fn task_calls(native: bool, proxy_hooks: bool) -> Vec<TaskCall> {
 }
 
 /// On the full daemon a Native tool answers each meta-tool through gmcp as the all-Proxy daemon
-/// does. Python runs the tool on the all-Proxy daemon. With the tool Native, Python is asked only
-/// for its own list. Only call_tool runs before-tool policy under either hooks backend.
+/// does. Python runs the tool on the all-Proxy daemon. With the tool Native, Python is asked
+/// nothing. Only call_tool runs before-tool policy under either hooks backend.
 #[test]
 fn a_native_tool_answers_gmcp_as_the_proxy_daemon_does_with_no_python_dispatch() {
     let proxy = task_calls(false, false);
@@ -880,14 +889,13 @@ fn a_native_tool_answers_gmcp_as_the_proxy_daemon_does_with_no_python_dispatch()
         assert_eq!(native.reply, proxy.reply);
     }
 
-    let list = format!("GET /api/mcp/{TASKS}/tools");
     let requests = |calls: &[TaskCall]| -> Vec<Vec<String>> {
         calls.iter().map(|call| call.requests.clone()).collect()
     };
     assert_eq!(
         requests(&proxy),
         [
-            vec![list.clone()],
+            vec![format!("GET /api/mcp/{TASKS}/tools")],
             vec!["POST /api/mcp/tools/schema".to_owned()],
             vec![format!("POST /api/mcp/{TASKS}/tools/{GET_TASK}")],
         ],
@@ -895,8 +903,8 @@ fn a_native_tool_answers_gmcp_as_the_proxy_daemon_does_with_no_python_dispatch()
     );
     assert_eq!(
         requests(&native),
-        [vec![list], vec![], vec![]],
-        "Python is asked for its own list only"
+        vec![Vec::<String>::new(); native.len()],
+        "Python is asked nothing"
     );
     let python_runs =
         |calls: &[TaskCall]| -> Vec<usize> { calls.iter().map(|call| call.python_runs).collect() };
