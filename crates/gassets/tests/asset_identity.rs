@@ -106,10 +106,14 @@ fn optional_ignore_inputs_keep_the_asset_build_fresh() {
 "#,
     );
     let tracked = "src/gobby/install/shared/tracked.txt";
+    let claude = "src/gobby/install/claude/fixture.txt";
+    let droid = "src/gobby/install/droid/fixture.txt";
     write(root, tracked, b"tracked");
+    write(root, claude, b"fixture");
+    write(root, droid, b"fixture");
     write(root, "src/gobby/install/shared/local.txt", b"local");
     write(root, "src/gobby/install/shared/external.txt", b"external");
-    git(root, &["add", "--", ".gitignore", tracked]);
+    git(root, &["add", "--", ".gitignore", tracked, claude, droid]);
 
     build_asset_fixture(root);
     let all_paths = "external.txt\nlocal.txt\ntracked.txt\n";
