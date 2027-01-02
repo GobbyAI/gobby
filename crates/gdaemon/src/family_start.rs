@@ -225,6 +225,9 @@ async fn prepare_from(
         preview.bind(ctx.extension());
     }
     crate::task_candidates::bind_task_candidates(&ctx);
+    if let Some(host) = ctx.extension::<gobby_sessions::transcript_service::TranscriptHost>() {
+        host.bind_config(ctx.subscribe_config());
+    }
     #[cfg(unix)]
     bind_terminal_transcripts(&ctx);
     #[cfg(not(unix))]

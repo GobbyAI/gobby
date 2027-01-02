@@ -470,6 +470,10 @@ where
         {
             extensions.insert(CronTools);
         }
+        extensions.insert(gobby_sessions::transcript_service::TranscriptHost::new(
+            Arc::clone(&pool),
+            home.to_owned(),
+        ));
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
@@ -523,10 +527,6 @@ where
         extensions.insert(crate::front_door::sessions::with_status_listener(
             crate::front_door::sessions::status_worker(supervisor.exchange_watch()),
             status_listener,
-        ));
-        extensions.insert(gobby_sessions::transcript_service::TranscriptHost::new(
-            Arc::clone(&pool),
-            home.to_owned(),
         ));
         if let Some(machine) = machine_id.as_ref().ok().and_then(|id| id.parse().ok()) {
             extensions.insert(crate::front_door::sessions::read_services(

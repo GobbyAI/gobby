@@ -10,13 +10,13 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gobby_core::family::ConfigEpoch;
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
 use crate::family::SESSIONS;
@@ -94,6 +94,7 @@ pub struct TranscriptHost {
     home: PathBuf,
     user_home: Option<PathBuf>,
     permits: Arc<Semaphore>,
+    config: Arc<OnceLock<watch::Receiver<ConfigEpoch>>>,
 }
 
 impl TranscriptHost {
@@ -103,7 +104,17 @@ impl TranscriptHost {
             home,
             user_home: std::env::home_dir(),
             permits: Arc::new(Semaphore::new(BLOCKING_PERMITS)),
+            config: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Share the live serve configuration with registry callers even when HTTP is proxied.
+    pub fn bind_config(&self, config: watch::Receiver<ConfigEpoch>) {
+        let _ = self.config.set(config);
+    }
+
+    pub(crate) fn config_epoch(&self) -> Option<ConfigEpoch> {
+        self.config.get().map(|config| config.borrow().clone())
     }
 
     /// This host with `user_home` in place of the process's own.
