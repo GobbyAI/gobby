@@ -885,7 +885,12 @@ async fn a_call_tool_rewrite_lands_inside_the_arguments() {
         (Value::Null, json!({"label": "after"})),
     ] {
         assert_eq!(
-            rewritten(CALL_TOOL, proxied(&arguments), &[effect.clone()]).await,
+            rewritten(
+                CALL_TOOL,
+                proxied(&arguments),
+                std::slice::from_ref(&effect)
+            )
+            .await,
             proxied(&expected),
             "{arguments}"
         );
