@@ -288,7 +288,9 @@ async fn native_graph_queue_completes_a_pending_memory_only_after_repair() -> an
     let host = Arc::new(EmptyGraphExtraction::default());
     let ai = AiState::new(ai_config, host.clone(), host.clone());
     let mut extensions = Extensions::new();
-    extensions.insert_shared(Arc::new(TextGenerationService::new(ai)));
+    extensions.insert(gobby_memory::serve_handles::GraphGeneration(Arc::new(
+        TextGenerationService::new(ai),
+    )));
     let (family, lease, progress) = active_family(
         home.path(),
         Arc::clone(&pool),
