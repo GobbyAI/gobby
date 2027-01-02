@@ -175,7 +175,11 @@ fn isolated_failed_reconcile_refuses_stop_before_the_rule_pass() {
         assert_eq!(run.eager, Map::new(), "{failure:?}");
         assert_eq!(
             run.stored,
-            json!({"current_step": "fixture-step", "fixture_label": "kept"}),
+            json!({
+                "current_step": "fixture-step",
+                "fixture_label": "kept",
+                "_variable_defaults_loaded": true,
+            }),
             "{failure:?}"
         );
         assert_eq!(

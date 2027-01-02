@@ -832,7 +832,13 @@ async fn run_pass(
     evaluated.map(|outcome| outcome.eager_changes)
 }
 
-/// The pass answers the scoped error and leaves the variables alone for a missing binding, a
+/// What a refused pass leaves: the stored claims and the mark of the loaded variable defaults,
+/// which comes before any refusal.
+fn claims_after_a_refused_pass() -> Value {
+    json!({"fixture_claim_note": "original", "_variable_defaults_loaded": true})
+}
+
+/// The pass answers the scoped error and leaves the claims alone for a missing binding, a
 /// binding to another row, and a row rebound while the merge waits.
 fn assert_refused_pass_stores_nothing(pass: Pass) {
     let other = SessionBinding {
@@ -852,7 +858,10 @@ fn assert_refused_pass_stores_nothing(pass: Pass) {
         }) else {
             return;
         };
-        let expected = (Err(DriverError::SessionBindingRefused), stored_claims());
+        let expected = (
+            Err(DriverError::SessionBindingRefused),
+            claims_after_a_refused_pass(),
+        );
         assert_eq!(seen, expected, "{label}");
     }
 }
@@ -867,7 +876,10 @@ fn isolated_generic_session_start_is_refused_without_a_binding() {
     }) else {
         return;
     };
-    let expected = (Err(DriverError::SessionBindingRefused), stored_claims());
+    let expected = (
+        Err(DriverError::SessionBindingRefused),
+        claims_after_a_refused_pass(),
+    );
     assert_eq!(seen, expected);
 }
 

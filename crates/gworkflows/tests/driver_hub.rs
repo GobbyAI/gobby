@@ -331,7 +331,8 @@ fn merge_after_lock_wait(event_type: HookEventType) -> Option<Value> {
     Some(after)
 }
 
-// A Stop reconciles claims (hooks.py:844-852), and this session owns none.
+// A Stop reconciles claims (hooks.py:844-852), and this session owns none. Every pass first
+// stores the mark that it loaded the variable defaults (hooks.py:454-477).
 #[test]
 fn isolated_variable_merge_preserves_unrelated_keys() {
     let Some(after) = merge_after_lock_wait(HookEventType::Stop) else {
@@ -342,6 +343,7 @@ fn isolated_variable_merge_preserves_unrelated_keys() {
         json!({
             "fixture_other": "concurrent",
             "fixture_seen": true,
+            "_variable_defaults_loaded": true,
             "claimed_tasks": {},
             "task_claimed": false,
             "active_task_id": null,
@@ -362,7 +364,11 @@ fn isolated_plain_variable_merge_preserves_unrelated_keys() {
     };
     assert_eq!(
         after,
-        json!({"fixture_other": "concurrent", "fixture_seen": true})
+        json!({
+            "fixture_other": "concurrent",
+            "fixture_seen": true,
+            "_variable_defaults_loaded": true,
+        })
     );
 }
 
