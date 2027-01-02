@@ -4,7 +4,7 @@ use gobby_agents::session_start_activation::{
     VerifiedSessionStartActivation, reconcile_bound_session_start_activation,
     reconcile_session_start_activation, reconcile_session_start_activation_until,
 };
-use gobby_agents::workspaces::definition_binding::WorkspaceRebind;
+use gobby_agents::workspaces::definition_binding::{WorkspaceRebind, WorkspaceUnavailable};
 use gobby_core::postgres_pool::Pool;
 use gobby_workflows::event::SessionSource;
 use serde_json::{Value, json};
@@ -139,6 +139,55 @@ fn session_start_derives_spawned_identity_from_the_bound_run() -> Result<()> {
         drop(client);
         let variables = assert_applied(&pool, SPAWNED, definition_id).await?;
         assert_eq!(variables["is_spawned_agent"], true);
+        Ok(())
+    })
+}
+
+/// A refused folder alone keeps no limits from the repair before a rule pass: the definition's
+/// own lists are stored, and no folder or persistent claim is (agents.py:203-227).
+#[test]
+fn the_bounded_activation_stores_the_limits_without_a_refused_folder() -> Result<()> {
+    with_db(async |pool| {
+        configure_default(&pool, CONFIGURED).await?;
+        let id = seed_definition(&pool, CONFIGURED).await?;
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE agent_definitions SET definition_json = definition_json || $2 WHERE id = $1",
+                &[
+                    &id,
+                    &json!({
+                        "persistent_workspace": true,
+                        "blocked_tools": ["Fixture"],
+                        "blocked_mcp_tools": ["fixture:blocked"],
+                    }),
+                ],
+            )
+            .await?;
+        let binding = FixtureDefinitionWorkspaceBinding::new([Err(WorkspaceUnavailable {
+            reason: "synthetic refusal".into(),
+        })]);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let outcome =
+            reconcile_session_start_activation_until(&pool, &binding, admitted(), deadline).await?;
+        assert!(
+            matches!(outcome, Some(ActivationOutcome::Applied { .. })),
+            "{outcome:?}"
+        );
+        let stored = stored_variables(&pool).await?;
+        assert_eq!(stored["_agent_type"], CONFIGURED);
+        assert_eq!(stored["_agent_blocked_tools"], json!(["Fixture"]));
+        assert_eq!(
+            stored["_agent_blocked_mcp_tools"],
+            json!(["fixture:blocked"])
+        );
+        assert_eq!(stored["_agent_workspace_dir"], Value::Null);
+        assert_eq!(stored["_agent_workspace_definition"], Value::Null);
+        assert_eq!(stored["_agent_workspace_persistent"], false);
+        assert!(
+            matches!(&binding.take_calls()[..], [BindingCall::Rebind(_)]),
+            "the folder is asked for once"
+        );
         Ok(())
     })
 }

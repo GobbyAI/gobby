@@ -35,20 +35,30 @@ pub async fn reconcile_session_start_activation<B: DefinitionWorkspaceBinding>(
     binding: &B,
     input: VerifiedSessionStartActivation,
 ) -> Result<Option<ActivationOutcome>, ActivationError> {
-    reconcile(pool, binding, input, None, None).await
+    reconcile(pool, binding, input, None, None, true).await
 }
 
 /// [`reconcile_session_start_activation`] bounded by `deadline`: its step-lock transaction is
 /// [`Pool::transaction_until`], so its lock and statement waits end by `deadline` on the server
 /// and, dropped before it settles, it closes its connection instead of returning one still
 /// queued on the lock. It repairs a session read before, so one that ended since is held.
+///
+/// A refused workspace folder alone does not cost the session its definition's limits: Python
+/// commits them before it binds the folder (agents.py:203-227). The refused transaction is rolled
+/// back whole, and a second one within the same deadline stores the definition with no folder.
 pub async fn reconcile_session_start_activation_until<B: DefinitionWorkspaceBinding>(
     pool: &Pool,
     binding: &B,
     input: VerifiedSessionStartActivation,
     deadline: Instant,
 ) -> Result<Option<ActivationOutcome>, ActivationError> {
-    reconcile(pool, binding, input, None, Some(deadline)).await
+    match reconcile(pool, binding, input, None, Some(deadline), true).await {
+        Err(ActivationError::Workspace(_)) => {
+            tracing::warn!(session_id = %input.session_id, "Agent workspace refused; activating without a folder");
+            reconcile(pool, binding, input, None, Some(deadline), false).await
+        }
+        result => result,
+    }
 }
 
 /// Reconcile after lifecycle settlement only while the bound terminal or chat row still matches.
@@ -64,7 +74,7 @@ pub async fn reconcile_bound_session_start_activation<B: DefinitionWorkspaceBind
         session_type,
         status: "active",
     };
-    reconcile(pool, binding, input, Some(settled), None).await
+    reconcile(pool, binding, input, Some(settled), None, true).await
 }
 
 /// [`reconcile_bound_session_start_activation`] for the start's own row that SessionStart
@@ -82,7 +92,7 @@ pub async fn reconcile_expired_session_start_activation<B: DefinitionWorkspaceBi
         session_type,
         status: "expired",
     };
-    reconcile(pool, binding, input, Some(settled), None).await
+    reconcile(pool, binding, input, Some(settled), None, true).await
 }
 
 /// The settled row a bound activation must still find under the step lock.
@@ -99,19 +109,38 @@ async fn reconcile<B: DefinitionWorkspaceBinding>(
     input: VerifiedSessionStartActivation,
     settled_identity: Option<SettledIdentity<'_>>,
     deadline: Option<Instant>,
+    bind_folder: bool,
 ) -> Result<Option<ActivationOutcome>, ActivationError> {
     let mut receipt = None;
     let lock = StepInstanceMutation::new(input.session_id);
     let result = match deadline {
         None => {
             pool.transaction(Some(&lock), async |tx| {
-                activate_in(tx, binding, input, settled_identity, false, &mut receipt).await
+                activate_in(
+                    tx,
+                    binding,
+                    input,
+                    settled_identity,
+                    false,
+                    bind_folder,
+                    &mut receipt,
+                )
+                .await
             })
             .await
         }
         Some(deadline) => {
             pool.transaction_until(deadline, Some(&lock), async |tx| {
-                activate_in(tx, binding, input, settled_identity, true, &mut receipt).await
+                activate_in(
+                    tx,
+                    binding,
+                    input,
+                    settled_identity,
+                    true,
+                    bind_folder,
+                    &mut receipt,
+                )
+                .await
             })
             .await
         }
@@ -120,13 +149,15 @@ async fn reconcile<B: DefinitionWorkspaceBinding>(
 }
 
 /// The activation itself, in the transaction that holds the session's step lock. With `live_only`
-/// a locked row that has ended is held.
+/// a locked row that has ended is held. Without `bind_folder` the definition is stored with its
+/// workspace variables empty, as for a session that has no number to name a folder.
 async fn activate_in<B: DefinitionWorkspaceBinding>(
     tx: &Transaction<'_>,
     binding: &B,
     input: VerifiedSessionStartActivation,
     settled_identity: Option<SettledIdentity<'_>>,
     live_only: bool,
+    bind_folder: bool,
     receipt: &mut Option<B::Receipt>,
 ) -> Result<Option<ActivationOutcome>, ActivationError> {
     // Project defaults and workspace routing depend on this locked row.
@@ -242,7 +273,7 @@ async fn activate_in<B: DefinitionWorkspaceBinding>(
         },
         workspace: Some(WorkspaceChange {
             binding,
-            persistent: body["persistent_workspace"] == true,
+            persistent: bind_folder && body["persistent_workspace"] == true,
             preserve_injection_on_same_directory: settled_identity.is_some(),
             // workspace_bindings.py:103 writes the empty folder for `default` only.
             omit_unset_epic_dir: agent != "default",
@@ -254,7 +285,7 @@ async fn activate_in<B: DefinitionWorkspaceBinding>(
         tx,
         &commit,
         &current,
-        Some(&session),
+        bind_folder.then_some(&session),
         transition,
         Some((session.project_id, definition_id)),
         receipt,
