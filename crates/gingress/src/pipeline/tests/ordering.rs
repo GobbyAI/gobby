@@ -484,8 +484,8 @@ impl RuleDriver for Script {
                 .lock()
                 .unwrap()
                 .push((Action::Rule, input.session_binding.clone()));
-            if let Some(error) = self.rule_error {
-                return Err(error);
+            if let Some(error) = &self.rule_error {
+                return Err(error.clone());
             }
             assert_eq!(input.deadline, self.deadline);
             assert_eq!(input.project, PassProject::GlobalOnly);
