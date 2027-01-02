@@ -158,7 +158,8 @@ impl ToolFamily for RewriteTool {
                     "type": "object",
                     "properties": {
                         "label": {"type": "string", "enum": ["after"]},
-                        "removed": {"type": "string"},
+                        "kept": {"type": "string"},
+                        "added": {"type": "string"},
                     },
                     "required": ["label"],
                 }),
@@ -237,7 +238,7 @@ fn gateway_rewrite_reaches_native_dispatch_with_verified_scope() -> Result<()> {
         10,
         json!({"event": "before_tool", "effects": [{
             "type": "rewrite_input",
-            "input_updates": {"label": "after"},
+            "input_updates": {"label": "after", "added": "by the rule"},
         }]}),
     )?;
     let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
@@ -276,24 +277,25 @@ fn gateway_rewrite_reaches_native_dispatch_with_verified_scope() -> Result<()> {
                 tool: GATEWAY_TOOL.into(),
                 arguments: Map::from_iter([
                     ("label".into(), json!("before")),
-                    ("removed".into(), json!("old optional value")),
+                    ("kept".into(), json!("caller's own value")),
                 ]),
             },
         }))
         .context("resolve the admitted fixture caller")?;
+    // The update joins the call's own arguments (effects.py:283).
     assert_eq!(
         result,
         json!({
-            "arguments": {"label": "after"},
+            "arguments": {"label": "after", "kept": "caller's own value", "added": "by the rule"},
             "session_id": SESSION,
             "project_id": PROJECT,
         }),
-        "the native tool receives the complete replacement",
+        "the native tool receives the call's arguments with the rule's update",
     );
     assert_eq!(
         probe.completion.lock().expect("read the completion").take(),
         Some(json!({
-            "arguments": {"label": "after"},
+            "arguments": {"label": "after", "kept": "caller's own value", "added": "by the rule"},
             "session_id": SESSION,
             "project_id": PROJECT,
             "dispatch_project_id": PROJECT,

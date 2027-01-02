@@ -156,19 +156,44 @@ fn a_proxied_fixture_call_on_the_native_mount_runs_one_native_pass_and_no_python
         text(&listed).contains("echo_payload"),
         "the fixture lists through /mcp: {listed}"
     );
-    // Without a session this mount refuses the request, and the Python mount answers it. The
-    // follow-up child of #27779 keeps that request as a case of its own.
-    let schema = harness.mcp_tool(
-        &mcp,
-        "get_tool_schema",
-        json!({
+    // The caller names its session and that session's project, as both stdio clients do. Without
+    // either one this mount refuses the request, and the Python mount answers it. The follow-up
+    // child of #27779 keeps those requests as cases of their own.
+    let headers = [
+        (
+            "authorization",
+            format!("Bearer {}", harness.operator_key()),
+        ),
+        ("accept", "application/json, text/event-stream".to_owned()),
+        ("content-type", "application/json".to_owned()),
+        ("mcp-protocol-version", "2025-06-18".to_owned()),
+        ("mcp-session-id", mcp.clone()),
+        ("x-gobby-project-id", SEED_PROJECT_ID.to_owned()),
+    ];
+    let request = json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "get_tool_schema", "arguments": {
             "server_name": "fixture-echo",
             "tool_name": "echo_payload",
             "session_id": OWN_SESSION,
-        }),
+        }},
+    });
+    let (status, _, body) = harness
+        .mcp_exchange("POST", &headers, Some(&request), Duration::from_secs(30))
+        .expect("the schema request receives a reply");
+    let schema: Value = serde_json::from_str(
+        body.lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("schema result"),
+    )
+    .expect("valid SSE JSON");
+    assert_eq!(
+        (status, &schema["result"]["isError"]),
+        (200, &json!(false)),
+        "the schema request answered {schema}"
     );
     assert!(
-        text(&schema).contains("payload"),
+        text(&schema["result"]).contains("payload"),
         "the fixture gives its schema through /mcp: {schema}"
     );
 
