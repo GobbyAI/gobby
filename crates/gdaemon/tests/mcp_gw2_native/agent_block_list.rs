@@ -311,7 +311,16 @@ fn first_events(native: bool) {
             let label = format!("{}-{door:?}{sender}", row.name).to_lowercase();
             let seat = seat(&harness, row, &label);
             let lock = obstruct(&harness, row.obstacle, &seat);
-            let want = if native { row.native } else { row.python };
+            let want = match (native, door, row.native) {
+                (false, ..) => row.python,
+                // The hook finds the session's own run and links it again, as Python does.
+                (true, Door::Hook, Want::Held) if row.obstacle == Obstacle::NoRun => Want::Enforced,
+                // The hook waits for the locked session first, so its reconcile starts unlocked.
+                (true, Door::Hook, Want::Held) if row.obstacle == Obstacle::SessionLocked => {
+                    Want::Enforced
+                }
+                _ => row.native,
+            };
             check(&harness, &seat, door, want, &label, &mut wrong);
             if row.obstacle == Obstacle::RunLocked {
                 // A prompt stays open while the block list is unknown.
