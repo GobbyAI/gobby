@@ -1,11 +1,11 @@
 use std::path::Path;
 use std::time::Duration;
 
-use gobby_core::json::{Json, PYTHON, dumps};
+use gobby_core::json::{dumps, Json, PYTHON};
 use reqwest::{Method, StatusCode};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use super::{CommandError, OperatorClient, OperatorOutput, escape_terminal_text, stdout};
+use super::{escape_terminal_text, stdout, CommandError, OperatorClient, OperatorOutput};
 use crate::command::comms::Console;
 
 const DELETE: &[&str] = &["api", "sessions", "operator", "delete"];

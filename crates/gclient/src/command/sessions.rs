@@ -5,15 +5,15 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use reqwest::{Method, StatusCode};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::CommandError;
 use super::operator::{
-    OperatorClient, OperatorOutput, OperatorReply, escape_terminal_multiline, escape_terminal_text,
-    status_error,
+    escape_terminal_multiline, escape_terminal_text, status_error, OperatorClient, OperatorOutput,
+    OperatorReply,
 };
 use super::option_suggestion::no_such_option;
+use super::CommandError;
 
 mod dirty_paths;
 mod messages;
