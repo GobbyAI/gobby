@@ -12413,6 +12413,29 @@ Native memory reads over REST still depend on Python for verified Session caller
 - **Stricter than Python:** a setup that fails leaves the call refused, and it may be sent again, also when the session's agent limits were stored before. Python goes on with the stored ones. A session without an agent still runs the call. A session that had already ended before the call is not set up, and its stored limits hold, as in Python.
 - **Stricter than Python:** the repair before a rule pass, on gateway calls and on hooks, sets up no session that moved to another machine or ended meanwhile.
 - **Stricter than Python:** the same refusal stands while a spawned session's agent definition is disabled, and nothing is stored. It also stands after a setup that overran its time in a hand-started session with a named agent; Python applies the limits there.
+- When workspace folder setup is refused, the call proceeds under the stored agent limits without a folder, as in Python. Limits that cannot be read or stored still refuse the call. Native writes the setup completion marker on that first call and clears an older folder variable. Python writes the marker on the next delivery and keeps the older variable.
+- `rewrite_input` on the proxy's `call_tool` changes only the call's own arguments, as in Python. For other tools, native combines updates from two rewriting rules. Python keeps the last rule's updates.
+- Cancelling one's own running external call returns `true` and marks the call `CANCELLED` in native. Python returns `false`. The external tool may already have acted.
+- When a rule pass times out, native stores `policy evaluation unavailable` and Python stores `Workflow evaluation failed: …`. Both use the Python prefix for other evaluation errors.
+- #27813 tracks the case where the external server changes between the decision and dispatch.
+- With native hooks selected, the native gateway decides external calls without a worker.
+- When the agent run is missing, native refuses before storing the terminal backfill. Python stores the backfill first.
+- With a run header and no named session, Python returns HTTP 403 `Invalid agent run identity` for a malformed, unknown, or ended run. Native checks the run header when a session is named. The header grants no authority.
+
+Nine recorded gateway cases still differ from Python and remain open in #27813.
+
+- `gateway_call_proxied_ok`, `gateway_mcp_call_proxied_ok`, and `gateway_rest_echo_after_schema` lack the `tool_metrics` row Python writes after an external call.
+- `gateway_call_invalid_arguments`, `gateway_mcp_invalid_arguments`, and `gateway_rest_invalid_arguments` return the external server's refusal. Python validates arguments before dispatch and returns `INVALID_ARGUMENTS` with the tool schema.
+- `gateway_mcp_schema_proxied` returns the schema with keys in a different order and omits the tool description.
+- `gateway_mcp_list_servers` reports an external server as `pending` where Python reports `connected`.
+- `gateway_tools_all` includes seven additional `gobby` proxy tools, four `gobby-communications` tools, and two `gobby-plans` tools. It sorts the external server's tools by name. Python preserves their server order.
+
+Two browser Memory tests failed on daemon build `1227bed9185b9a092439975fe567fd183cd7d6ad` in Nextest run `d8b0ee17-e941-4105-8251-ade261501b9c`. Both expected HTTP 200 and received HTTP 403 with `Missing agent run identity`.
+
+- `mcp_gw2_harness::sessions::direct_rest_memory_honors_browser_target_and_refuses_api_key_session`
+- `mcp_gw2_harness::sessions::ordinary_browser_creates_native_memory_for_a_named_logical_session`
+
+Both fixtures name a session with a running agent without supplying its run header. Reviewers confirmed the fixture fault from Python's request-context code (`src/gobby/servers/routes/mcp/endpoints/request_context.py`). The corresponding Python Memory response still needs a recorded run. Both rows stay red in #27779. The tests-only correction and the Python recording go into #27782, where both rows require a passing rerun.
 
 ### #27523 Native embedding switch production inputs
 
