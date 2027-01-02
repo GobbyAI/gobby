@@ -1271,6 +1271,76 @@ fn ws_upgrade(cookie: &str) -> Request<Body> {
     )
 }
 
+/// Python's public webhook prefix is not public to a class B cookie: a live one may read the
+/// challenge echo and posts nothing, and a stale one is refused. The family's operator routes
+/// stay closed to it.
+#[tokio::test]
+async fn a_class_b_cookie_posts_no_webhook_to_the_bound_communications_routes() {
+    use gobby_comms::family::{CommsFamily, CommsRoutes};
+
+    let (backend, seen) = recording_backend().await;
+    let runs: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+    let echo = move || async move {
+        runs.fetch_add(1, Ordering::SeqCst);
+        "native"
+    };
+    let routes = Router::new()
+        .route("/api/comms/channels", get(echo))
+        .route("/api/comms/webhooks/{name}", get(echo).post(echo));
+    let family: &'static CommsFamily =
+        Box::leak(Box::new(CommsFamily::with_routes(CommsRoutes(routes))));
+    let registry = native_registry();
+    let liveness: Arc<dyn CapabilityLiveness> = Arc::new(Liveness::new(true));
+    let live = format!("gobby_session={}", registry.mint(USER, &claims()));
+    let stale = format!("gobby_session={}", forged());
+    let native = BTreeMap::from([("communications".to_owned(), RouteBackend::Native)]);
+    let door = door_with(backend, None, &[family], &native, |state| {
+        state.with_browser_testing(BrowserTestingOwner::Native, registry, liveness)
+    });
+
+    let webhook = "/api/comms/webhooks/team-chat";
+    let mut actual = Vec::new();
+    for (method, path, cookie) in [
+        (Method::POST, webhook, &live),
+        (Method::POST, webhook, &stale),
+        (Method::GET, webhook, &stale),
+        (Method::GET, "/api/comms/channels", &live),
+        (Method::GET, webhook, &live),
+    ] {
+        let pairs = [HOST, ("cookie", cookie.as_str())];
+        actual.push(outcome(&door, request(method, path, &pairs)).await);
+    }
+    assert_eq!(
+        actual,
+        [
+            AUTHORITY_REFUSED,
+            SESSION_INVALID,
+            SESSION_INVALID,
+            "403 browser_route_forbidden",
+            "native",
+        ]
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    // A CORS preflight is answered before any cookie is read, as Python's outermost layer does.
+    for cookie in [&live, &stale] {
+        let pairs = [
+            HOST,
+            ("cookie", cookie.as_str()),
+            ("origin", "http://localhost:60889"),
+            ("access-control-request-method", "POST"),
+        ];
+        let preflight = request(Method::OPTIONS, webhook, &pairs);
+        assert_eq!(outcome(&door, preflight).await, "OK");
+    }
+    // A plain OPTIONS is outside the family's scope. Python lets it pass to its router's 405.
+    let pairs = [HOST, ("cookie", live.as_str())];
+    let plain = request(Method::OPTIONS, webhook, &pairs);
+    assert_eq!(outcome(&door, plain).await, "403 browser_route_forbidden");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(forwarded(&seen), []);
+}
+
 /// Until the cutover that ends Python serving switches the owner, Python decides a class B
 /// upgrade on `/ws`; under the native owner, the final native `/ws` path decides it. `/ws`
 /// is outside Python's protected prefixes, so a refused decision passes through to the
