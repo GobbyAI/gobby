@@ -11,6 +11,7 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::SessionAdmission;
 use gobby_ingress::pending_tool_context::{ContextScope, PendingMatch, PendingToolContexts};
+use gobby_sessions::lineage::TERMINAL_STATUSES;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
@@ -18,6 +19,7 @@ use gobby_tasks::git::{registered_overlay, require_root};
 use gobby_terminals::composer_ledger::ComposerLedger;
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::rule_queries::TaskQueries;
+use gobby_workflows::engine::agent_limits::SETUP_FAILED;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver, SessionBinding,
 };
@@ -186,9 +188,15 @@ impl GatewayPolicy {
             }
             _ => false,
         };
-        let operator_setup = row
-            .as_ref()
-            .is_some_and(|row| Self::operator_sets_up(ctx, row));
+        // No setup applies to a session that has already ended; its stored limits hold, as in
+        // Python.
+        let operator_setup = row.as_ref().is_some_and(|row| {
+            let ended = row
+                .status
+                .as_deref()
+                .is_some_and(|status| TERMINAL_STATUSES.contains(&status));
+            !ended && Self::operator_sets_up(ctx, row)
+        });
         // The repair writes, so it runs only for a stored session within its own project. An
         // operator's call may name another project; the repair still takes the row's.
         if let Some(row) = row
@@ -211,7 +219,7 @@ impl GatewayPolicy {
                         EpochScope::Remote(row.machine_id)
                     }
                 });
-            reconcile_ahead(
+            let set_up = reconcile_ahead(
                 self.activation.as_ref(),
                 &event,
                 row.id,
@@ -220,6 +228,10 @@ impl GatewayPolicy {
                 deadline,
             )
             .await;
+            // The pass then refuses an agent's session even on the limits it stored before.
+            if operator_setup && !set_up {
+                event.metadata.insert(SETUP_FAILED.to_owned(), json!(true));
+            }
         }
 
         // A pending context of the hook that already allowed this call marks it a duplicate

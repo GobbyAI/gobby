@@ -16,8 +16,13 @@ use super::native_driver::DefinitionReads;
 
 const BLOCK_LISTS: [&str; 2] = ["_agent_blocked_tools", "_agent_blocked_mcp_tools"];
 
+/// The event metadata key of a call whose session could not be set up just before its rule pass.
+/// Only the gateway writes it. It makes this check stricter and nothing else.
+pub const SETUP_FAILED: &str = "_session_setup_failed";
+
 /// Answers [`DriverError::AgentLimitsUnknown`] for a spawned session, or one bound to a named
-/// definition, that stores no block lists. An ordinary session has none to wait for.
+/// definition, that stores no block lists or whose setup failed for this call. An ordinary
+/// session has none to wait for.
 pub(super) async fn known(
     pool: &Pool,
     definitions: &DefinitionReads,
@@ -32,7 +37,8 @@ pub(super) async fn known(
             .get(name)
             .is_some_and(|value| !value.is_null())
     };
-    if BLOCK_LISTS.into_iter().all(stored) {
+    let setup_failed = input.event.metadata.get(SETUP_FAILED) == Some(&Value::Bool(true));
+    if !setup_failed && BLOCK_LISTS.into_iter().all(stored) {
         return Ok(());
     }
     let row = pool

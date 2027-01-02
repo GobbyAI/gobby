@@ -12409,8 +12409,9 @@ Native memory reads over REST still depend on Python for verified Session caller
 - The first rule pass of a session stores the marker that its variable defaults are loaded, and that pass already sees it, as in Python. Only the marker is stored, because every load lays the defaults under the stored values.
 - Session start with a definition other than `default` stores no empty epic folder where the session has none. **Stricter than Python:** an epic folder the session does have is still cleared there. Python keeps it.
 - After a failed load of a session's variables, Python's first rule pass still reads the variable defaults on its own. The native pass sees only the marker.
-- A call under any API key or a full browser login first sets up the session it names, as in Python, whichever machine or user the key belongs to. Machine, project and source come from the stored session, also when the call names another project.
-- **Stricter than Python:** a setup that fails leaves the call refused, and it may be sent again. A session that moved to another machine or ended meanwhile is not set up.
+- A call over `/mcp` under any API key or a full browser login first sets up the session it names, as in Python, whichever machine or user the key belongs to. Over REST the same holds for a full browser login whose wrapper names a session in its headers; an API key that names one there is refused, as before. Machine, project and source come from the stored session, also when the call names another project.
+- **Stricter than Python:** a setup that fails leaves the call refused, and it may be sent again, also when the session's agent limits were stored before. Python goes on with the stored ones. A session without an agent still runs the call. A session that had already ended before the call is not set up, and its stored limits hold, as in Python.
+- **Stricter than Python:** the repair before a rule pass, on gateway calls and on hooks, sets up no session that moved to another machine or ended meanwhile.
 - **Stricter than Python:** the same refusal stands while a spawned session's agent definition is disabled, and nothing is stored. It also stands after a setup that overran its time in a hand-started session with a named agent; Python applies the limits there.
 
 ### #27523 Native embedding switch production inputs

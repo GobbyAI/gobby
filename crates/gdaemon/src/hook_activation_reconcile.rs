@@ -524,7 +524,8 @@ impl ActivationReconcile {
 impl SessionActivation for ActivationReconcile {
     /// The transcript activation, then the body even when the first failed. The first's error
     /// wins; otherwise the body's. A pool that was never armed refuses first, and the body's
-    /// writes hold the write fence.
+    /// writes hold the write fence. A body that was refused or left the identity unsettled answers
+    /// [`DriverError::AgentLimitsUnknown`].
     fn reconcile<'a>(
         &'a self,
         event: &'a HookEvent,
@@ -550,6 +551,7 @@ impl SessionActivation for ActivationReconcile {
                 && !matches!(reason, ReconcileReason::Repaired | ReconcileReason::Current)
             {
                 tracing::info!(target: "gobby.hooks", %session_id, ?reason, "Session activation incomplete");
+                return first.and(Err(DriverError::AgentLimitsUnknown));
             }
             first.and(body.map(|_| ()))
         })

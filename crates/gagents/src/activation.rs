@@ -5,6 +5,7 @@ use std::{error::Error, fmt};
 
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
+use gobby_sessions::lineage::TERMINAL_STATUSES;
 use gobby_sessions::variables::{StepInstanceMutation, full_layered_variables};
 use gobby_templates::{
     AgentDefinitionIdentity, AgentDefinitionPin, AgentRegistryRevision, FencedReadError,
@@ -62,6 +63,8 @@ pub(crate) struct ActivationSession {
     pub(crate) machine_id: Uuid,
     pub(crate) agent_run_id: Option<Uuid>,
     pub spawned: bool,
+    /// The stored status is terminal.
+    pub(crate) ended: bool,
 }
 
 impl ActivationSession {
@@ -79,7 +82,7 @@ pub(crate) async fn lock_activation_session(
         .await?;
     let row = tx
         .query_opt(
-            "SELECT project_id, seq_num, source, machine_id, agent_run_id, agent_depth
+            "SELECT project_id, seq_num, source, machine_id, agent_run_id, agent_depth, status
              FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
             &[&session_id],
         )
@@ -92,6 +95,9 @@ pub(crate) async fn lock_activation_session(
         agent_run_id: row.get("agent_run_id"),
         spawned: row.get::<_, Option<Uuid>>("agent_run_id").is_some()
             || row.get::<_, Option<i32>>("agent_depth").unwrap_or_default() != 0,
+        ended: row
+            .get::<_, Option<&str>>("status")
+            .is_some_and(|status| TERMINAL_STATUSES.contains(&status)),
     }))
 }
 

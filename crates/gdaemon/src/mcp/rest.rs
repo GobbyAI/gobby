@@ -62,7 +62,7 @@ mod inventory;
 use call_payload::{RestCall, read_call, truthy};
 pub use caller_context::ContextBarrier;
 use caller_context::{
-    NoContext, resolve_agent_context, resolve_context, resolve_operator_context,
+    NoContext, operator_context, resolve_agent_context, resolve_context, resolve_operator_context,
     settle_operator_project,
 };
 
@@ -740,23 +740,15 @@ async fn dispatch_call(
             )
         });
     let mut request_project = None;
+    let mut operator_setup = None;
     let resolved = if let Some(store) = operator_store {
-        let mut context = resolve_operator_context(
-            state,
-            store,
-            authority.class(),
-            parts,
-            wrapper,
-            ready.tools.machine(),
-        )
-        .await;
-        if let Ok(reply) = &mut context {
-            match settle_operator_project(ready.pool, parts, &body, reply).await {
-                Ok(project) => request_project = Some(project),
-                Err(refused) => context = Err(refused),
-            }
-        }
-        Some(context)
+        let class = authority.class();
+        let context = operator_context(state, ready, store, class, parts, &body, wrapper).await;
+        Some(context.map(|(reply, project, setup)| {
+            request_project = Some(project);
+            operator_setup = setup;
+            reply
+        }))
     } else if native_context
         && let Admission::Admitted(Caller::Agent(claims)) = admission::of(parts)
         && claims.managed_execution_id.is_none()
@@ -871,6 +863,7 @@ async fn dispatch_call(
         budget.context_done();
     }
     context.request_budget = budget;
+    context.operator_setup = operator_setup;
     if tombstoned(ready.cancel, scope, call_id) {
         return cancelled(&rest.server, &rest.tool);
     }

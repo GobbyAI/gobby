@@ -41,7 +41,7 @@ pub async fn reconcile_session_start_activation<B: DefinitionWorkspaceBinding>(
 /// [`reconcile_session_start_activation`] bounded by `deadline`: its step-lock transaction is
 /// [`Pool::transaction_until`], so its lock and statement waits end by `deadline` on the server
 /// and, dropped before it settles, it closes its connection instead of returning one still
-/// queued on the lock.
+/// queued on the lock. It repairs a session read before, so one that ended since is held.
 pub async fn reconcile_session_start_activation_until<B: DefinitionWorkspaceBinding>(
     pool: &Pool,
     binding: &B,
@@ -105,13 +105,13 @@ async fn reconcile<B: DefinitionWorkspaceBinding>(
     let result = match deadline {
         None => {
             pool.transaction(Some(&lock), async |tx| {
-                activate_in(tx, binding, input, settled_identity, &mut receipt).await
+                activate_in(tx, binding, input, settled_identity, false, &mut receipt).await
             })
             .await
         }
         Some(deadline) => {
             pool.transaction_until(deadline, Some(&lock), async |tx| {
-                activate_in(tx, binding, input, settled_identity, &mut receipt).await
+                activate_in(tx, binding, input, settled_identity, true, &mut receipt).await
             })
             .await
         }
@@ -119,12 +119,14 @@ async fn reconcile<B: DefinitionWorkspaceBinding>(
     finish_workspace(result, Some(binding), receipt).await
 }
 
-/// The activation itself, in the transaction that holds the session's step lock.
+/// The activation itself, in the transaction that holds the session's step lock. With `live_only`
+/// a locked row that has ended is held.
 async fn activate_in<B: DefinitionWorkspaceBinding>(
     tx: &Transaction<'_>,
     binding: &B,
     input: VerifiedSessionStartActivation,
     settled_identity: Option<SettledIdentity<'_>>,
+    live_only: bool,
     receipt: &mut Option<B::Receipt>,
 ) -> Result<Option<ActivationOutcome>, ActivationError> {
     // Project defaults and workspace routing depend on this locked row.
@@ -133,6 +135,7 @@ async fn activate_in<B: DefinitionWorkspaceBinding>(
         session.project_id == input.project_id
             && session.machine_id == input.machine_id
             && session.source == input.source.as_str()
+            && !(live_only && session.ended)
     }) else {
         return Ok(Some(held("session_context_mismatch", None)));
     };

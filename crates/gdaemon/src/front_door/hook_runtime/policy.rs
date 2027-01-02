@@ -169,6 +169,7 @@ const RECONCILE_SHARE: u32 = 4;
 /// reconciles (hook_manager.py:586, :628; result_handling.py:141). An error, an overrun of its
 /// share of the budget left before `deadline`, or no budget at all does not end the pass, which
 /// then reads the session as stored and refuses a spawned session whose tool limits are unknown.
+/// Answers whether the session is set up now.
 pub(crate) async fn reconcile_ahead(
     activation: &dyn SessionActivation,
     event: &HookEvent,
@@ -176,31 +177,33 @@ pub(crate) async fn reconcile_ahead(
     project: Option<Uuid>,
     hook_scope: Option<EpochScope>,
     deadline: Instant,
-) {
+) -> bool {
     if !matches!(
         event.event_type,
         HookEventType::SessionStart | HookEventType::BeforeAgent | HookEventType::BeforeTool
     ) {
-        return;
+        return false;
     }
     let budget = deadline.saturating_duration_since(Instant::now()) / RECONCILE_SHARE;
     if budget.is_zero() {
-        return;
+        return false;
     }
     let until = Instant::now() + budget;
-    match tokio::time::timeout(
+    let reconciled = tokio::time::timeout(
         budget,
         activation.reconcile(event, session_id, project, hook_scope, until),
     )
-    .await
-    {
-        Ok(Ok(())) => {}
+    .await;
+    match &reconciled {
+        // The reconcile logged why it was refused or stayed incomplete.
+        Ok(Ok(()) | Err(DriverError::AgentLimitsUnknown)) => {}
         Ok(Err(_)) => tracing::warn!(%session_id, "Session activation reconcile failed"),
         Err(_) => tracing::warn!(
             %session_id,
             "Session activation reconcile overran its budget"
         ),
     }
+    matches!(reconciled, Ok(Ok(())))
 }
 
 /// The hook door's rule pass and the MCP gateway's pre-dispatch policy, over one driver.

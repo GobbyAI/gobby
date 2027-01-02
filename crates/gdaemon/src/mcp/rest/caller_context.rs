@@ -19,7 +19,9 @@ use crate::mcp::caller_sessions::{
     validate_rest_terminal_header,
 };
 use crate::mcp::compat_client::{CompatClient, CompatError, ContextReply, ContextReq};
+use crate::mcp::dispatch::OperatorAfterCaller;
 use crate::mcp::registry::template_list::existing_project;
+use crate::mcp::session::OwnerKey;
 use crate::mcp::{rest_shapes, surface};
 
 pub(super) enum NoContext {
@@ -75,6 +77,33 @@ pub(super) async fn resolve_context(
             state.backend_unavailable(),
         ))),
     }
+}
+
+/// An operator's context, the project its request settles on, and for a full browser login the
+/// session it may set up. An API key names no session over REST, so it gets none.
+pub(super) async fn operator_context(
+    state: &FrontDoorState,
+    ready: &super::Ready<'_>,
+    store: &HubCallerSessions,
+    class: AuthorityClass,
+    parts: &Parts,
+    body: &Value,
+    wrapper: bool,
+) -> Result<(ContextReply, String, Option<OperatorAfterCaller>), NoContext> {
+    let machine = ready.tools.machine();
+    let mut reply = resolve_operator_context(state, store, class, parts, wrapper, machine).await?;
+    // Read before the request's own selectors settle the project: this one is the session's.
+    let id = |text: &Option<String>| Uuid::parse_str(text.as_deref()?).ok();
+    let setup = OwnerKey::of(&parts.extensions)
+        .filter(|owner| matches!(owner, OwnerKey::Browser { .. }))
+        .zip(id(&reply.session_id).zip(id(&reply.project_id)))
+        .map(|(owner, (session, project))| OperatorAfterCaller {
+            owner,
+            session,
+            project,
+        });
+    let project = settle_operator_project(ready.pool, parts, body, &mut reply).await?;
+    Ok((reply, project, setup))
 }
 
 pub(super) async fn resolve_operator_context(
