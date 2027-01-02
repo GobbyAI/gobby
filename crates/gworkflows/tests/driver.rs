@@ -1595,7 +1595,11 @@ async fn failed_load_off_stop_runs_the_pass_without_merging() {
     assert_eq!(admission.0, 1);
     assert_eq!(session_loads.load(Ordering::SeqCst), 1);
     assert_eq!(probe.trace().len(), 1);
-    assert!(probe.trace()[0].variables.is_empty());
+    // hooks.py:454-470: the pass sees the defaults marker, and nothing is stored (:471).
+    assert_eq!(
+        probe.trace()[0].variables,
+        Map::from_iter([("_variable_defaults_loaded".to_owned(), json!(true))])
+    );
     assert!(result.eager_changes.is_empty());
     assert_eq!(
         probe.variables(),

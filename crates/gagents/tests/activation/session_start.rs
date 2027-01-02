@@ -233,6 +233,48 @@ fn bound_session_start_preserves_injection_only_for_the_same_workspace() -> Resu
     })
 }
 
+/// RED: workspace_bindings.py:103 clears the epic folder at a session start for `default` alone.
+/// Documented difference: another definition still clears a folder the session really has, and
+/// masks a variable default of that name, because either would be a folder the seat may write.
+#[test]
+fn session_start_writes_no_epic_folder_where_there_is_none() -> Result<()> {
+    const EPIC: &str = "_agent_workspace_epic_dir";
+    let epic = |variables: &Value| variables.get(EPIC).cloned();
+    with_db(async |pool| {
+        configure_default(&pool, CONFIGURED).await?;
+        let configured = seed_definition(&pool, CONFIGURED).await?;
+        let default = seed_definition(&pool, "default").await?;
+        for (before, after) in [
+            (json!({}), None),
+            (json!({EPIC: null}), Some(Value::Null)),
+            (json!({EPIC: "/fixture/old-epic"}), Some(Value::Null)),
+        ] {
+            put_variables(&pool, &before).await?;
+            let stored = assert_applied(&pool, CONFIGURED, configured).await?;
+            assert_eq!(epic(&stored), after, "{before}");
+        }
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO session_variable_defaults (id, name, enabled, default_value, source)
+                 VALUES (gen_random_uuid(), $1, true, '\"/fixture/default-epic\"', 'installed')",
+                &[&EPIC],
+            )
+            .await?;
+        put_variables(&pool, &json!({})).await?;
+        let stored = assert_applied(&pool, CONFIGURED, configured).await?;
+        assert_eq!(epic(&stored), Some(Value::Null), "a default of that name");
+        pool.get()
+            .await?
+            .execute("DELETE FROM session_variable_defaults", &[])
+            .await?;
+        put_variables(&pool, &json!({"_clear_identity_reset": true})).await?;
+        let stored = assert_applied(&pool, "default", default).await?;
+        assert_eq!(epic(&stored), Some(Value::Null), "the default definition");
+        Ok(())
+    })
+}
+
 #[test]
 fn bound_session_start_binds_default_workspace_without_enabling_a_definition() -> Result<()> {
     with_db(async |pool| {

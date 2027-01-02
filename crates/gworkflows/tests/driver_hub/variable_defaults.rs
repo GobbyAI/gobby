@@ -20,6 +20,7 @@ use super::{
 
 const SESSION: Uuid = Uuid::from_u128(270);
 const STRICT: &str = "fixture_strict";
+const MARKER: &str = "_variable_defaults_loaded";
 
 /// RED: a pass reads the stored row alone, so a session with nothing stored skips the rule.
 #[test]
@@ -112,7 +113,85 @@ fn isolated_a_rule_pass_reads_the_defaults_under_the_stored_values() {
                 .await
                 .expect("read the stored variables")
                 .map(|row| row.get(0));
-            assert_eq!(after.as_ref(), stored, "{case}: the pass stored something");
+            // hooks.py:454-477 stores the marker alone: every default is under the variables already.
+            let mut expected = stored
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            expected.insert(MARKER.into(), json!(true));
+            assert_eq!(after, Some(Value::Object(expected)), "{case}");
+        }
+    });
+}
+
+/// RED: hooks.py:454 tests the key alone, and the marker it adds is there for the same pass.
+#[test]
+fn isolated_the_defaults_marker_is_stored_once_and_the_same_pass_reads_it() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    seed_step_fixture(db.url(), SESSION);
+    let pool = fixture_pool(db.url());
+    let driver = subject_with_store(
+        vec![block_rule(
+            1,
+            "fixture-reads-marker",
+            Some("variables.get('_variable_defaults_loaded')"),
+            None,
+            "Fixture decline",
+        )],
+        Arc::new(Probe::default()),
+        Arc::new(before_tool_pass()),
+        HubDriverStore::new(&pool),
+    );
+    fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture client");
+        client
+            .batch_execute("RESET ROLE")
+            .await
+            .expect("seed as the database owner");
+        let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+        for (stored, after, decision) in [
+            (json!({}), json!({MARKER: true}), HookDecision::Block),
+            (
+                json!({MARKER: null}),
+                json!({MARKER: null}),
+                HookDecision::Allow,
+            ),
+            (
+                json!({MARKER: false}),
+                json!({MARKER: false}),
+                HookDecision::Allow,
+            ),
+        ] {
+            client
+                .execute("DELETE FROM session_variables", &[])
+                .await
+                .expect("clear the variables");
+            client
+                .execute(
+                    "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+                    &[&SESSION, &stored],
+                )
+                .await
+                .expect("seed the stored variables");
+            let mut hook = event(SessionSource::Codex);
+            hook.event_type = HookEventType::BeforeTool;
+            hook.data.insert("tool_name".into(), json!("fixture_tool"));
+            let mut admission = Admission(0);
+            let outcome = driver
+                .evaluate(input(&mut hook, Some(SESSION), &classes, &mut admission))
+                .await
+                .expect("the pass completes");
+            assert_eq!(outcome.response.decision, decision, "{stored}");
+            let row = client
+                .query_one(
+                    "SELECT variables FROM session_variables WHERE session_id = $1",
+                    &[&SESSION],
+                )
+                .await
+                .expect("read the stored variables");
+            assert_eq!(row.get::<_, Value>(0), after, "{stored}");
         }
     });
 }
