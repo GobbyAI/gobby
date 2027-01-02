@@ -24,7 +24,7 @@ use gobby_daemon::front_door::hook_runtime::hook_extensions::{
 use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
 use gobby_daemon::front_door::internal_call::VerifiedCredential;
 use gobby_daemon::mcp::authority::EffectAuthority;
-use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall};
+use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyError};
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_ingress::family::HOOKS_FAMILY;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
@@ -115,13 +115,18 @@ async fn verified(hub: &Hub, claims: AgentClaims) -> Result<EffectAuthority> {
 /// filled by production's `hook_extensions`, under the session bearer naming `bearer` (or no
 /// authority). Returns the stored session's activation mark afterwards.
 fn gateway_call(stored: &str, bearer: Option<&str>) -> Result<Value> {
-    Ok(gateway_call_as(stored, bearer.map_or(Bearer::None, Bearer::Session))?[ACTIVATED].clone())
+    let (answer, variables) =
+        gateway_call_as(stored, bearer.map_or(Bearer::None, Bearer::Session))?;
+    ensure!(answer.is_ok(), "the gateway still answers, got {answer:?}");
+    Ok(variables[ACTIVATED].clone())
 }
 
-/// A key only the repair writes, in its baseline too: a run-linked session's agent activation
-/// is held with no stored definition, so the repair writes its baseline with no [`ACTIVATED`]
-/// mark.
+/// A key only the repair writes. It writes this one even when the agent activation is held, so
+/// its absence shows that no repair ran at all.
 const REPAIR_BASELINE: &str = "session_edited_files";
+
+/// The block lists, which an activation stores with its [`ACTIVATED`] mark.
+const BLOCK_LISTS: [&str; 2] = ["_agent_blocked_tools", "_agent_blocked_mcp_tools"];
 
 /// Who a gateway call runs under.
 #[derive(Clone, Copy)]
@@ -137,7 +142,8 @@ enum Bearer<'a> {
     OwnWithLineage,
 }
 
-fn gateway_call_as(stored: &str, bearer: Bearer<'_>) -> Result<Value> {
+/// The gateway's answer to one call under `bearer`, and the stored session's variables after it.
+fn gateway_call_as(stored: &str, bearer: Bearer<'_>) -> Result<(Result<(), PolicyError>, Value)> {
     let hub = armed_hub(stored)?;
     let run = match bearer {
         Bearer::Run(lineage) => {
@@ -203,8 +209,7 @@ fn gateway_call_as(stored: &str, bearer: Bearer<'_>) -> Result<Value> {
             .await
             .context("the gateway pass answers within its bound")
     })?;
-    ensure!(answer.is_ok(), "the gateway still answers, got {answer:?}");
-    variables(&hub)
+    Ok((answer.map(drop), variables(&hub)?))
 }
 
 /// A gateway call under its own session's verified authority marks the stored session
@@ -259,25 +264,45 @@ fn a_gateway_call_activates_a_node_session_in_its_node_scope() -> Result<()> {
 /// #27171 gate 1 (FAIL at RED for the live successor). A cleared pane's run token speaks for
 /// its run's recorded successor, so the successor's stored row is repaired in its own scope.
 /// Each broken lineage term (a foreign pair, the run on another machine, a finished run, a
-/// run the row does not name back) scopes no repair. The control shows the recorded lineage
+/// run the row does not name back) scopes no repair, so the spawned session's block lists stay
+/// unknown and the call is refused as unavailable. The control shows the recorded lineage
 /// alone leaves the row's own bearer repairing it.
 #[test]
 fn a_run_successors_gateway_call_repairs_only_the_live_runs_recorded_successor() -> Result<()> {
-    let repaired = |variables: &Value| variables.get(REPAIR_BASELINE).is_some();
+    let activated = |(answer, variables): &(Result<(), PolicyError>, Value)| {
+        answer.is_ok()
+            && variables[ACTIVATED] == Value::Bool(true)
+            && BLOCK_LISTS.iter().all(|list| variables[list].is_array())
+    };
+    let refused = |(answer, variables): &(Result<(), PolicyError>, Value)| {
+        *answer == Err(PolicyError::Unavailable)
+            && [ACTIVATED, REPAIR_BASELINE]
+                .iter()
+                .chain(&BLOCK_LISTS)
+                .all(|key| variables.get(key).is_none())
+    };
     let control = gateway_call_as(HUB, Bearer::OwnWithLineage)?;
     ensure!(
-        repaired(&control),
-        "the row's own bearer still repairs it with the lineage recorded, got {control}"
+        activated(&control),
+        "the row's own bearer still activates it with the lineage recorded, got {control:?}"
     );
-    let mut scoped = Vec::new();
+    let mut wrong = Vec::new();
     for lineage in Break::ALL {
-        if repaired(&gateway_call_as(HUB, Bearer::Run(lineage))?) {
-            scoped.push(lineage);
+        let outcome = gateway_call_as(HUB, Bearer::Run(lineage))?;
+        let expected = match lineage {
+            Break::None => activated(&outcome),
+            Break::ForeignPair | Break::OtherMachine | Break::NotLive | Break::OtherRunId => {
+                refused(&outcome)
+            }
+        };
+        if !expected {
+            wrong.push(format!("{lineage:?}: {outcome:?}"));
         }
     }
     ensure!(
-        scoped == [Break::None],
-        "only the live run's recorded successor is repaired, got {scoped:?}"
+        wrong.is_empty(),
+        "only the live run's recorded successor is answered and activated:\n{}",
+        wrong.join("\n")
     );
     Ok(())
 }
