@@ -300,7 +300,7 @@ async fn summarize_help_matches_python_and_the_group_lists_summarize() {
     let group = sessions::run(&["--help".into()], cwd.path(), &client).await;
     assert!(
         group.stdout.ends_with(
-            "\n  stats                Show session statistics.\n  summarize            Create a transcript-based archival summary for a...\n"
+            "\n  stats                Show session statistics.\n  summarize            Create a transcript-based archival summary for a...\n  terminate-terminal   Terminate a daemon-tracked terminal by terminal or...\n"
         ),
         "{}",
         group.stdout
