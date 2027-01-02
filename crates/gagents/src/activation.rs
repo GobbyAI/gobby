@@ -36,11 +36,16 @@ pub struct ActivationCommit<'a, B> {
     pub reset_pane_label: bool,
 }
 
+/// The variable naming the epic folder of a session's workspace.
+const EPIC_DIR: &str = "_agent_workspace_epic_dir";
+
 /// Optional workspace transition requested alongside activation.
 pub struct WorkspaceChange<'a, B> {
     pub binding: &'a B,
     pub persistent: bool,
     pub preserve_injection_on_same_directory: bool,
+    /// Write no empty epic folder where the session has none. One it has is still cleared.
+    pub omit_unset_epic_dir: bool,
 }
 
 /// The project and optional source override used to prepare an explicit activation.
@@ -309,7 +314,16 @@ pub(crate) async fn write_activation<B: DefinitionWorkspaceBinding>(
 
     let keys: Vec<_> = delta.keys().cloned().collect();
     let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    let omit_unset_epic_dir = commit
+        .workspace
+        .as_ref()
+        .is_some_and(|workspace| workspace.omit_unset_epic_dir)
+        && current.get(EPIC_DIR).is_none_or(Value::is_null);
     mutate_in(tx, session_id, &keys, false, |variables| {
+        // Decided on the row as the lock holds it, not on the earlier read alone.
+        if omit_unset_epic_dir && !variables.contains_key(EPIC_DIR) {
+            delta.remove(EPIC_DIR);
+        }
         variables.extend(delta);
         ((), true)
     })
@@ -480,7 +494,7 @@ async fn rebind_workspace<B: DefinitionWorkspaceBinding>(
         json!(dir.as_ref().map(|_| agent)),
     );
     delta.insert("_agent_workspace_dir".into(), json!(dir));
-    delta.insert("_agent_workspace_epic_dir".into(), Value::Null);
+    delta.insert(EPIC_DIR.into(), Value::Null);
     delta.insert(
         "_agent_workspace_persistent".into(),
         Value::Bool(persistent),

@@ -241,6 +241,8 @@ async fn activate_in<B: DefinitionWorkspaceBinding>(
             binding,
             persistent: body["persistent_workspace"] == true,
             preserve_injection_on_same_directory: settled_identity.is_some(),
+            // workspace_bindings.py:103 writes the empty folder for `default` only.
+            omit_unset_epic_dir: agent != "default",
         }),
         reset_pane_label: false,
     };

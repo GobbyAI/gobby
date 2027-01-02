@@ -12406,6 +12406,8 @@ Native memory reads over REST still depend on Python for verified Session caller
 
 - A run stored without an agent name takes the agent its own session names, as in Python. If the session names none either, its tool calls are refused and may be sent again. Python uses the configured default agent there.
 - A hook whose caller no agent spawned, and whose session header names a row with another provider id or source, runs its rules for no session.
+- The first rule pass of a session stores the marker that its variable defaults are loaded, and that pass already sees it, as in Python. Only the marker is stored, because every load lays the defaults under the stored values.
+- Session start with a definition other than `default` stores no empty epic folder where the session has none. **Stricter than Python:** an epic folder the session does have is still cleared there. Python keeps it.
 
 ### #27523 Native embedding switch production inputs
 

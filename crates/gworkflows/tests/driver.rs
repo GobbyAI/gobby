@@ -1534,6 +1534,11 @@ impl DriverStore for FailedLoad {
         self.2.fetch_add(1, Ordering::SeqCst);
         Box::pin(ready(Err(self.1.clone())))
     }
+    fn mark_defaults_loaded(&self, _session_id: Uuid) -> BoxFut<'_, Result<(), DriverError>> {
+        let mut persisted = self.0.persisted.lock().expect("fixture variables");
+        persisted.insert("_variable_defaults_loaded".into(), json!(true));
+        Box::pin(ready(Ok(())))
+    }
     fn merge<'a>(
         &'a self,
         _session_id: Uuid,

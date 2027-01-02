@@ -528,6 +528,7 @@ async fn apply_prepared<B: DefinitionWorkspaceBinding>(
                 binding,
                 persistent: plan.persistent,
                 preserve_injection_on_same_directory: false,
+                omit_unset_epic_dir: false,
             }),
             reset_pane_label: true,
         },

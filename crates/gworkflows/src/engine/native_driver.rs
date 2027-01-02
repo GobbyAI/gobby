@@ -314,6 +314,10 @@ pub trait DriverStore: Send + Sync {
     }
 
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>>;
+    /// Store that the session's variable defaults are loaded (hooks.py:471).
+    fn mark_defaults_loaded(&self, _session_id: Uuid) -> BoxFut<'_, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn merge<'a>(
         &'a self,
         session_id: Uuid,
@@ -519,6 +523,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             },
             None => (Map::new(), true),
         };
+        let stored = session_id.filter(|_| loaded);
+        let snapshot = evaluation::with_defaults_marker(&self.store, stored, snapshot).await?;
         // core.py:539-584: named sessions require the agent and step tool enforcement seam
         // before running a tool. A lifecycle without it refuses before reading the definition.
         if event.event_type == HookEventType::BeforeTool

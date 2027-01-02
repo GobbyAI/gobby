@@ -58,6 +58,33 @@ pub(super) fn block_survives<R: Default>(
     }
 }
 
+/// The variable saying that a session's variable defaults are loaded.
+pub(super) const DEFAULTS_MARKER: &str = "_variable_defaults_loaded";
+
+/// `snapshot` with the marker that its variable defaults are loaded (hooks.py:454-477). The load
+/// already lays the defaults under the stored values, so the marker is all a pass adds. It is
+/// written once, for `stored`, the session whose variables were read.
+pub(super) async fn with_defaults_marker<T: DriverStore>(
+    store: &T,
+    stored: Option<Uuid>,
+    mut snapshot: Map<String, Value>,
+) -> Result<Map<String, Value>, DriverError> {
+    if snapshot.contains_key(DEFAULTS_MARKER) {
+        return Ok(snapshot);
+    }
+    if let Some(session_id) = stored {
+        match store.mark_defaults_loaded(session_id).await {
+            Err(DriverError::DeadlineExceeded) => return Err(DriverError::DeadlineExceeded),
+            Err(error) => {
+                tracing::warn!(%session_id, ?error, "Could not store the variable defaults marker");
+            }
+            Ok(()) => {}
+        }
+    }
+    snapshot.insert(DEFAULTS_MARKER.to_owned(), Value::Bool(true));
+    Ok(snapshot)
+}
+
 impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
     pub(super) async fn run_pass(
         &mut self,

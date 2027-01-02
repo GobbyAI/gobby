@@ -182,6 +182,7 @@ fn with_binding<'a>(
         binding,
         persistent: true,
         preserve_injection_on_same_directory: false,
+        omit_unset_epic_dir: false,
     });
     input
 }

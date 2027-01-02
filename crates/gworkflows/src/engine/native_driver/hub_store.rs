@@ -17,6 +17,7 @@ use gobby_tasks::git::{registered_overlay, require_root};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use super::evaluation::DEFAULTS_MARKER;
 use super::{
     BlockAuditRow, CheckoutRoots, ClaimMerge, CleanLedgerRelease, DriverError, DriverStore,
     ProjectRecord, ReleaseBounds, ReleaseError, RuleAuditBatch, base_merge_authority, project,
@@ -657,6 +658,14 @@ impl DriverStore for HubDriverStore<'_> {
         }))
     }
 
+    fn mark_defaults_loaded(&self, session_id: Uuid) -> BoxFut<'_, Result<(), DriverError>> {
+        Box::pin(async move {
+            let marker = Map::from_iter([(DEFAULTS_MARKER.to_owned(), Value::Bool(true))]);
+            self.merge(session_id, &marker, &ClaimMerge::default())
+                .await
+        })
+    }
+
     /// state_manager.py:563-574 `merge_variables`: a merge that reconciles or carries an observed
     /// claim projects the owned claims; any other is the scoped update under the session's lock.
     fn merge<'a>(
@@ -850,6 +859,10 @@ impl DriverStore for OwnedHubDriverStore {
 
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
         Box::pin(async move { self.store().load(session_id).await })
+    }
+
+    fn mark_defaults_loaded(&self, session_id: Uuid) -> BoxFut<'_, Result<(), DriverError>> {
+        Box::pin(async move { self.store().mark_defaults_loaded(session_id).await })
     }
 
     fn merge<'a>(
