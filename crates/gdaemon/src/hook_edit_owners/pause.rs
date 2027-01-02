@@ -14,6 +14,9 @@ use tokio::sync::oneshot;
 pub(crate) enum Point {
     /// A file mutation, before reading Git history for attribution.
     HistoryRead,
+    /// A shell scan, after Git status and before scheduling fingerprints.
+    #[cfg(unix)]
+    ShellStatusScanned,
     /// A shell settlement, after its scan of the checkout and before its transaction.
     Scanned,
     /// After a settlement whose claim budget ran out has rolled back, before its rerun.
