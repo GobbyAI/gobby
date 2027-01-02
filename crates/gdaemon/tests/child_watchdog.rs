@@ -194,8 +194,9 @@ fn watchdog_dispatch_precedes_daemon_startup() {
         "the watchdog must not log, lock, write configuration or touch a schema"
     );
 
-    // Regression guards: the private arm is not part of the public CLI, and the first statement
-    // of `main` is the dispatch, ahead of the environment scrub, logging and Clap.
+    // The private arm stays out of the public CLI. In `main`, only the panic hook
+    // installation precedes watchdog dispatch, which comes before the environment scrub,
+    // logging and Clap.
     let help = isolated_command(Path::new(GDAEMON), home.path())
         .arg("--help")
         .output()
@@ -208,13 +209,19 @@ fn watchdog_dispatch_precedes_daemon_startup() {
     );
     let main = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"))
         .expect("read gdaemon main.rs");
-    let first = main
+    let (_, body) = main
         .split_once("fn main() -> Result<()> {")
-        .and_then(|(_, body)| body.lines().map(str::trim).find(|line| !line.is_empty()))
-        .unwrap_or_default();
+        .expect("locate gdaemon main body");
+    let mut lines = body.lines().map(str::trim).filter(|line| !line.is_empty());
+    assert_eq!(
+        lines.next(),
+        Some("gobby_daemon::panic_line::install();"),
+        "main must install the panic hook before watchdog dispatch"
+    );
+    let dispatch = lines.next().unwrap_or_default();
     assert!(
-        first.contains("child::"),
-        "main's first statement must be the watchdog dispatch, found `{first}`"
+        dispatch.contains("child::dispatch_watchdog()"),
+        "watchdog dispatch must immediately follow panic hook installation, found `{dispatch}`"
     );
 }
 
