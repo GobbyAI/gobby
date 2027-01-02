@@ -2,7 +2,7 @@ use anyhow::Result;
 use gobby_agents::activation::ActivationOutcome;
 use gobby_agents::session_start_activation::{
     VerifiedSessionStartActivation, reconcile_bound_session_start_activation,
-    reconcile_session_start_activation,
+    reconcile_session_start_activation, reconcile_session_start_activation_until,
 };
 use gobby_agents::workspaces::definition_binding::WorkspaceRebind;
 use gobby_core::postgres_pool::Pool;
@@ -139,6 +139,42 @@ fn session_start_derives_spawned_identity_from_the_bound_run() -> Result<()> {
         drop(client);
         let variables = assert_applied(&pool, SPAWNED, definition_id).await?;
         assert_eq!(variables["is_spawned_agent"], true);
+        Ok(())
+    })
+}
+
+/// The repair before a rule pass sets up no session that ended since it was read.
+#[test]
+fn the_bounded_activation_holds_a_session_that_ended() -> Result<()> {
+    with_db(async |pool| {
+        configure_default(&pool, CONFIGURED).await?;
+        seed_definition(&pool, CONFIGURED).await?;
+        let before = json!({"fixture": true});
+        put_variables(&pool, &before).await?;
+        for status in ["expired", "deleted"] {
+            pool.get()
+                .await?
+                .execute(
+                    "UPDATE sessions SET status = $2 WHERE id = $1",
+                    &[&SESSION, &status],
+                )
+                .await?;
+            let binding = workspace();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let outcome =
+                reconcile_session_start_activation_until(&pool, &binding, admitted(), deadline)
+                    .await?;
+            assert_eq!(
+                outcome,
+                Some(ActivationOutcome::Held {
+                    status: "session_context_mismatch",
+                    current: None,
+                }),
+                "{status}"
+            );
+            assert_eq!(stored_variables(&pool).await?, before, "{status}");
+            assert!(binding.take_calls().is_empty(), "{status}");
+        }
         Ok(())
     })
 }

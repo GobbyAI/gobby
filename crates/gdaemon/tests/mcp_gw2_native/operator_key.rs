@@ -43,6 +43,8 @@ enum Sender {
     KeyOfOtherUser,
     /// The operator, signed in with a browser.
     Browser,
+    /// The same login over REST, where the wrapper names the session in a header.
+    BrowserOverRest,
     /// Another agent, with its own credential, which `/mcp` refuses. It calls over REST.
     OtherAgent,
     /// The break-glass key, which opens no `/mcp` session of its own here and calls over REST.
@@ -69,10 +71,23 @@ enum Meanwhile {
     Ends,
 }
 
+/// What the session went through before the call.
+#[derive(Clone, Copy, PartialEq)]
+enum Past {
+    /// Nothing. It stores no limits.
+    New,
+    /// An earlier call set it up. Its definition blocks nothing, so the stored limits allow the
+    /// tool and only a failed setup can refuse it.
+    SetUp,
+    /// The same, and it has ended since.
+    SetUpAndEnded,
+}
+
 struct Case {
     name: &'static str,
     sender: Sender,
     place: Place,
+    past: Past,
     meanwhile: Meanwhile,
     row: Row,
 }
@@ -82,8 +97,19 @@ const NAMED: Case = Case {
     name: "hub-key",
     sender: Sender::HubKey,
     place: Place::Here,
+    past: Past::New,
     meanwhile: Meanwhile::Nothing,
     row: SPAWNED,
+};
+
+/// The setup of a session that stores its limits fails. Python goes on with the stored ones.
+const SET_UP_BEFORE: Case = Case {
+    past: Past::SetUp,
+    row: Row {
+        obstacle: Obstacle::SessionLocked,
+        ..HELD
+    },
+    ..NAMED
 };
 
 /// The setup fails, so the call is refused and can be sent again.
@@ -109,8 +135,53 @@ const ORDINARY: Row = Row {
     ..SPAWNED
 };
 
-const CASES: [Case; 20] = [
+const CASES: [Case; 27] = [
     NAMED,
+    Case {
+        name: "hub-key-set-up-before-overrun",
+        ..SET_UP_BEFORE
+    },
+    Case {
+        name: "browser-set-up-before-overrun",
+        sender: Sender::Browser,
+        ..SET_UP_BEFORE
+    },
+    Case {
+        name: "hub-key-set-up-before-session-ends",
+        meanwhile: Meanwhile::Ends,
+        row: HELD,
+        ..SET_UP_BEFORE
+    },
+    // No setup applies to a session that had ended before the call, and its stored limits hold.
+    Case {
+        name: "hub-key-set-up-before-and-ended",
+        past: Past::SetUpAndEnded,
+        row: Row {
+            native: Want::Runs,
+            python: Want::Runs,
+            ..SPAWNED
+        },
+        ..NAMED
+    },
+    // A session of no agent has no limits to wait for, so a failed setup does not stop it.
+    Case {
+        name: "hub-key-ordinary-session-overrun",
+        row: Row {
+            obstacle: Obstacle::SessionLocked,
+            ..ORDINARY
+        },
+        ..NAMED
+    },
+    Case {
+        name: "browser-over-rest",
+        sender: Sender::BrowserOverRest,
+        ..NAMED
+    },
+    Case {
+        name: "browser-over-rest-run-locked",
+        sender: Sender::BrowserOverRest,
+        ..SETUP_FAILS
+    },
     Case {
         name: "hub-key-overrun",
         row: Row {
@@ -249,7 +320,7 @@ fn named_sessions(native: bool) {
                 }
                 None
             }
-            Sender::BreakGlass => None,
+            Sender::BreakGlass | Sender::BrowserOverRest => None,
             _ => Some(open(&harness, &credential)),
         };
         let project = (case.place == Place::OtherProject).then(|| other_project(&harness));
@@ -279,17 +350,36 @@ fn named_sessions(native: bool) {
         } else {
             case.row.python
         };
+        if case.past != Past::New {
+            allow_the_tool(&harness, &seat);
+            let label = format!("{label}-first");
+            let reply = send(&label);
+            judge(&harness, &seat, Want::Runs, &label, &reply, &mut wrong);
+        }
+        if case.past == Past::SetUpAndEnded {
+            let ended = harness.execute(
+                "UPDATE sessions SET status = 'expired' WHERE id = $1::text::uuid",
+                &[&seat.session_id],
+            );
+            assert_eq!(ended, 1, "the session ends");
+        }
+        let limits = limits(&harness, &seat);
         let before = rights(&harness, &seat);
         let lock = obstruct(&harness, case.row.obstacle, &seat);
-        let change = change_meanwhile(&harness, case.meanwhile, &seat);
-        judge(&harness, &seat, want, &label, &send(&label), &mut wrong);
+        let change = change_meanwhile(&harness, case, &seat);
+        let reply = send(&label);
+        if case.past != Past::New && want == Want::Held {
+            judge_set_up_before(&harness, &seat, &limits, &label, &reply, &mut wrong);
+        } else {
+            judge(&harness, &seat, want, &label, &reply, &mut wrong);
+        }
         drop(lock);
         match change {
             Some(change) => {
                 let asked = change.join().expect("the session changes");
-                println!("block list: {label} setup_asked_for_the_row={asked}");
+                println!("block list: {label} recheck_waited_for_the_row={asked}");
                 if native && !asked {
-                    wrong.push(format!("{label}: no setup asked for the changing row"));
+                    wrong.push(format!("{label}: no recheck waited for the changing row"));
                 }
             }
             // The setup gives nobody a right: not the sender, and not the session it sets up.
@@ -303,6 +393,10 @@ fn named_sessions(native: bool) {
             let label = format!("{label}-released");
             let reply = send(&label);
             judge(&harness, &seat, Want::Enforced, &label, &reply, &mut wrong);
+        } else if case.past == Past::SetUp && case.row.obstacle == Obstacle::SessionLocked {
+            let label = format!("{label}-released");
+            let reply = send(&label);
+            judge(&harness, &seat, Want::Runs, &label, &reply, &mut wrong);
         }
         sessions.push(seat.session_id);
     }
@@ -314,6 +408,54 @@ fn named_sessions(native: bool) {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// Takes the tool off the block list of `seat`'s definition.
+fn allow_the_tool(harness: &GatewayHarness, seat: &Seat) {
+    let changed = harness.execute(
+        "UPDATE agent_definitions
+         SET definition_json = jsonb_set(definition_json, '{blocked_mcp_tools}', '[]'::jsonb)
+         WHERE name = $1",
+        &[&seat.definition],
+    );
+    assert_eq!(changed, 1, "the definition blocks nothing");
+}
+
+/// The agent, its limits and the setup's marker, as `seat`'s session stores them.
+fn limits(harness: &GatewayHarness, seat: &Seat) -> [Option<Value>; 4] {
+    ["_agent_type", BLOCK_LIST, BLOCKED_TOOLS, COMPLETED]
+        .map(|name| harness.stored_variable(&seat.session_id, name))
+}
+
+/// A session that stored `before` meets a failed setup: the call is refused as unavailable, the
+/// tool does not run, and the stored limits stay.
+fn judge_set_up_before(
+    harness: &GatewayHarness,
+    seat: &Seat,
+    before: &[Option<Value>; 4],
+    label: &str,
+    reply: &Reply,
+    wrong: &mut Vec<String>,
+) {
+    let after = limits(harness, seat);
+    println!(
+        "block list: {label} session={} set_up_before ran={} status={} elapsed_ms={} \
+         before={before:?} after={after:?} {}",
+        seat.session_id,
+        reply.ran,
+        reply.status,
+        reply.elapsed.as_millis(),
+        reply.answer
+    );
+    if before.iter().any(Option::is_none) {
+        wrong.push(format!("{label}: the first call set up nothing"));
+    }
+    if reply.ran || !reply.unavailable || after != *before {
+        wrong.push(format!(
+            "{label}: want a refusal as unavailable and unchanged limits, ran={} status={} {}",
+            reply.ran, reply.status, reply.text
+        ));
+    }
 }
 
 /// The headers `sender` proves itself with. Never printed.
@@ -337,6 +479,11 @@ fn credential(harness: &GatewayHarness, sender: Sender) -> Vec<(&'static str, St
             );
             vec![("authorization", plant_key(harness, &user, SEED_MACHINE_ID))]
         }
+        Sender::BrowserOverRest => with(
+            credential(harness, Sender::Browser),
+            "x-gobby-mcp-wrapper-protocol-version",
+            "1",
+        ),
         Sender::Browser => {
             let cookie = uuid::Uuid::new_v4().to_string();
             harness.execute(
@@ -412,15 +559,20 @@ fn rights(harness: &GatewayHarness, seat: &Seat) -> String {
     rows.first().expect("one row of rights").get(0)
 }
 
-/// Changes `seat`'s session in a transaction that holds its row, and commits once the setup waits
-/// for that row. So the call read the session as it was, and the setup meets it changed. Answers
-/// whether the setup was seen waiting.
+/// Changes `seat`'s session in a transaction that holds its row, and commits once the setup's
+/// recheck waits for that row. So the call read the session as it was, and the recheck meets it
+/// changed. Answers whether the recheck was seen waiting: the activation's own row lock for a new
+/// session, the step recovery's for one set up before, which activates nothing.
 fn change_meanwhile(
     harness: &GatewayHarness,
-    meanwhile: Meanwhile,
+    case: &Case,
     seat: &Seat,
 ) -> Option<JoinHandle<bool>> {
-    let (statement, value) = match meanwhile {
+    let recheck = match case.past {
+        Past::New => "%FROM sessions%FOR NO KEY UPDATE",
+        Past::SetUp | Past::SetUpAndEnded => "%FROM sessions%FOR SHARE",
+    };
+    let (statement, value) = match case.meanwhile {
         Meanwhile::Nothing => return None,
         Meanwhile::Moves => (
             "UPDATE sessions SET machine_id = $1::text::uuid WHERE id = $2::text::uuid",
@@ -431,6 +583,14 @@ fn change_meanwhile(
             "expired".to_owned(),
         ),
     };
+    // With these columns filled the setup has nothing to take from the run, whose write would
+    // otherwise meet the held row first.
+    let filled = harness.execute(
+        "UPDATE sessions SET workflow_name = 'fixture', original_prompt = 'Synthetic prompt.'
+         WHERE id = $1::text::uuid",
+        &[&seat.session_id],
+    );
+    assert_eq!(filled, 1, "the session has its own columns");
     let mut holder = harness.connect();
     let mut watcher = harness.connect();
     let pid: i32 = holder
@@ -451,8 +611,8 @@ fn change_meanwhile(
                 .query_one(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
                      WHERE $1 = ANY(pg_blocking_pids(pid))
-                       AND query LIKE '%FROM sessions%FOR SHARE')",
-                    &[&pid],
+                       AND query LIKE $2)",
+                    &[&pid, &recheck],
                 )
                 .expect("look for the setup")
                 .get(0);
