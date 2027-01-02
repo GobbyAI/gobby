@@ -412,7 +412,10 @@ class GobbyDaemonTools:
         if refusal is not None:
             return {"success": False, "error": refusal}
         result = await self.tool_proxy.get_tool_schema(
-            server_name, tool_name, project_id=self._caller_project_ref()
+            server_name,
+            tool_name,
+            project_id=self._caller_project_ref(),
+            session_id=resolved_session_id,
         )
         if result.get("success") is True and isinstance(result.get("tool"), dict):
             self._record_schema_lease(server_name, tool_name, resolved_session_id)
